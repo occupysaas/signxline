@@ -1,0 +1,10 @@
+[package]
+name = "signxline-store"
+description = "signxline storage traits, SQL drivers, blobs and jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

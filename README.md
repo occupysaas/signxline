@@ -1,0 +1,58 @@
+# signxline
+
+signxline is an open-source, clean-room electronic-signature platform that
+is wire-compatible with the DocuSign eSignature REST API v2.1. It is
+licensed Apache-2.0, so businesses and consumers can use, embed and resell
+it freely.
+
+"Wire-compatible" means that an application written against DocuSign's
+official, MIT-licensed eSignature SDKs works against signxline by changing
+only the OAuth base path, the REST base path and its credentials. No code
+changes and no SDK forks are needed. signxline is not affiliated with,
+endorsed by, or derived from DocuSign, Inc.
+
+## Status
+
+Early development. Sub-project 1 (the core API server) is being built plan
+by plan:
+
+- Plan 1.0 (spikes) is complete; see `spikes/` and the
+  [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
+- Plan 1.1 (foundation) is in progress. The `signxline` binary only prints
+  its version so far.
+
+Nothing here is ready for production use.
+
+## Quick start
+
+You need Rust (installed with [rustup](https://rustup.rs); the version is
+pinned in `rust-toolchain.toml`) and `make`.
+
+```bash
+make dev
+```
+
+Run the tests:
+
+```bash
+make test
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
+
+## Documentation
+
+- [CLEAN_ROOM.md](CLEAN_ROOM.md): the clean-room policy every contribution
+  follows.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to propose and build changes.
+- [AGENTS.md](AGENTS.md): rules for AI coding agents working here.
+- [docs/superpowers/specs/](docs/superpowers/specs/): the roadmap and
+  designs.
+- [docs/superpowers/plans/](docs/superpowers/plans/): implementation plans.
+- [docs/compat/decisions.md](docs/compat/decisions.md): how undocumented
+  behaviour is resolved.
+- [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

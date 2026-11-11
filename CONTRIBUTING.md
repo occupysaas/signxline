@@ -12,6 +12,28 @@ changes and what every contribution must agree to.
    starting anything substantial, so effort isn't spent on changes that
    can't be merged. Reviews may take a while.
 
+## Prerequisites
+
+- **Rust**, installed with [rustup](https://rustup.rs). The version is
+  pinned in `rust-toolchain.toml`, and rustup installs it on first use.
+- **cargo-deny**, for the licence and advisory checks:
+  `cargo install --locked cargo-deny`.
+- **Docker**, for the PostgreSQL tests (`make test-pg`).
+- **make**.
+
+## Commands
+
+| Command | What it does |
+|---------|--------------|
+| `make dev` | Runs the server with `examples/dev.yaml` |
+| `make test` | Runs all tests; PostgreSQL tests are skipped |
+| `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
+| `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
+| `make deny` | `cargo deny check` (licences, advisories, sources) |
+
+Test suites that run for more than a few minutes follow the etiquette in
+[`AGENTS.md`](AGENTS.md).
+
 ## How work is planned and built
 
 signxline is built with AI coding agents, following a roadmap Claude
@@ -71,8 +93,10 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 
 1. Fork the repository and create a branch from `main`.
 2. Make your change. Keep each pull request focused on one thing.
-3. Run the relevant tests (see `spikes/README.md` for the current spikes)
-   and note the commands and results in the pull request.
+3. Run `make lint`, `make deny` and `make test` (and `make test-pg` when
+   you touch storage), plus the relevant spike tests (see
+   `spikes/README.md`), and note the commands and results in the pull
+   request.
 4. Sign off every commit (see below).
 5. Open a pull request against `main` and complete the template, including
    the clean-room checklist.
