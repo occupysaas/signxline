@@ -141,3 +141,87 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   RUSTSEC-2023-0071 with that justification (Plan 1.1), and must avoid the
   `cms` "builder" RSA signing paths. Cost if wrong: operators holding
   RSA-only seal certificates wait for a later plan.
+
+## D-0140: Coordinates confirmed, and the top of an anchor
+
+- **Status:** Proposed. Completes D-0002 for Plan 1.4.
+- **Context:** D-0002 asked for the coordinate unit to be confirmed against
+  the public docs before Plan 1.4 builds on it. An anchor also needs a
+  vertical reference point.
+- **Sources:** developers.docusign.com, eSignature concepts, `tabs/fixed/`
+  and `tabs/auto-place/` (read 2026-12-03); Plan 1.4 design §5 and §6.2;
+  Spike A.
+- **Decision:** The docs confirm that positions are in 1/72 inch, measured
+  from the top-left of the page, and that a tab's upper-left corner is
+  placed at the point. They say that an anchor tab starts at the first
+  character of the anchor string. They don't mention rotated pages, crop
+  boxes or the vertical reference point, so D-0002 stands for those: the
+  displayed page frame, and the font's `/Ascent` above the baseline. An
+  `/Ascent` outside 1 to 2000 thousandths of an em counts as missing. Then,
+  or when the font that drew the glyph can't be told apart from another
+  with a different `/Ascent`, the top of the glyph's ink is used.
+- **Rationale:** The ascent keeps the position the same whichever letter the
+  anchor starts with. The choice is in one function, so a correction is
+  small.
+
+## D-0141: Anchor matching where the docs are silent
+
+- **Status:** Proposed.
+- **Context:** The published specification describes case, whole-word and
+  extra-whitespace matching. It doesn't say what happens across lines, in
+  annotations or with ligatures, and it contradicts itself on the
+  whole-word default.
+- **Sources:** `docusign/OpenAPI-Specifications` commit `858a3ae5`,
+  `esignature.rest.swagger-v2.1.json`, definition `signHere`
+  (`anchorCaseSensitive`, `anchorMatchWholeWord`,
+  `anchorAllowWhiteSpaceInCharacters`); Plan 1.4 design §6.
+- **Decision:**
+  - Whole-word matching is off by default. The property's description says
+    so, although one of its examples calls `true` the default.
+  - An anchor doesn't match across a line break, or across a gap wider than
+    3 em, such as between table columns.
+  - Whitespace at either end of an anchor is ignored. All whitespace
+    characters are equal.
+  - Text in annotations and form-field values isn't searched.
+  - Hidden, white and tiny text is searched.
+  - Ligatures match their letters. Composed and decomposed accents aren't
+    unified.
+  - Punctuation in the document isn't skipped inside a match. The
+    specification says that matching ignores punctuation. This is our
+    reading of it, based on its example (`water` matches `water.`).
+  - The same text drawn twice within 1 point counts once.
+- **Rationale:** Each rule avoids a tab the sender can't explain, such as
+  one anchored to the end of one line and the start of the next. Hidden
+  text must match because the docs recommend invisible anchors.
+
+## D-0142: Encrypted and damaged PDFs
+
+- **Status:** Proposed.
+- **Context:** The public docs read for Plan 1.4 don't say how protected or
+  damaged PDFs are handled. The sub-project 1 design §7 refuses PDFs that
+  need a password and files that can't be repaired.
+- **Sources:** sub-project 1 design §7; Spike B ("Gaps for Task 4"); Plan
+  1.4 design §4.
+- **Decision:** A PDF that opens with the empty password is accepted, even
+  if it restricts editing. Files we write from it aren't encrypted. A PDF
+  that needs a password, or uses unknown encryption, is refused. A damaged
+  file is accepted if the parser can rebuild it and the file can also be
+  rewritten, because stamping and sealing need that.
+- **Rationale:** Such a PDF can be read by anyone who has it, and the sender
+  has chosen to send it for signature. A stamped or sealed file can't keep
+  the old encryption without its owner's key.
+
+## D-0143: The look of the envelope-ID stamp
+
+- **Status:** Proposed.
+- **Context:** The specification says that an envelope can be stamped with
+  its ID. The public docs read for Plan 1.4 don't describe the stamp's
+  position, size or wording.
+- **Sources:** `docusign/OpenAPI-Specifications` commit `858a3ae5`,
+  definition `envelopeDefinition` (`envelopeIdStamping`); sub-project 1
+  design §8; Plan 1.4 design §9.
+- **Decision:** One line of 7-point Helvetica in black at the top-left of
+  every page: left edge 18 points in, top of the capitals 12 points down,
+  upright as displayed. The caller supplies the wording, which is our own.
+- **Rationale:** The design asks for small text at the top-left. 18 and 12
+  points stay inside most printers' margins.
