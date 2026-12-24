@@ -24,6 +24,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::custom_fields::{CustomFieldsInput, CustomFieldsResponse};
 use crate::error::{ApiError, ErrorDetails};
 use crate::json::{de_str_or_bool, de_str_or_num};
+use crate::names::{ContractType, RequestBody};
 use crate::recipients::{RecipientsInput, RecipientsResponse};
 
 /// The longest caller ID an error message repeats.
@@ -126,7 +127,7 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
-    /// `created` (the default) or `sent`.
+    /// `created` (the default) or `sent`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -142,6 +143,10 @@ pub struct EnvelopeDefinition {
     /// Only `false` is allowed (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+}
+
+impl RequestBody for EnvelopeDefinition {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 /// One document of an envelope definition. `Debug` shows the length of
@@ -220,7 +225,7 @@ impl Includes {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
-    /// `created`, `sent` or `voided`.
+    /// `created`, `sent` or `voided`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -232,6 +237,10 @@ pub struct EnvelopeUpdate {
     /// Only `false` is allowed, as on create (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+}
+
+impl RequestBody for EnvelopeUpdate {
+    const CONTRACT: ContractType = ContractType::Envelope;
 }
 
 /// The query of `PUT /envelopes/{envelopeId}`: `resend_envelope` only; the
@@ -293,6 +302,10 @@ pub struct EnvelopeIdsRequest {
     pub envelope_ids: Option<Vec<String>>,
 }
 
+impl RequestBody for EnvelopeIdsRequest {
+    const CONTRACT: ContractType = ContractType::EnvelopeIdsRequest;
+}
+
 /// The body of `PUT …/documents` (the contract's `envelopeDefinition`): its
 /// documents only. [`crate::fields`] refuses or logs other fields before this
 /// type is parsed.
@@ -302,12 +315,20 @@ pub struct DocumentsDefinition {
     pub documents: Option<Vec<DocumentInput>>,
 }
 
+impl RequestBody for DocumentsDefinition {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 /// The body of `DELETE …/documents` (the contract's `envelopeDefinition`):
 /// which documents go.
 #[derive(Debug, Default, Deserialize)]
 pub struct DocumentRefs {
     #[serde(default)]
     pub documents: Option<Vec<DocumentRef>>,
+}
+
+impl RequestBody for DocumentRefs {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 /// One document to delete: only its ID is read.

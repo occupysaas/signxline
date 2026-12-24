@@ -18,6 +18,7 @@ use axum::http::{HeaderMap, header};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 
 use crate::error::ApiError;
+use crate::names::{Double, RequestBody, canonical};
 
 /// A string as it is, or an integer as its decimal digits. Anything else,
 /// a float included, is a type error.
@@ -92,7 +93,7 @@ pub struct ApiJson<T>(pub T);
 
 impl<T, S> FromRequest<S> for ApiJson<T>
 where
-    T: DeserializeOwned,
+    T: RequestBody,
     S: Send + Sync,
 {
     type Rejection = ApiError;
@@ -157,13 +158,27 @@ pub(crate) fn content_type_is(headers: &HeaderMap, essence: &str) -> bool {
 /// is `INVALID_REQUEST_BODY` without a path: PostgreSQL's `TEXT` cannot hold
 /// U+0000, so one that reached the store would be a server fault there and
 /// pass on SQLite.
-pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+///
+/// A field name of the contract matches in any case, and the same name twice
+/// in one object is `INVALID_REQUEST_BODY` ([`crate::names`], D-0180). A path
+/// has the contract's spelling.
+pub fn parse_json<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(refused(None));
     }
     if has_nul_escape(bytes) {
         return Err(refused(None));
     }
+    match canonical(bytes, T::CONTRACT) {
+        Ok(bytes) => typed(&bytes),
+        // An error of type before the second name comes first, as it would
+        // in the whole text, and has its path.
+        Err(Double { read }) => Err(typed::<T>(&read).err().unwrap_or_else(|| refused(None))),
+    }
+}
+
+/// [`parse_json`] after its checks of the text as a whole.
+fn typed<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value: T = serde_path_to_error::deserialize(&mut deserializer).map_err(|err| {
         // A path only for a value of the wrong type: that is a field `T`
@@ -187,29 +202,35 @@ const MAX_PATH_LEN: usize = 200;
 /// and the text `u0000`) there is none. One pass, nothing allocated. The raw
 /// byte 0 needs no look: JSON allows it nowhere, and serde refuses it.
 fn has_nul_escape(bytes: &[u8]) -> bool {
-    let mut rest = bytes.iter();
-    while rest.any(|&b| b == b'\\') {
-        if rest.as_slice().starts_with(b"u0000") {
+    let mut rest = bytes;
+    while let Some(at) = memchr::memchr(b'\\', rest) {
+        rest = &rest[at + 1..];
+        if rest.starts_with(b"u0000") {
             return true;
         }
-        rest.next();
+        rest = rest.get(1..).unwrap_or_default();
     }
     false
 }
 
 fn refused(path: Option<String>) -> ApiError {
     tracing::debug!(
-        "request body refused: not valid JSON, a NUL character, or a field of the wrong type"
+        "request body refused: not valid JSON, a NUL character, a name used twice, or a field \
+         of the wrong type"
     );
     ApiError::InvalidRequestBody { path }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use serde::Deserialize;
 
-    use super::parse_json;
+    use super::{parse_json, typed};
     use crate::error::ApiError;
+    use crate::model::EnvelopeDefinition;
+    use crate::names::{ContractType, RequestBody};
 
     /// Every field has a default, as in the request types: serde would build
     /// it from `[]` as well as from `{}`.
@@ -218,6 +239,10 @@ mod tests {
         #[serde(default)]
         #[allow(dead_code)]
         status: Option<String>,
+    }
+
+    impl RequestBody for AllDefault {
+        const CONTRACT: ContractType = ContractType::Envelope;
     }
 
     #[test]
@@ -291,6 +316,61 @@ mod tests {
                 ApiError::InvalidRequestBody { path: None },
                 "{body}"
             );
+        }
+    }
+
+    /// A field that nobody reads may be nested to any depth, spelled in any
+    /// way, and one that is read has no more levels than its type.
+    #[test]
+    fn depth_is_as_before() {
+        for (open, close) in [("[", "]"), (r#"{"a":"#, "}"), (r#"[{"Status":"#, "}]")] {
+            for name in ["x", "Notification"] {
+                let depth = 100_000;
+                let value = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+                let body = format!(r#"{{"{name}": {value}, "Status": "sent"}}"#);
+                let parsed = parse_json::<AllDefault>(body.as_bytes()).unwrap();
+                assert_eq!(parsed.status.as_deref(), Some("sent"));
+                let body = format!(r#"{{"Status": {value}}}"#);
+                assert_eq!(
+                    parse_json::<AllDefault>(body.as_bytes()).unwrap_err(),
+                    ApiError::InvalidRequestBody {
+                        path: Some("status".to_owned())
+                    }
+                );
+            }
+        }
+    }
+
+    /// A body of 25 MB with a document, with its names spelled right and in
+    /// capitals, takes under 1.5 times the time it took before D-0180: a look
+    /// at each byte for a NUL, then serde.
+    #[test]
+    fn a_large_body_takes_little_longer() {
+        fn shortest(mut read: impl FnMut()) -> Duration {
+            let times = (0..5).map(|_| {
+                let start = Instant::now();
+                read();
+                start.elapsed()
+            });
+            times.min().unwrap()
+        }
+        let body = |documents: &str, content: &str| {
+            let text = "QUJD".repeat(25_000_000 / 4);
+            format!(r#"{{"{documents}": [{{"{content}": "{text}"}}]}}"#)
+        };
+        let usual = body("documents", "documentBase64");
+        let before = shortest(|| {
+            assert!(!usual.bytes().any(|b| b == b'\\'));
+            typed::<EnvelopeDefinition>(usual.as_bytes()).unwrap();
+        });
+        for body in [usual, body("Documents", "DOCUMENTBASE64")] {
+            let now = shortest(|| {
+                let read: EnvelopeDefinition = parse_json(body.as_bytes()).unwrap();
+                let documents = read.documents.unwrap();
+                let content = documents[0].document_base64.as_ref().unwrap();
+                assert_eq!(content.len(), 25_000_000);
+            });
+            assert!(now < before * 3 / 2, "{now:?}, before {before:?}");
         }
     }
 }

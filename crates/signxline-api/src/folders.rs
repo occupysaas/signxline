@@ -52,6 +52,7 @@ use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::list::{DEFAULT_COUNT, MAX_COUNT, MAX_IDS, end_position, parse_number};
 use crate::model::{EnvelopeSummary, date_time, envelope_uri, opt_date_time};
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::write::{Change, Fresh, Retry, Target, WriteError, write_envelope};
 
@@ -86,6 +87,10 @@ pub struct FolderItemsQuery {
 pub struct FoldersRequest {
     #[serde(default)]
     pub envelope_ids: Option<Vec<String>>,
+}
+
+impl RequestBody for FoldersRequest {
+    const CONTRACT: ContractType = ContractType::FoldersRequest;
 }
 
 // ------------------------------------------------------------ responses

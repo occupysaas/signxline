@@ -36,6 +36,8 @@
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
+//! - Each of these names counts in any case, and the same name twice is
+//!   `INVALID_REQUEST_BODY` ([`crate::names`], D-0180).
 //!
 //! An update (`PUT /envelopes/{envelopeId}`) has its own check,
 //! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does
@@ -63,6 +65,7 @@ use signxline_core::AccountId;
 
 use crate::error::ApiError;
 use crate::json::parse_json;
+use crate::names::{ContractType, RequestBody};
 
 /// The most `(account, field name)` pairs remembered.
 pub const MAX_PAIRS: usize = 10_000;
@@ -342,6 +345,10 @@ struct DocumentsProbe {
     envelope_id_stamping: bool,
 }
 
+impl RequestBody for DocumentsProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 /// The keys of an update [`check_update_fields`] looks for; every other key
 /// is skipped unread.
 #[derive(Deserialize)]
@@ -371,6 +378,10 @@ struct UpdateProbe {
     event_notification: bool,
     #[serde(default, deserialize_with = "present")]
     envelope_id_stamping: bool,
+}
+
+impl RequestBody for UpdateProbe {
+    const CONTRACT: ContractType = ContractType::Envelope;
 }
 
 /// True whenever the key is there, whatever its value (`null` included).
@@ -515,6 +526,10 @@ struct DefinitionProbe {
     envelope_id_stamping: bool,
 }
 
+impl RequestBody for DefinitionProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecipientsProbe {
@@ -544,6 +559,10 @@ struct RecipientsProbe {
     carbon_copies: Option<Vec<RecipientProbe>>,
     #[serde(default)]
     certified_deliveries: Option<Vec<RecipientProbe>>,
+}
+
+impl RequestBody for RecipientsProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
 }
 
 #[derive(Deserialize)]
@@ -855,11 +874,15 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, REFUSED_ON_UPDATE, REFUSED_TOP,
-        RecipientProbe, check_documents_fields, check_fields, check_recipients_fields,
-        check_update_fields,
+        ASKED_ON_RECIPIENT, ASKED_SIGNER_ONLY, DefinitionProbe, DocumentsProbe, IGNORED_FIELDS,
+        IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE,
+        REFUSED_TOP, RecipientProbe, RecipientsProbe, SIGNER_ONLY, UpdateProbe,
+        check_documents_fields, check_fields, check_recipients_fields, check_update_fields,
     };
     use crate::error::ApiError;
+    use crate::model::{DocumentsDefinition, EnvelopeDefinition, EnvelopeUpdate};
+    use crate::names::{RequestBody, walk};
+    use crate::recipients::RecipientsInput;
 
     fn check(value: Value) -> Result<Vec<&'static str>, ApiError> {
         check_fields(&serde_json::to_vec(&value).unwrap())
@@ -1343,6 +1366,30 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// The body of each probe is that of the request type it runs before. The
+    /// names a probe looks for are the contract's, but for those that it looks
+    /// for in more types than have them.
+    #[test]
+    fn probes_read_names_of_the_contract() {
+        fn pair<P: RequestBody, T: RequestBody>() -> Vec<String> {
+            assert_eq!(P::CONTRACT, T::CONTRACT);
+            walk::unknown::<P>()
+        }
+        // The fields documented on a signer only don't count on the others.
+        let mut signer_only = Vec::new();
+        for other in ["CarbonCopy", "CertifiedDelivery"] {
+            let refused = REFUSED_ON_RECIPIENT[REFUSED_ON_RECIPIENT.len() - SIGNER_ONLY..].iter();
+            let asked = &ASKED_ON_RECIPIENT[ASKED_ON_RECIPIENT.len() - ASKED_SIGNER_ONLY..];
+            signer_only.extend(refused.chain(asked).map(|field| format!("{other}.{field}")));
+        }
+        assert_eq!(pair::<DefinitionProbe, EnvelopeDefinition>(), signer_only);
+        assert_eq!(pair::<RecipientsProbe, RecipientsInput>(), signer_only);
+        // Ignored in any case, and only logged if it is spelled like this.
+        let on_update = pair::<UpdateProbe, EnvelopeUpdate>();
+        assert_eq!(on_update, ["Envelope.eventNotification"]);
+        assert!(pair::<DocumentsProbe, DocumentsDefinition>().is_empty());
     }
 
     /// Lead 2 of the Task 6 review, for the probe's own types.

@@ -360,7 +360,7 @@ async fn status_other_than_created_or_sent_refused() {
         "delivered",
         "declined",
         "draft",
-        "Sent",
+        "sent ",
         "",
     ] {
         let body = json!({"status": status, "documents": [doc(1, &pdf(100))]});
@@ -1818,7 +1818,7 @@ async fn update_status_values() {
     let token = e.token_a(&e.sender_a).await;
     let draft = create_one(&e, &token, "created").await;
     let sent = create_one(&e, &token, "sent").await;
-    for status in ["completed", "delivered", "declined", "Sent", "draft", ""] {
+    for status in ["completed", "delivered", "declined", "sent ", "draft", ""] {
         let got = update(&e, &token, draft, "", &json!({"status": status})).await;
         assert_code(&got, "INVALID_REQUEST_PARAMETER");
     }

@@ -208,11 +208,12 @@ struct CheckedDefinition {
     transform_pdf_fields: bool,
 }
 
-/// `status` (`created` when absent, or `sent`; anything else is
-/// `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
+/// `status` (`created` when absent, or `sent`, in any case, D-0181; anything
+/// else is `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
 /// documents, recipients and custom fields.
 fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError> {
-    let send = match d.status.as_deref() {
+    let status = d.status.map(|s| s.to_ascii_lowercase());
+    let send = match status.as_deref() {
         None | Some("created") => false,
         Some("sent") => true,
         Some(_) => return Err(ApiError::InvalidRequestParameter),
@@ -766,10 +767,11 @@ struct Update {
     email_blurb: Option<String>,
 }
 
-/// `status` is `created`, `sent` or `voided`, and goes with no resend, and
-/// `allowReassign` is only `false`, as on create; anything else is
-/// `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is the empty one, so
-/// that the core decides, in its order, which error a void gets.
+/// `status` is `created`, `sent` or `voided`, in any case (D-0181), and goes
+/// with no resend, and `allowReassign` is only `false`, as on create;
+/// anything else is `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is
+/// the empty one, so that the core decides, in its order, which error a void
+/// gets.
 fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
@@ -780,7 +782,8 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
         Some(raw) if raw.eq_ignore_ascii_case("false") => false,
         Some(_) => return Err(ApiError::InvalidRequestParameter),
     };
-    let action = match (body.status.as_deref(), resend) {
+    let status = body.status.map(|s| s.to_ascii_lowercase());
+    let action = match (status.as_deref(), resend) {
         (None, false) | (Some("created"), false) => None,
         (None, true) => Some(Action::Resend),
         (Some("sent"), false) => Some(Action::Send),
@@ -791,7 +794,7 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
     };
     Ok(Update {
         action,
-        expects_draft: body.status.is_some_and(|s| s == "created"),
+        expects_draft: status.is_some_and(|s| s == "created"),
         email_subject: body.email_subject,
         email_blurb: body.email_blurb,
     })

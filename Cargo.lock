@@ -3188,6 +3188,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "memchr",
  "serde",
  "serde_json",
  "serde_path_to_error",

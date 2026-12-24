@@ -34,6 +34,7 @@ use axum::Json;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use signxline_core::envelope::{
     Action, EnvelopeState, EnvelopeStatus, RecipientKind, RecipientState, RecipientStatus,
@@ -54,6 +55,7 @@ use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
     shown_id,
 };
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::write::{Change, Fresh, Retry, Target, routed, write_envelope};
 
@@ -82,6 +84,10 @@ pub struct RecipientsInput<R = RecipientInput> {
     pub carbon_copies: Option<Vec<R>>,
     #[serde(default)]
     pub certified_deliveries: Option<Vec<R>>,
+}
+
+impl<R: DeserializeOwned + Default> RequestBody for RecipientsInput<R> {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
 }
 
 impl<R> RecipientsInput<R> {

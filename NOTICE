@@ -16,7 +16,9 @@ Third-party material
    compatibility. api/esignature.yaml is extracted from
    esignature.rest.swagger-v2.1.json at commit
    858a3ae59b0edbc8beea4fa3a6d7fe803833dd68 (names and schemas only) and
-   starts with that repository's copyright and licence notice.
+   starts with that repository's copyright and licence notice. The field
+   names in crates/signxline-api/src/contract_names.rs are generated from
+   api/esignature.yaml, and that file has the notice too.
 
 2. DocuSign code-examples-* repositories (code-examples-node,
    code-examples-python, code-examples-java, code-examples-csharp)

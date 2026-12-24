@@ -65,6 +65,7 @@ use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{opt_str_or_bool, opt_str_or_num, shown_id};
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 
 /// The language a read falls back to, and the placeholder's.
@@ -164,6 +165,10 @@ pub struct DisclosureInput {
     pub must_agree_to_esign: Option<bool>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub enable_esign: Option<bool>,
+}
+
+impl RequestBody for DisclosureInput {
+    const CONTRACT: ContractType = ContractType::ConsumerDisclosure;
 }
 
 impl DisclosureInput {

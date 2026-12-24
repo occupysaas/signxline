@@ -1,0 +1,308 @@
+//! Field names in any case (D-0180) and the envelope's status in any case
+//! (D-0181; Plan 1.8 Task 2), through the REST API and through the check of
+//! the refused fields. What happens to the bytes of a body is tested in
+//! `src/names.rs`.
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::{Env, account_path, assert_code, env, inline_doc, pdf, person};
+use serde_json::{Value, json};
+use signxline_api::ApiError;
+use signxline_api::fields::{
+    ASKED_ON_DOCUMENT, ASKED_ON_RECIPIENT, ASKED_TOP, IGNORED_FIELDS, REFUSED_FIELDS,
+    REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE, REFUSED_RECIPIENT_TYPES, REFUSED_TOP,
+    check_documents_fields, check_fields, check_recipients_fields, check_update_fields,
+};
+use signxline_core::envelope::EnvelopeStatus;
+
+const CREATE: &str = "Envelopes_PostEnvelopes";
+const UPDATE: (&str, Method) = ("Envelopes_PutEnvelope", Method::PUT);
+
+/// The body of the Node example `accessCodeAuthentication.js` (commit
+/// `079c5eb2`) with its field names, their case and its values where they
+/// matter; the texts and the document are our own. The example also sends
+/// `"smsAuthentication": null`, see [`node_body_with_a_null_sms_check`].
+const NODE_ACCESS_CODE: &str = include_str!("fixtures/node-access-code.json");
+
+/// `POST /envelopes` with this text as the body.
+async fn create(e: &Env, token: &str, body: &str) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, "/envelopes");
+    let body = ("application/json".to_owned(), body.as_bytes().to_vec());
+    let (status, _, answer) = e
+        .call_bytes(CREATE, Method::POST, &path, Some(token), Some(body))
+        .await;
+    (status, answer)
+}
+
+fn definition(status: &str) -> Value {
+    json!({
+        "status": status,
+        "emailSubject": "Please sign",
+        "documents": [inline_doc(1, &pdf(64))],
+        "recipients": {"signers": [person(1, 1)]},
+    })
+}
+
+fn invalid(path: Option<&str>) -> ApiError {
+    ApiError::InvalidRequestBody {
+        path: path.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn node_access_code_body() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let (status, summary) = create(&e, &token, NODE_ACCESS_CODE).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    assert_eq!(summary["status"], "sent");
+
+    let id = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
+    let recipients = e.read_recipients(id).await;
+    assert_eq!(recipients.len(), 1);
+    assert_eq!(recipients[0].recipient_id, 1);
+    assert_eq!(recipients[0].name, "Ada Signer");
+    assert_eq!(recipients[0].email, "ada@example.test");
+    assert!(recipients[0].access_code_hash.is_some());
+    let documents = e.read_documents(id).await;
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].document_id, 1);
+    assert_eq!(documents[0].name, "Agreement");
+    assert_eq!(e.read_content(&documents[0]).await, b"%PDF-1.7\n%%EOF\n");
+}
+
+/// The rest of what the example sends. D-0005 refuses `smsAuthentication`
+/// whatever its value, `null` included, and D-0180 doesn't change that.
+#[tokio::test]
+async fn node_body_with_a_null_sms_check() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body: Value = serde_json::from_str(NODE_ACCESS_CODE).unwrap();
+    body["recipients"]["Signers"][0]["smsAuthentication"] = Value::Null;
+    let got = create(&e, &token, &body.to_string()).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+}
+
+/// Every name of the JSON text `value` in capitals.
+fn in_capitals(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (name.to_uppercase(), in_capitals(value)))
+            .collect(),
+        Value::Array(items) => items.iter().map(in_capitals).collect(),
+        other => other.clone(),
+    }
+}
+
+type Check = fn(&[u8]) -> Result<Vec<&'static str>, ApiError>;
+
+/// `check` refuses `body` by naming `field`, however its names are spelled.
+fn assert_refused(check: Check, body: &Value, field: &'static str) {
+    let refused = Err(ApiError::NotImplementedInThisRelease { field });
+    for body in [body.clone(), in_capitals(body)] {
+        assert_eq!(check(body.to_string().as_bytes()), refused, "{body}");
+    }
+}
+
+fn check_recipients(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
+    check_recipients_fields(body).map(|()| Vec::new())
+}
+
+#[test]
+fn refused_fields_in_any_case() {
+    let on_recipient = REFUSED_ON_RECIPIENT.into_iter().chain(ASKED_ON_RECIPIENT);
+    let mut looked_at = Vec::new();
+    for field in REFUSED_TOP {
+        assert_refused(check_fields, &json!({ field: null }), field);
+        assert_refused(check_documents_fields, &json!({ field: null }), field);
+        looked_at.push(field);
+    }
+    for field in REFUSED_RECIPIENT_TYPES {
+        let recipients = json!({ field: null });
+        assert_refused(check_recipients, &recipients, field);
+        assert_refused(check_fields, &json!({ "recipients": recipients }), field);
+        looked_at.push(field);
+    }
+    for field in on_recipient {
+        let recipients = json!({"signers": [{}, { field: "x" }]});
+        assert_refused(check_recipients, &recipients, field);
+        assert_refused(check_fields, &json!({ "recipients": recipients }), field);
+        looked_at.push(field);
+    }
+    // The fields of a recipient on the lists of the other two types.
+    for list in ["carbonCopies", "certifiedDeliveries"] {
+        let recipients = json!({ list: [{"signingGroupId": null}] });
+        assert_refused(check_recipients, &recipients, "signingGroupId");
+    }
+    for field in REFUSED_FIELDS {
+        assert!(looked_at.contains(&field), "{field} was not tried");
+    }
+    for field in REFUSED_ON_UPDATE {
+        assert_refused(check_update_fields, &json!({ field: null }), field);
+    }
+    assert_refused(
+        check_documents_fields,
+        &json!({"recipients": null}),
+        "recipients",
+    );
+    for field in ASKED_TOP {
+        for check in [check_fields, check_update_fields, check_documents_fields] {
+            assert_refused(check, &json!({ field: "x" }), field);
+        }
+    }
+    for field in ["envelopeId", "envelopeDocuments"] {
+        assert_refused(check_fields, &json!({ field: "x" }), field);
+    }
+    for field in ASKED_ON_DOCUMENT {
+        for check in [check_fields, check_documents_fields] {
+            assert_refused(check, &json!({"documents": [{}, { field: "x" }]}), field);
+        }
+    }
+    for field in IGNORED_FIELDS {
+        let body = in_capitals(&json!({ field: "x" })).to_string();
+        assert_eq!(check_fields(body.as_bytes()), Ok(vec![field]));
+        assert_eq!(check_documents_fields(body.as_bytes()), Ok(vec![field]));
+        // The contract's `envelope`, the body of an update, has no
+        // `eventNotification`: there this is a name it doesn't know.
+        let known = field != "eventNotification";
+        let found = known.then_some(field).into_iter().collect();
+        assert_eq!(check_update_fields(body.as_bytes()), Ok(found));
+    }
+}
+
+#[tokio::test]
+async fn doubles() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    for body in [
+        r#"{"status": "sent", "Status": "created"}"#,
+        r#"{"Status": "created", "status": "sent"}"#,
+        r#"{"status": "sent", "status": "sent"}"#,
+        r#"{"status": "sent", "\u0053tatus": "created"}"#,
+        r#"{"status": "sent", "\u0073tatus": "created"}"#,
+        r#"{"documents": [{"name": "a", "NAME": "b"}]}"#,
+        r#"{"recipients": {"signers": [{"accessCode": "a", "AccessCode": null}]}}"#,
+        // In fields that nothing here reads.
+        r#"{"recipients": {"signers": [{"tabs": {"signHereTabs": [{"xPosition": "1", "XPosition": "2"}]}}]}}"#,
+        r#"{"notification": {"useAccountDefaults": "true", "USEACCOUNTDEFAULTS": "false"}}"#,
+        r#"{"madeUp": 1, "madeup": 2}"#,
+        r#"{"madeUp": [{"x": {"a": 1, "a": 1}}]}"#,
+    ] {
+        let got = create(&e, &token, body).await;
+        assert_code(&got, "INVALID_REQUEST_BODY");
+        // The check of the refused fields refuses it as well.
+        assert!(
+            matches!(
+                check_fields(body.as_bytes()),
+                Err(ApiError::InvalidRequestBody { .. })
+            ),
+            "{body}"
+        );
+    }
+    assert_eq!(e.envelope_count().await, 0);
+}
+
+/// A refused field can't hide behind a second one that asks for nothing.
+#[test]
+fn a_double_does_not_hide_a_refused_field() {
+    for body in [
+        r#"{"workflow": false, "Workflow": {"a": 1}}"#,
+        r#"{"Workflow": {"a": 1}, "workflow": false}"#,
+        r#"{"workflow": {"a": 1}, "\u0057orkflow": false}"#,
+    ] {
+        for check in [check_fields, check_update_fields, check_documents_fields] {
+            assert_eq!(check(body.as_bytes()), Err(invalid(None)), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_in_any_case() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    for (sent, answered) in [
+        ("Sent", "sent"),
+        ("SENT", "sent"),
+        ("CREATED", "created"),
+        ("Created", "created"),
+    ] {
+        let (status, summary) = create(&e, &token, &definition(sent).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{summary}");
+        assert_eq!(summary["status"], answered);
+    }
+    for refused in ["sent ", " Sent", "", "Voided", "ſent"] {
+        let got = create(&e, &token, &definition(refused).to_string()).await;
+        assert_code(&got, "INVALID_REQUEST_PARAMETER");
+    }
+
+    let id = e.create_envelope(&token, &definition("created")).await;
+    for refused in ["sent ", "Completed", ""] {
+        let body = json!({ "status": refused });
+        let got = e.on_envelope(UPDATE, id, "", &token, Some(&body)).await;
+        assert_code(&got, "INVALID_REQUEST_PARAMETER");
+    }
+    // A draft is one already: nothing happens. Then it is sent.
+    for (sent, now) in [
+        ("CREATED", EnvelopeStatus::Created),
+        ("Sent", EnvelopeStatus::Sent),
+    ] {
+        let body = json!({ "status": sent });
+        let (status, answer) = e.on_envelope(UPDATE, id, "", &token, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(e.read_envelope(id).await.status, now);
+    }
+    // It is a draft no more, and both spellings say so.
+    for sent in ["created", "CREATED"] {
+        let body = json!({ "status": sent });
+        let got = e.on_envelope(UPDATE, id, "", &token, Some(&body)).await;
+        assert_code(&got, "ENVELOPE_INVALID_STATUS");
+    }
+    let body = json!({"Status": "Voided", "VoidedReason": "Because"});
+    let (status, answer) = e.on_envelope(UPDATE, id, "", &token, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let row = e.read_envelope(id).await;
+    assert_eq!(row.status, EnvelopeStatus::Voided);
+    assert_eq!(row.voided_reason.as_deref(), Some("Because"));
+}
+
+#[tokio::test]
+async fn error_paths() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    for (body, path) in [
+        (r#"{"STATUS": 1}"#, "status"),
+        (
+            r#"{"Recipients": {"SIGNERS": [{}, {"routingorder": []}]}}"#,
+            "recipients.signers[1].routingOrder",
+        ),
+        (
+            r#"{"Documents": [{"DocumentBase64": 1}]}"#,
+            "documents[0].documentBase64",
+        ),
+    ] {
+        let got = create(&e, &token, body).await;
+        assert_code(&got, "INVALID_REQUEST_BODY");
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.contains(path), "{message}");
+    }
+    // An exact double has the path it always had: the object it is in.
+    for (body, path) in [
+        (r#"{"documents": [], "documents": []}"#, None),
+        (
+            r#"{"documents": [{"remoteUrl": "", "remoteUrl": ""}]}"#,
+            Some("documents[0]"),
+        ),
+        // So has an error of type before a double or a syntax error.
+        (
+            r#"{"documents": 1, "status": "", "Status": ""}"#,
+            Some("documents"),
+        ),
+        (r#"{"Documents": 1, "status": }"#, Some("documents")),
+        (r#"{"Documents": [], "status": }"#, None),
+    ] {
+        assert_eq!(check_fields(body.as_bytes()), Err(invalid(path)), "{body}");
+    }
+}
