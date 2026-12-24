@@ -163,7 +163,8 @@ pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeSta
 
 pub enum Direction { LeftToRight, RightToLeft }
 /// One run, shaped in this direction, as `krilla` will draw it. None: a character
-/// has no glyph; U+200E and U+200F need none. Extents are in proportion to the size.
+/// has no glyph, or a blank one although it should be seen; those of
+/// `needs_no_glyph` (joiners, marks for a direction, variation selectors) need none. Extents are in proportion to the size.
 pub trait Metrics {
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
 }
@@ -178,7 +179,7 @@ pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub o
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
 /// `runs` from left to right, as they are drawn; `Line::text()` has the entered order.
 pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<Run> }
-/// One font and one direction. `text` in the entered order; `at`: its place in the
+/// One font, one direction, one script. `text` in the entered order; `at`: its place in the
 /// line's text, in bytes.
 pub struct Run { pub font: FontId, pub direction: Direction, pub text: String, pub at: usize }
 /// `NotDrawable`: a font refuses a run though it has each character.
@@ -192,7 +193,9 @@ pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metr
 `TabBox` has position, optional width and height, and the font size.
 Runs are ordered by UAX #9 (`unicode-bidi`), each paragraph in the direction of
 its first strong letter; lines still start at the area's left edge. Characters
-that force a direction (U+202A–202E, U+2066–2069) are refused as `NoGlyph`.
+that force a direction (U+202A–202E, U+2066–2069) or are blank letters (U+115F, U+1160,
+U+2800, U+3164, U+FFA0) are refused as `NoGlyph`, and so is a value of only
+invisible characters.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -209,7 +212,7 @@ that force a direction (U+202A–202E, U+2066–2069) are refused as `NoGlyph`.
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
 - [ ] **Step 3:** Implement. Sizes fall in steps of 0.5. The first font in the
-  list that has a character draws it. A line fits only if its advance, its
+  list that has a letter with its accents draws it. A line fits only if its advance, its
   ink from left to right, and its height from ascent to descent all do.
 - [ ] **Step 4:** Run again — PASS. **Step 5:** Commit:
   `feat(core): final state and layout of values`.
@@ -287,7 +290,9 @@ are new, made like `IntegrationKeyId`; `SealedSecret` is the store's type for th
 
 **Interfaces — Produces:**
 `Fonts::load(extra: Option<&Path>) -> Result<Fonts, FontError>`;
-`Fonts::with(&self, kept: Vec<Vec<u8>>) -> Fonts`;
+`Fonts::with(&self, kept: Vec<Vec<u8>>) -> Result<Fonts, FontError>` (an error for a
+kept font that can't be used); `App::fonts(&self) -> Result<&Fonts, ConfigError>`: the
+folder's fonts, loaded once;
 `impl Metrics for Fonts`; `Fonts::chain(name: &str, bold: bool) -> Vec<FontId>`;
 `Fonts::bytes(&FontId) -> &[u8]`;
 `Fonts::shape(&FontId, run: &str, Direction) -> Option<Vec<KrillaGlyph>>`: the

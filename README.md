@@ -169,8 +169,11 @@ key for the JWT grant.
   Greek, Cyrillic and Hebrew. `completion.font_dir` names a folder with fonts
   for other scripts (`.ttf`, `.otf`, `.ttc` or `.otc`, not in folders below it),
   used in the order of their file names. `serve` doesn't start with a font file
-  that is broken. Coloured and picture glyphs, such as emoji, aren't used. All
-  processes of a deployment need the same folder.
+  that is broken, has a wrong checksum for one of its tables (some fonts are
+  shipped that way), has no outlines to draw, or is larger than 128 MiB, or with
+  more than 512 MiB of them. Every process keeps all of these files in memory, so
+  put only the fonts there that you need. Coloured and picture glyphs, such as
+  emoji, aren't used. All processes of a deployment need the same folder.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

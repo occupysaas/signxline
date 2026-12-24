@@ -47,7 +47,7 @@ pub struct Config {
     #[serde(default)]
     pub convert: ConvertConfig,
     /// The files made of a signed envelope (Plan 1.6 spec §5).
-    /// [`check_completion`] checks it wherever [`check_api`] runs.
+    /// [`App::fonts`](crate::App::fonts) reads it.
     #[serde(default)]
     pub completion: CompletionConfig,
 }
@@ -401,13 +401,11 @@ pub fn check_convert(convert: &ConvertConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// `completion.font_dir`: a folder whose font files can all be used. Every role
-/// of `serve` checks it: the API lays out what a signer enters, and the worker
-/// draws it.
-pub fn check_completion(completion: &CompletionConfig) -> Result<(), ConfigError> {
+/// The fonts of `completion.font_dir`, all of whose font files can be used, and the
+/// bundled ones. [`App::fonts`](crate::App::fonts) keeps them.
+pub(crate) fn load_fonts(completion: &CompletionConfig) -> Result<Fonts, ConfigError> {
     Fonts::load(completion.font_dir.as_deref())
-        .map_err(|e| ConfigError::Invalid(format!("completion.font_dir: {e}")))?;
-    Ok(())
+        .map_err(|e| ConfigError::Invalid(format!("completion.font_dir: {e}")))
 }
 
 /// The largest `api.envelope_max_bytes`: 1 GiB.

@@ -9,6 +9,8 @@ use std::collections::btree_map::Entry;
 use std::fmt;
 use std::ops::Range;
 
+use icu_properties::props::{DefaultIgnorableCodePoint, Script};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -63,8 +65,9 @@ pub struct Extent {
 /// Measures text as it will be drawn.
 pub trait Metrics {
     /// One run, shaped in this direction. `None`: a character has no glyph in
-    /// this font; the marks U+200E and U+200F need none. An extent grows in
-    /// proportion to the size.
+    /// this font, or a blank one although it should be seen; those that
+    /// [`needs_no_glyph`] names need none. An extent grows in proportion to the
+    /// size.
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
 }
 
@@ -118,7 +121,8 @@ impl Line {
     }
 }
 
-/// Text in one font and one direction.
+/// Text in one font, one direction and one script. Signs and accents, which
+/// have no script of their own, belong to that of the letters beside them.
 #[derive(Clone, PartialEq)]
 pub struct Run {
     pub font: FontId,
@@ -238,18 +242,21 @@ fn height(tab: &TabBox) -> f32 {
 /// takes no line break and isn't wrapped: its text gets smaller only if it is too
 /// wide, and is refused if the line then passes the end of the area.
 ///
-/// The first of `fonts` that has a character draws it. A space or a sign between
-/// two letters or digits of one font takes that font if it can, and an accent or a
-/// joiner that of the character before it, so that no word is torn apart needlessly.
+/// The first of `fonts` that has a letter with all its accents draws it; if none
+/// has, the first that has each character. A space or a sign between two letters
+/// or digits of one font takes that font if it can, so that no word is torn apart
+/// needlessly.
 ///
 /// Runs stand in the order of the Unicode Bidirectional Algorithm (UAX #9). The
 /// first letter with a direction sets that of its paragraph. Lines start at the
 /// area's left edge, also those that are read from right to left.
 ///
-/// Characters that force a direction (U+202A to U+202E, U+2066 to U+2069) are
-/// refused like control characters, since text could then look other than it was
-/// entered; so are U+2028 and U+2029, line breaks that nobody sees. The marks
-/// U+200E and U+200F may stay, and nothing is drawn for them.
+/// Some characters are refused like control characters, since text could then look
+/// other than it was entered: those that force a direction (U+202A to U+202E,
+/// U+2066 to U+2069), line breaks that nobody sees (U+2028, U+2029), and letters
+/// that are blank (U+115F, U+1160, U+2800, U+3164, U+FFA0). Those that
+/// [`needs_no_glyph`] names may stay, and nothing is drawn for them; but a text of
+/// nothing else than invisible characters and spaces is refused.
 pub fn lay_out(
     text: &str,
     fonts: &[FontId],
@@ -276,6 +283,11 @@ pub fn lay_out(
         });
     }
     let text = text.replace("\r\n", "\n");
+    if text.chars().all(is_blank)
+        && let Some(c) = text.chars().find(|c| !c.is_whitespace())
+    {
+        return Err(LayoutError::NoGlyph(c));
+    }
     if area.one_line && text.contains('\n') {
         return Err(LayoutError::LineBreak);
     }
@@ -333,11 +345,32 @@ fn smaller(size: f32) -> Option<f32> {
 fn is_refused(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}'..='\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(
+            c,
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+        )
 }
 
-/// The invisible marks for a direction. They need no glyph.
-fn is_mark(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}')
+/// Invisible characters that text may have although its font lacks them: joiners
+/// (U+200C, U+200D, U+034F), marks for a direction (U+200E, U+200F, U+061C) and
+/// variation selectors.
+pub fn needs_no_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{34f}'
+            | '\u{61c}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'..='\u{200f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// White space, and characters that Unicode has renderers ignore: a blank glyph is
+/// right for them.
+pub fn is_blank(c: char) -> bool {
+    c.is_whitespace() || CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
 /// Finds a font for each character. A font is given by its place in `fonts`.
@@ -352,7 +385,7 @@ struct Chooser<'a> {
 
 impl Chooser<'_> {
     fn has(&mut self, font: usize, c: char) -> Result<bool, LayoutError> {
-        if is_mark(c) {
+        if needs_no_glyph(c) {
             return Ok(true);
         }
         Ok(match self.has.entry((font, c)) {
@@ -384,35 +417,79 @@ impl Chooser<'_> {
         let mut chosen: Vec<usize> = Vec::with_capacity(text.len());
         // The font of the last letter or digit, and where that ends.
         let mut anchor: Option<(usize, usize)> = None;
-        for (at, c) in text.char_indices() {
-            let end = at + c.len_utf8();
-            let mut font = self.first(c)?;
-            match classes[at] {
-                class if is_mark(c) || matches!(class, BidiClass::NSM | BidiClass::BN) => {
-                    if let Some(&before) = chosen.last()
+        for (start, letter) in text.grapheme_indices(true) {
+            let whole = self.whole(letter)?;
+            for (i, c) in letter.char_indices() {
+                let at = start + i;
+                let end = at + c.len_utf8();
+                let mut font = match whole {
+                    Some(font) => font,
+                    None => self.first(c)?,
+                };
+                let class = classes[at];
+                if needs_no_glyph(c) || matches!(class, BidiClass::NSM | BidiClass::BN) {
+                    if whole.is_none()
+                        && let Some(&before) = chosen.last()
                         && self.has(before, c)?
                     {
                         font = before;
                     }
-                }
-                BidiClass::L | BidiClass::R | BidiClass::AL | BidiClass::EN | BidiClass::AN => {
+                } else if matches!(
+                    class,
+                    BidiClass::L | BidiClass::R | BidiClass::AL | BidiClass::EN | BidiClass::AN
+                ) {
                     if let Some((same, from)) = anchor
                         && same == font
                     {
-                        for (i, between) in text[from..at].char_indices() {
-                            if self.has(font, between)? {
-                                chosen[from + i..][..between.len_utf8()].fill(font);
+                        for (i, sign) in text[from..at].grapheme_indices(true) {
+                            if self.has_all(font, sign)? {
+                                chosen[from + i..][..sign.len()].fill(font);
                             }
                         }
                     }
                     anchor = Some((font, end));
                 }
-                _ => {}
+                chosen.resize(end, font);
             }
-            chosen.resize(end, font);
         }
         Ok(chosen)
     }
+
+    /// The first font that has a letter and its accents, if it has any.
+    fn whole(&mut self, letter: &str) -> Result<Option<usize>, LayoutError> {
+        if letter.chars().nth(1).is_some() {
+            for font in 0..self.fonts.len() {
+                if self.has_all(font, letter)? {
+                    return Ok(Some(font));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn has_all(&mut self, font: usize, text: &str) -> Result<bool, LayoutError> {
+        for c in text.chars() {
+            if !self.has(font, c)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The script at each byte; `None` for signs, accents and others that belong to
+/// none of their own.
+fn scripts(text: &str) -> Vec<Option<Script>> {
+    let of = CodePointMapData::<Script>::new();
+    let mut scripts = Vec::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let script = match of.get(c) {
+            Script::Common | Script::Inherited | Script::Unknown => None,
+            own => Some(own),
+        };
+        scripts.resize(at + c.len_utf8(), script);
+    }
+    scripts
 }
 
 /// Measures a run, and refuses numbers that nothing can be compared with.
@@ -446,6 +523,7 @@ struct Paragraph<'a> {
     bidi: ParagraphBidiInfo<'a>,
     /// The font at each byte, by its place in the list of fonts.
     fonts: Vec<usize>,
+    scripts: Vec<Option<Script>>,
 }
 
 impl<'a> Paragraph<'a> {
@@ -470,6 +548,7 @@ impl<'a> Paragraph<'a> {
             letters,
             bidi,
             fonts,
+            scripts: scripts(text),
         })
     }
 
@@ -478,15 +557,23 @@ impl<'a> Paragraph<'a> {
         // The spaces at the line's end get the paragraph's level (rule L1).
         let levels = self.bidi.reordered_levels(line.clone());
         let mut pieces: Vec<Range<usize>> = Vec::new();
+        // The piece's script, once one of its characters has one.
+        let mut script = None;
         for at in line.clone() {
+            let own = self.scripts[at];
             match pieces.last_mut() {
                 Some(last)
                     if self.fonts[last.start] == self.fonts[at]
-                        && levels[last.start] == levels[at] =>
+                        && levels[last.start] == levels[at]
+                        && (own.is_none() || script.is_none() || own == script) =>
                 {
                     last.end = at + 1;
+                    script = script.or(own);
                 }
-                _ => pieces.push(at..at + 1),
+                _ => {
+                    pieces.push(at..at + 1);
+                    script = own;
+                }
             }
         }
         let of_pieces: Vec<Level> = pieces.iter().map(|p| levels[p.start]).collect();

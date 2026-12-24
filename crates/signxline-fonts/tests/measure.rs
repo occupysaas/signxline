@@ -5,7 +5,7 @@ mod common;
 use common::{PAGE, PEN, direction, draw, fixtures, fonts};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object};
-use signxline_core::layout::{Area, FontId, Metrics, lay_out};
+use signxline_core::layout::{Area, FontId, LayoutError, Metrics, lay_out};
 use signxline_fonts::Fonts;
 use signxline_pdf::RenderSize;
 
@@ -226,9 +226,6 @@ fn what_cannot_be_drawn_has_no_measure() {
         (sans, "李"),
         (sans, "ab李c"),
         (han, "李a"),
-        // Shaping makes these invisible, but the font has none of them.
-        (han, "李\u{200d}"),
-        (sans, "a\u{fe0f}"),
         (sans, "a\u{e0041}"),
     ] {
         assert_eq!(
@@ -248,6 +245,71 @@ fn what_cannot_be_drawn_has_no_measure() {
     // No number that isn't finite.
     for size in [f32::NAN, f32::INFINITY, f32::MAX] {
         assert_eq!(fonts.measure(&sans, size, "ab", direction("ab")), None);
+    }
+}
+
+/// The font has a glyph for "小", with nothing in it.
+#[test]
+fn a_blank_glyph_is_a_missing_one() {
+    let blank = Fonts::load(Some(&fixtures().join("blank"))).unwrap();
+    let font = blank.chain("Arial", false)[3];
+    let measure = |run| blank.measure(&font, 10.0, run, direction(run));
+    assert!(measure("李龙").is_some());
+    assert_eq!(measure("小"), None);
+    assert_eq!(measure("李小龙"), None);
+    let area = Area {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 40.0,
+        one_line: false,
+    };
+    let laid = |fonts: &Fonts| lay_out("李小龙", &fonts.chain("Arial", false), 10.0, area, fonts);
+    assert_eq!(laid(&blank), Err(LayoutError::NoGlyph('小')));
+
+    // The next font that has it draws it.
+    let folder = tempfile::tempdir().unwrap();
+    for (from, to) in [("blank/han-blank.otf", "a.otf"), ("han.otf", "b.otf")] {
+        std::fs::copy(fixtures().join(from), folder.path().join(to)).unwrap();
+    }
+    let both = Fonts::load(Some(folder.path())).unwrap();
+    let chain = both.chain("Arial", false);
+    let laid = laid(&both).unwrap();
+    let runs = laid.lines[0].runs.iter();
+    let runs: Vec<_> = runs.map(|r| (r.font, r.text.as_str())).collect();
+    assert_eq!(runs, [(chain[3], "李"), (chain[4], "小"), (chain[3], "龙")]);
+}
+
+/// White space and invisible characters that no glyph is needed for.
+#[test]
+fn blank_characters_need_no_glyph() {
+    let fonts = fonts();
+    let han = font_for(&fonts, "Arial", false, "李");
+    let width = |run: &str| {
+        fonts
+            .measure(&han, 10.0, run, direction(run))
+            .unwrap()
+            .advance
+    };
+    let allowed = [
+        '\u{200d}',
+        '\u{200c}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{e0100}',
+        '\u{34f}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{61c}',
+    ];
+    for c in allowed {
+        assert_eq!(width(&format!("李{c}龙")), width("李龙"), "{c:?}");
+    }
+    for space in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}'] {
+        assert!(
+            width(&format!("李{space}龙")) > width("李龙") + 1.0,
+            "{space:?}"
+        );
     }
 }
 
@@ -311,4 +373,67 @@ fn bold_takes_a_bold_extra_font() {
     let font = font_for(&fonts, "Arial", true, "لام");
     let bold = std::fs::read(fixtures().join("arabic-bold.ttf")).unwrap();
     assert_eq!(fonts.bytes(&font), bold);
+}
+
+/// Of a variable font, the default is measured and drawn.
+#[test]
+fn a_variable_font_draws_as_measured() {
+    let fonts = Fonts::load(Some(&fixtures().join("variable"))).unwrap();
+    let font = fonts.chain("Arial", false)[3];
+    let run = "محمد سلام";
+    let extent = fonts.measure(&font, 40.0, run, direction(run)).unwrap();
+    let ink = visible(draw(&fonts, &font, 40.0, run)).unwrap();
+    assert!(near(extent.ink_left, ink[0], 0.5), "{extent:?} {ink:?}");
+    assert!(near(extent.ink_right, ink[2], 0.5), "{extent:?} {ink:?}");
+    assert!(near(
+        PEN.0 + extent.advance,
+        pen_after(&draw(&fonts, &font, 40.0, run)),
+        0.5
+    ));
+}
+
+/// All runs of a line, one after the other, with several fonts, scripts and
+/// both directions.
+#[test]
+fn a_line_draws_as_measured() {
+    let fonts = fonts();
+    let text = "jab где (محمد سلام) 李 שלום ſ";
+    let area = Area {
+        x: PEN.0,
+        y: 60.0,
+        width: 400.0,
+        height: 100.0,
+        one_line: true,
+    };
+    let laid = lay_out(
+        text,
+        &fonts.chain("TimesNewRoman", false),
+        24.0,
+        area,
+        &fonts,
+    )
+    .unwrap();
+    let line = &laid.lines[0];
+    assert!(laid.size == 24.0 && laid.fonts.len() == 3 && line.runs.len() > 6);
+
+    let (mut pen, mut ink) = (line.x, [f32::MAX, f32::MIN]);
+    let pdf = common::page(|surface| {
+        for run in &line.runs {
+            let extent = fonts
+                .measure(&run.font, laid.size, &run.text, run.direction)
+                .unwrap();
+            common::draw_run(surface, &fonts, run, (pen, line.baseline), laid.size);
+            if extent.ink_right > extent.ink_left {
+                ink = [
+                    ink[0].min(pen + extent.ink_left),
+                    ink[1].max(pen + extent.ink_right),
+                ];
+            }
+            pen += extent.advance;
+        }
+    });
+    let [left, top, right, bottom] = visible(pdf).unwrap();
+    assert!(near(ink[0], PEN.0 + left, 0.5) && near(ink[1], PEN.0 + right, 0.5));
+    assert!(PEN.0 + left >= area.x - 0.2 && PEN.0 + right <= area.x + area.width);
+    assert!(PEN.1 + top >= area.y - 0.2 && PEN.1 + bottom <= area.y + area.height);
 }

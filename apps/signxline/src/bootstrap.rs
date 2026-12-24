@@ -1,12 +1,13 @@
 //! Start-up: the master key, the store and its schema checks, the blobs.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use signxline_core::{KeyRing, MasterKey};
+use signxline_fonts::Fonts;
 use signxline_store::{BlobError, Blobs, SchemaState, Store, StoreError, store_from_url};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError, load_fonts};
 
 /// Everything a running signxline needs.
 pub struct App {
@@ -14,6 +15,21 @@ pub struct App {
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
     pub keys: KeyRing,
+    fonts: OnceLock<Fonts>,
+}
+
+impl App {
+    /// The fonts that values are drawn with. The first call loads them, which
+    /// `serve` does before it starts anything, in every role: the API lays out
+    /// what a signer enters, and the worker draws it. The other commands need
+    /// none.
+    pub fn fonts(&self) -> Result<&Fonts, ConfigError> {
+        if let Some(fonts) = self.fonts.get() {
+            return Ok(fonts);
+        }
+        let fonts = load_fonts(&self.config.completion)?;
+        Ok(self.fonts.get_or_init(|| fonts))
+    }
 }
 
 /// What start-up does to the database schema.
@@ -145,5 +161,6 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         store,
         blobs,
         keys,
+        fonts: OnceLock::new(),
     })
 }

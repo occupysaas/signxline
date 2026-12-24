@@ -2,6 +2,7 @@ use std::cell::Cell;
 
 use signxline_core::layout::{
     Area, Direction, Extent, FontId, Laid, LayoutError, Line, Metrics, Run, TabBox, area, lay_out,
+    needs_no_glyph,
 };
 use unicode_bidi::ParagraphBidiInfo;
 use unicode_segmentation::UnicodeSegmentation;
@@ -34,7 +35,8 @@ impl Metrics for Fake {
             // As real fonts do, it draws something for a control character.
             _ => c < '\u{2000}',
         };
-        let run = &run.replace(['\u{200e}', '\u{200f}'], "");
+        let kept = |c: &char| *c == '\u{200d}' || !needs_no_glyph(*c);
+        let run = &run.chars().filter(kept).collect::<String>();
         if !run.chars().all(has) {
             return None;
         }
@@ -301,10 +303,12 @@ fn text_that_hides_its_order_is_refused() {
 
 /// They need no glyph, and don't part a word from its font.
 #[test]
-fn marks_for_a_direction_stay() {
+fn characters_without_a_glyph_stay() {
     let fonts = [LATIN, CJK];
-    for mark in ['\u{200e}', '\u{200f}'] {
-        for (text, count) in [("李M 李", 1), ("M李", 2), ("李M", 1), ("aMb", 1), ("M", 1)] {
+    for mark in [
+        '\u{200e}', '\u{200f}', '\u{61c}', '\u{200c}', '\u{fe0f}', '\u{34f}',
+    ] {
+        for (text, count) in [("李M 李", 1), ("M李", 2), ("李M", 1), ("aMb", 1)] {
             let text = text.replace('M', &mark.to_string());
             let laid = lay_out(&text, &fonts, 10.0, room(100.0, 50.0), &Fake).unwrap();
             assert_eq!(texts(&laid), [text.as_str()]);
@@ -313,6 +317,74 @@ fn marks_for_a_direction_stay() {
             assert_eq!(used.len(), count, "{text:?}");
         }
     }
+}
+
+/// They look like nothing, whatever a font draws for them.
+#[test]
+fn invisible_characters_are_refused() {
+    let wide = room(300.0, 50.0);
+    for c in ['\u{3164}', '\u{ffa0}', '\u{115f}', '\u{1160}', '\u{2800}'] {
+        let laid = lay_out(&format!("a{c}b"), &[LATIN], 10.0, wide, &Any);
+        assert_eq!(laid, Err(LayoutError::NoGlyph(c)));
+    }
+    // A value of nothing else would look empty.
+    for c in [
+        '\u{200d}', '\u{200e}', '\u{61c}', '\u{fe0f}', '\u{34f}', '\u{ad}',
+    ] {
+        for text in [format!("{c}"), format!(" {c} {c}"), format!("\n{c}")] {
+            let laid = lay_out(&text, &[LATIN], 10.0, wide, &Any);
+            assert_eq!(laid, Err(LayoutError::NoGlyph(c)), "{text:?}");
+        }
+        assert!(lay_out(&format!("a\n{c}"), &[LATIN], 10.0, wide, &Any).is_ok());
+    }
+    for text in ["", " ", " \u{a0}\n "] {
+        assert!(lay_out(text, &[LATIN], 10.0, wide, &Any).is_ok());
+    }
+}
+
+/// Shaping knows one script for a run.
+#[test]
+fn a_run_has_one_script() {
+    let of = |text: &str| {
+        let laid = lay_out(text, &[LATIN], 10.0, room(300.0, 50.0), &Any).unwrap();
+        let runs = laid.lines[0].runs.iter();
+        runs.map(|r| r.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(of("ab\u{301}, где 12"), ["ab\u{301}, ", "где 12"]);
+    // Signs before the first letter are part of its run.
+    assert_eq!(of("(1) ab. "), ["(1) ab. "]);
+    assert_eq!(of("12 - 3"), ["12 - 3"]);
+    // From right to left, so the first run of the text stands last.
+    assert_eq!(of("אב محمد"), ["محمد", "אב "]);
+}
+
+/// The first font that has a letter with its accents draws both.
+#[test]
+fn an_accent_stays_with_its_letter() {
+    /// `LATIN` has no accent, `CJK` the letter `a` with it, `EMOJI` only accents.
+    struct Apart;
+    impl Metrics for Apart {
+        fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            let has = |c| match *font {
+                LATIN => c != '\u{301}',
+                CJK => c == 'a' || c == '\u{301}',
+                _ => c == '\u{301}',
+            };
+            let shown = run.chars().all(has).then_some(run)?;
+            Fake.measure(&LATIN, size, shown, to)
+        }
+    }
+    let of = |text, fonts: &[FontId]| {
+        let laid = lay_out(text, fonts, 10.0, room(300.0, 50.0), &Apart).unwrap();
+        let runs = laid.lines[0].runs.iter();
+        runs.map(|r| (r.font, r.text.clone())).collect::<Vec<_>>()
+    };
+    let run = |font, text: &str| (font, text.to_owned());
+    let whole = [run(LATIN, "ba"), run(CJK, "a\u{301}"), run(LATIN, "b")];
+    assert_eq!(of("baa\u{301}b", &[LATIN, EMOJI, CJK]), whole);
+    // No font has both.
+    let apart = [run(LATIN, "a"), run(EMOJI, "\u{301}"), run(LATIN, "b")];
+    assert_eq!(of("a\u{301}b", &[LATIN, EMOJI]), apart);
 }
 
 /// A font that has every character.

@@ -227,11 +227,8 @@ fn kept_fonts_only_draw() {
     assert!(bundled.bytes(&id).is_empty());
 
     let sans = bundled.chain("Arial", false)[0];
-    let kept = bundled.with(vec![
-        han.clone(),
-        bundled.bytes(&sans).to_vec(),
-        b"no font".to_vec(),
-    ]);
+    let kept = vec![han.clone(), bundled.bytes(&sans).to_vec()];
+    let kept = bundled.with(kept).unwrap();
     assert_eq!(kept.bytes(&id), han);
     assert_eq!(
         kept.measure(&id, 10.0, "李", direction("李")),
@@ -243,4 +240,8 @@ fn kept_fonts_only_draw() {
     }
     // The fonts it was made from stay as they were.
     assert!(bundled.bytes(&id).is_empty());
+
+    // Text that needs a broken one couldn't be drawn.
+    let error = bundled.with(vec![han, b"no font".to_vec()]).unwrap_err();
+    assert!(error.to_string().contains("kept font 2"), "{error}");
 }

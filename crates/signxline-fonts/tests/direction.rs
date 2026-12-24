@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::fonts;
+use common::{fixtures, fonts};
 use signxline_core::layout::{Area, Direction, FontId, Laid, Line, Metrics, lay_out};
 use signxline_fonts::Fonts;
 
@@ -147,4 +147,31 @@ fn marks_are_invisible() {
             assert_eq!(line.text(), marked);
         }
     }
+}
+
+/// One font, two scripts that are read from the right: each is shaped as its own.
+#[test]
+fn each_script_is_shaped_as_its_own() {
+    let fonts = Fonts::load(Some(&fixtures().join("scripts"))).unwrap();
+    // Not the bundled ones, which have Hebrew too.
+    let font = &fonts.chain("Arial", false)[3..];
+    let area = Area {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 100.0,
+        one_line: false,
+    };
+    let laid = lay_out("אב محمد", font, 20.0, area, &fonts).unwrap();
+    let line = &laid.lines[0];
+    let shape = |run: &str| {
+        let font = &line.runs[0].font;
+        let glyphs = fonts.shape(font, run, RightToLeft).unwrap();
+        glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+    };
+    // Shaped as Hebrew, the letters aren't joined.
+    assert!(!shape("אב محمد").starts_with(&shape("محمد")));
+    let drawn: Vec<_> = line.runs.iter().flat_map(|r| shape(&r.text)).collect();
+    assert!(drawn.starts_with(&shape("محمد")));
+    assert_eq!(line.text(), "אב محمد");
 }

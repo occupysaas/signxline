@@ -1,9 +1,9 @@
 # Fonts for the tests
 
-Parts of two Noto fonts with only the letters that the tests need, and with
+Parts of Noto fonts with only the letters that the tests need, and with
 another name. No program contains them. They are under the SIL Open Font
 License 1.1: the notices are below, and the licence is in [OFL.txt](OFL.txt).
-Neither font has a reserved font name.
+None of them has a reserved font name.
 
 | File | From | SHA-256 of the source |
 |---|---|---|
@@ -17,4 +17,9 @@ Neither font has a reserved font name.
 They were made with the subsetter of fontTools 4.69.1 (MIT), all layout
 features kept and hinting dropped. The Arabic ones have the space, U+0621 to
 U+063A and U+0640 to U+0652; `han.otf` has the space and "李小龙".
-`colour/han-colour.otf` is `han.otf` with "龙" as a coloured glyph (`COLR`).
+`colour/han-colour.otf` is `han.otf` with "龙" as a coloured glyph (`COLR`),
+`blank/han-blank.otf` is `han.otf` with an empty outline for "小", and
+`scripts/two-scripts.ttf` is `arabic-regular.ttf` whose shapes of "ا" and "د" also
+stand for the Hebrew letters U+05D0 and U+05D1. `variable/arabic-variable.ttf` has
+the letters of "محمد سلام" from `NotoNaskhArabic/full/variable-ttf/NotoNaskhArabic[wght].ttf`
+in the same zip, with its weight axis.

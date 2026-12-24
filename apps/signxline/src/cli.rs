@@ -330,8 +330,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 // `api` ranges for every role: the worker's jobs read them.
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
                 crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
-                crate::config::check_completion(&app.config.completion)
-                    .map_err(Failure::startup)?;
+                app.fonts().map_err(Failure::startup)?;
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {

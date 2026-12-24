@@ -3356,6 +3356,7 @@ dependencies = [
  "aes-gcm",
  "aws-lc-rs",
  "base64 0.23.1",
+ "icu_properties",
  "rand 0.10.4",
  "serde",
  "serde_json",
