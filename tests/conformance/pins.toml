@@ -22,6 +22,8 @@ sdk = "docusign-esign 5.4.0"
 # The tests read the key from this place only, and the app imports ds_config,
 # of which the repository has just the sample.
 added = ["app/private.key", "app/ds_config.py"]
+# In app/tests/esign_tests.py.
+tests = ["1 test_embedded_signing_worker", "2 test_sign_via_email", "10 test_set_tab_values"]
 
 [java]
 repository = "https://github.com/docusign/code-examples-java"

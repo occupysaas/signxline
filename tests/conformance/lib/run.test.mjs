@@ -55,6 +55,22 @@ test("a run reaches signxline on 443, leaves nothing, and is no pass", async (t)
   assertGone(run, harness);
 });
 
+test("the settings of an example are beside its source before it runs, and in the report", async (t) => {
+  const harness = await harnessWith(t, "python", `
+    cmp /source/app/private.key /trust/app.key
+    test "$(cat /source/app/ds_config.py)" = "the sample"
+    if echo x > /source/app/ds_config.py; then echo "the source can be written"; exit 1; fi 2>/dev/null`,
+  { "app/ds_config_sample.py": "the sample\n" });
+  const { status, out } = await start(harness).ended;
+  assert.match(out, /^python: the source is commit [0-9a-f]{40}, unchanged$/m);
+  assert.match(out, /^python: built$/m);
+  assert.equal(status, 3, out);
+  const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
+  assert.deepEqual(report.sources[0].added, ["app/private.key", "app/ds_config.py"]);
+  // Only the run's own copy gets them.
+  assert.deepEqual(readdirSync(join(harness.source, "app")), ["ds_config_sample.py"]);
+});
+
 // An example's driver that asks signxline itself. It also says what it knows:
 // its token, a link, and the key, whole and line by line. `answer` is what it
 // tells of the envelope.

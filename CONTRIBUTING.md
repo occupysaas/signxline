@@ -44,7 +44,7 @@ each platform. The server and its checks need none of it.
 | `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. Until Plan 1.4b is in, exit status 3 says that the render worker's limits were not checked; `--allow-unchecked worker-limits` accepts that |
 | `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
 | `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
-| `make conformance-test` | Tests that harness itself, after `make conformance-prepare` or `make conformance-prepare LANG=node` |
+| `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node` and with `LANG=python` |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |

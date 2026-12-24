@@ -2,13 +2,16 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import {
   chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { addSettings } from "./added.mjs";
 import { readCheckout, recipeOf } from "./checkout.mjs";
+import { parsePins } from "./pins.mjs";
 import { fetchSource } from "./source.mjs";
 
 const harness = fileURLToPath(new URL("..", import.meta.url));
@@ -40,6 +43,41 @@ export function folder(t) {
   const dir = mkdtempSync(join(tmpdir(), "conformance-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+// The status and the lines on stdout of a command in the image that was prepared
+// for a language, which has no network here. `options` are more for `docker run`.
+export async function inRunner(t, language, command, options = []) {
+  const cache = process.env.CONFORMANCE_CACHE || join(harness, ".cache");
+  const prepared = join(cache, "prepared.json");
+  const image = existsSync(prepared) && JSON.parse(readFileSync(prepared, "utf8")).runners?.[language]?.image;
+  assert.ok(image, `this test needs the image for ${language}: run \`make conformance-prepare LANG=${language}\` first`);
+  const trust = folder(t);
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs1", format: "pem" },
+  });
+  writeFileSync(join(trust, "app.key"), privateKey);
+  writeFileSync(join(trust, "app.json"), JSON.stringify({ user: "user", integrationKey: "key" }));
+  writeFileSync(join(trust, "ca.crt"), "");
+  const { added } = parsePins(readFileSync(join(harness, "pins.toml"), "utf8")).sources[language];
+  let source = join(cache, "sources", language);
+  if (added.length > 0) {
+    const copy = folder(t);
+    cpSync(source, copy, { recursive: true, verbatimSymlinks: true });
+    await addSettings(copy, added, trust);
+    source = copy;
+  }
+  const mounts = { [source]: "/source", [join(harness, language)]: "/harness", [trust]: "/trust" };
+  const args = Object.entries(mounts).flatMap(([from, to]) => ["-v", `${from}:${to}:ro`]);
+  const all = ["run", "--rm", "--pull", "never", "--network", "none", "--security-opt", "label=disable", ...options, ...args];
+  const text = (stdout) => stdout.trim().split("\n");
+  try {
+    return { status: 0, lines: text(execFileSync("docker", [...all, image, ...command], { encoding: "utf8", stdio: "pipe" })) };
+  } catch (error) {
+    return { status: error.status, lines: text(error.stdout) };
+  }
 }
 
 // Puts a `docker` in front of the real one, and gives the PATH for it. The
@@ -76,8 +114,9 @@ export function checkout(root) {
 }
 
 // A copy of the harness with one language, whose repository holds one file.
-// `build` is what its build.sh does. Nothing of it is in the working copy.
-export async function harnessWith(t, language, build) {
+// `build` is what its build.sh does, and `files` what else the repository holds.
+// Nothing of it is in the working copy.
+export async function harnessWith(t, language, build, files = {}) {
   const dir = folder(t);
   const root = join(dir, "checkout");
   const copy = join(root, "tests/conformance");
@@ -90,7 +129,10 @@ export async function harnessWith(t, language, build) {
 
   const repository = join(dir, "repository");
   mkdirSync(repository);
-  writeFileSync(join(repository, "Example"), "unchanged\n");
+  for (const [path, text] of Object.entries({ Example: "unchanged\n", ...files })) {
+    mkdirSync(dirname(join(repository, path)), { recursive: true });
+    writeFileSync(join(repository, path), text);
+  }
   git(repository, "init", "-q");
   const commit = commitAll(repository);
   const pins = readFileSync(join(copy, "pins.toml"), "utf8");

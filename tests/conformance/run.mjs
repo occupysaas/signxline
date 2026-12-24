@@ -29,6 +29,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { addSettings } from "./lib/added.mjs";
 import { connect } from "./lib/api.mjs";
 import { readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
@@ -221,29 +222,43 @@ async function findImages(languages, pins) {
   return images;
 }
 
+// Stops the run if the folder, or a copy of it, isn't the pinned commit with
+// nothing but `allowed` beside it.
+async function needSource(language, { commit }, folder, allowed) {
+  const source = sourceOf(language);
+  const { ok, unexpected } = await checkSource(folder, commit, allowed, source);
+  if (!ok) {
+    const list = unexpected.slice(0, 20).join("\n  ");
+    const more = unexpected.length > 20 ? `\n  and ${unexpected.length - 20} more` : "";
+    throw new Failed(
+      `${language}: the source in ${folder} is not commit ${commit}. Changed, added or missing:\n  ${list}${more}`,
+    );
+  }
+}
+
+const copyOf = (dir, language) => join(dir, "sources", language);
+
 // Copies the source for this run and checks it, before and after, against the
 // pinned commit. A runner starts only for a language that this returned. A copy,
 // because a run adds its own settings, and because nobody else changes it
 // afterwards.
-async function checkedCopy(language, { commit, added }, dir) {
+async function checkedCopy(language, pin, dir) {
   const source = sourceOf(language);
-  const refuse = ({ ok, unexpected }) => {
-    if (!ok) {
-      const list = unexpected.slice(0, 20).join("\n  ");
-      const more = unexpected.length > 20 ? `\n  and ${unexpected.length - 20} more` : "";
-      throw new Failed(
-        `${language}: the source in ${source} is not commit ${commit}. Changed, added or missing:\n  ${list}${more}`,
-      );
-    }
-  };
   // Settings that lie there already are somebody's own.
-  refuse(await checkSource(source, commit, []));
-  const copy = join(dir, "sources", language);
+  await needSource(language, pin, source, []);
+  const copy = copyOf(dir, language);
   const filter = (path) => path !== join(source, ".git");
   await cp(source, copy, { recursive: true, verbatimSymlinks: true, filter });
-  refuse(await checkSource(copy, commit, added, source));
-  console.log(`${language}: the source is commit ${commit}, unchanged`);
-  return { language, commit, added };
+  await needSource(language, pin, copy, []);
+  console.log(`${language}: the source is commit ${pin.commit}, unchanged`);
+  return { language, commit: pin.commit, added: pin.added };
+}
+
+// Puts the run's own settings beside a checked copy, and checks it once more.
+async function addOwn({ language, added }, pin, dir) {
+  const copy = copyOf(dir, language);
+  await addSettings(copy, added, join(dir, "trust"));
+  await needSource(language, pin, copy, added);
 }
 
 // The run's own certificate, keys and accounts. `server` is for signxline alone,
@@ -476,6 +491,9 @@ async function runScenarios(languages, scenario) {
       sources.push(await checkedCopy(language, pins.sources[language], dir));
     }
     await makeSecrets(project, images.server, dir);
+    for (const source of sources) {
+      await addOwn(source, pins.sources[source.language], dir);
+    }
 
     const runners = sources.map(({ language }) => language).filter((language) => images.runners[language]);
     const podman = await isPodman();
