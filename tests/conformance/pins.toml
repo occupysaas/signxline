@@ -13,6 +13,7 @@ repository = "https://github.com/docusign/code-examples-node"
 commit = "079c5eb22f931932bc4480d14843071d3a3f2d01"
 sdk = "docusign-esign 8.5.0"
 added = []
+tests = ["1 sendEnvelopeForEmbeddedSigning method should create an envelope and a recipients view for the envelope if correct data is provided", "2 signViaEmail method creates the envelope and sends it via email when correct data is provided", "10 setTabValues method should correctly set the tab values of template if correct data is provided"]
 
 [python]
 repository = "https://github.com/docusign/code-examples-python"
@@ -38,3 +39,5 @@ added = []
 [images]
 # As in examples/compose.yaml and the Makefile (`make test-convert`).
 gotenberg = "docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d"
+# Sends the harness's own requests. No example runs in it.
+node = "docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"

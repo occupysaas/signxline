@@ -16,7 +16,7 @@ test("the pins of this repository are read", () => {
 
 test("a pin that is none is refused", () => {
   const change = (from, to) => {
-    assert.ok(pins.includes(from), from);
+    assert.notEqual(pins.replace(from, to), pins, from);
     return () => parsePins(pins.replace(from, to));
   };
   const node = "https://github.com/docusign/code-examples-node";
@@ -29,19 +29,20 @@ test("a pin that is none is refused", () => {
   assert.throws(change("079c5eb22f931932bc4480d14843071d3a3f2d01", "main"), /\[node\] commit/);
   assert.throws(change('"app/private.key"', '"../private.key"'), /\[python\] added/);
   assert.throws(change('"app/private.key"', '"/private.key"'), /\[python\] added/);
-  assert.throws(change("@sha256:", ":"), /\[images\] gotenberg/);
+  assert.throws(change(/(?<=gotenberg:.*)@sha256:/, ":"), /\[images\] gotenberg/);
+  assert.throws(change(/(?<=node:.*)@sha256:/, ":"), /\[images\] node/);
   assert.throws(change("[java]", "[jav]"), /\[java\]/);
 });
 
 test("the pinned tests of the suites are read by scenario", () => {
-  const add = (line) => parsePins(pins.replace("[node]\n", `[node]\n${line}\n`)).sources.node.tests;
+  const add = (line) => parsePins(pins.replace("[java]\n", `[java]\n${line}\n`)).sources.java.tests;
   assert.deepEqual(add('tests = ["1 one test", "1 another", "10 values"]'), {
     1: ["one test", "another"],
     10: ["values"],
   });
   assert.deepEqual(parsePins(pins).sources.java.tests, {});
   for (const value of ['"1 one"', '["3 a driver only"]', '["1"]', '["1 "]', '["one"]', '["2 a", "2 a"]', "[1]"]) {
-    assert.throws(() => add(`tests = ${value}`), /\[node\] tests/, value);
+    assert.throws(() => add(`tests = ${value}`), /\[java\] tests/, value);
   }
 });
 

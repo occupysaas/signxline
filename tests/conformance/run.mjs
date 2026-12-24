@@ -13,9 +13,13 @@
 // this checkout, whatever program is in it; CONFORMANCE_CACHE, the folder for
 // what `prepare` fetches (.cache here).
 //
+// A run leaves its report, with a log for each cell that ran, in `report` in the
+// cache. An envelope that the examples can't make or sign yet is replaced by one
+// that the harness makes. Such a result is marked and is no pass of the matrix.
+//
 // Exit status: 0 if every cell that was asked for passed, 1 if one failed or the
 // run was stopped by a check or couldn't remove what it made, 2 if it could not
-// start, 3 if nothing was tested.
+// start, 3 if none failed but one was not run or had a stand-in envelope.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -25,21 +29,25 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { readCheckout } from "./lib/checkout.mjs";
+import { BASE_PATH, connect } from "./lib/api.mjs";
+import { readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { keySecrets } from "./lib/results.mjs";
-import { hide, keep } from "./lib/secrets.mjs";
+import { keySecrets, kindOf, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { answerOf, PEOPLE, runWithStandIn, WAITS } from "./lib/scenarios.mjs";
+import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const root = join(here, "../..");
 const cache = process.env.CONFORMANCE_CACHE || join(here, ".cache");
 const preparedFile = join(cache, "prepared.json");
+const report = join(cache, "report");
 const sourceOf = (language) => join(cache, "sources", language);
+const dockerfileOf = (language) => join(here, language, "Dockerfile");
 // A language takes part once it has an image to run its examples in.
-const hasRunner = (language) => existsSync(join(here, language, "Dockerfile"));
+const hasRunner = (language) => existsSync(dockerfileOf(language));
 
 // What the person must do before a run can start.
 class CannotStart extends Error {}
@@ -101,13 +109,16 @@ const programOf = ({ commit, changed }) => `commit ${commit}${changed ? " with u
 
 // --- Prepare
 
-async function build(name, context, args = []) {
+// Without a `context` the Dockerfile gets an empty folder.
+async function build(name, { context, args = [] }) {
   const folder = await mkdtemp(join(tmpdir(), "signxline-conformance-"));
   try {
     const idFile = join(folder, "id");
+    const empty = join(folder, "empty");
+    await mkdir(empty);
     // Podman's own image format has no health check. Docker ignores this.
     const env = { ...process.env, BUILDAH_FORMAT: "docker" };
-    await run("docker", ["build", "-t", name, "--iidfile", idFile, ...args, context], { env, timeout: 3_600_000 });
+    await run("docker", ["build", "-t", name, "--iidfile", idFile, ...args, context ?? empty], { env, timeout: 3_600_000 });
     return (await readFile(idFile, "utf8")).trim();
   } finally {
     await rm(folder, { recursive: true, force: true });
@@ -127,20 +138,23 @@ async function prepare(languages) {
   } else {
     console.log("server: building the image from this checkout, which can take a while");
     const checkout = await readCheckout(root);
-    const server = await build("signxline-conformance-server", root);
+    const server = await build("signxline-conformance-server", { context: root });
     if ((await readCheckout(root)).content !== checkout.content) {
       throw new Error("The checkout was changed while the image was built, so nobody knows what is in it. Start again.");
     }
     Object.assign(prepared, { server, checkout });
   }
-  if (!(await imageId(pins.images.gotenberg))) {
-    console.log("gotenberg: fetching the image");
-    await run("docker", ["pull", pins.images.gotenberg], { timeout: 1_800_000 });
+  for (const [name, image] of Object.entries(pins.images)) {
+    if (!(await imageId(image))) {
+      console.log(`${name}: fetching the image`);
+      await run("docker", ["pull", image], { timeout: 1_800_000 });
+    }
   }
   for (const language of languages.filter(hasRunner)) {
     console.log(`${language}: building the image with its dependencies`);
-    const source = ["--build-context", `source=${sourceOf(language)}`];
-    prepared.runners[language] = await build(`signxline-conformance-${language}`, join(here, language), source);
+    const from = await recipeOf(dockerfileOf(language), pins.sources[language].commit);
+    const args = ["--build-context", `source=${sourceOf(language)}`, "-f", dockerfileOf(language)];
+    prepared.runners[language] = { image: await build(`signxline-conformance-${language}`, { args }), from };
   }
   await writeFile(`${preparedFile}.${process.pid}`, JSON.stringify(prepared, null, 2));
   await rename(`${preparedFile}.${process.pid}`, preparedFile);
@@ -166,6 +180,7 @@ async function findImages(languages, pins) {
   const images = {
     server: await find("of signxline", process.env.SIGNXLINE_IMAGE || prepared.server),
     gotenberg: await find("of Gotenberg", pins.images.gotenberg),
+    client: await find("for the harness's own requests", pins.images.node),
     runners: {},
   };
   for (const language of languages) {
@@ -173,7 +188,10 @@ async function findImages(languages, pins) {
       missing.push(`the source for ${language}`);
     }
     if (hasRunner(language)) {
-      images.runners[language] = await find(`for ${language}`, prepared.runners[language]);
+      // One of another Dockerfile or commit is as good as none.
+      const { image, from } = prepared.runners[language] ?? {};
+      const current = from === (await recipeOf(dockerfileOf(language), pins.sources[language].commit));
+      images.runners[language] = await find(`for ${language}`, current && image);
     }
   }
   const one = languages.length === 1 ? ` LANG=${languages[0]}` : "";
@@ -285,6 +303,13 @@ async function makeSecrets(project, image, dir) {
 // Podman's own service, for Compose, which can't use Podman without one.
 async function podmanSocket(dir) {
   const socket = join(dir, "podman.sock");
+  // Linux takes no longer path, and Podman wouldn't say so.
+  if (Buffer.byteLength(socket) > 107) {
+    throw new CannotStart(
+      `The folder for temporary files, ${tmpdir()}, has too long a path for the socket of Podman's service: ` +
+        "the whole path may have 107 bytes. Set TMPDIR to a shorter one.",
+    );
+  }
   const stop = keepRunning("podman", ["system", "service", "--time", "0", `unix://${socket}`]);
   for (let i = 0; i < 100 && !existsSync(socket); i++) {
     await sleep(100);
@@ -369,12 +394,100 @@ async function needClosedNetworks(project, services) {
   }
 }
 
+// Runs a language's driver for one scenario. `log` gets all that was said, and
+// `writeLog` removes the secrets from it. Those that only turn up here are kept
+// for that.
+function driverOf(project, language, scenario, app, token, log) {
+  return async (input) => {
+    const page = { account: app.account, basePath: BASE_PATH, returnUrl: "http://localhost:3000/ds-return" };
+    const all = { ...page, ...PEOPLE, ...input };
+    log(`driver ${scenario} ${JSON.stringify(all)}`);
+    if (input.accessCode) {
+      keep(input.accessCode);
+    }
+    const command = ["driver", String(scenario), JSON.stringify({ ...all, token })];
+    const { status, stdout, stderr } = await run("docker", ["exec", `${project}-${language}-1`, ...command], {
+      check: false,
+      timeout: 120_000,
+    });
+    log(`${stdout}${stderr}`);
+    const answer = answerOf(stdout.toString(), status);
+    if (answer.url) {
+      keep(new URL(answer.url).pathname.split("/").at(-1));
+    }
+    return answer;
+  };
+}
+
+// One cell of the report, and the text of its log if it was run.
+async function runCell(project, scenario, language, app, api) {
+  const why = hasRunner(language) ? WAITS[scenario] : "its examples have no image to run in yet";
+  if (why) {
+    return { cell: { scenario, language, result: "not_run", reason: why, runs: [] } };
+  }
+  const lines = [];
+  const log = (line) => lines.push(line.trimEnd());
+  const start = Date.now();
+  let result = "pass";
+  let reason = "";
+  try {
+    await runWithStandIn(scenario, driverOf(project, language, scenario, app, api.token, log), api);
+    log("Every check passed.");
+  } catch (error) {
+    if (signalled) {
+      throw error;
+    }
+    result = "fail";
+    reason = error.message;
+    log(`FAILED  ${reason}`);
+  }
+  const seconds = (Date.now() - start) / 1000;
+  const entry = { part: "driver", level: null, result, seconds, tests: [], log: `logs/${scenario}-${language}-driver.txt` };
+  return { cell: { scenario, language, result, reason, runs: [entry] }, text: `${lines.join("\n")}\n` };
+}
+
+// Writes the report and its logs, whole or not at all.
+async function keepReport(found, cells) {
+  const folder = await mkdtemp(join(cache, "report-"));
+  try {
+    for (const { cell, text } of cells.filter(({ text }) => text)) {
+      writeLog(folder, cell.runs[0].log, text, secrets());
+    }
+    writeReport(folder, found, secrets());
+    await rm(report, { recursive: true, force: true });
+    await rename(folder, report);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+// Tells each result, and gives the exit status.
+function tell(found, languages, program) {
+  const shown = { pass: "pass", fail: "FAILED", not_run: "not run" };
+  const all = verdicts(found, found.pins);
+  for (const [i, { scenario, language, result, reason }] of all.entries()) {
+    const more = result === "pass" ? ", with a stand-in envelope" : `: ${found.cells[i].reason || reason}`;
+    console.log(hide(`${language} ${scenario} (${SCENARIOS[scenario - 1]}): ${shown[result]}${more}`));
+  }
+  console.log(`report: ${join(report, "report.json")}`);
+  if (all.some(({ result }) => result === "fail")) {
+    return 1;
+  }
+  const why = all.some(({ result }) => result === "pass")
+    ? "stand-in envelopes took the place of those that the examples will make"
+    : "nothing was tested";
+  console.error(`NOT A RESULT: for ${languages.join(", ")}, ${why}. signxline: ${program}`);
+  return 3;
+}
+
 async function runScenarios(languages, scenario) {
   if (process.platform !== "linux") {
     throw new CannotStart("A run needs Linux: it proves the isolation with an address of the containers' host.");
   }
   const pins = await readPins();
   const images = await findImages(languages, pins);
+  // No older one may pass for the report of this run.
+  await rm(report, { recursive: true, force: true });
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
   // Only its owner can enter it.
   const dir = await mkdtemp(join(tmpdir(), `${project}-`));
@@ -389,7 +502,13 @@ async function runScenarios(languages, scenario) {
 
     const runners = sources.map(({ language }) => language).filter((language) => images.runners[language]);
     const podman = await isPodman();
-    const env = { ...process.env, RUN_DIR: dir, RUN_SERVER_IMAGE: images.server, RUN_GOTENBERG_IMAGE: images.gotenberg };
+    const env = {
+      ...process.env,
+      RUN_DIR: dir,
+      RUN_SERVER_IMAGE: images.server,
+      RUN_GOTENBERG_IMAGE: images.gotenberg,
+      RUN_CLIENT_IMAGE: images.client,
+    };
     for (const language of runners) {
       env[`RUN_${language.toUpperCase()}_IMAGE`] = images.runners[language];
     }
@@ -397,7 +516,7 @@ async function runScenarios(languages, scenario) {
       service = await podmanSocket(dir);
       env.DOCKER_HOST = service.host;
     }
-    const services = ["gotenberg", "server", ...runners].sort();
+    const services = ["client", "gotenberg", "server", ...runners].sort();
     const up = ["up", "-d", "--wait", "--wait-timeout", "120", ...services];
     await run("docker", [...composeArgs(project, podman, runners), ...up], { env, timeout: 180_000 });
 
@@ -417,17 +536,29 @@ async function runScenarios(languages, scenario) {
       }
     }
 
-    // The scenarios of the spec's section 4 start here, one after the other.
+    // One after the other.
+    const app = JSON.parse(await readFile(join(dir, "trust/app.json"), "utf8"));
+    const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
+    const cells = [];
+    for (const language of languages) {
+      for (const number of scenario ? [Number(scenario)] : SCENARIOS.map((_, i) => i + 1)) {
+        cells.push(await runCell(project, number, language, app, api));
+      }
+    }
 
     // Once more, before any result is told: a container could have been given
     // another network in the meantime.
     await needClosedNetworks(project, services);
-    const asked = scenario ? `scenario ${scenario}` : "the scenarios";
-    console.error(
-      `NOT A RESULT: ${asked} for ${languages.join(", ")} can't be run yet, so nothing was tested. ` +
-        `signxline: ${images.program}`,
-    );
-    return 3;
+    const found = {
+      pins,
+      sources,
+      image: images.server,
+      mode: "dev", // As in server.yaml.
+      kind: kindOf({ languages, scenario, named: Boolean(process.env.SIGNXLINE_IMAGE), standIn: true }),
+      cells: cells.map(({ cell }) => cell),
+    };
+    await keepReport(found, cells);
+    return tell(found, languages, images.program);
   } finally {
     await cleanUp(project, dir, service);
   }

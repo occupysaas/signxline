@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCheckout } from "./checkout.mjs";
+import { readCheckout, recipeOf } from "./checkout.mjs";
 import { fetchSource } from "./source.mjs";
 
 const harness = fileURLToPath(new URL("..", import.meta.url));
@@ -105,7 +105,7 @@ export async function harnessWith(t, language, build) {
   const prepared = {
     server: signxlineImage(),
     checkout: await readCheckout(root),
-    runners: { [language]: runnerImage() },
+    runners: { [language]: { image: runnerImage(), from: await recipeOf(join(copy, language, "Dockerfile"), commit) } },
   };
   writeFileSync(join(cache, "prepared.json"), JSON.stringify(prepared));
 
@@ -115,8 +115,10 @@ export async function harnessWith(t, language, build) {
 }
 
 // Starts a run, or another command. `ended` gives its status and output, `until` waits for a text in it.
-export function start({ copy, cache, temporary, language }, env = {}, command = "run") {
-  const child = spawn(process.execPath, [join(copy, "run.mjs"), command, "--lang", language], {
+// Scenario 1 isn't run yet, so such a run starts everything and tests nothing; `null` asks for all of them.
+export function start({ copy, cache, temporary, language }, env = {}, command = "run", scenario = "1") {
+  const args = [command, "--lang", language, ...(command === "run" && scenario ? ["--scenario", scenario] : [])];
+  const child = spawn(process.execPath, [join(copy, "run.mjs"), ...args], {
     env: { ...process.env, SIGNXLINE_IMAGE: "", CONFORMANCE_CACHE: cache, TMPDIR: temporary, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });

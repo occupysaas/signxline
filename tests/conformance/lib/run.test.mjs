@@ -2,12 +2,13 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   docker, dockerInFront, folder, harnessWith, leftovers, removeAll, runnerImage, signxlineImage, start,
 } from "./fixture.mjs";
+import { checkLogs, toMatrix, verdicts } from "./results.mjs";
 
 // What a language's program does first: it gets a token with the JWT grant, is
 // told the address of the REST API, and uses it as it is, without a port.
@@ -48,9 +49,87 @@ test("a run reaches signxline on 443, leaves nothing, and is no pass", async (t)
   const run = start(harness);
   const { status, out } = await run.ended;
   assert.match(out, /^node: the source is commit [0-9a-f]{40}, unchanged$/m);
-  assert.match(out, /^isolation: checked for gotenberg, node, server\nnode: built$/m);
+  assert.match(out, /^isolation: checked for client, gotenberg, node, server\nnode: built$/m);
   assert.match(out, /NOT A RESULT: .* nothing was tested/);
   assert.equal(status, 3, out);
+  assertGone(run, harness);
+});
+
+// An example's driver that asks signxline itself. It also says what it knows:
+// its token, a link, and the key, whole and line by line. `answer` is what it
+// tells of the envelope.
+const driver = (answer) => `
+cat > /build/driver.mjs <<'JS'
+import { readFileSync } from "node:fs";
+const { token, basePath, account, envelopeId } = JSON.parse(process.argv[3]);
+const key = readFileSync("/trust/app.key", "utf8");
+console.log("token <" + token + ">, key <" + key + ">");
+// No pattern knows it like this.
+console.log("base64 <" + Buffer.from(token).toString("base64") + ">");
+key.trim().split("\\n").slice(1, -2).forEach((line) => console.log("line <" + line + ">"));
+console.error("opaque <" + "q7Vd-Tz0_kPmW2n" + "> at the end");
+const answer = await fetch(basePath + "/v2.1/accounts/" + account + "/envelopes/" + envelopeId,
+  { headers: { authorization: "Bearer " + token } });
+const data = await answer.json();
+console.log(JSON.stringify({ url: "https://x.example.test/view/q7Vd-Tz0_kPmW2n", data: ${answer} }));
+JS
+printf '#!/bin/sh\\nNODE_EXTRA_CA_CERTS=/trust/ca.crt exec node /build/driver.mjs "$@"\\n' > /usr/local/bin/driver
+chmod 0755 /usr/local/bin/driver`;
+
+test("a scenario with a stand-in envelope is reported, and never as a result", async (t) => {
+  const harness = await harnessWith(t, "node", driver("data"));
+  const run = start(harness, {}, "run", "5");
+  const { status, out } = await run.ended;
+  assert.match(out, /^node 5 \(Envelope info\): pass, with a stand-in envelope$/m, out);
+  assert.match(out, /NOT A RESULT: for node, stand-in envelopes/);
+  assert.equal(status, 3, out);
+  assertGone(run, harness);
+
+  const folder = join(harness.cache, "report");
+  const report = JSON.parse(readFileSync(join(folder, "report.json"), "utf8"));
+  assert.deepEqual([report.kind, report.mode, report.sources[0].added], ["stand_in", "dev", []]);
+  assert.equal(report.cells.length, 1);
+  assert.equal(report.cells[0].result, "pass");
+  assert.throws(() => toMatrix(report, report.pins), /its kind is stand_in/);
+  assert.deepEqual(checkLogs(report, folder), []);
+  const log = readFileSync(join(folder, report.cells[0].runs[0].log), "utf8");
+  assert.match(log, /^token <\[removed\]>, key <\[removed\]\n?>$/m, log);
+  assert.match(log, /^base64 <\[removed\]=*>$/m);
+  assert.ok(log.match(/^line <\[removed\]>$/gm).length > 10, log);
+  assert.doesNotMatch(log, /^line <(?!\[removed\]>)/m);
+  assert.match(log, /^opaque <\[removed\]> at the end$/m);
+  assert.doesNotMatch(log, /q7Vd/);
+  assert.match(log, /^Every check passed\.$/m);
+});
+
+test("a wrong answer of an example fails the run, and the other cells are still told", async (t) => {
+  const wrong = '{ ...data, envelopeId: "11111111-8b86-4011-b42d-00c04fc964ff" }';
+  const harness = await harnessWith(t, "node", driver(wrong));
+  const { status, out } = await start(harness, {}, "run", null).ended;
+  assert.match(out, /^node 5 \(Envelope info\): FAILED: the example: .*11111111-8b86-4011/m, out);
+  assert.match(out, /^node 1 \(Embedded signing\): not run: waits for Plan 1\.5/m);
+  assert.equal(status, 1);
+  const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
+  assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 13 }, (_, i) => i + 1));
+  assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
+  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 6);
+});
+
+test("no key of the run is in an error that quotes it", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const PATH = dockerInFront(harness.dir, `if [ "$1" != compose ]; then exec "$REAL" "$@"; fi
+    for file in server/master_key server/tls.key trust/app.key; do
+      sed "s/^/$(basename $file) </; s/$/>/" "$RUN_DIR/$file"
+    done >&2
+    exit 1`);
+  const run = start(harness, { PATH });
+  const { status, out } = await run.ended;
+  assert.equal(status, 1, out);
+  const lines = out.match(/^.*(master_key|tls\.key|app\.key) <.*$/gm);
+  assert.match(out, /master_key <\[removed\]>/);
+  const shown = lines.filter((line) => !/<(\[removed\]|-----(BEGIN|END) [A-Z ]*KEY-----|.{1,5})>$/.test(line));
+  assert.deepEqual(shown, []);
+  assert.ok(lines.filter((line) => line.includes("[removed]")).length > 20, out);
   assertGone(run, harness);
 });
 
@@ -124,6 +203,8 @@ for (const [what, setting] of [
 
 test("a network joined while the examples run fails the run", async (t) => {
   const harness = await harnessWith(t, "node", "until test -e /build/go; do sleep 0.1; done");
+  // An older report may not stay either.
+  mkdirSync(join(harness.cache, "report"));
   const run = start(harness);
   await run.until("isolation: checked");
   const [normal, node] = [`${run.project()}-test-normal`, `${run.project()}-node-1`];
@@ -133,7 +214,8 @@ test("a network joined while the examples run fails the run", async (t) => {
   docker("exec", node, "touch", "/build/go");
   const { status, out } = await run.ended;
   assert.match(out, new RegExp(`node: built\nFAILED  These containers have a network or a port .*: ${node}$`, "m"));
-  assert.doesNotMatch(out, /RESULT/);
+  assert.doesNotMatch(out, /RESULT|not run/);
+  assert.deepEqual(readdirSync(harness.cache).filter((name) => name.startsWith("report")), []);
   assert.equal(status, 1);
   assertGone(run, harness);
 });
@@ -184,6 +266,22 @@ test("Podman's service without a socket is stopped, and the run with it", async 
   assert.match(out, /Podman's service .* no socket after 10 s/);
   assert.equal(status, 2, out);
   assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), /ESRCH/);
+  assertGone(run, harness);
+});
+
+test("a folder for temporary files that is too long for Podman's socket is named", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const PATH = dockerInFront(
+    harness.dir, 'if [ "$1" = --version ]; then echo "podman version 6"; else exec "$REAL" "$@"; fi',
+  );
+  writeFileSync(join(harness.dir, "bin/podman"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  harness.temporary = join(harness.dir, "long".repeat(15));
+  mkdirSync(harness.temporary);
+  const run = start(harness, { PATH });
+  const { status, out } = await run.ended;
+  assert.ok(out.includes(`${harness.temporary}, has too long a path for the socket`), out);
+  assert.match(out, /Set TMPDIR to a shorter one/);
+  assert.equal(status, 2, out);
   assertGone(run, harness);
 });
 
@@ -267,6 +365,10 @@ test("missing images: exit 2 within 10 s, with the command to run", async (t) =>
   await attempt({ CONFORMANCE_CACHE: folder(t) },
     new RegExp(`Missing: the image of signxline, the source for node, the image for node\\. .*${command}`));
   await attempt({ SIGNXLINE_IMAGE: "signxline-conformance-none" }, new RegExp(`Missing: the image of signxline\\. .*${command}`));
+  // An image of another Dockerfile.
+  const file = join(harness.copy, "node/Dockerfile");
+  writeFileSync(file, `${readFileSync(file, "utf8")}ENV CHANGED=1\n`);
+  await attempt({}, new RegExp(`Missing: the image for node\\. .*${command}`));
   // An engine that doesn't answer.
   const silent = /Docker, or Podman .* is needed: .*no end after 5 s/;
   await attempt({ PATH: dockerInFront(folder(t), "exec sleep 60") }, silent);
@@ -285,8 +387,8 @@ test("stopped while an example runs: no container, network, volume or key is lef
   const run = start(harness);
   await run.until("isolation: checked");
   const before = leftovers(run.project(), harness.temporary);
-  // The temporary folder, four containers, two networks and the volumes.
-  assert.ok(before.length >= 9, before.join());
+  // The temporary folder, five containers, two networks and the volumes.
+  assert.ok(before.length >= 10, before.join());
   const [name] = readdirSync(harness.temporary);
   assert.equal(statSync(join(harness.temporary, name)).mode & 0o777, 0o700);
   assert.match(readFileSync(join(harness.temporary, name, "trust/app.key"), "utf8"), /PRIVATE KEY/);

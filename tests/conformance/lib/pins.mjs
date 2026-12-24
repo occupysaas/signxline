@@ -47,7 +47,7 @@ function pinnedTests(entries, need) {
   return tests;
 }
 
-// `{sources: {node: {repository, commit, sdk, added, tests}, …}, images: {gotenberg}}`
+// `{sources: {node: {repository, commit, sdk, added, tests}, …}, images: {gotenberg, node}}`
 export function parsePins(text) {
   const { images = {}, ...languages } = tables(text);
   const need = (ok, table, name) => {
@@ -70,6 +70,8 @@ export function parsePins(text) {
     const pinned = pinnedTests(tests, (ok) => need(ok, language, "tests"));
     sources[language] = { repository, commit, sdk, added, tests: pinned };
   }
-  need(matches(images.gotenberg, /@sha256:[0-9a-f]{64}$/), "images", "gotenberg");
+  for (const name of ["gotenberg", "node"]) {
+    need(matches(images[name], /@sha256:[0-9a-f]{64}$/), "images", name);
+  }
   return { sources, images };
 }

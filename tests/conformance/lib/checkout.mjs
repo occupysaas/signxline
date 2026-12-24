@@ -1,5 +1,5 @@
 // Says which program a checkout of signxline holds, so that a run can tell
-// whether its image is of that program.
+// whether its image is of that program, and the same for a language's image.
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -79,4 +79,10 @@ export async function readCheckout(root) {
     all.update(JSON.stringify([path, kind, createHash("sha256").update(content).digest("hex")]));
   }
   return { commit, changed, content: all.digest("hex") };
+}
+
+// What the image of a language is made from: its Dockerfile, whose base has a
+// digest, and the pinned commit. It is given nothing else.
+export async function recipeOf(dockerfile, commit) {
+  return createHash("sha256").update(JSON.stringify([await readFile(dockerfile, "utf8"), commit])).digest("hex");
 }

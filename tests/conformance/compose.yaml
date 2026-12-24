@@ -55,6 +55,20 @@ services:
         aliases: [account-d.docusign.com, demo.docusign.net]
       convert:
 
+  # Sends the harness's own requests to signxline (`lib/api.mjs`). It is on the
+  # examples' network, as signxline's names lead there, but none runs in it.
+  client:
+    <<: *limits
+    image: ${RUN_CLIENT_IMAGE}
+    read_only: true
+    init: true
+    entrypoint: [sleep, infinity]
+    environment:
+      NODE_EXTRA_CA_CERTS: /trust/ca.crt
+    volumes:
+      - ${RUN_DIR}/trust/ca.crt:/trust/ca.crt:ro,z
+    networks: [examples]
+
   # Converts documents to PDF. Never on the examples' network.
   gotenberg:
     <<: *limits

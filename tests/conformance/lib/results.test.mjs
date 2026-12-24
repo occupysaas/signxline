@@ -472,7 +472,7 @@ test("make conformance-matrix writes the table from a full run only", (t) => {
   const dir = folder(t);
   const target = join(dir, "matrix.md");
   writeFileSync(target, matrixText);
-  // With the pins of this repository, which name no tests yet, the suites fail.
+  // The suites of this report ran other tests than pins.toml names, so they fail.
   const made = report(LANGUAGES, { pins: parsePins(read("../pins.toml")) });
   const write = (of) => {
     writeReport(dir, of, []);

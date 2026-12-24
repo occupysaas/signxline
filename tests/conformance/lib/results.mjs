@@ -26,14 +26,14 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { LANGUAGES, parsePins } from "./pins.mjs";
 
-const SCENARIOS = [
+export const SCENARIOS = [
   "Embedded signing", "Signing via email", "Send binary documents", "List envelopes", "Envelope info",
   "Envelope recipients", "List envelope documents", "Download a document", "Envelope tab data", "Set tab values",
   "Access code", "Custom field data", "Delete and restore",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // The scenario whose envelope each of these uses.
-const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10 };
+export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10 };
 // Those for which DocuSign has a test of its own, and those in which a browser
 // signs, so that there is a sealed file of each level.
 const SUITE = [1, 2, 10];
