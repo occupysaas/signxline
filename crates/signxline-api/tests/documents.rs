@@ -387,13 +387,13 @@ async fn binary_put_name_and_errors() {
     let (status, body) = send("file; filename=\"a;b.PDF\"; documentid=2").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["name"], "a;b.PDF");
-    // An unclosed quote takes no ID into the name (D-0182).
+    // Neither an unclosed quote nor the ID after it is in the name (D-0182).
     let (status, body) = send("file; filename=\"c.pdf;documentid=3").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["documentId"], "2");
     let stored = e.read_documents(id).await;
     let stored = stored.iter().find(|d| d.document_id == 2).unwrap();
-    assert!(!stored.name.contains(";documentid=3"), "{}", stored.name);
+    assert_eq!(stored.name, "c.pdf");
     let (_, body) = send("file; filename=\"a;b.PDF\"").await;
     assert_eq!(body["name"], "a;b.PDF");
     assert_code(

@@ -1305,8 +1305,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   and blog showed no page on it.
 - **Decision:** Only if a header's last quote is never closed, a final
   `;documentid=` with nothing but digits after it counts as the document ID,
-  and not as part of the name. In a correct header a semicolon inside quotes
-  stays part of the name.
+  and not as part of the name. The unclosed quote is not part of the name
+  either, with or without such an ID. In a correct header a semicolon inside
+  quotes stays part of the name.
 - **Rationale:** It takes the one broken form that is known and changes
   nothing for a correct header.
 

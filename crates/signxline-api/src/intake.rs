@@ -406,7 +406,8 @@ pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
 
 /// The `filename` parameter (its name in any case, its value quoted or not)
 /// of a request's own `Content-Disposition`; none without the header or the
-/// parameter, or when it is empty. Two headers or two such parameters, or a
+/// parameter, or when it is empty. A quote that is never closed is not part
+/// of the name (D-0182). Two headers or two such parameters, or a
 /// value that is not UTF-8, are `INVALID_REQUEST_PARAMETER`: which name is
 /// meant cannot be told.
 pub fn request_file_name(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
@@ -429,7 +430,8 @@ pub fn request_file_name(headers: &HeaderMap) -> Result<Option<String>, ApiError
             if found.is_some() {
                 return Err(ApiError::InvalidRequestParameter);
             }
-            found = Some(unquote(value.trim()));
+            let value = value.trim();
+            found = Some(unclosed(value).map_or_else(|| unquote(value), unescape));
         }
     }
     Ok(found.filter(|name| !name.is_empty()))
@@ -477,6 +479,25 @@ fn unquote(value: &str) -> String {
     else {
         return value.to_owned();
     };
+    unescape(inner)
+}
+
+/// What follows the quote that opens `value`, if no other quote closes it.
+fn unclosed(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('"')?;
+    let mut escaped = false;
+    for c in inner.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return None,
+            _ => {}
+        }
+    }
+    Some(inner)
+}
+
+fn unescape(inner: &str) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut escaped = false;
     for c in inner.chars() {
@@ -602,8 +623,15 @@ mod tests {
             ("file; filename=\"\"", Ok(None)),
             ("file; documentid=1", Ok(None)),
             ("filename=a.pdf", Ok(None)),
-            // The ID after a quote that is never closed is not in the name.
-            ("file; filename=\"a.pdf;documentid=3", Ok(Some("\"a.pdf"))),
+            // The last quote is never closed (D-0182): neither it nor the ID
+            // after it is in the name.
+            ("file; filename=\"a.pdf;documentid=3", Ok(Some("a.pdf"))),
+            ("file; filename=\"a.pdf", Ok(Some("a.pdf"))),
+            ("file; filename=\"a\\\"b\\\"", Ok(Some("a\"b\""))),
+            ("file; filename=\"", Ok(None)),
+            // It is closed, or no quote opens the name: nothing is stripped.
+            ("file; filename=\"a\"b.pdf", Ok(Some("\"a\"b.pdf"))),
+            ("file; filename=a\"b.pdf", Ok(Some("a\"b.pdf"))),
             (
                 "file; filename=a.pdf; filename=b.pdf",
                 Err(ApiError::InvalidRequestParameter),

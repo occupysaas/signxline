@@ -33,10 +33,11 @@ by plan:
   (`/restapi/v2.1`) creates, sends, voids and lists envelopes, with their
   recipients, documents, custom fields, folders and audit events, and keeps
   the account's consumer disclosure. The DocuSign SDKs for Node, Python,
-  Java and C# sign in, create a draft, send it, read it and its contents, and
-  move it to the recycle bin and back
-  ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). Nobody can sign yet:
-  there is no signing page and no email.
+  Java and C# get a token with the JWT grant, create a draft, send it, read
+  it and its contents, and move it to the recycle bin and back
+  ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). In that check the C#
+  envelope calls use a token from the authorization code grant, not the SDK's
+  own. Nobody can sign yet: there is no signing page and no email.
   [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
   account or for one envelope; their JSON messages are signed, kept in order
