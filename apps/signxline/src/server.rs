@@ -164,11 +164,11 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
 /// up to 30 s. With any role it first refuses the `api` and `connect` ranges
 /// that [`check_api`](crate::config::check_api) and
-/// [`check_connect`](crate::config::check_connect) refuse; with role `api` or
-/// `all` also a configuration that [`check_serve_config`] refuses, and a
-/// `server.tls` certificate or key that cannot be read, before it creates
-/// or binds anything. The API is
-/// served over TLS when `server.tls` is set, else as plain HTTP.
+/// [`check_connect`](crate::config::check_connect) refuse, and a font folder
+/// that [`check_completion`](crate::config::check_completion) refuses; with
+/// role `api` or `all` also a configuration that [`check_serve_config`]
+/// refuses, and a `server.tls` certificate or key that cannot be read, before
+/// it creates or binds anything. The API is served over TLS when `server.tls` is set, else as plain HTTP.
 pub async fn serve(
     app: Arc<App>,
     role: ServeRole,
@@ -203,6 +203,7 @@ async fn run(
     // Every role: the worker's jobs read `api` too.
     crate::config::check_api(&app.config.api)?;
     crate::config::check_connect(&app.config.connect)?;
+    crate::config::check_completion(&app.config.completion)?;
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         converter(&app.config.convert)?;

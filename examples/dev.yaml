@@ -41,3 +41,8 @@ hosts:
 #   gotenberg_url: http://gotenberg:3000
 #   timeout_secs: 30               # one document; for more raise Gotenberg's --api-timeout too
 #   max_output_bytes: 52428800     # the largest PDF taken from it
+# Fonts for the values drawn into signed documents. Those for Latin, Greek,
+# Cyrillic and Hebrew are built in; the .ttf, .otf, .ttc and .otc files of this
+# folder add characters.
+# completion:
+#   font_dir: /usr/local/share/signxline/fonts

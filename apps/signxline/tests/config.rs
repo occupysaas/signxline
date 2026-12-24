@@ -593,6 +593,17 @@ fn connect_section_loads() {
     });
 }
 
+#[test]
+fn completion_section_loads() {
+    Jail::expect_with(|jail| {
+        assert_eq!(load_config(None).unwrap().completion.font_dir, None);
+        jail.create_file("c.yaml", "completion:\n  font_dir: /fonts\n")?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.completion.font_dir, Some("/fonts".into()));
+        Ok(())
+    });
+}
+
 /// `convert`: each refusal names its key, never the URL, and the edges pass.
 #[test]
 fn convert_checked() {

@@ -1,0 +1,20 @@
+# Fonts for the tests
+
+Parts of two Noto fonts with only the letters that the tests need, and with
+another name. No program contains them. They are under the SIL Open Font
+License 1.1: the notices are below, and the licence is in [OFL.txt](OFL.txt).
+Neither font has a reserved font name.
+
+| File | From | SHA-256 of the source |
+|---|---|---|
+| `arabic-regular.ttf` | `NotoNaskhArabic/full/ttf/NotoNaskhArabic-Regular.ttf` in [NotoNaskhArabic-v2.021.zip](https://github.com/notofonts/arabic/releases/download/NotoNaskhArabic-v2.021/NotoNaskhArabic-v2.021.zip) | `6c050ab9bd087d69b733c505a7576e60c528c2f33cd7b91005a5bd7da4514032` (zip) |
+| `arabic-bold.ttf` | `NotoNaskhArabic/full/ttf/NotoNaskhArabic-Bold.ttf` in the same zip | as above |
+| `han.otf` | [NotoSansSC-Regular.otf](https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf) of noto-cjk, tag `Sans2.004` | `faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9` |
+
+- Arabic: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
+- Han: © 2014-2021 Adobe (http://www.adobe.com/).
+
+They were made with the subsetter of fontTools 4.69.1 (MIT), all layout
+features kept and hinting dropped. The Arabic ones have the space, U+0621 to
+U+063A and U+0640 to U+0652; `han.otf` has the space and "李小龙".
+`colour/han-colour.otf` is `han.otf` with "龙" as a coloured glyph (`COLR`).

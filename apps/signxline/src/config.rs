@@ -9,6 +9,7 @@ use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Yaml};
 use serde::{Deserialize, Serialize};
 use signxline_core::Secret;
+use signxline_fonts::Fonts;
 use signxline_store::BlobConfig;
 
 pub use signxline_api::ApiConfig;
@@ -45,6 +46,10 @@ pub struct Config {
     /// The sidecar that converts documents to PDF (Plan 1.7 spec §8).
     #[serde(default)]
     pub convert: ConvertConfig,
+    /// The files made of a signed envelope (Plan 1.6 spec §5).
+    /// [`check_completion`] checks it wherever [`check_api`] runs.
+    #[serde(default)]
+    pub completion: CompletionConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +163,14 @@ pub struct CryptoConfig {
     pub master_key_file: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionConfig {
+    /// A folder with fonts for characters that the bundled ones lack. `serve`
+    /// refuses one with a font file that it can't use.
+    pub font_dir: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
@@ -201,6 +214,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
+            completion: CompletionConfig::default(),
         }
     }
 }
@@ -384,6 +398,15 @@ pub fn check_convert(convert: &ConvertConfig) -> Result<(), ConfigError> {
             )));
         }
     }
+    Ok(())
+}
+
+/// `completion.font_dir`: a folder whose font files can all be used. Every role
+/// of `serve` checks it: the API lays out what a signer enters, and the worker
+/// draws it.
+pub fn check_completion(completion: &CompletionConfig) -> Result<(), ConfigError> {
+    Fonts::load(completion.font_dir.as_deref())
+        .map_err(|e| ConfigError::Invalid(format!("completion.font_dir: {e}")))?;
     Ok(())
 }
 

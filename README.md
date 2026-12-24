@@ -165,6 +165,12 @@ key for the JWT grant.
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
   to convert, 120 s at most. A shutdown gives running requests 30 s; a send it
   cuts off has sent nothing.
+- **Fonts.** What signers enter will be drawn with bundled fonts for Latin,
+  Greek, Cyrillic and Hebrew. `completion.font_dir` names a folder with fonts
+  for other scripts (`.ttf`, `.otf`, `.ttc` or `.otc`, not in folders below it),
+  used in the order of their file names. `serve` doesn't start with a font file
+  that is broken. Coloured and picture glyphs, such as emoji, aren't used. All
+  processes of a deployment need the same folder.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

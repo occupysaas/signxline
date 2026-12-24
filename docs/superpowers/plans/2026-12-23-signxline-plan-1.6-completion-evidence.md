@@ -275,14 +275,17 @@ are new, made like `IntegrationKeyId`; `SealedSecret` is the store's type for th
 `Fonts::load(extra: Option<&Path>) -> Result<Fonts, FontError>`;
 `Fonts::with(&self, kept: Vec<Vec<u8>>) -> Fonts`;
 `impl Metrics for Fonts`; `Fonts::chain(name: &str, bold: bool) -> Vec<FontId>`;
-`Fonts::bytes(&FontId) -> &[u8]`.
+`Fonts::bytes(&FontId) -> &[u8]`;
+`Fonts::shape(&FontId, run: &str) -> Option<Vec<KrillaGlyph>>`: the glyphs that
+were measured, for `krilla`'s `draw_glyphs`. `krilla`'s own shaping stays off,
+since it needs `rustybuzz`, which is unmaintained (RUSTSEC-2026-0206).
 
 - [ ] **Step 1: Failing tests:** each documented tab font name gives a chain
   whose first font has the metrics class of that name (sans, serif, fixed); an
   unknown name gives the default; every bundled font covers Latin Extended-A,
   Greek and Cyrillic; an extra folder adds "李"; a broken file in it stops
   `serve` with its name in the message; the same folder gives the same order;
-  `measure`'s advance equals that of the run `krilla` shapes, and its ink bounds
+  `measure`'s advance equals that of the run `krilla` draws, and its ink bounds
   those of the rendered pixels within 0.5 points, for kerned, combining,
   overhanging and right-to-left runs and one with a trailing space.
 - [ ] **Step 2:** FAIL. **Step 3:** Choose fonts under OFL-1.1 with metrics that

@@ -1,0 +1,408 @@
+//! The fonts that values are drawn with, and how large text is in them
+//! (Plan 1.6 spec §5.2, D-0161).
+//!
+//! Three families are built in, and a folder can add more. [`Fonts::shape`]
+//! gives the glyphs of a run for `krilla` to draw, and the same glyphs are
+//! measured, so a run takes the room on the page that was measured for it.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use harfrust::{Buffer, ShapeOptions, ShaperFont};
+use krilla::text::KrillaGlyph;
+use sha2::{Digest, Sha256};
+use signxline_core::layout::{Extent, FontId, Metrics};
+use skrifa::attribute::Weight;
+use skrifa::bitmap::BitmapStrikes;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::DrawSettings;
+use skrifa::outline::pen::ControlBoundsPen;
+use skrifa::raw::{FileRef, TableProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+/// Regular and bold, by [`Class`]. `fonts/README.md` says where they are from.
+const BUNDLED: [[&[u8]; 2]; 3] = [
+    [
+        include_bytes!("../fonts/LiberationSans-Regular.ttf"),
+        include_bytes!("../fonts/LiberationSans-Bold.ttf"),
+    ],
+    [
+        include_bytes!("../fonts/LiberationSerif-Regular.ttf"),
+        include_bytes!("../fonts/LiberationSerif-Bold.ttf"),
+    ],
+    [
+        include_bytes!("../fonts/LiberationMono-Regular.ttf"),
+        include_bytes!("../fonts/LiberationMono-Bold.ttf"),
+    ],
+];
+
+/// The files of a folder that are taken as fonts.
+const EXTENSIONS: [&str; 4] = ["ttf", "otf", "ttc", "otc"];
+
+/// Why the fonts can't be loaded.
+#[derive(thiserror::Error, Debug)]
+pub enum FontError {
+    #[error("the font folder {} can't be read: {source}", path.display())]
+    Folder { path: PathBuf, source: io::Error },
+    #[error("the font file {} can't be read: {source}", path.display())]
+    File { path: PathBuf, source: io::Error },
+    #[error("the font file {} is broken or of an unknown kind", .0.display())]
+    Broken(PathBuf),
+}
+
+/// What a bundled family looks like, and where it is in [`BUNDLED`].
+#[derive(Clone, Copy)]
+enum Class {
+    Sans,
+    Serif,
+    Fixed,
+}
+
+impl Class {
+    /// The class of a tab's `font`, one of those that the published API
+    /// description lists, in any ASCII case. `Default` and unknown names are
+    /// sans.
+    fn of(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "garamond" | "georgia" | "timesnewroman" => Self::Serif,
+            "couriernew" | "lucidaconsole" | "msgothic" | "msmincho" | "ocr-a" => Self::Fixed,
+            _ => Self::Sans,
+        }
+    }
+}
+
+type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// A font file. A collection has several fonts.
+struct File {
+    sha256: [u8; 32],
+    bytes: Bytes,
+    faces: Vec<Face>,
+}
+
+/// One font of a file.
+struct Face {
+    /// Keeps what shaping reads from the font's tables.
+    shaped: harfrust::Font,
+    bold: bool,
+}
+
+impl File {
+    /// `None` if one of its fonts can't be measured or drawn.
+    fn new(bytes: Bytes) -> Option<Self> {
+        let data: &[u8] = (*bytes).as_ref();
+        let count = match FileRef::new(data).ok()? {
+            FileRef::Font(_) => 1,
+            FileRef::Collection(collection) => collection.len(),
+        };
+        let faces = (0..count)
+            .map(|index| Face::new(&bytes, index))
+            .collect::<Option<Vec<Face>>>()?;
+        if faces.is_empty() {
+            return None;
+        }
+        Some(Self {
+            sha256: Sha256::digest(data).into(),
+            faces,
+            bytes,
+        })
+    }
+
+    fn ids(&self) -> impl Iterator<Item = (FontId, bool)> {
+        (0..).zip(&self.faces).map(|(index, face)| {
+            let sha256 = self.sha256;
+            (FontId { sha256, index }, face.bold)
+        })
+    }
+}
+
+impl Face {
+    fn new(bytes: &Bytes, index: u32) -> Option<Self> {
+        let font = FontRef::from_index((**bytes).as_ref(), index).ok()?;
+        // Out of this range, the crates that read the font don't agree on it.
+        let units = font.head().ok()?.units_per_em();
+        if !is_whole(&font) || !(16..=16384).contains(&units) {
+            return None;
+        }
+        krilla::text::Font::new(bytes.clone().into(), index)?;
+        Some(Self {
+            shaped: harfrust::Font::new(bytes.clone(), index)?,
+            bold: font.attributes().weight >= Weight::SEMI_BOLD,
+        })
+    }
+
+    /// The run's glyphs, from left to right, in font units. `None` if one of its
+    /// characters has no glyph.
+    fn shape(&self, font: &FontRef, run: &str) -> Option<Buffer> {
+        let characters = font.charmap();
+        let has = |c| {
+            characters
+                .map(c)
+                .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
+        };
+        if !run.chars().all(has) {
+            return None;
+        }
+        let mut buffer = Buffer::new();
+        buffer.push_str(run);
+        // From its first letter that belongs to a script.
+        buffer.guess_segment_properties();
+        let shaper = ShaperFont::new(&self.shaped);
+        harfrust::shape(&shaper, &mut buffer, ShapeOptions::new()).ok()?;
+        let missing = GlyphId::NOTDEF.to_u32();
+        let all = buffer.glyph_infos().iter().all(|g| g.glyph_id != missing);
+        all.then_some(buffer)
+    }
+}
+
+/// Whether the file has every table that the font lists. A parser leaves out a
+/// table that it can't read, so half a file could pass for a font.
+fn is_whole(font: &FontRef) -> bool {
+    let length = font.data().len() as u64;
+    let mut tables = font.table_directory().table_records().iter();
+    tables.all(|t| u64::from(t.offset()) + u64::from(t.length()) <= length)
+}
+
+/// The bundled fonts and extra ones. A clone shares their bytes.
+#[derive(Clone)]
+pub struct Fonts {
+    /// Each file once: the bundled ones in the order of [`BUNDLED`], those of
+    /// the folder, and those that were kept.
+    files: Vec<Arc<File>>,
+    /// How many of them new text may use; the kept ones come after them.
+    current: usize,
+}
+
+/// Leaves out the bytes.
+impl fmt::Debug for Fonts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fonts")
+            .field("files", &self.files.len())
+            .field("current", &self.current)
+            .finish()
+    }
+}
+
+impl Fonts {
+    /// The bundled fonts, and the font files that are directly in the folder
+    /// `extra`, in the order of their names. Files that aren't named as fonts
+    /// are left out.
+    pub fn load(extra: Option<&Path>) -> Result<Fonts, FontError> {
+        let mut fonts = Fonts {
+            files: Vec::new(),
+            current: 0,
+        };
+        for bytes in BUNDLED.into_iter().flatten() {
+            fonts.add(File::new(Arc::new(bytes)).expect("the bundled fonts are sound"));
+        }
+        if let Some(folder) = extra {
+            for path in font_files(folder)? {
+                let bytes = fs::read(&path).map_err(|source| FontError::File {
+                    path: path.clone(),
+                    source,
+                })?;
+                fonts.add(File::new(Arc::new(bytes)).ok_or(FontError::Broken(path))?);
+            }
+        }
+        fonts.current = fonts.files.len();
+        Ok(fonts)
+    }
+
+    /// These fonts, and font files that were kept with text laid out earlier.
+    /// The kept ones only measure and draw: [`chain`](Self::chain) stays the
+    /// same. One that can't be read is left out, and so has no
+    /// [`bytes`](Self::bytes).
+    pub fn with(&self, kept: Vec<Vec<u8>>) -> Fonts {
+        let mut fonts = self.clone();
+        for file in kept
+            .into_iter()
+            .filter_map(|bytes| File::new(Arc::new(bytes)))
+        {
+            fonts.add(file);
+        }
+        fonts
+    }
+
+    fn add(&mut self, file: File) {
+        if self.file(&file.sha256).is_none() {
+            self.files.push(Arc::new(file));
+        }
+    }
+
+    fn file(&self, sha256: &[u8; 32]) -> Option<&File> {
+        let file = self.files.iter().find(|file| file.sha256 == *sha256)?;
+        Some(file)
+    }
+
+    /// The fonts for new text in a tab's font `name`, the first choice first:
+    /// the bundled font of that class, the other bundled ones, and the extra
+    /// ones, of which those as bold as asked come first.
+    pub fn chain(&self, name: &str, bold: bool) -> Vec<FontId> {
+        let (bundled, extra) = self.files[..self.current].split_at(BUNDLED.as_flattened().len());
+        let class = Class::of(name) as usize;
+        let mut chain: Vec<FontId> = [class]
+            .into_iter()
+            .chain((0..BUNDLED.len()).filter(|other| *other != class))
+            .map(|class| FontId {
+                sha256: bundled[2 * class + usize::from(bold)].sha256,
+                index: 0,
+            })
+            .collect();
+        let (wanted, others): (Vec<_>, Vec<_>) = extra
+            .iter()
+            .flat_map(|file| file.ids())
+            .partition(|(_, is_bold)| *is_bold == bold);
+        chain.extend(wanted.into_iter().chain(others).map(|(font, _)| font));
+        chain
+    }
+
+    /// The font's whole file; empty if there is no such font.
+    pub fn bytes(&self, font: &FontId) -> &[u8] {
+        self.file(&font.sha256)
+            .map_or(&[], |file| (*file.bytes).as_ref())
+    }
+
+    fn face(&self, id: &FontId) -> Option<(&Face, FontRef<'_>)> {
+        let file = self.file(&id.sha256)?;
+        let face = file.faces.get(usize::try_from(id.index).ok()?)?;
+        let font = FontRef::from_index((*file.bytes).as_ref(), id.index).ok()?;
+        Some((face, font))
+    }
+
+    /// The glyphs of a run, for `krilla`'s `Surface::draw_glyphs` with this font
+    /// and this run. They are those that [`measure`](Metrics::measure) measures;
+    /// only draw a run that has a measure. `None`: a character has no glyph.
+    pub fn shape(&self, id: &FontId, run: &str) -> Option<Vec<KrillaGlyph>> {
+        let (face, font) = self.face(id)?;
+        let glyphs = face.shape(&font, run)?;
+        let units = f32::from(font.head().ok()?.units_per_em());
+
+        // A cluster is the text of one glyph or of several together. It ends
+        // where the next one in the text starts.
+        let infos = glyphs.glyph_infos();
+        let mut starts: Vec<usize> = infos.iter().map(|g| g.cluster as usize).collect();
+        starts.push(run.len());
+        starts.sort_unstable();
+        let shaped = infos.iter().zip(glyphs.glyph_positions()).map(|(g, at)| {
+            let start = g.cluster as usize;
+            let end = starts[starts.partition_point(|s| *s <= start)];
+            KrillaGlyph::new(
+                krilla::text::GlyphId::new(g.glyph_id),
+                at.x_advance as f32 / units,
+                at.x_offset as f32 / units,
+                at.y_offset as f32 / units,
+                at.y_advance as f32 / units,
+                start..end,
+                None,
+            )
+        });
+        Some(shaped.collect())
+    }
+}
+
+/// The font files directly in `folder`, by name.
+fn font_files(folder: &Path) -> Result<Vec<PathBuf>, FontError> {
+    let failed = |source| FontError::Folder {
+        path: folder.to_owned(),
+        source,
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(folder).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let extension = path.extension().and_then(|e| e.to_str());
+        let named = extension.is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)));
+        // A link that leads nowhere is an error later, not left out.
+        if named && !path.is_dir() {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+impl Metrics for Fonts {
+    /// `None` also for a character that the font has only as a picture or in
+    /// colours, for an unknown font, and if a number would not be finite.
+    fn measure(&self, id: &FontId, size: f32, run: &str) -> Option<Extent> {
+        let (face, font) = self.face(id)?;
+        let glyphs = face.shape(&font, run)?;
+        let outlines = Outlines::new(&font);
+
+        // In font units.
+        let mut pen = 0.0_f64;
+        let mut ink: Option<[f64; 4]> = None;
+        for (glyph, at) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
+            if let Some([left, bottom, right, top]) = outlines.bounds(glyph.glyph_id.into())? {
+                let (x, y) = (pen + f64::from(at.x_offset), f64::from(at.y_offset));
+                let [left, bottom, right, top] = [x + left, y + bottom, x + right, y + top];
+                let i = ink.get_or_insert([left, bottom, right, top]);
+                *i = [
+                    i[0].min(left),
+                    i[1].min(bottom),
+                    i[2].max(right),
+                    i[3].max(top),
+                ];
+            }
+            pen += f64::from(at.x_advance);
+        }
+
+        let [left, bottom, right, top] = ink.unwrap_or_default();
+        let line = font.metrics(Size::unscaled(), LocationRef::default());
+        let points = |units: f64| {
+            let points = units * f64::from(size) / f64::from(line.units_per_em);
+            Some(points as f32).filter(|p| p.is_finite())
+        };
+        Some(Extent {
+            advance: points(pen)?,
+            ink_left: points(left)?,
+            ink_right: points(right)?,
+            ascent: points(top.max(line.ascent.into()))?,
+            descent: points(-bottom.min(line.descent.into()))?,
+        })
+    }
+}
+
+/// What there is to see of a font's glyphs.
+struct Outlines<'a> {
+    outlines: skrifa::outline::OutlineGlyphCollection<'a>,
+    colours: skrifa::color::ColorGlyphCollection<'a>,
+    pictures: BitmapStrikes<'a>,
+    svg: Option<skrifa::raw::tables::svg::Svg<'a>>,
+}
+
+impl<'a> Outlines<'a> {
+    fn new(font: &FontRef<'a>) -> Self {
+        Self {
+            outlines: font.outline_glyphs(),
+            colours: font.color_glyphs(),
+            pictures: font.bitmap_strikes(),
+            svg: font.svg().ok(),
+        }
+    }
+
+    /// Left, bottom, right and top of a glyph, or `Some(None)` if it is blank.
+    /// `None` if it has no outline, or isn't drawn as that outline.
+    fn bounds(&self, glyph: GlyphId) -> Option<Option<[f64; 4]>> {
+        let outline = self.outlines.get(glyph)?;
+        let in_colour = self.colours.get(glyph).is_some()
+            || self
+                .pictures
+                .glyph_for_size(Size::unscaled(), glyph)
+                .is_some()
+            || self
+                .svg
+                .as_ref()
+                .is_some_and(|svg| svg.glyph_data(glyph).is_some());
+        if in_colour {
+            return None;
+        }
+        let mut pen = ControlBoundsPen::new();
+        let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+        outline.draw(settings, &mut pen).ok()?;
+        let bounds = pen.bounding_box();
+        Some(bounds.map(|b| [b.x_min, b.y_min, b.x_max, b.y_max].map(f64::from)))
+    }
+}
