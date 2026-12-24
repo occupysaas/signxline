@@ -1086,10 +1086,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0183: Names of the system folders
 
-- **Status:** Decided (2026-12-23); built in Plan 1.8. The maintainer accepted
-  new display names on that date, with `Recycle Bin` for the bin. The
-  reference page names it `Deleted Items`. The maintainer's rule is to follow
-  what DocuSign publishes, so the page's name is used.
+- **Status:** Built in Plan 1.8. Rests on the reference page. On 2026-12-23
+  the maintainer accepted new display names, with `Recycle Bin` for the bin.
+  The page contradicts that one name, so `Deleted Items` was chosen under the
+  maintainer's standing instruction to follow what DocuSign publishes. The
+  maintainer has been told, but has not confirmed this name.
 - **Context:** The examples look up a folder by its name. signxline's system
   folders have their IDs as names (D-0136). The proposal was `Draft`,
   `Inbox`, `Sent Items` and `Recycle Bin`, with the IDs unchanged.

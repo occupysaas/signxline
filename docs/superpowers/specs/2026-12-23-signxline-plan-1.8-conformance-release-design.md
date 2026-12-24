@@ -331,7 +331,8 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 2. **D-0180, names in any case:** yes.
 3. **D-0181, `Sent`:** yes.
 4. **D-0182, the unclosed quote:** yes, in this one form.
-5. **D-0183, folder names:** yes.
+5. **D-0183, folder names:** yes (the bin's name changed afterwards, see
+   D-0183).
 6. **D-0008,** a token request without `impersonation`: keep it.
 7. **EU DSS** may run in CI (`CLEAN_ROOM.md`, "Approved licences").
 
