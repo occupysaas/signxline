@@ -1,0 +1,460 @@
+use std::collections::BTreeMap;
+
+use signxline_core::fields::{
+    Field, FieldKind, Place, PlacedField, Value, ValueError, check, content_revision, effective,
+    missing, signed_hash,
+};
+use uuid::Uuid;
+
+/// The hashes of `hashes_pinned`, in lower-case hex. Computed once outside
+/// Rust, from the encoding as `fields.rs` describes it, so that any change of
+/// it is a visible change.
+const PINNED_REVISION: &str = "e55dcc1a5e611eb27b9364602b5bacf3ebc670163ac07fddc427d705a0d10e55";
+const PINNED_SIGNED: &str = "fc713319ff6e37a478aba5f52e7755f28688837aed57834fd62daf9dc25a155a";
+
+fn id(n: u128) -> Uuid {
+    Uuid::from_u128(n)
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
+}
+
+/// A required, unlocked field with ID 1 and no value.
+fn field(kind: FieldKind) -> Field {
+    Field {
+        id: id(1),
+        kind,
+        required: true,
+        locked: false,
+        max_length: None,
+        options: Vec::new(),
+        initial: None,
+    }
+}
+
+fn with_options(kind: FieldKind) -> Field {
+    Field {
+        options: vec!["Red".to_owned(), "Blue".to_owned()],
+        ..field(kind)
+    }
+}
+
+fn with_initial(kind: FieldKind, initial: Value) -> Field {
+    Field {
+        initial: Some(initial),
+        ..field(kind)
+    }
+}
+
+fn locked(kind: FieldKind, initial: Value) -> Field {
+    Field {
+        locked: true,
+        ..with_initial(kind, initial)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The kinds whose value the server sets.
+const SERVER_SET: [FieldKind; 6] = [
+    FieldKind::DateSigned,
+    FieldKind::FullName,
+    FieldKind::FirstName,
+    FieldKind::LastName,
+    FieldKind::EmailAddress,
+    FieldKind::Note,
+];
+
+#[test]
+fn values_as_json() {
+    let adopted = "00000000-0000-0000-0000-000000000007";
+    for (value, json) in [
+        (text("Ana"), r#""Ana""#.to_owned()),
+        (text("true"), r#""true""#.to_owned()),
+        (Value::Checked(true), "true".to_owned()),
+        (
+            Value::Adopted(id(7)),
+            format!(r#"{{"adopted":"{adopted}"}}"#),
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&value).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), value);
+    }
+    let with_more = format!(r#"{{"adopted":"{adopted}","more":1}}"#);
+    for bad in [
+        "null",
+        "1",
+        "[]",
+        "{}",
+        r#"{"adopted":"x"}"#,
+        with_more.as_str(),
+    ] {
+        assert!(serde_json::from_str::<Value>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn debug_hides_values() {
+    let field = with_initial(FieldKind::Text, text("secret words"));
+    assert!(!format!("{field:?}").contains("secret"));
+    assert_eq!(
+        format!("{:?}", Value::Checked(true)),
+        format!("{:?}", Value::Checked(false))
+    );
+}
+
+#[test]
+fn every_kind_takes_its_value() {
+    for (field, value) in [
+        (field(FieldKind::SignHere), Value::Adopted(id(7))),
+        (field(FieldKind::InitialHere), Value::Adopted(id(7))),
+        (field(FieldKind::Email), text("ana@example.test")),
+        (field(FieldKind::Company), text("Example Ltd")),
+        (field(FieldKind::Title), text("Director")),
+        (field(FieldKind::Text), text("Anything, 1 < 2")),
+        (field(FieldKind::Number), text("-12.50")),
+        (field(FieldKind::Numerical), text("1200.5")),
+        (field(FieldKind::Date), text("02/29/2028")),
+        (field(FieldKind::Checkbox), Value::Checked(true)),
+        (field(FieldKind::Checkbox), Value::Checked(false)),
+        (with_options(FieldKind::RadioGroup), text("Red")),
+        (with_options(FieldKind::List), text("Blue")),
+    ] {
+        assert_eq!(check(&field, &value), Ok(()), "{:?}", field.kind);
+    }
+}
+
+#[test]
+fn the_servers_values_stand() {
+    for kind in SERVER_SET {
+        let own = with_initial(kind, text("Ana Ruiz"));
+        assert_eq!(check(&own, &text("Ana Ruiz")), Ok(()), "{kind:?}");
+        assert_eq!(
+            check(&own, &text("Ben")),
+            Err(ValueError::Locked),
+            "{kind:?}"
+        );
+        assert_eq!(
+            check(&field(kind), &text("Ben")),
+            Err(ValueError::Locked),
+            "{kind:?}"
+        );
+    }
+    let own = locked(FieldKind::Checkbox, Value::Checked(true));
+    assert_eq!(check(&own, &Value::Checked(true)), Ok(()));
+    assert_eq!(check(&own, &Value::Checked(false)), Err(ValueError::Locked));
+}
+
+#[test]
+fn wrong_types_are_refused() {
+    let all = [text("x"), Value::Checked(true), Value::Adopted(id(7))];
+    for (kind, takes) in [
+        (FieldKind::SignHere, 2),
+        (FieldKind::InitialHere, 2),
+        (FieldKind::Email, 0),
+        (FieldKind::Company, 0),
+        (FieldKind::Title, 0),
+        (FieldKind::Text, 0),
+        (FieldKind::Number, 0),
+        (FieldKind::Numerical, 0),
+        (FieldKind::Date, 0),
+        (FieldKind::Checkbox, 1),
+        (FieldKind::RadioGroup, 0),
+        (FieldKind::List, 0),
+    ] {
+        for (i, value) in all.iter().enumerate() {
+            let refused = check(&field(kind), value) == Err(ValueError::WrongType);
+            assert_eq!(refused, i != takes, "{kind:?}, value {i}");
+        }
+    }
+}
+
+#[test]
+fn length_is_counted_in_characters() {
+    let short = Field {
+        max_length: Some(4),
+        ..field(FieldKind::Text)
+    };
+    assert_eq!(check(&short, &text("Zoë!")), Ok(()));
+    assert_eq!(check(&short, &text("Zoë!!")), Err(ValueError::TooLong));
+}
+
+#[test]
+fn malformed_texts_are_refused() {
+    for kind in [FieldKind::Number, FieldKind::Numerical] {
+        for good in ["0", "007", "-1", "3.14"] {
+            assert_eq!(check(&field(kind), &text(good)), Ok(()), "{good}");
+        }
+        for bad in [
+            "-", ".", "1.", ".5", "+1", "1,000", "1e3", "NaN", " 1", "--1", "1.2.3", "1.-2",
+            "\u{661}",
+        ] {
+            assert_eq!(
+                check(&field(kind), &text(bad)),
+                Err(ValueError::NotANumber),
+                "{kind:?} {bad:?}"
+            );
+        }
+    }
+    for bad in [
+        "02/29/2027",
+        "13/01/2026",
+        "00/10/2026",
+        "1/2/2026",
+        "2026-12-23",
+        "12/23/26",
+        "12/23/2026 ",
+        "+1/02/2026",
+        "12-23-2026",
+        "é/23/2026",
+    ] {
+        assert_eq!(
+            check(&field(FieldKind::Date), &text(bad)),
+            Err(ValueError::NotADate),
+            "{bad:?}"
+        );
+    }
+    for bad in ["ana", "ana@example", "ana ruiz@example.test"] {
+        assert_eq!(
+            check(&field(FieldKind::Email), &text(bad)),
+            Err(ValueError::NotAnEmail),
+            "{bad:?}"
+        );
+    }
+    for kind in [FieldKind::RadioGroup, FieldKind::List] {
+        for bad in ["Green", "red", ""] {
+            assert_eq!(
+                check(&with_options(kind), &text(bad)),
+                Err(ValueError::NotAnOption),
+                "{kind:?} {bad:?}"
+            );
+        }
+    }
+}
+
+/// An emptied input is no wrong value; `missing` counts it if it is required.
+#[test]
+fn an_empty_text_passes_the_format_checks() {
+    for kind in [
+        FieldKind::Text,
+        FieldKind::Email,
+        FieldKind::Number,
+        FieldKind::Numerical,
+        FieldKind::Date,
+    ] {
+        assert_eq!(check(&field(kind), &text("")), Ok(()), "{kind:?}");
+        let values = BTreeMap::from([(id(1), text(""))]);
+        assert_eq!(missing(&[field(kind)], &values), [id(1)], "{kind:?}");
+    }
+}
+
+#[test]
+fn what_the_signer_sees() {
+    let saved = Some(text("saved"));
+    let open = with_initial(FieldKind::Text, text("sender's"));
+    assert_eq!(effective(&open, None), Some(text("sender's")));
+    assert_eq!(effective(&open, Some(&saved)), saved);
+    assert_eq!(effective(&open, Some(&None)), None);
+    assert_eq!(effective(&field(FieldKind::Text), None), None);
+
+    let own = locked(FieldKind::Text, text("sender's"));
+    assert_eq!(effective(&own, Some(&saved)), Some(text("sender's")));
+    assert_eq!(effective(&own, Some(&None)), Some(text("sender's")));
+    for kind in SERVER_SET {
+        let own = with_initial(kind, text("Ana Ruiz"));
+        assert_eq!(
+            effective(&own, Some(&saved)),
+            Some(text("Ana Ruiz")),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn missing_names_the_empty_required_fields_in_order() {
+    let numbered = |n: u128, f: Field| Field { id: id(n), ..f };
+    let fields = [
+        numbered(9, field(FieldKind::SignHere)),
+        numbered(8, field(FieldKind::Checkbox)),
+        numbered(7, field(FieldKind::Checkbox)),
+        numbered(6, field(FieldKind::Text)),
+        numbered(5, field(FieldKind::Text)),
+        numbered(4, field(FieldKind::Text)),
+        numbered(3, with_options(FieldKind::RadioGroup)),
+        numbered(2, field(FieldKind::InitialHere)),
+        numbered(
+            1,
+            Field {
+                required: false,
+                ..field(FieldKind::Text)
+            },
+        ),
+    ];
+    let values = BTreeMap::from([
+        (id(8), Value::Checked(false)),
+        (id(7), Value::Checked(true)),
+        (id(6), text("")),
+        (id(5), text(" \t\n")),
+        (id(4), text("x")),
+        (id(2), Value::Adopted(id(70))),
+    ]);
+    assert_eq!(
+        missing(&fields, &values),
+        [id(9), id(8), id(6), id(5), id(3)]
+    );
+}
+
+/// The signer can't fill these, so they never hold up the finish.
+#[test]
+fn missing_ignores_what_the_signer_cannot_fill() {
+    let mut fields: Vec<Field> = SERVER_SET.map(field).to_vec();
+    fields.push(Field {
+        locked: true,
+        ..field(FieldKind::Text)
+    });
+    assert!(missing(&fields, &BTreeMap::new()).is_empty());
+}
+
+#[test]
+fn signed_hash_covers_everything_signed() {
+    let entries = [(id(1), text("a")), (id(2), Value::Checked(true))];
+    let values: BTreeMap<_, _> = entries.iter().cloned().collect();
+    let images = BTreeMap::from([(id(7), [7; 32])]);
+    let hash = signed_hash(&[1; 32], &values, &images);
+
+    let reversed: BTreeMap<_, _> = entries.into_iter().rev().collect();
+    assert_eq!(signed_hash(&[1; 32], &reversed, &images), hash);
+
+    assert_ne!(signed_hash(&[2; 32], &values, &images), hash);
+    for other in [[(id(7), [8; 32])], [(id(8), [7; 32])]] {
+        assert_ne!(signed_hash(&[1; 32], &values, &other.into()), hash);
+    }
+    assert_ne!(signed_hash(&[1; 32], &values, &BTreeMap::new()), hash);
+    for (field, value) in [
+        (id(1), text("b")),
+        (id(1), Value::Adopted(id(7))),
+        (id(2), Value::Checked(false)),
+        (id(2), text("true")),
+        (id(3), text("")),
+    ] {
+        let mut changed = values.clone();
+        changed.insert(field, value);
+        assert_ne!(signed_hash(&[1; 32], &changed, &images), hash);
+    }
+}
+
+fn place() -> Place {
+    Place {
+        document: 1,
+        page: 2,
+        x: 10.0,
+        y: 20.5,
+        width: 120.0,
+        height: 17.0,
+        option: None,
+    }
+}
+
+fn placed(field: Field) -> PlacedField {
+    PlacedField {
+        field,
+        places: vec![place()],
+    }
+}
+
+#[test]
+fn content_revision_covers_everything_shown() {
+    let documents = [(1, [1; 32]), (2, [2; 32])];
+    let first = locked(FieldKind::Text, text("Rent: 900"));
+    let second = Field {
+        id: id(2),
+        ..with_options(FieldKind::List)
+    };
+    let revision = |first: &PlacedField| {
+        content_revision(&documents, &[first.clone(), placed(second.clone())])
+    };
+    let base = placed(first.clone());
+    let hash = revision(&base);
+    assert_eq!(revision(&base), hash);
+
+    // The order in which a query returns the fields says nothing.
+    let swapped = [placed(second.clone()), base.clone()];
+    assert_eq!(content_revision(&documents, &swapped), hash);
+
+    let fields = [base.clone(), placed(second.clone())];
+    for other in [
+        vec![(1, [1; 32]), (2, [3; 32])],
+        vec![(1, [1; 32]), (3, [2; 32])],
+        vec![(1, [1; 32])],
+    ] {
+        assert_ne!(content_revision(&other, &fields), hash);
+    }
+    assert_ne!(content_revision(&documents, &fields[..1]), hash);
+
+    let moves: [fn(&mut Place); 7] = [
+        |p| p.document = 2,
+        |p| p.page = 3,
+        |p| p.x = 10.5,
+        |p| p.y = 21.0,
+        |p| p.width = 121.0,
+        |p| p.height = 18.0,
+        |p| p.option = Some(String::new()),
+    ];
+    for (i, change) in moves.into_iter().enumerate() {
+        let mut moved = base.clone();
+        change(&mut moved.places[0]);
+        assert_ne!(revision(&moved), hash, "place change {i}");
+    }
+    let changes: [fn(&mut Field); 8] = [
+        |f| f.id = id(3),
+        |f| f.kind = FieldKind::Company,
+        |f| f.required = false,
+        |f| f.locked = false,
+        |f| f.max_length = Some(0),
+        |f| f.options.push(String::new()),
+        |f| f.initial = Some(Value::Text("Rent: 9000".to_owned())),
+        |f| f.initial = None,
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let mut changed = base.clone();
+        change(&mut changed.field);
+        assert_ne!(revision(&changed), hash, "field change {i}");
+    }
+}
+
+/// The signed hash is kept with the envelope for good.
+#[test]
+fn hashes_pinned() {
+    let radio = PlacedField {
+        field: Field {
+            max_length: Some(5),
+            ..with_options(FieldKind::RadioGroup)
+        },
+        places: vec![Place {
+            option: Some("Red".to_owned()),
+            ..place()
+        }],
+    };
+    let revision = content_revision(
+        &[(1, [1; 32])],
+        &[
+            radio,
+            placed(Field {
+                id: id(2),
+                ..locked(FieldKind::Text, text("Zoë"))
+            }),
+        ],
+    );
+    assert_eq!(hex(&revision), PINNED_REVISION);
+
+    let values = BTreeMap::from([
+        (id(1), text("Red")),
+        (id(2), Value::Checked(true)),
+        (id(3), Value::Adopted(id(7))),
+    ]);
+    let signed = signed_hash(&revision, &values, &BTreeMap::from([(id(7), [7; 32])]));
+    assert_eq!(hex(&signed), PINNED_SIGNED);
+}
