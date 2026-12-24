@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-/// Every code an [`ApiError`] answers with (spec §7.2): the sixteen the
+/// Every code an [`ApiError`] answers with (spec §7.2): the seventeen the
 /// public pages list, then signxline's own nine (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
@@ -26,6 +26,7 @@ pub const ALL_CODES: &[&str] = &[
     "DOCUMENT_DOES_NOT_EXIST",
     "DOCUMENT_UPLOAD_NOT_ALLOWED",
     "UNKNOWN_ENVELOPE_RECIPIENT",
+    "RECIPIENT_UPDATE_FAILED",
     "NO_DOCUMENT_RECEIVED",
     "UNABLE_TO_LOAD_DOCUMENT",
     "PDF_VALIDATION_FAILED",
@@ -77,6 +78,9 @@ pub enum ApiError {
     DocumentUploadNotAllowed,
     /// `UNKNOWN_ENVELOPE_RECIPIENT`, with the caller's `recipientId`.
     UnknownEnvelopeRecipient { recipient_id: String },
+    /// `RECIPIENT_UPDATE_FAILED`: a change of a recipient who has opened,
+    /// signed or declined (Plan 1.5 spec §4.3).
+    RecipientUpdateFailed,
     /// `NO_DOCUMENT_RECEIVED`, with the `documentId` that has no content
     /// (D-0006).
     NoDocumentReceived { document_id: u32 },
@@ -148,6 +152,7 @@ impl ApiError {
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
             ApiError::UnknownEnvelopeRecipient { .. } => "UNKNOWN_ENVELOPE_RECIPIENT",
+            ApiError::RecipientUpdateFailed => "RECIPIENT_UPDATE_FAILED",
             ApiError::NoDocumentReceived { .. } => "NO_DOCUMENT_RECEIVED",
             ApiError::UnableToLoadDocument { .. } => "UNABLE_TO_LOAD_DOCUMENT",
             ApiError::PdfValidationFailed { .. } => "PDF_VALIDATION_FAILED",
@@ -189,6 +194,7 @@ impl ApiError {
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
             | ApiError::UnknownEnvelopeRecipient { .. }
+            | ApiError::RecipientUpdateFailed
             | ApiError::NoDocumentReceived { .. }
             | ApiError::UnableToLoadDocument { .. }
             | ApiError::PdfValidationFailed { .. }
@@ -235,6 +241,10 @@ impl ApiError {
             ApiError::UnknownEnvelopeRecipient { recipient_id } => {
                 format!("The recipient is not in the envelope: {recipient_id}")
             }
+            ApiError::RecipientUpdateFailed => {
+                "The recipient has opened, signed or declined the envelope and cannot be changed."
+                    .to_owned()
+            }
             ApiError::NoDocumentReceived { document_id } => {
                 format!("No content was received for document {document_id}.")
             }
@@ -275,7 +285,7 @@ impl ApiError {
                 format!("The custom field does not exist: {field_id}")
             }
             ApiError::UnsupportedFileType => {
-                "Only PDF documents are accepted in this release.".to_owned()
+                "This server does not accept documents of this file type.".to_owned()
             }
             ApiError::RequestTooLarge => {
                 "The request, or a document in it, is larger than this server accepts.".to_owned()

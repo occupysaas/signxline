@@ -9,6 +9,8 @@ use std::fmt;
 
 use time::OffsetDateTime;
 
+use crate::connect::{self, ConnectEvent};
+
 /// The largest caller-supplied ID (`documentId`, `recipientId`, a
 /// caller's `fieldId`): the largest signed 32-bit integer.
 pub const CALLER_ID_MAX: u32 = 2_147_483_647;
@@ -137,7 +139,7 @@ impl RecipientStatus {
 
     /// Not yet acted: the only recipients that may change or go after the
     /// send (design §6.1 "Correction", D-0133).
-    fn is_unacted(self) -> bool {
+    pub fn is_unacted(self) -> bool {
         matches!(self, Self::Created | Self::Sent)
     }
 
@@ -288,6 +290,12 @@ impl EnvelopeState {
             voided_reason: None,
         }
     }
+
+    /// Whether the envelope waits only for `Finalize`: it is open, and
+    /// everyone who can act has (Plan 1.5 spec §4.4).
+    pub fn all_acted(&self) -> bool {
+        self.status.is_open() && lowest_pending_order(&self.recipients).is_none()
+    }
 }
 
 /// An action on an envelope. `Delivered`, `Completed` and `Declined` are
@@ -318,6 +326,14 @@ pub enum Action {
     Declined {
         recipient_id: u32,
     },
+    /// Completes an envelope on which everyone has acted: the sealed
+    /// document exists (Plan 1.5 spec §4.4).
+    Finalize,
+    /// The recipient failed every attempt at an authentication check. It
+    /// changes no status (Plan 1.7 spec §7.1).
+    AuthenticationFailed {
+        recipient_id: u32,
+    },
 }
 
 /// Work the caller does in the same transaction as the new state.
@@ -332,6 +348,12 @@ pub enum Effect {
     /// A draft moved to the recycle bin: enqueue its purge job at
     /// `deleted_at` plus the retention, which the caller knows (spec §8.5).
     SchedulePurge { deleted_at: OffsetDateTime },
+    /// An event for the Connect receivers that want it (Plan 1.7 spec §7.1).
+    /// These come after every other effect, in the order to deliver them.
+    Connect {
+        event: ConnectEvent,
+        recipient_id: Option<u32>,
+    },
 }
 
 /// The result of an action.
@@ -429,7 +451,20 @@ pub fn apply(
             completed(&mut next, *recipient_id, now, &mut effects)?
         }
         Action::Declined { recipient_id } => declined(&mut next, *recipient_id, now, &mut effects)?,
+        Action::Finalize => finalize(&mut next, now, &mut effects)?,
+        Action::AuthenticationFailed { recipient_id } => {
+            authentication_failed(&next, *recipient_id, &mut effects)?
+        }
     }
+    if !matches!(action, Action::Move(_) | Action::Void { .. }) {
+        settle_delivered(&mut next, now);
+    }
+    effects.extend(connect::events(state, &next, action).into_iter().map(
+        |(event, recipient_id)| Effect::Connect {
+            event,
+            recipient_id,
+        },
+    ));
     Ok(Transition {
         state: next,
         effects,
@@ -469,28 +504,43 @@ fn lowest_pending_order(recipients: &[RecipientState]) -> Option<u32> {
 
 /// Routes an open envelope: the current order is the lowest one with a
 /// recipient who can act and has not completed, and every `created`
-/// recipient at or below it is activated; with no such recipient left the
-/// envelope completes (spec §8.1, D-0133).
+/// recipient at or below it is activated (spec §8.1, D-0133). With no such
+/// recipient left the current order stays, and carbon copies follow it,
+/// until `Finalize` (Plan 1.5 spec §4.4).
 ///
 /// Invariant after every action: no recipient above the current order is
 /// `sent`. One who is (the current order went down after an add or a
 /// change) has not acted yet, so it goes back to `created` and waits for
 /// its order again.
 fn route(state: &mut EnvelopeState, now: OffsetDateTime) {
-    match lowest_pending_order(&state.recipients) {
-        Some(order) => {
-            state.current_routing_order = Some(order);
-            for r in &mut state.recipients {
-                if r.status == RecipientStatus::Created && r.routing_order <= order {
-                    r.status = RecipientStatus::Sent;
-                    r.status_times.sent = Some(now);
-                } else if r.status == RecipientStatus::Sent && r.routing_order > order {
-                    r.status = RecipientStatus::Created;
-                    r.status_times.sent = None;
-                }
-            }
+    let pending = lowest_pending_order(&state.recipients);
+    let Some(order) = pending.or(state.current_routing_order) else {
+        return;
+    };
+    state.current_routing_order = Some(order);
+    for r in &mut state.recipients {
+        if r.status == RecipientStatus::Created && r.routing_order <= order {
+            r.status = RecipientStatus::Sent;
+            r.status_times.sent = Some(now);
+        } else if r.status == RecipientStatus::Sent && r.routing_order > order {
+            r.status = RecipientStatus::Created;
+            r.status_times.sent = None;
         }
-        None => complete(state, now),
+    }
+}
+
+/// A `sent` envelope is `delivered` once everyone who can act has opened it,
+/// those of later routing orders too (Plan 1.5 spec §4.1, D-0150). It never
+/// goes back to `sent`.
+fn settle_delivered(state: &mut EnvelopeState, now: OffsetDateTime) {
+    let all_opened = state
+        .recipients
+        .iter()
+        .filter(|r| r.kind.can_act())
+        .all(|r| r.status_times.delivered.is_some());
+    if state.status == EnvelopeStatus::Sent && all_opened {
+        state.status = EnvelopeStatus::Delivered;
+        state.status_times.delivered = Some(now);
     }
 }
 
@@ -653,13 +703,13 @@ fn remove_recipient(
             return Err(TransitionError::InvalidStatus);
         }
         // The last recipient who can act and has not completed may not go
-        // (D-0133).
+        // (D-0133). A carbon copy may.
         let others_can_act = state
             .recipients
             .iter()
             .enumerate()
             .any(|(i, r)| i != idx && r.kind.can_act() && !r.status.is_done());
-        if !others_can_act {
+        if state.recipients[idx].kind.can_act() && !others_can_act {
             return Err(TransitionError::Incomplete);
         }
     }
@@ -761,10 +811,6 @@ fn delivered(
         r.status = RecipientStatus::Completed;
         r.status_times.completed = Some(now);
     }
-    if state.status == EnvelopeStatus::Sent {
-        state.status = EnvelopeStatus::Delivered;
-        state.status_times.delivered = Some(now);
-    }
     if certified {
         route(state, now);
     }
@@ -804,7 +850,8 @@ fn declined(
 ) -> Result<(), TransitionError> {
     let idx = actor_index(state, recipient_id)?;
     let r = &mut state.recipients[idx];
-    if r.status != RecipientStatus::Delivered {
+    // Also before opening it (Plan 1.5 spec §4.2).
+    if !matches!(r.status, RecipientStatus::Sent | RecipientStatus::Delivered) {
         return Err(TransitionError::InvalidStatus);
     }
     r.status = RecipientStatus::Declined;
@@ -813,6 +860,40 @@ fn declined(
     state.status_times.declined = Some(now);
     effects.push(audit(
         "declined",
+        [("recipient_id", recipient_id.to_string())],
+    ));
+    Ok(())
+}
+
+fn finalize(
+    state: &mut EnvelopeState,
+    now: OffsetDateTime,
+    effects: &mut Vec<Effect>,
+) -> Result<(), TransitionError> {
+    if !state.all_acted() {
+        return Err(TransitionError::InvalidStatus);
+    }
+    complete(state, now);
+    // The envelope's own event, so it names no recipient.
+    effects.push(audit("completed", []));
+    Ok(())
+}
+
+/// Only a recipient whose turn it is can be asked to authenticate.
+fn authentication_failed(
+    state: &EnvelopeState,
+    recipient_id: u32,
+    effects: &mut Vec<Effect>,
+) -> Result<(), TransitionError> {
+    let idx = actor_index(state, recipient_id)?;
+    if !matches!(
+        state.recipients[idx].status,
+        RecipientStatus::Sent | RecipientStatus::Delivered
+    ) {
+        return Err(TransitionError::InvalidStatus);
+    }
+    effects.push(audit(
+        "authentication_failed",
         [("recipient_id", recipient_id.to_string())],
     ));
     Ok(())

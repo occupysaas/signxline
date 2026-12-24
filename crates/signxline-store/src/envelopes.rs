@@ -61,6 +61,31 @@ pub struct DocumentRow {
     pub blob_id: BlobId,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// What the document was converted from. The rest of the row is then
+    /// about the PDF.
+    pub source: Option<SourceDocument>,
+}
+
+/// The original of a converted document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDocument {
+    pub blob_id: BlobId,
+    pub file_extension: String,
+}
+
+/// A document's source from its two columns, which are set together.
+pub(crate) fn source_from_db(
+    blob_id: Option<String>,
+    file_extension: Option<String>,
+) -> Result<Option<SourceDocument>, StoreError> {
+    match (blob_id, file_extension) {
+        (None, None) => Ok(None),
+        (Some(blob_id), Some(file_extension)) => Ok(Some(SourceDocument {
+            blob_id: crate::time_text::id(&blob_id)?,
+            file_extension,
+        })),
+        _ => Err(StoreError::Db("bad document source in the database".into())),
+    }
 }
 
 /// A recipient of an envelope. `Debug` shows the access code hash only as
@@ -233,11 +258,15 @@ pub(crate) fn u64_from_db(n: i64) -> Result<u64, StoreError> {
 }
 
 /// The actor's `actor_user_id` and `actor_name` columns: both NULL for the
-/// system.
-pub(crate) fn actor_to_db(actor: &Actor) -> (Option<String>, Option<String>) {
+/// system. They cannot tell a recipient from a user yet: stored as one, the
+/// event would read back with another hash, so it is refused.
+pub(crate) fn actor_to_db(actor: &Actor) -> Result<(Option<String>, Option<String>), StoreError> {
     match actor {
-        Actor::User { id, name } => (Some(id.to_string()), Some(name.clone())),
-        Actor::System => (None, None),
+        Actor::User { id, name } => Ok((Some(id.to_string()), Some(name.clone()))),
+        Actor::Recipient { .. } => Err(StoreError::Db(
+            "an audit event of a recipient cannot be stored yet".into(),
+        )),
+        Actor::System => Ok((None, None)),
     }
 }
 
@@ -346,6 +375,16 @@ mod tests {
             purge_cutoff(now, Duration::MAX),
             Err(StoreError::Db(_))
         ));
+    }
+
+    /// Never stored as a user: that would break the envelope's hash chain.
+    #[test]
+    fn recipient_actor_is_refused() {
+        let actor = Actor::Recipient {
+            guid: RecipientIdGuid(Uuid::nil()),
+            name: "A".to_owned(),
+        };
+        assert!(matches!(actor_to_db(&actor), Err(StoreError::Db(_))));
     }
 
     #[test]

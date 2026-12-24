@@ -16,12 +16,13 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::envelope::EnvelopeStatus;
-use crate::ids::{EnvelopeId, UserId};
+use crate::ids::{EnvelopeId, RecipientIdGuid, UserId};
 
 /// Who caused an event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Actor {
     User { id: UserId, name: String },
+    Recipient { guid: RecipientIdGuid, name: String },
     System,
 }
 
@@ -68,11 +69,19 @@ struct Body<'a> {
     envelope_status: &'static str,
 }
 
-/// `{"type":"user","id":"…","name":"…"}` or `{"type":"system"}`.
+/// `{"type":"user","id":"…","name":"…"}`, the same with `"recipient"` and
+/// the recipient's GUID, or `{"type":"system"}`.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ActorBody<'a> {
-    User { id: &'a UserId, name: &'a str },
+    User {
+        id: &'a UserId,
+        name: &'a str,
+    },
+    Recipient {
+        id: &'a RecipientIdGuid,
+        name: &'a str,
+    },
     System,
 }
 
@@ -127,6 +136,7 @@ pub fn audit_hash(r: &AuditRecord) -> Result<[u8; 32], AuditError> {
         at: format_at(r.at)?,
         actor: match &r.actor {
             Actor::User { id, name } => ActorBody::User { id, name },
+            Actor::Recipient { guid, name } => ActorBody::Recipient { id: guid, name },
             Actor::System => ActorBody::System,
         },
         action: &r.action,

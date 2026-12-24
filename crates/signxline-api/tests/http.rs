@@ -28,6 +28,8 @@ fn fill(path: &str) -> String {
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
+        .replace("{connectId}", "1")
+        .replace("{keyId}", "1")
 }
 
 fn uuid_like() -> String {
@@ -57,10 +59,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 29);
+    assert_eq!(ROUTES.len(), 37);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 29);
+    assert_eq!(ops.len(), 37);
 }
 
 #[tokio::test]
@@ -329,6 +331,7 @@ fn listed(e: &ApiError) {
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
+        | ApiError::RecipientUpdateFailed
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
         | ApiError::PdfValidationFailed { .. }
@@ -407,6 +410,11 @@ async fn error_codes_listed() {
                 recipient_id: "3".to_owned(),
             },
             "UNKNOWN_ENVELOPE_RECIPIENT",
+            bad,
+        ),
+        (
+            ApiError::RecipientUpdateFailed,
+            "RECIPIENT_UPDATE_FAILED",
             bad,
         ),
         (
@@ -494,8 +502,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 25);
-    assert_eq!(distinct.len(), 25);
+    assert_eq!(ALL_CODES.len(), 26);
+    assert_eq!(distinct.len(), 26);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);
