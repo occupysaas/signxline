@@ -355,6 +355,77 @@ fn last_signature_waits_for_finalize() {
     assert!(!step(&s, Action::Finalize, 3).all_acted());
 }
 
+/// Signer 1 of order 2 has signed; the envelope waits for `Finalize`.
+fn waiting(copies: Vec<RecipientState>) -> EnvelopeState {
+    let mut recipients = vec![signer(1, 2)];
+    recipients.extend(copies);
+    let s = sent(recipients);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    let s = step(&s, Action::Completed { recipient_id: 1 }, 2);
+    assert!(s.all_acted());
+    s
+}
+
+#[test]
+fn a_waiting_envelope_lets_carbon_copies_go() {
+    let s = waiting(vec![cc(2, 1), cc(3, 3)]);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(rec(&s, 3).status, RecipientStatus::Created);
+    let s = step(&s, Action::RemoveRecipient { recipient_id: 2 }, 3);
+    let s = step(&s, Action::RemoveRecipient { recipient_id: 3 }, 3);
+    assert_eq!(s.recipients.len(), 1);
+    assert!(s.all_acted());
+    // Someone who can act is added: the last who still can may not go, a
+    // carbon copy beside them may.
+    let s = step(&s, Action::AddRecipient(signer(4, 2)), 4);
+    let s = step(&s, Action::AddRecipient(cc(5, 2)), 4);
+    assert_eq!(
+        err(&s, Action::RemoveRecipient { recipient_id: 4 }),
+        TransitionError::Incomplete
+    );
+    assert!(apply(&s, &Action::RemoveRecipient { recipient_id: 5 }, t(5)).is_ok());
+}
+
+#[test]
+fn a_waiting_envelope_routes_carbon_copies() {
+    // Added below, at and above the current order.
+    let s = waiting(vec![]);
+    for (order, status) in [
+        (1, RecipientStatus::Sent),
+        (2, RecipientStatus::Sent),
+        (3, RecipientStatus::Created),
+    ] {
+        let s = step(&s, Action::AddRecipient(cc(2, order)), 3);
+        assert_eq!(rec(&s, 2).status, status, "order {order}");
+        let at = (status == RecipientStatus::Sent).then(|| t(3));
+        assert_eq!(rec(&s, 2).status_times.sent, at, "order {order}");
+        assert_eq!(s.current_routing_order, Some(2));
+        assert!(s.all_acted());
+    }
+    // Moved above it, and back.
+    let s = waiting(vec![cc(2, 2)]);
+    let reorder = |order| Action::ChangeRecipient {
+        recipient_id: 2,
+        routing_order: Some(order),
+    };
+    let s = step(&s, reorder(3), 3);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Created);
+    assert_eq!(rec(&s, 2).status_times.sent, None);
+    let s = step(&s, reorder(2), 4);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(rec(&s, 2).status_times.sent, Some(t(4)));
+}
+
+/// They can act, so they may refuse too.
+#[test]
+fn certified_delivery_may_decline_before_opening() {
+    let s = sent(vec![certified(1, 1), signer(2, 2)]);
+    let s = step(&s, Action::Declined { recipient_id: 1 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Declined);
+    assert_eq!(rec(&s, 1).status, RecipientStatus::Declined);
+    assert_eq!(rec(&s, 1).status_times.delivered, None);
+}
+
 #[test]
 fn finalize_completes() {
     let draft = EnvelopeState::draft(true, vec![signer(1, 1), cc(2, 1)]);

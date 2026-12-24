@@ -505,15 +505,16 @@ fn lowest_pending_order(recipients: &[RecipientState]) -> Option<u32> {
 /// Routes an open envelope: the current order is the lowest one with a
 /// recipient who can act and has not completed, and every `created`
 /// recipient at or below it is activated (spec §8.1, D-0133). With no such
-/// recipient left the envelope stays as it is, until `Finalize` (Plan 1.5
-/// spec §4.4).
+/// recipient left the current order stays, and carbon copies follow it,
+/// until `Finalize` (Plan 1.5 spec §4.4).
 ///
 /// Invariant after every action: no recipient above the current order is
 /// `sent`. One who is (the current order went down after an add or a
 /// change) has not acted yet, so it goes back to `created` and waits for
 /// its order again.
 fn route(state: &mut EnvelopeState, now: OffsetDateTime) {
-    let Some(order) = lowest_pending_order(&state.recipients) else {
+    let pending = lowest_pending_order(&state.recipients);
+    let Some(order) = pending.or(state.current_routing_order) else {
         return;
     };
     state.current_routing_order = Some(order);
@@ -702,13 +703,13 @@ fn remove_recipient(
             return Err(TransitionError::InvalidStatus);
         }
         // The last recipient who can act and has not completed may not go
-        // (D-0133).
+        // (D-0133). A carbon copy may.
         let others_can_act = state
             .recipients
             .iter()
             .enumerate()
             .any(|(i, r)| i != idx && r.kind.can_act() && !r.status.is_done());
-        if !others_can_act {
+        if state.recipients[idx].kind.can_act() && !others_can_act {
             return Err(TransitionError::Incomplete);
         }
     }
