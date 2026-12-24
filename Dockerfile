@@ -32,12 +32,15 @@ RUN set -eu; \
 		> /usr/local/cargo/config.toml; \
 	echo "$target" > /target
 COPY . .
+# Only what cargo downloads is cached. A cached target folder would be shared by
+# every checkout, as they all lie in /src here, and cargo goes by the files'
+# times: an older checkout would silently get another one's program.
 RUN --mount=type=cache,id=signxline-cargo,target=/usr/local/cargo/registry \
-	--mount=type=cache,id=signxline-target-$TARGETARCH,target=/src/target,sharing=locked \
 	set -eu; \
 	cargo build --release --locked -p signxline; \
 	mkdir -p /image/usr/local/bin /image/usr/share/doc/signxline /image/etc/ssl/certs /image/etc/signxline /image/data; \
 	cp "target/$(cat /target)/release/signxline" /image/usr/local/bin/; \
+	rm -r target; \
 	cp LICENSE NOTICE /image/usr/share/doc/signxline/; \
 	cp /etc/ssl/certs/ca-certificates.crt /image/etc/ssl/certs/; \
 	chmod 0700 /image/data; \

@@ -20,7 +20,7 @@ services:
       gotenberg: { condition: service_started }
     ports: ["127.0.0.1:${SIGNXLINE_PORT:-8443}:8443"]
     volumes:
-      - ./compose.config.yaml:/etc/signxline/config.yaml:ro
+      - ./compose.config.yaml:/etc/signxline/config.yaml:ro,z
       - data:/data
     secrets: [master_key, db_password, tls_cert, tls_key]
     networks: [front, database, convert]
@@ -32,7 +32,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
     volumes:
-      - ./compose.config.yaml:/etc/signxline/config.yaml:ro
+      - ./compose.config.yaml:/etc/signxline/config.yaml:ro,z
       - data:/data
     secrets: [master_key, db_password]
     networks: [database]

@@ -112,7 +112,7 @@ docker compose run --rm -T setup keys generate-master > secrets/master_key
 head -c 24 /dev/urandom | base64 > secrets/db_password
 head -c 24 /dev/urandom | base64 > secrets/admin_password
 docker compose run --rm -T certificate | tar -xf - -C secrets
-chmod 444 secrets/*
+chmod a+r compose.config.yaml secrets/*
 docker compose up -d
 curl --cacert secrets/ca.crt --retry 30 --retry-all-errors --fail https://localhost:8443/readyz
 ```
@@ -142,6 +142,11 @@ docker compose run --rm -T server user create --email admin@example.test --name 
   COMPOSE_FILE=compose.yaml:compose.podman.yaml` before the commands. Its own
   image format has no health check, and it has no isolated gateway. Compose
   needs its socket: `systemctl --user start podman.socket`.
+- With SELinux, containers can't read the files in `secrets/` until they are
+  labelled for them: `chcon -t container_file_t secrets/*` after the `chmod`.
+  The configuration file is labelled by its mount. This example was not yet run
+  on a machine with SELinux, nor with Docker's user namespaces
+  (`userns-remap`).
 
 The image runs as user 10001, also with a read-only root and without any
 capability; it writes to `/data` only. A folder of the host that you mount there

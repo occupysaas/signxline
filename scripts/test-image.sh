@@ -2,19 +2,24 @@
 # Tests the Docker image, examples/compose.yaml and the README's commands for
 # them (Plan 1.8, Task 4). Usage:
 #
-#   scripts/test-image.sh [image]
+#   scripts/test-image.sh [--allow-unchecked worker-limits] [image]
 #
 # Without an image it builds one from the Dockerfile and removes it afterwards.
 # Works with Docker and with Podman as `docker`. Everything it starts has a
 # name of its own, listens on 127.0.0.1 or on a network of its own, and is
 # removed at the end, also after a failure. Exit status: 0 if every check
-# passed, 1 if one failed or could not be made.
+# passed, 1 if one failed or the test could not go on, 3 if none failed but one
+# could not be made. The option accepts one such gap, by its name:
+#
+#   worker-limits   the limits of the render worker, before Plan 1.4b is in
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-name=signxline-image-test-$$
+name=signxline-image-test-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 tmp=$(mktemp -d)
 failed=0
+unchecked=()
+allowed=
 ended=
 built=
 # Processes in a session of their own, so that Ctrl-C leaves them for `cleanup`.
@@ -54,6 +59,11 @@ bad() {
 	echo "FAILED  $1${2:+: $2}" >&2
 	failed=1
 }
+# unchecked <gap> <why>: a check that can't be made.
+unchecked() {
+	echo "NOT CHECKED  $1: $2"
+	unchecked+=("$1")
+}
 # check <what> <command...>: the command must succeed.
 check() {
 	local what=$1
@@ -65,6 +75,13 @@ same() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', expected '$3
 # inside <container> <shell command>: what it prints; nothing if the container
 # doesn't run, so that the comparison fails and the next check still runs.
 inside() { docker exec "$1" sh -c "$2" 2>/dev/null || true; }
+# What the first process may do. The effective capabilities say little, as a
+# user other than root has none in any case: the bounding set shows whether
+# they were dropped.
+capabilities() { inside "$1" 'cat /proc/1/status' | awk '/^Cap(Prm|Eff|Bnd):/ { print $1 $2 }' | xargs; }
+no_capabilities="CapPrm:0000000000000000 CapEff:0000000000000000 CapBnd:0000000000000000"
+new_privileges() { inside "$1" 'cat /proc/1/status' | awk '/^NoNewPrivs:/ { print $2 }'; }
+root_mount() { inside "$1" 'cat /proc/mounts' | awk '$2 == "/" { split($4, o, ","); m = o[1] } END { print m }'; }
 # Nothing after this can be tested.
 stop() {
 	bad "$@"
@@ -85,6 +102,13 @@ wait_health() {
 	docker logs --tail 5 "$1"
 	return 1
 }
+
+if [ "${1:-}" = --allow-unchecked ]; then
+	allowed=${2:-}
+	[ "$allowed" = worker-limits ] || stop "there is no gap named '$allowed'"
+	shift 2
+fi
+case ${1:-} in -*) stop "there is no option $1" ;; esac
 
 for tool in docker python3 curl openssl; do
 	command -v "$tool" >/dev/null || stop "$tool is needed"
@@ -170,8 +194,8 @@ blobs: { kind: disk, path: /data/blobs }
 crypto: { master_key_file: /etc/signxline/master_key }
 hosts: { oauth: [localhost], rest: [localhost] }
 YAML
-chmod 444 "$tmp"/alone/*
-with_config=(-v "$tmp/alone:/etc/signxline:ro")
+chmod a+r "$tmp"/alone/*
+with_config=(-v "$tmp/alone:/etc/signxline:ro,z")
 
 one_line "without a master key it says so" "crypto.master_key_file is required" "$image"
 for command in serve migrate; do
@@ -189,9 +213,9 @@ docker run -d --name "$name-alone" "${restricted[@]}" "${with_config[@]}" \
 check "/readyz turns the health check green" wait_health "$name-alone" healthy
 processes=$(inside "$name-alone" 'cat /proc/[0-9]*/status' | awk '/^Uid:/ { print $2, $3, $4, $5 }' | sort -u)
 same "every process runs as user 10001" "$processes" "10001 10001 10001 10001"
-same "without capabilities" \
-	"$(inside "$name-alone" 'cat /proc/1/status' | awk '/^Cap(Prm|Eff|Bnd):/ { print $2 }' | sort -u)" \
-	0000000000000000
+same "it needs no capability" "$(capabilities "$name-alone")" "$no_capabilities"
+same "and no new privileges" "$(new_privileges "$name-alone")" 1
+same "its root is mounted read-only" "$(root_mount "$name-alone")" ro
 # Not /tmp: Podman puts a folder in memory there in spite of --read-only.
 # shellcheck disable=SC2016
 same "nothing but /data can be written" \
@@ -234,9 +258,11 @@ postgres=$(container postgres)
 check "the server is healthy" wait_health "$server" healthy
 same "it runs as user 10001 there too" \
 	"$(inside "$server" 'cat /proc/1/status' | awk '/^Uid:/ { print $2 }')" 10001
-same "its root is read-only, and it has no capability" \
-	"$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$server") $(inside "$server" 'cat /proc/1/status' | awk '/^CapEff:/ { print $2 }')" \
-	"true 0000000000000000"
+same "its root is mounted read-only there too" "$(root_mount "$server")" ro
+same "the server has no capability" "$(capabilities "$server")" "$no_capabilities"
+same "the server can't get new privileges" "$(new_privileges "$server")" 1
+same "Gotenberg has no capability" "$(capabilities "$gotenberg")" "$no_capabilities"
+same "Gotenberg can't get new privileges" "$(new_privileges "$gotenberg")" 1
 
 # Every place where a secret could show. The values are looked for, not names.
 for c in $(docker compose ps -a -q); do
@@ -248,6 +274,7 @@ docker compose config >>"$tmp/shown"
 check "no secret in an environment, docker inspect, the logs or the configuration" \
 	python3 - "$tmp/shown" "$secrets" <<'PY'
 import pathlib, sys
+from urllib.parse import quote
 shown = pathlib.Path(sys.argv[1]).read_text(errors="replace")
 if shown.count("POSTGRES_PASSWORD_FILE") < 2 or "/run/secrets/db_password" not in shown:
     sys.exit("the containers were not read")
@@ -256,7 +283,11 @@ for name in ["master_key", "db_password", "admin_password", "tls.key"]:
     lines = [l for l in (pathlib.Path(sys.argv[2]) / name).read_text().split("\n") if l and "-----" not in l]
     if not lines or min(map(len, lines[:1])) < 20:
         sys.exit(f"{name} is no secret")
-    found += [name for line in lines if len(line) >= 20 and line in shown]
+    for line in (line for line in lines if len(line) >= 20):
+        # As it is, and as it is in a URL; `+` may stay there.
+        forms = {line, quote(line, safe=""), quote(line, safe="+")}
+        if any(form in shown or form.replace("%2F", "%2f").replace("%2B", "%2b") in shown for form in forms):
+            found.append(name)
 if found:
     sys.exit(f"found: {sorted(set(found))}")
 PY
@@ -267,10 +298,10 @@ run() { docker compose run --rm -T "$@" 2>>"$tmp/run.log"; }
 sql() { docker exec "$postgres" psql -U signxline -Atc "$1"; }
 openssl genrsa -out "$tmp/app.key" 2048 2>/dev/null
 openssl rsa -in "$tmp/app.key" -pubout -out "$tmp/app.pub" 2>/dev/null
-chmod 444 "$tmp/app.pub"
+chmod a+r "$tmp/app.pub"
 user=$(sql "SELECT id FROM app_user" | head -1)
 key=$(run server integration-key create --account "$account" --name Test)
-run -v "$tmp/app.pub:/app.pub:ro" server integration-key rsa add --key "$key" --pem /app.pub >/dev/null
+run -v "$tmp/app.pub:/app.pub:ro,z" server integration-key rsa add --key "$key" --pem /app.pub >/dev/null
 run server consent grant --user "$user" --key "$key" --scope signature impersonation
 b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 now=$(date +%s)
@@ -337,12 +368,11 @@ create hostile
 # The render worker is a command of its own (Plan 1.4b). Without it the server
 # reads no more of a PDF than its first bytes, so there is no limit to hit.
 if docker exec "$server" signxline render-worker --help >/dev/null 2>&1; then
-	case $status in
-	4??) ok "the worker's limits stop it: $(cat "$tmp/answer.json")" ;;
-	*) bad "the worker's limits stop it" "status $status" ;;
-	esac
+	same "the worker's limits stop it" "$status $(python3 -c \
+		'import json, sys; print(json.load(open(sys.argv[1])).get("errorCode"))' "$tmp/answer.json" 2>&1 || true)" \
+		"400 PDF_VALIDATION_FAILED"
 else
-	echo "NOT CHECKED  the render worker's limits: this server has no render worker yet (Plan 1.4b)"
+	unchecked worker-limits "this server has no render worker yet (Plan 1.4b)"
 fi
 create plain
 same "the next request works" "$status" 201
@@ -401,4 +431,14 @@ if [ "$failed" -ne 0 ]; then
 	echo "The image did not pass." >&2
 	exit 1
 fi
-echo "Passed. Not covered: what is marked NOT CHECKED above."
+for gap in "${unchecked[@]}"; do
+	if [ "$gap" != "$allowed" ]; then
+		echo "No check failed, but ${#unchecked[@]} could not be made: ${unchecked[*]}." >&2
+		exit 3
+	fi
+done
+if [ ${#unchecked[@]} -gt 0 ]; then
+	echo "Passed, except for ${#unchecked[@]} check that was not made, as allowed: ${unchecked[*]}."
+else
+	echo "Passed. Every check was made."
+fi

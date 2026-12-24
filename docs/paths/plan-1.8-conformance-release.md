@@ -33,6 +33,15 @@ Likely to touch:
 - release workflow and `Dockerfile`
 - Prior work: `spikes/sdkstub`.
 
+## When Plan 1.4b merges
+
+- `scripts/test-image.sh` can't check the render worker's limits yet. Once the
+  image has `signxline render-worker`, it checks them by itself: a hostile PDF
+  must be refused with `PDF_VALIDATION_FAILED` (Plan 1.4b spec, error table).
+  Then remove the option `--allow-unchecked worker-limits` from the script and
+  from whatever calls it, and confirm in the server's log or metrics that a limit
+  of the worker stopped the file, not the PDF library before it.
+
 ## Decisions needed
 
 - Publishing crates or images waits on the maintainer's trademark search (roadmap §9.1).
