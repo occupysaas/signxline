@@ -47,10 +47,10 @@ use signxline_oauth::{
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
-    Blobs, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow,
-    DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow,
-    InstanceInfo, IntegrationKey, Job, KeyPurpose, LoginSession, MailRow, MailStatus, Membership,
-    Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow, RecipientViewRow,
+    Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow,
+    DeliveryRow, DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow,
+    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LoginSession, MailRow, MailStatus,
+    Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow, RecipientViewRow,
     RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, SigningKey,
     SigningLinkRow, SigningSessionRow, SigningTx, Store, StoreError, Tx, User, UserStatus, ViewUse,
     Viewer,
@@ -1084,17 +1084,17 @@ fault_signing_tx! {
     use_recipient_view(token_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     insert_signing_session(session: &SigningSessionRow) -> Result<(), StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
-    ended_session(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
-    grant_read_only(id: Uuid) -> Result<(), StoreError>;
+    session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
+    grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
-    allow_signing_session(id: Uuid) -> Result<(), StoreError>;
+    allow_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     end_signing_session(id: Uuid) -> Result<(), StoreError>;
-    begin_code_attempt(at: &RecipientAt, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
-    accept_code(at: &RecipientAt, attempt: u32) -> Result<(), StoreError>;
-    put_signing_value(grant: &SessionGrant, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
+    begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
+    accept_code(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, attempt: u32) -> Result<Checked, StoreError>;
+    put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     delete_signing_values(at: &RecipientAt) -> Result<(), StoreError>;
-    insert_adopted_signature(adopted: &AdoptedSignatureRow) -> Result<(), StoreError>;
+    insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     finish_mail(id: Uuid, status: MailStatus) -> Result<bool, StoreError>;

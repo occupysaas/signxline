@@ -166,12 +166,44 @@ pub struct CustomFieldRow {
     pub list_items: Vec<String>,
 }
 
-/// A stored audit event: the record, its account and its hash.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A stored audit event: the record, its account and its hash. `Debug` shows
+/// the actor's ID, but neither their name nor the IP address.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEventRow {
     pub account_id: AccountId,
     pub record: AuditRecord,
     pub hash: [u8; 32],
+}
+
+impl fmt::Debug for AuditEventRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // By field, so that a new one is a decision here.
+        let AuditRecord {
+            envelope_id,
+            seq,
+            at,
+            actor,
+            action,
+            details: _,
+            client_ip: _,
+            envelope_status,
+            prev_hash: _,
+        } = &self.record;
+        let actor = match actor {
+            Actor::User { id, .. } => format!("user {id}"),
+            Actor::Recipient { guid, .. } => format!("recipient {guid}"),
+            Actor::System => "system".to_owned(),
+        };
+        f.debug_struct("AuditEventRow")
+            .field("account_id", &self.account_id)
+            .field("envelope_id", envelope_id)
+            .field("seq", seq)
+            .field("at", at)
+            .field("actor", &actor)
+            .field("action", action)
+            .field("envelope_status", envelope_status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An account's consumer disclosure in one language.
@@ -367,6 +399,43 @@ pub(crate) fn check_envelope(row: EnvelopeId, envelope: EnvelopeId) -> Result<()
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn audit_debug_hides_the_name_and_ip_address() {
+        let id = Uuid::new_v4();
+        let actors = [
+            Actor::User {
+                id: signxline_core::UserId(id),
+                name: "marker".to_owned(),
+            },
+            Actor::Recipient {
+                guid: RecipientIdGuid(id),
+                name: "marker".to_owned(),
+            },
+        ];
+        for actor in actors {
+            let row = AuditEventRow {
+                account_id: AccountId(Uuid::nil()),
+                record: AuditRecord {
+                    envelope_id: EnvelopeId(Uuid::nil()),
+                    seq: 1,
+                    at: OffsetDateTime::UNIX_EPOCH,
+                    actor,
+                    action: "send".to_owned(),
+                    details: Default::default(),
+                    client_ip: Some("192.0.2.1".to_owned()),
+                    envelope_status: EnvelopeStatus::Sent,
+                    prev_hash: [0; 32],
+                },
+                hash: [0; 32],
+            };
+            let text = format!("{row:?}");
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert!(text.contains("send"), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+            assert!(!text.contains("192.0.2.1"), "{text}");
+        }
+    }
 
     #[test]
     fn recipient_debug_hides_personal_data() {

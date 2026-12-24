@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
+use signxline_api::state::SESSION_IDLE;
 use signxline_api::write::{
     Change, Fresh, Retry, SessionChange, SigningChange, Target, WriteError, Writer, write_envelope,
 };
@@ -2906,7 +2907,14 @@ async fn a_signer_writes_with_their_session() {
 
     let mut tx = e.store.begin().await.unwrap();
     let value = json!("x");
-    let saved = tx.put_signing_value(&grant, uuid::Uuid::new_v4(), 1, Some(&value));
+    let saved = tx.put_signing_value(
+        &grant,
+        SESSION_IDLE,
+        t0(),
+        uuid::Uuid::new_v4(),
+        1,
+        Some(&value),
+    );
     assert_eq!(saved.await.unwrap(), Save::Saved);
     tx.commit().await.unwrap();
 
@@ -2917,7 +2925,9 @@ async fn a_signer_writes_with_their_session() {
     assert_eq!(mails_after(&e, id, 0).await, [invitation(1), invitation(2)]);
     let mut tx = e.store.begin().await.unwrap();
     assert!(tx.signing_values(&grant.at).await.unwrap().is_empty());
-    let session = tx.ended_session(grant.session, grant.secret_hash).await;
+    let session = tx
+        .session_for_redirect(grant.session, grant.secret_hash)
+        .await;
     assert!(session.unwrap().unwrap().ended_at.is_some());
     tx.rollback().await.unwrap();
 
@@ -3007,4 +3017,44 @@ async fn a_signing_change_is_the_signers_own() {
     }
     let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
     assert_eq!(after, before);
+}
+
+/// Until the write of tabs exists (Plan 1.4b), final values would be lost.
+#[tokio::test]
+async fn final_values_are_refused_for_now() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let writer = signer_writer(&e, id, 1).await;
+    let before = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+    let target = Target::new(&e.api, &writer, id, None);
+    let now = target.now;
+    let values = [
+        (BTreeMap::from([(uuid::Uuid::new_v4(), json!("x"))]), false),
+        (BTreeMap::new(), true),
+    ];
+    for (values, accepted) in values {
+        let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
+            let next = apply(&fresh.state(), &delivered(1), now)
+                .map_err(|_| ApiError::EnvelopeInvalidStatus)?;
+            let mut change = Change::new(next, ());
+            change.signing = Some(SigningChange {
+                recipient: fresh.recipients[0].clone(),
+                values: Some(values.clone()),
+                session: SessionChange::Keep,
+            });
+            Ok(change)
+        })
+        .await;
+        if accepted {
+            assert!(written.is_ok(), "{written:?}");
+        } else {
+            assert!(
+                matches!(written, Err(WriteError::Refused(ApiError::Internal))),
+                "{written:?}"
+            );
+            let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+            assert_eq!(after, before);
+        }
+    }
 }

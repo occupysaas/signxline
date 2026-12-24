@@ -166,6 +166,15 @@ impl fmt::Debug for SigningSessionRow {
     }
 }
 
+/// What became of a signer's write that has nothing else to tell.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    Done,
+    /// The session doesn't hold, or may not do this. Nothing was written.
+    Refused,
+}
+
 /// Whether an access code may be tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeAttempt {
@@ -176,6 +185,8 @@ pub enum CodeAttempt {
     Locked {
         until: OffsetDateTime,
     },
+    /// The session doesn't hold. Nothing was counted.
+    Refused,
 }
 
 /// The result of opening a view.
@@ -253,6 +264,12 @@ impl fmt::Debug for AdoptedSignatureRow {
 }
 
 /// The signing part of a [`Tx`](crate::Tx).
+///
+/// The methods that write for a signer take a [`SessionGrant`]. Each first
+/// checks, under the recipient's row lock, that its session holds at `now`, as
+/// [`signing_session`](Self::signing_session) says, and is the one of
+/// `grant.at`. If not, the answer is `Refused` and nothing is written; an error
+/// is only ever a fault.
 #[async_trait]
 pub trait SigningTx: Send {
     /// Locks the envelope's row until the end of the transaction. For one that
@@ -304,20 +321,31 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
-    /// The row of a session for which [`signing_session`](Self::signing_session)
-    /// gave none, however it ended, for where its page goes now. This doesn't
-    /// check that it is over. A row is kept 24 hours after its end.
-    async fn ended_session(
+    /// The row of a session whatever its state, only for where its page goes
+    /// after [`signing_session`](Self::signing_session) gave none. It never
+    /// authorises anything: it checks neither that the session holds nor that
+    /// it is over. A row is kept 24 hours after its end.
+    async fn session_for_redirect(
         &mut self,
         id: Uuid,
         secret_hash: [u8; 32],
     ) -> Result<Option<SigningSessionRow>, StoreError>;
     /// Gives the session the right to read only.
-    async fn grant_read_only(&mut self, id: Uuid) -> Result<(), StoreError>;
+    async fn grant_read_only(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
     /// Those of the view that opened the session; none for a link.
     async fn session_frame_ancestors(&mut self, id: Uuid) -> Result<Vec<String>, StoreError>;
     /// Records that the access code was given in this session.
-    async fn allow_signing_session(&mut self, id: Uuid) -> Result<(), StoreError>;
+    async fn allow_signing_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
     /// Ends the session, at the time `signing_session` last saw it: a request
     /// that ends one checks it first.
     async fn end_signing_session(&mut self, id: Uuid) -> Result<(), StoreError>;
@@ -328,24 +356,31 @@ pub trait SigningTx: Send {
     /// again. Commit it before checking the code.
     async fn begin_code_attempt(
         &mut self,
-        at: &RecipientAt,
+        grant: &SessionGrant,
+        idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
     /// The code of `attempt` was right: takes that many off the count, so that
     /// wrong ones begun later stay counted, and lifts the lock if fewer than 5
-    /// are left. Nothing if the recipient's `auth_version` has changed.
-    async fn accept_code(&mut self, at: &RecipientAt, attempt: u32) -> Result<(), StoreError>;
+    /// are left. `Refused` once the code has changed, as that ends the session.
+    async fn accept_code(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        attempt: u32,
+    ) -> Result<Checked, StoreError>;
 
     /// Saves what the signer entered in `field`, or with `None` that they
     /// cleared it, if `seq` is above the stored one. The same number with the
-    /// same value is `Saved` again. `Refused` unless the session of `grant`
-    /// has not ended, has given the access code, if there is one, and is not
-    /// read-only, and the recipient is `delivered` in an open envelope. Its
-    /// age is not checked here; `signing_session` does that. Takes the
-    /// recipient's row lock, which the finish takes too.
+    /// same value is `Saved` again. `Refused` unless the signer may fill in
+    /// fields: the session has given the access code, if there is one, and is
+    /// not read-only, and the recipient is `delivered` in an open envelope.
     async fn put_signing_value(
         &mut self,
         grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
         field: Uuid,
         seq: u64,
         value: Option<&Value>,
@@ -354,12 +389,17 @@ pub trait SigningTx: Send {
     async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     async fn delete_signing_values(&mut self, at: &RecipientAt) -> Result<(), StoreError>;
 
-    /// `Conflict` if the blob backs another adoption. A `Db` error if it isn't
-    /// the account's.
+    /// Stores an adoption of the signer. `Refused` as in
+    /// [`put_signing_value`](Self::put_signing_value). `Conflict` if the blob
+    /// backs another adoption. A `Db` error if the blob isn't the account's or
+    /// the adoption isn't the signer's.
     async fn insert_adopted_signature(
         &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
         adopted: &AdoptedSignatureRow,
-    ) -> Result<(), StoreError>;
+    ) -> Result<Checked, StoreError>;
     /// The recipient's adoptions, newest first.
     async fn adopted_signatures(
         &mut self,
@@ -374,8 +414,9 @@ pub trait SigningTx: Send {
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;
-    /// The envelope's recipients for whom an invitation was stored, whatever
-    /// became of it, at the address they have now.
+    /// The envelope's recipients for whom an invitation was stored at the
+    /// address they have now. One that was dropped doesn't count, as they never
+    /// got it. One that failed does: a mail server may have delivered it.
     async fn invited_recipients(
         &mut self,
         account: AccountId,
@@ -387,6 +428,21 @@ pub trait SigningTx: Send {
     /// at its greatest age. A row another transaction holds is left for the
     /// next call. Returns how many it deleted.
     async fn delete_expired_signing(&mut self, now: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
+/// The check of every method that writes for a signer, on both drivers: the
+/// session of `grant` holds at `now` and is the one of `grant.at`. The
+/// recipient's row stays locked until the end of the transaction.
+pub(crate) async fn session_holds(
+    tx: &mut impl SigningTx,
+    grant: &SessionGrant,
+    idle: Duration,
+    now: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let held = tx
+        .signing_session(grant.session, grant.secret_hash, idle, now)
+        .await?;
+    Ok(held.is_some_and(|(_, at)| at == grant.at))
 }
 
 /// `now` minus `idle`: a session last seen at or before it is over.

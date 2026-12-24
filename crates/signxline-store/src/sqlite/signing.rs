@@ -19,11 +19,11 @@ use crate::envelopes::{u32_from_db, u64_from_db, u64_to_db};
 use crate::oauth::hash32;
 use crate::signing::{
     CODE_LOCK, CODES_BEFORE_LOCK, ENDED_SESSION_KEPT, EXPIRED_VIEW_KEPT, SaveStep, address_hash,
-    idle_cutoff, mail_from_db, mail_kind, missing, save_over,
+    idle_cutoff, mail_from_db, mail_kind, missing, save_over, session_holds,
 };
 use crate::time_text::{id, json, to_json};
 use crate::{
-    AdoptedSignatureRow, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
+    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
     RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, SigningLinkRow,
     SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
 };
@@ -114,6 +114,35 @@ fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
         &r.try_get::<String, _>("kind")?,
         &r.try_get::<String, _>("status")?,
     )
+}
+
+impl SqliteTx {
+    /// Whether the signer may fill in the envelope: their session holds, has
+    /// given the access code, if there is one, and is not read-only, and they
+    /// have opened the envelope, which is still open.
+    async fn may_fill_in(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(false);
+        }
+        let may = sqlx::query(
+            "SELECT 1
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE s.id = ?1 AND NOT s.read_only
+               AND (r.access_code_hash IS NULL OR s.access_ok)
+               AND r.status = 'delivered' AND e.status IN ('sent', 'delivered')",
+        )
+        .bind(grant.session.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(may.is_some())
+    }
 }
 
 #[async_trait]
@@ -295,7 +324,7 @@ impl SigningTx for SqliteTx {
         Ok(Some((session_row(&row)?, at_row(&row)?)))
     }
 
-    async fn ended_session(
+    async fn session_for_redirect(
         &mut self,
         session: Uuid,
         secret_hash: [u8; 32],
@@ -313,12 +342,20 @@ impl SigningTx for SqliteTx {
         .transpose()
     }
 
-    async fn grant_read_only(&mut self, session: Uuid) -> Result<(), StoreError> {
+    async fn grant_read_only(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
         sqlx::query("UPDATE signing_session SET read_only = TRUE WHERE id = ?1")
-            .bind(session.to_string())
+            .bind(grant.session.to_string())
             .execute(&mut *self.tx)
             .await?;
-        Ok(())
+        Ok(Checked::Done)
     }
 
     async fn session_frame_ancestors(&mut self, session: Uuid) -> Result<Vec<String>, StoreError> {
@@ -333,12 +370,20 @@ impl SigningTx for SqliteTx {
         stored.map_or(Ok(Vec::new()), |s| json(&s))
     }
 
-    async fn allow_signing_session(&mut self, session: Uuid) -> Result<(), StoreError> {
+    async fn allow_signing_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
         sqlx::query("UPDATE signing_session SET access_ok = TRUE WHERE id = ?1")
-            .bind(session.to_string())
+            .bind(grant.session.to_string())
             .execute(&mut *self.tx)
             .await?;
-        Ok(())
+        Ok(Checked::Done)
     }
 
     async fn end_signing_session(&mut self, session: Uuid) -> Result<(), StoreError> {
@@ -354,10 +399,14 @@ impl SigningTx for SqliteTx {
 
     async fn begin_code_attempt(
         &mut self,
-        at: &RecipientAt,
+        grant: &SessionGrant,
+        idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError> {
-        let guid = at.guid.to_string();
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(CodeAttempt::Refused);
+        }
+        let guid = grant.at.guid.to_string();
         let counted: Option<i64> = sqlx::query_scalar(
             "UPDATE recipient SET
                 failed_codes = CASE WHEN locked_until IS NULL THEN failed_codes + 1 ELSE 1 END,
@@ -389,49 +438,43 @@ impl SigningTx for SqliteTx {
         })
     }
 
-    async fn accept_code(&mut self, at: &RecipientAt, attempt: u32) -> Result<(), StoreError> {
+    async fn accept_code(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        attempt: u32,
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
         sqlx::query(
             "UPDATE recipient SET
-                failed_codes = MAX(failed_codes - ?3, 0),
-                locked_until = CASE WHEN failed_codes - ?3 >= ?4 THEN locked_until END
-             WHERE recipient_id_guid = ?1 AND auth_version = ?2",
+                failed_codes = MAX(failed_codes - ?2, 0),
+                locked_until = CASE WHEN failed_codes - ?2 >= ?3 THEN locked_until END
+             WHERE recipient_id_guid = ?1",
         )
-        .bind(at.guid.to_string())
-        .bind(i64::from(at.auth_version))
+        .bind(grant.at.guid.to_string())
         .bind(i64::from(attempt))
         .bind(CODES_BEFORE_LOCK)
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        Ok(Checked::Done)
     }
 
     async fn put_signing_value(
         &mut self,
         grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
         field: Uuid,
         seq: u64,
         value: Option<&Value>,
     ) -> Result<Save, StoreError> {
-        let guid = grant.at.guid.to_string();
-        let may = sqlx::query(
-            "SELECT 1
-             FROM signing_session s
-             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
-             WHERE s.id = ?1 AND s.secret_hash = ?2 AND s.recipient_guid = ?3
-               AND s.ended_at IS NULL AND NOT s.read_only
-               AND s.auth_version = r.auth_version
-               AND (r.access_code_hash IS NULL OR s.access_ok)
-               AND r.status = 'delivered' AND e.status IN ('sent', 'delivered')",
-        )
-        .bind(grant.session.to_string())
-        .bind(grant.secret_hash.to_vec())
-        .bind(&guid)
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        if may.is_none() {
+        if !self.may_fill_in(grant, idle, now).await? {
             return Ok(Save::Refused);
         }
+        let guid = grant.at.guid.to_string();
         let stored = sqlx::query(
             "SELECT seq, value FROM signing_value WHERE recipient_guid = ?1 AND field_id = ?2",
         )
@@ -494,8 +537,14 @@ impl SigningTx for SqliteTx {
 
     async fn insert_adopted_signature(
         &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
         a: &AdoptedSignatureRow,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Checked, StoreError> {
+        if !self.may_fill_in(grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
         let done = sqlx::query(
             "INSERT INTO adopted_signature (id, recipient_guid, initials, method, font, blob_id,
                                             sha256, created_at)
@@ -503,7 +552,7 @@ impl SigningTx for SqliteTx {
              FROM recipient r
              JOIN envelope e ON e.id = r.envelope_id
              JOIN blob b ON b.account_id = e.account_id
-             WHERE r.recipient_id_guid = ?2 AND b.id = ?6",
+             WHERE r.recipient_id_guid = ?2 AND r.recipient_id_guid = ?9 AND b.id = ?6",
         )
         .bind(a.id.to_string())
         .bind(a.guid.to_string())
@@ -513,10 +562,11 @@ impl SigningTx for SqliteTx {
         .bind(a.blob.to_string())
         .bind(a.sha256.to_vec())
         .bind(millis(a.created_at))
+        .bind(grant.at.guid.to_string())
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() == 1 {
-            Ok(())
+            Ok(Checked::Done)
         } else {
             Err(missing("the recipient or the blob"))
         }
@@ -618,11 +668,12 @@ impl SigningTx for SqliteTx {
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
              JOIN envelope e ON e.id = r.envelope_id
-             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3",
+             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3 AND m.status <> ?4",
         )
         .bind(account.to_string())
         .bind(envelope.to_string())
         .bind(mail_kind(MailKind::Invitation))
+        .bind(MailStatus::Dropped.as_str())
         .fetch_all(&mut *self.tx)
         .await?;
         let mut invited = HashSet::new();

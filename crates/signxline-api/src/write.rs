@@ -49,9 +49,9 @@ use signxline_core::envelope::{
 use signxline_core::mail::{MailRecipient, MailSide, MailTo, mails};
 use signxline_core::{EnvelopeId, UserId};
 use signxline_store::{
-    Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, CustomFieldRow, DELIVER_MAIL_KIND,
-    DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow, MailRow, MailStatus, MailTarget, NewJob,
-    RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
+    Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, Checked, CustomFieldRow,
+    DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow, MailRow, MailStatus,
+    MailTarget, NewJob, RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -348,7 +348,9 @@ pub struct SigningChange {
     /// The signer's own row, as it will be.
     pub recipient: RecipientRow,
     /// The values they finished with, by field ID. The saved ones are then
-    /// deleted, in the same transaction.
+    /// deleted, in the same transaction. Until Plan 1.4b writes tabs there is
+    /// nowhere to store final values, so a map that isn't empty is refused as
+    /// a fault, rather than lost.
     pub values: Option<BTreeMap<Uuid, Value>>,
     pub session: SessionChange,
 }
@@ -725,7 +727,11 @@ async fn write_signing(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     signing: &SigningChange,
-) -> Result<(), ApiError> {
+) -> Result<(), WriteError> {
+    if signing.values.as_ref().is_some_and(|v| !v.is_empty()) {
+        let what = "final values can't be stored before Plan 1.4b writes tabs";
+        return Err(ApiError::internal("write", &what).into());
+    }
     let row = &signing.recipient;
     let grant = target
         .writer
@@ -738,11 +744,23 @@ async fn write_signing(
             .map_err(store_error)?;
     }
     match signing.session {
-        SessionChange::Keep => Ok(()),
-        SessionChange::ReadOnly => tx.grant_read_only(grant.session).await,
-        SessionChange::End => tx.end_signing_session(grant.session).await,
+        SessionChange::Keep => {}
+        SessionChange::ReadOnly => {
+            let idle = target.state.session_idle;
+            let done = tx
+                .grant_read_only(&grant, idle, target.now)
+                .await
+                .map_err(store_error)?;
+            if done == Checked::Refused {
+                return Err(WriteError::SessionOver);
+            }
+        }
+        SessionChange::End => tx
+            .end_signing_session(grant.session)
+            .await
+            .map_err(store_error)?,
     }
-    .map_err(store_error)
+    Ok(())
 }
 
 /// Queues in `tx` the mails that a change of the envelope causes, each with

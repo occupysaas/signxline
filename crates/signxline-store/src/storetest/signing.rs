@@ -5,7 +5,7 @@ use signxline_core::mail::MailKind;
 
 use super::*;
 use crate::{
-    AdoptedSignatureRow, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
+    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
     RecipientAt, RecipientViewRow, Save, SessionGrant, SigningLinkRow, SigningSessionRow, ViewUse,
 };
 
@@ -17,6 +17,18 @@ const HOUR: i64 = 3600;
 fn at(n: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000 + n).unwrap()
 }
+
+/// Every store method that writes for a signer. The last two fill in the
+/// envelope and need more than a session.
+const SIGNER_WRITES: [&str; 6] = [
+    "attempt",
+    "accept",
+    "allow",
+    "read only",
+    "value",
+    "adoption",
+];
+const FILLS_IN: &[&str] = &["value", "adoption"];
 
 /// A sent envelope with two signers, the first of whom has opened it.
 struct Signing {
@@ -196,19 +208,80 @@ impl Signing {
         seq: u64,
         value: Option<serde_json::Value>,
     ) -> Save {
-        tx!(self, tx => tx.put_signing_value(grant, field, seq, value.as_ref()))
+        tx!(self, tx => tx.put_signing_value(grant, IDLE, at(1), field, seq, value.as_ref()))
     }
 
     async fn values(&self, at: &RecipientAt) -> Vec<(Uuid, serde_json::Value)> {
         tx!(self, tx => tx.signing_values(at))
     }
 
-    async fn try_code(&self, at: &RecipientAt, now: OffsetDateTime) -> CodeAttempt {
-        tx!(self, tx => tx.begin_code_attempt(at, now))
+    /// A grant of a new session, opened at `at(0)`.
+    async fn come_in(&self, recipient_id: u32) -> SessionGrant {
+        let session = self.session(recipient_id, None).await;
+        self.grant(recipient_id, &session).await
     }
 
-    async fn accept(&self, at: &RecipientAt, attempt: u32) {
-        tx!(self, tx => tx.accept_code(at, attempt));
+    async fn try_code(&self, grant: &SessionGrant, now: OffsetDateTime) -> CodeAttempt {
+        tx!(self, tx => tx.begin_code_attempt(grant, IDLE, now))
+    }
+
+    async fn accept(&self, grant: &SessionGrant, attempt: u32) -> Checked {
+        tx!(self, tx => tx.accept_code(grant, IDLE, at(1), attempt))
+    }
+
+    /// A new blob of the account, and an adoption of it by `guid`, not stored.
+    async fn adoption(&self, guid: RecipientIdGuid) -> AdoptedSignatureRow {
+        let blob = blob_meta(&self.team.account);
+        tx!(self, tx => tx.insert_blob_meta(&blob));
+        AdoptedSignatureRow {
+            id: Uuid::new_v4(),
+            guid,
+            initials: false,
+            method: "drawn".to_owned(),
+            font: None,
+            blob: blob.id,
+            sha256: hash(),
+            created_at: at(0),
+        }
+    }
+
+    /// Which of the signer's writes are refused at `now`, each tried in a
+    /// transaction that is rolled back.
+    async fn refused(&self, grant: &SessionGrant, now: OffsetDateTime) -> Vec<&'static str> {
+        let adopted = self.adoption(grant.at.guid).await;
+        let value = json!("x");
+        let mut out = Vec::new();
+        for what in SIGNER_WRITES {
+            let mut tx = self.store.begin().await.unwrap();
+            let field = Uuid::new_v4();
+            let refused = match what {
+                "attempt" => {
+                    let tried = tx.begin_code_attempt(grant, IDLE, now).await.unwrap();
+                    tried == CodeAttempt::Refused
+                }
+                "accept" => tx.accept_code(grant, IDLE, now, 1).await.unwrap() == Checked::Refused,
+                "allow" => {
+                    let allowed = tx.allow_signing_session(grant, IDLE, now).await;
+                    allowed.unwrap() == Checked::Refused
+                }
+                "read only" => {
+                    tx.grant_read_only(grant, IDLE, now).await.unwrap() == Checked::Refused
+                }
+                "value" => {
+                    let saved = tx.put_signing_value(grant, IDLE, now, field, 1, Some(&value));
+                    saved.await.unwrap() == Save::Refused
+                }
+                _ => {
+                    let stored = tx.insert_adopted_signature(grant, IDLE, now, &adopted);
+                    stored.await.unwrap() == Checked::Refused
+                }
+            };
+            tx.rollback().await.unwrap();
+            if refused {
+                out.push(what);
+            }
+        }
+        out
     }
 
     async fn queue(&self, to: MailTarget, kind: MailKind) -> MailRow {
@@ -370,8 +443,9 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         assert_eq!(before.disclosure, Some(accepted.clone()), "{what}");
         let (session, view) = (s.session(1, None).await, s.view(1).await);
         assert!(s.holds(&session, at(1)).await.is_some(), "{what}");
+        let grant = s.grant(1, &session).await;
         for _ in 0..3 {
-            s.try_code(&s.at(1).await, at(1)).await;
+            s.try_code(&grant, at(1)).await;
         }
 
         s.change(1, change).await;
@@ -386,42 +460,43 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         let used = tx!(s, tx => tx.use_recipient_view(view.token_hash, at(2)));
         assert_eq!(matches!(used, ViewUse::Spent(_)), ends, "{what}: {used:?}");
         // The count of wrong codes starts again with who is asked for one.
-        let next = s.at(1).await;
+        let next = s.come_in(1).await;
         let attempt = if ends { 1 } else { 4 };
         assert_eq!(
             s.try_code(&next, at(3)).await,
             CodeAttempt::Allowed { attempt },
             "{what}"
         );
-        s.accept(&next, 5).await;
+        assert_eq!(s.accept(&next, 5).await, Checked::Done);
     }
 
     // A new code lifts the lock.
-    let here = s.at(1).await;
+    let old = s.come_in(1).await;
     for _ in 0..5 {
-        s.try_code(&here, at(4)).await;
+        s.try_code(&old, at(4)).await;
     }
     assert!(matches!(
-        s.try_code(&here, at(5)).await,
+        s.try_code(&old, at(5)).await,
         CodeAttempt::Locked { .. }
     ));
     s.change(1, |r| r.access_code_hash = Some(Secret("3".to_owned())))
         .await;
+    let new = s.come_in(1).await;
     assert_eq!(
-        s.try_code(&here, at(6)).await,
+        s.try_code(&new, at(6)).await,
         CodeAttempt::Allowed { attempt: 1 }
     );
     // The right old code says nothing about the new one.
-    s.accept(&here, 1).await;
+    assert_eq!(s.accept(&old, 1).await, Checked::Refused);
     assert_eq!(
-        s.try_code(&here, at(7)).await,
+        s.try_code(&new, at(7)).await,
         CodeAttempt::Allowed { attempt: 2 }
     );
 }
 
 pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
     let s = signing(store).await;
-    let here = s.at(1).await;
+    let here = s.come_in(1).await;
     // As in `overlap_gate`: on SQLite the transactions can't overlap.
     let gate = (s.store.driver() == Driver::Postgres).then(|| Arc::new(Barrier::new(8)));
     let tasks: Vec<_> = (0..8)
@@ -432,7 +507,7 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
                 if let Some(gate) = gate {
                     gate.wait().await;
                 }
-                let attempt = tx.begin_code_attempt(&here, at(0)).await.unwrap();
+                let attempt = tx.begin_code_attempt(&here, IDLE, at(0)).await.unwrap();
                 tx.commit().await.unwrap();
                 attempt
             })
@@ -448,6 +523,7 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
                 assert_eq!(u, until);
                 locked += 1;
             }
+            CodeAttempt::Refused => panic!("the session holds"),
         }
     }
     attempts.sort_unstable();
@@ -458,7 +534,7 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
     );
     // Another recipient isn't locked.
     assert_eq!(
-        s.try_code(&s.at(2).await, at(1)).await,
+        s.try_code(&s.come_in(2).await, at(1)).await,
         CodeAttempt::Allowed { attempt: 1 }
     );
     assert_eq!(
@@ -469,13 +545,13 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
 
 pub(super) async fn codes_count_from_the_right_one(store: Arc<dyn Store>) {
     let s = signing(store).await;
-    let here = s.at(1).await;
+    let here = s.come_in(1).await;
     let allowed = |attempt| CodeAttempt::Allowed { attempt };
     // The fifth was right: it lifts the lock it set.
     for n in 1..=5 {
         assert_eq!(s.try_code(&here, at(0)).await, allowed(n));
     }
-    s.accept(&here, 5).await;
+    assert_eq!(s.accept(&here, 5).await, Checked::Done);
     assert_eq!(s.try_code(&here, at(1)).await, allowed(1));
     // The first was right, and four wrong ones began while it was checked.
     for n in 2..=5 {
@@ -485,16 +561,15 @@ pub(super) async fn codes_count_from_the_right_one(store: Arc<dyn Store>) {
         s.try_code(&here, at(2)).await,
         CodeAttempt::Locked { .. }
     ));
-    s.accept(&here, 1).await;
+    assert_eq!(s.accept(&here, 1).await, Checked::Done);
     assert_eq!(s.try_code(&here, at(2)).await, allowed(5));
     // Two right ones at once don't go below none.
-    s.accept(&here, 5).await;
-    s.accept(&here, 5).await;
+    assert_eq!(s.accept(&here, 5).await, Checked::Done);
+    assert_eq!(s.accept(&here, 5).await, Checked::Done);
     assert_eq!(s.try_code(&here, at(3)).await, allowed(1));
 
     s.remove(1).await;
-    let mut tx = s.store.begin().await.unwrap();
-    assert!(tx.begin_code_attempt(&here, at(4)).await.is_err());
+    assert_eq!(s.try_code(&here, at(4)).await, CodeAttempt::Refused);
 }
 
 pub(super) async fn session_ends(store: Arc<dyn Store>) {
@@ -516,7 +591,7 @@ pub(super) async fn session_ends(store: Arc<dyn Store>) {
     let (seen, _) = s.holds(&session, at(5)).await.unwrap();
     assert_eq!(seen.last_seen_at, at(idle - 1));
     assert_eq!(s.holds(&session, at(2 * idle - 1)).await, None);
-    // It stays over, and its page can still be told where to go.
+    // Asking didn't change that: at a time a second earlier it still holds.
     assert!(s.holds(&session, at(2 * idle - 2)).await.is_some());
 
     let busy = s.session(1, None).await;
@@ -553,8 +628,11 @@ pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
     assert!(tx!(s, tx => tx.session_frame_ancestors(linked.id)).is_empty());
     assert!(tx!(s, tx => tx.session_frame_ancestors(Uuid::new_v4())).is_empty());
 
-    tx!(s, tx => tx.allow_signing_session(framed.id));
-    tx!(s, tx => tx.grant_read_only(framed.id));
+    let grant = s.grant(1, &framed).await;
+    let allowed = tx!(s, tx => tx.allow_signing_session(&grant, IDLE, at(1)));
+    assert_eq!(allowed, Checked::Done);
+    let limited = tx!(s, tx => tx.grant_read_only(&grant, IDLE, at(1)));
+    assert_eq!(limited, Checked::Done);
     let (row, _) = s.holds(&framed, at(30)).await.unwrap();
     assert!(row.access_ok && row.read_only);
     let (row, _) = s.holds(&linked, at(30)).await.unwrap();
@@ -571,10 +649,13 @@ pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
         ..framed.clone()
     };
     assert_eq!(
-        tx!(s, tx => tx.ended_session(framed.id, framed.secret_hash)),
+        tx!(s, tx => tx.session_for_redirect(framed.id, framed.secret_hash)),
         Some(ended)
     );
-    assert_eq!(tx!(s, tx => tx.ended_session(framed.id, hash())), None);
+    assert_eq!(
+        tx!(s, tx => tx.session_for_redirect(framed.id, hash())),
+        None
+    );
 }
 
 pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
@@ -611,7 +692,7 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
         tasks.push(tokio::spawn(async move {
             let mut tx = store.begin().await.unwrap();
             let value = json!(seq);
-            let saved = tx.put_signing_value(&grant, field, seq, Some(&value));
+            let saved = tx.put_signing_value(&grant, IDLE, at(1), field, seq, Some(&value));
             let saved = saved.await.unwrap();
             tx.commit().await.unwrap();
             saved
@@ -633,62 +714,172 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
     assert!(s.values(&grant.at).await.is_empty());
 }
 
-pub(super) async fn a_value_needs_a_session_that_may(store: Arc<dyn Store>) {
+pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
     let s = signing(store).await;
-    let field = Uuid::new_v4();
-    let value = || Some(json!("x"));
-    let session = s.session(1, None).await;
-    let grant = s.grant(1, &session).await;
+    let all = SIGNER_WRITES.to_vec();
+    let good = s.come_in(1).await;
+    assert!(s.refused(&good, at(1)).await.is_empty());
+
+    let here = good.at;
+    let with = |at| SessionGrant { at, ..good };
     let wrong = [
-        SessionGrant {
-            secret_hash: hash(),
-            ..grant
-        },
-        SessionGrant {
-            session: Uuid::new_v4(),
-            ..grant
-        },
-        // Another recipient's values with one's own session.
-        SessionGrant {
-            at: s.at(2).await,
-            ..grant
-        },
+        (
+            "secret",
+            SessionGrant {
+                secret_hash: hash(),
+                ..good
+            },
+        ),
+        (
+            "session",
+            SessionGrant {
+                session: Uuid::new_v4(),
+                ..good
+            },
+        ),
+        ("recipient", with(s.at(2).await)),
+        (
+            "account",
+            with(RecipientAt {
+                account: AccountId::new(),
+                ..here
+            }),
+        ),
+        (
+            "envelope",
+            with(RecipientAt {
+                envelope: EnvelopeId::new(),
+                ..here
+            }),
+        ),
+        (
+            "version",
+            with(RecipientAt {
+                auth_version: 2,
+                ..here
+            }),
+        ),
     ];
-    for grant in wrong {
-        assert_eq!(s.save(&grant, field, 1, value()).await, Save::Refused);
+    for (what, grant) in wrong {
+        assert_eq!(s.refused(&grant, at(1)).await, all, "{what}");
     }
+    let idle = i64::try_from(IDLE.as_secs()).unwrap();
+    assert!(s.refused(&good, at(idle - 1)).await.is_empty());
+    assert_eq!(s.refused(&good, at(idle)).await, all);
+
+    let busy = s.session(1, None).await;
+    let grant = s.grant(1, &busy).await;
+    let mut now = 0;
+    while now + idle / 2 < 12 * HOUR {
+        now += idle / 2;
+        assert!(s.holds(&busy, at(now)).await.is_some());
+    }
+    assert!(s.refused(&grant, at(12 * HOUR - 1)).await.is_empty());
+    assert_eq!(s.refused(&grant, at(12 * HOUR)).await, all);
+
+    let ended = s.come_in(1).await;
+    tx!(s, tx => tx.end_signing_session(ended.session));
+    assert_eq!(s.refused(&ended, at(1)).await, all);
+
+    s.change(1, |r| r.name = "New".to_owned()).await;
+    assert_eq!(s.refused(&good, at(1)).await, all);
+    // Not even with a grant that names the new version.
+    let renewed = SessionGrant {
+        at: s.at(1).await,
+        ..good
+    };
+    assert_eq!(s.refused(&renewed, at(1)).await, all);
+}
+
+pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) {
+    let s = signing(store).await;
     // The second signer hasn't opened the envelope.
-    let unopened = s.session(2, None).await;
-    let unopened = s.grant(2, &unopened).await;
-    assert_eq!(s.save(&unopened, field, 1, value()).await, Save::Refused);
+    let unopened = s.come_in(2).await;
+    assert_eq!(s.refused(&unopened, at(1)).await, FILLS_IN);
 
-    let ended = s.session(1, None).await;
-    tx!(s, tx => tx.end_signing_session(ended.id));
-    let ended = s.grant(1, &ended).await;
-    assert_eq!(s.save(&ended, field, 1, value()).await, Save::Refused);
-    let reader = s.session(1, None).await;
-    tx!(s, tx => tx.grant_read_only(reader.id));
-    let reader = s.grant(1, &reader).await;
-    assert_eq!(s.save(&reader, field, 1, value()).await, Save::Refused);
+    let reader = s.come_in(1).await;
+    let limited = tx!(s, tx => tx.grant_read_only(&reader, IDLE, at(1)));
+    assert_eq!(limited, Checked::Done);
+    assert_eq!(s.refused(&reader, at(1)).await, FILLS_IN);
 
-    assert_eq!(s.save(&grant, field, 1, value()).await, Save::Saved);
     // With a code, only a session that gave it.
     s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
         .await;
-    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Refused);
-    let session = s.session(1, None).await;
-    let grant = s.grant(1, &session).await;
-    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Refused);
-    tx!(s, tx => tx.allow_signing_session(session.id));
-    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Saved);
+    let grant = s.come_in(1).await;
+    assert_eq!(s.refused(&grant, at(1)).await, FILLS_IN);
+    let allowed = tx!(s, tx => tx.allow_signing_session(&grant, IDLE, at(1)));
+    assert_eq!(allowed, Checked::Done);
+    assert!(s.refused(&grant, at(1)).await.is_empty());
 
+    // An adoption is the signer's own.
+    let other = s.adoption(s.second.recipient_id_guid).await;
+    let mut tx = s.store.begin().await.unwrap();
+    let stored = tx.insert_adopted_signature(&grant, IDLE, at(1), &other);
+    assert!(stored.await.is_err());
+    tx.rollback().await.unwrap();
+
+    let v = s.team.sender();
     let voided = EnvelopeRow {
         status: EnvelopeStatus::Voided,
         ..s.envelope.clone()
     };
-    let v = s.team.sender();
     assert!(tx!(s, tx => tx.update_envelope_if_version(s.account(), &v, &voided, 1)));
-    assert_eq!(s.save(&grant, field, 3, value()).await, Save::Refused);
+    assert_eq!(s.refused(&grant, at(1)).await, FILLS_IN);
+}
+
+/// Whichever of a new address and a save commits second sees the first.
+pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
+    if store.driver() == Driver::Sqlite {
+        // One writer at a time: nothing overlaps.
+        return;
+    }
+    let s = signing(store).await;
+    let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
+    let (field, value) = (Uuid::new_v4(), json!("x"));
+    // Long enough for a statement that doesn't wait.
+    let waits = Duration::from_millis(300);
+
+    // The save first: the change waits for it, and then sees the value.
+    let grant = s.come_in(1).await;
+    let moved = |email: &str, row: RecipientRow| RecipientRow {
+        email: email.to_owned(),
+        ..row
+    };
+    let row = moved("one@example.test", s.read(1).await);
+    let mut saving = s.store.begin().await.unwrap();
+    let saved = saving.put_signing_value(&grant, IDLE, at(1), field, 1, Some(&value));
+    assert_eq!(saved.await.unwrap(), Save::Saved);
+    let changing = async {
+        let mut tx = s.store.begin().await.unwrap();
+        assert!(tx.lock_envelope(a, &v, e).await.unwrap());
+        assert!(tx.update_recipient(a, &v, e, &row).await.unwrap());
+        let seen = tx.signing_values(&grant.at).await.unwrap();
+        tx.commit().await.unwrap();
+        seen
+    };
+    tokio::pin!(changing);
+    assert!(timeout(waits, &mut changing).await.is_err(), "no wait");
+    saving.commit().await.unwrap();
+    let seen = timeout(RACE_WAIT, changing).await.expect("deadlock");
+    assert_eq!(seen, [(field, value.clone())]);
+    assert_eq!(
+        s.save(&grant, field, 2, Some(json!("late"))).await,
+        Save::Refused
+    );
+
+    // The change first: the save waits for it, and is refused.
+    let grant = s.come_in(1).await;
+    let row = moved("two@example.test", s.read(1).await);
+    let mut changing = s.store.begin().await.unwrap();
+    assert!(changing.lock_envelope(a, &v, e).await.unwrap());
+    assert!(changing.update_recipient(a, &v, e, &row).await.unwrap());
+    let saving = s.save(&grant, field, 3, Some(json!("late")));
+    tokio::pin!(saving);
+    assert!(timeout(waits, &mut saving).await.is_err(), "no wait");
+    changing.commit().await.unwrap();
+    let saved = timeout(RACE_WAIT, saving).await.expect("deadlock");
+    assert_eq!(saved, Save::Refused);
+    assert_eq!(s.values(&s.at(1).await).await, [(field, value)]);
 }
 
 pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
@@ -744,21 +935,18 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
 pub(super) async fn old_adoptions_stay(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let guid = s.first.recipient_id_guid;
+    let grant = s.come_in(1).await;
     let mut stored = Vec::new();
     for (n, method, font) in [(0, "drawn", None), (1, "typed", Some("A Script"))] {
-        let blob = blob_meta(&s.team.account);
         let adopted = AdoptedSignatureRow {
-            id: Uuid::new_v4(),
-            guid,
             initials: n == 1,
             method: method.to_owned(),
             font: font.map(str::to_owned),
-            blob: blob.id,
-            sha256: hash(),
             created_at: at(n),
+            ..s.adoption(guid).await
         };
-        tx!(s, tx => tx.insert_blob_meta(&blob));
-        tx!(s, tx => tx.insert_adopted_signature(&adopted));
+        let done = tx!(s, tx => tx.insert_adopted_signature(&grant, IDLE, at(1), &adopted));
+        assert_eq!(done, Checked::Done);
         stored.insert(0, adopted);
     }
     let (here, other) = (s.at(1).await, s.at(2).await);
@@ -775,7 +963,9 @@ pub(super) async fn old_adoptions_stay(store: Arc<dyn Store>) {
         ..stored[0].clone()
     };
     let mut tx = s.store.begin().await.unwrap();
-    let result = tx.insert_adopted_signature(&again).await;
+    let result = tx
+        .insert_adopted_signature(&grant, IDLE, at(1), &again)
+        .await;
     assert!(is_conflict(&result), "{result:?}");
     tx.rollback().await.unwrap();
     // A blob of another account can't be adopted.
@@ -788,7 +978,8 @@ pub(super) async fn old_adoptions_stay(store: Arc<dyn Store>) {
         ..again
     };
     let mut tx = s.store.begin().await.unwrap();
-    assert!(tx.insert_adopted_signature(&stolen).await.is_err());
+    let result = tx.insert_adopted_signature(&grant, IDLE, at(1), &stolen);
+    assert!(result.await.is_err());
 }
 
 pub(super) async fn recipient_actor_round_trips(store: Arc<dyn Store>) {
@@ -886,12 +1077,27 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
     s.queue(MailTarget::Sender(s.envelope.id), MailKind::Declined)
         .await;
     assert!(s.invited().await.is_empty());
-    let mail = s
-        .queue(MailTarget::Recipient(first), MailKind::Invitation)
+    // One that was dropped never went out. One that failed may have: the
+    // server can take a mail and the answer get lost.
+    for (status, counts) in [
+        (MailStatus::Dropped, false),
+        (MailStatus::Failed, true),
+        (MailStatus::Sent, true),
+    ] {
+        let mail = s
+            .queue(MailTarget::Recipient(second), MailKind::Invitation)
+            .await;
+        assert_eq!(s.invited().await, HashSet::from([second]), "queued");
+        assert!(tx!(s, tx => tx.finish_mail(mail.id, status)));
+        assert_eq!(s.invited().await.contains(&second), counts, "{status:?}");
+        if counts {
+            // Without the row of this round.
+            s.remove(2).await;
+            s.insert(&s.second).await;
+        }
+    }
+    s.queue(MailTarget::Recipient(first), MailKind::Invitation)
         .await;
-    assert_eq!(s.invited().await, HashSet::from([first]));
-    // It counts whatever became of it.
-    assert!(tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Sent)));
     assert_eq!(s.invited().await, HashSet::from([first]));
     let foreign = tx!(s, tx => tx.invited_recipients(AccountId::new(), s.envelope.id));
     assert!(foreign.is_empty());
@@ -920,7 +1126,7 @@ pub(super) async fn expired_signing_rows_go(store: Arc<dyn Store>) {
         let store = s.store.clone();
         async move {
             let mut tx = store.begin().await.unwrap();
-            tx.ended_session(id, secret).await.unwrap()
+            tx.session_for_redirect(id, secret).await.unwrap()
         }
     };
     assert!(s.holds(&ended, at(30)).await.is_some());
@@ -950,19 +1156,9 @@ async fn everything(s: &Signing) -> (SigningLinkRow, RecipientViewRow, SessionGr
     let grant = s.grant(1, &session).await;
     let saved = s.save(&grant, Uuid::new_v4(), 1, Some(json!(1))).await;
     assert_eq!(saved, Save::Saved);
-    let blob = blob_meta(&s.team.account);
-    let adopted = AdoptedSignatureRow {
-        id: Uuid::new_v4(),
-        guid: grant.at.guid,
-        initials: false,
-        method: "drawn".to_owned(),
-        font: None,
-        blob: blob.id,
-        sha256: hash(),
-        created_at: at(0),
-    };
-    tx!(s, tx => tx.insert_blob_meta(&blob));
-    tx!(s, tx => tx.insert_adopted_signature(&adopted));
+    let adopted = s.adoption(grant.at.guid).await;
+    let done = tx!(s, tx => tx.insert_adopted_signature(&grant, IDLE, at(1), &adopted));
+    assert_eq!(done, Checked::Done);
     let mail = s
         .queue(MailTarget::Recipient(grant.at.guid), MailKind::Invitation)
         .await;
@@ -985,7 +1181,9 @@ pub(super) async fn a_removed_recipient_leaves_only_the_trail(store: Arc<dyn Sto
     let mut tx = s.store.begin().await.unwrap();
     assert_eq!(tx.signing_link(link.token_hash, at(1)).await.unwrap(), None);
     assert_eq!(tx.recipient_view(view.token_hash).await.unwrap(), None);
-    let session = tx.ended_session(grant.session, grant.secret_hash).await;
+    let session = tx
+        .session_for_redirect(grant.session, grant.secret_hash)
+        .await;
     assert_eq!(session.unwrap(), None);
     assert!(tx.signing_values(&grant.at).await.unwrap().is_empty());
     assert!(tx.adopted_signatures(&grant.at).await.unwrap().is_empty());
@@ -1017,8 +1215,8 @@ pub(super) async fn cleanup_waits_for_nobody(store: Arc<dyn Store>) {
     let clean = async { tx!(s, tx => tx.delete_expired_signing(much_later)) };
     assert_eq!(timeout(RACE_WAIT, clean).await.expect("it waited"), 1);
     tx.commit().await.unwrap();
-    let left = tx!(s, tx => tx.ended_session(held.id, held.secret_hash));
+    let left = tx!(s, tx => tx.session_for_redirect(held.id, held.secret_hash));
     assert!(left.is_some());
-    assert!(tx!(s, tx => tx.ended_session(free.id, free.secret_hash)).is_none());
+    assert!(tx!(s, tx => tx.session_for_redirect(free.id, free.secret_hash)).is_none());
     assert_eq!(tx!(s, tx => tx.delete_expired_signing(much_later)), 1);
 }
