@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use harfrust::{Buffer, ClusterLevel, ShapeOptions, ShapePlan, ShaperFont};
+use harfrust::{Buffer, BufferFlags, ClusterLevel, ShapeOptions, ShapePlan, ShaperFont};
 use icu_properties::CodePointMapData;
 use icu_properties::props::JoiningType;
 use krilla::Document;
@@ -213,6 +213,8 @@ impl Face {
             Direction::LeftToRight => harfrust::Direction::LeftToRight,
             Direction::RightToLeft => harfrust::Direction::RightToLeft,
         });
+        // Under a sign without its letter, a shaper would put one that nobody typed.
+        buffer.set_flags(BufferFlags::DO_NOT_INSERT_DOTTED_CIRCLE);
         // The script, from the first letter that belongs to one.
         buffer.guess_segment_properties();
         let plan = self.plan(&buffer);
@@ -222,26 +224,22 @@ impl Face {
         let mut known = self.ink.lock().unwrap_or_else(PoisonError::into_inner);
         let mut outlines = None;
         let glyphs = buffer.glyph_infos().iter().zip(buffer.glyph_positions());
-        let mut glyphs: Vec<Glyph> = glyphs
-            .map(|(glyph, at)| Glyph {
-                id: glyph.glyph_id,
-                cluster: glyph.cluster as usize,
-                advance: at.x_advance,
-                offset: (at.x_offset, at.y_offset),
-                rise: at.y_advance,
-                ink: *known
-                    .entry(glyph.glyph_id)
-                    .or_insert_with(|| match glyph.glyph_id.into() {
-                        GlyphId::NOTDEF => None,
-                        id => outlines
-                            .get_or_insert_with(|| Outlines::new(font))
-                            .bounds(id),
-                    }),
-                inserted: false,
-            })
-            .collect();
-        mark_inserted(font, run, &mut glyphs);
-        Some(glyphs)
+        let glyphs = glyphs.map(|(glyph, at)| Glyph {
+            id: glyph.glyph_id,
+            cluster: glyph.cluster as usize,
+            advance: at.x_advance,
+            offset: (at.x_offset, at.y_offset),
+            rise: at.y_advance,
+            ink: *known
+                .entry(glyph.glyph_id)
+                .or_insert_with(|| match glyph.glyph_id.into() {
+                    GlyphId::NOTDEF => None,
+                    id => outlines
+                        .get_or_insert_with(|| Outlines::new(font))
+                        .bounds(id),
+                }),
+        });
+        Some(glyphs.collect())
     }
 
     /// Whether a character on its own has a visible glyph.
@@ -273,8 +271,8 @@ impl Face {
         plan
     }
 
-    /// What of a cluster would vanish from what someone signs, or look other than it
-    /// was typed. `inside` are the glyphs of the cluster.
+    /// What of a cluster would vanish from what someone signs. `inside` are the glyphs of
+    /// the cluster.
     ///
     /// A blank glyph alone is no loss. Fonts draw a vowel sign and the dot after it, or
     /// "->" for programmers, as one glyph and leave a blank one in the place of the
@@ -283,10 +281,6 @@ impl Face {
     ///   it into another glyph;
     /// - several characters with only blank glyphs;
     /// - a character that leaves no trace ([`lost`](Self::lost)).
-    ///
-    /// A sign without its letter is missing if the shaper puts it on a dotted circle,
-    /// which nobody typed. That holds for a value that is only a sign too: a font without
-    /// such a circle draws it alone, and if there is none, the value is refused.
     fn unseen(
         &self,
         font: &FontRef,
@@ -295,9 +289,6 @@ impl Face {
         cluster: Range<usize>,
         inside: &[&Glyph],
     ) -> Vec<Range<usize>> {
-        if inside.iter().any(|g| g.inserted) {
-            return vec![cluster];
-        }
         let text = &run[cluster.clone()];
         let visible = text.char_indices().filter(|(_, c)| !is_blank(*c));
         let blank: Vec<Range<usize>> = visible
@@ -397,36 +388,6 @@ impl Face {
 /// more only if fewer give other glyphs.
 const AROUND: [usize; 3] = [8, 32, 128];
 
-const CIRCLE: char = '\u{25cc}';
-
-/// Finds the dotted circles that aren't in the text: shapers put one under a sign
-/// without its letter.
-fn mark_inserted(font: &FontRef, run: &str, glyphs: &mut [Glyph]) {
-    let map = font.charmap();
-    let Some(circle) = map.map(CIRCLE).map(|glyph| glyph.to_u32()) else {
-        return;
-    };
-    if !glyphs.iter().any(|g| g.id == circle) {
-        return;
-    }
-    let mut starts: Vec<usize> = glyphs.iter().map(|g| g.cluster).collect();
-    starts.sort_unstable();
-    // How many are typed, by cluster.
-    let mut typed: HashMap<usize, usize> = HashMap::new();
-    for (at, c) in run.char_indices() {
-        if map.map(c).is_some_and(|glyph| glyph.to_u32() == circle) {
-            let next = starts.partition_point(|start| *start <= at);
-            *typed.entry(starts[next.max(1) - 1]).or_default() += 1;
-        }
-    }
-    for glyph in glyphs.iter_mut().filter(|g| g.id == circle) {
-        match typed.get_mut(&glyph.cluster) {
-            Some(left) if *left > 0 => *left -= 1,
-            _ => glyph.inserted = true,
-        }
-    }
-}
-
 /// The clusters of a run in the order of the text. A cluster is the text of one glyph
 /// or of several together. It ends where the next one starts.
 fn clusters<'a>(run: &str, glyphs: &'a [Glyph]) -> Vec<(Range<usize>, Vec<&'a Glyph>)> {
@@ -514,8 +475,6 @@ struct Glyph {
     rise: i32,
     /// See [`Outlines::bounds`]; also `None` for the glyph of a missing character.
     ink: Ink,
-    /// By the shaper, and not in the text.
-    inserted: bool,
 }
 
 type Ink = Option<Option<[f64; 4]>>;
@@ -523,7 +482,7 @@ type Ink = Option<Option<[f64; 4]>>;
 impl Glyph {
     /// Whether it shows something of the text.
     fn is_seen(&self) -> bool {
-        self.ink != Some(None) && !self.inserted
+        self.ink != Some(None)
     }
 }
 

@@ -512,6 +512,50 @@ fn each_loss_takes_the_next_font() {
     assert_eq!(runs(&laid.lines[0]), [(CJK, text.as_str())]);
 }
 
+/// A font that loses a letter in each choice is left for one that doesn't, before the
+/// whole text has been shaped once for each letter.
+#[test]
+fn choosing_anew_is_bounded() {
+    /// `LATIN` and `EMOJI` lose the first letter of a run; `CJK` loses nothing, but has
+    /// no `z`. Counts the characters it is asked about.
+    struct First(Cell<usize>);
+    impl Metrics for First {
+        fn measure(&self, _: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            Fake.measure(&LATIN, size, run, to)
+        }
+
+        fn missing(&self, font: &FontId, run: &str, _: Direction) -> Vec<Range<usize>> {
+            self.0.set(self.0.get() + run.len());
+            if *font == CJK {
+                return run.match_indices('z').map(|(at, _)| at..at + 1).collect();
+            }
+            run.starts_with('a').then_some(0..1).into_iter().collect()
+        }
+    }
+    // Only the others have the `z`.
+    for text in ["a".repeat(4000), "a".repeat(2000) + "z" + &"a".repeat(1999)] {
+        let m = First(Cell::new(0));
+        let area = room(500.0, 100_000.0);
+        let laid = lay_out(&text, &[LATIN, EMOJI, CJK], 10.0, area, &m).unwrap();
+        assert_eq!(texts(&laid).concat(), text);
+        for run in laid.lines.iter().flat_map(|l| &l.runs) {
+            assert!(m.missing(&run.font, &run.text, run.direction).is_empty());
+        }
+        assert!(m.0.get() < 500_000, "{}", m.0.get());
+    }
+    // Without a font that keeps all of it, the choice ends too.
+    let m = First(Cell::new(0));
+    let laid = lay_out(
+        &"a".repeat(4000),
+        &[LATIN, EMOJI],
+        10.0,
+        room(500.0, 100_000.0),
+        &m,
+    );
+    assert_eq!(laid, Err(LayoutError::NoGlyph('a')));
+    assert!(m.0.get() < 500_000, "{}", m.0.get());
+}
+
 /// A font may not call a joiner missing. If one does, the choice still ends.
 #[test]
 fn a_choice_that_changes_nothing_ends() {
@@ -530,8 +574,8 @@ fn a_choice_that_changes_nothing_ends() {
     assert_eq!(laid, Err(LayoutError::NoGlyph('\u{200d}')));
 }
 
-/// Unicode counts some vowel signs as letters of their own. Alone at the start of a
-/// line, a sign would stand on a dotted circle.
+/// Unicode counts some vowel signs as letters of their own. Such a sign stays with its
+/// letter where a line breaks.
 #[test]
 fn a_line_does_not_start_with_a_sign() {
     let text = "မာမာ မား";

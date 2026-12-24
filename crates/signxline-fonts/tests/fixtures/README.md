@@ -34,6 +34,6 @@ those of "قران", U+0622, U+064F, U+0651 and U+0653 from `NotoNaskhArabic-Reg
 outline for U+0622 and no rules that take it apart (`ccmp`).
 `deleting/a-deleting.ttf` has the letters of "محمد رس" from the same font, and a rule that
 deletes "ح". `devanagari/a-sans.ttf` has the letters of
-"सिंह अङ्कको" and U+25CC, and `devanagari/b-serif.ttf` those of "सिंह", without a dotted
-circle. `blank-letter/a-blank-letter.ttf` has the letters of "सिंह" from
+"सिंह अङ्कको अॅड." and U+25CC, and `devanagari/b-serif.ttf` those of "सिंह".
+`blank-letter/a-blank-letter.ttf` has the letters of "सिंह" from
 `NotoSansDevanagari-Regular.ttf`, with an empty outline for "स".

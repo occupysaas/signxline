@@ -264,7 +264,8 @@ fn height(tab: &TabBox) -> f32 {
 /// these, and if none does, the first that shows each character. A space or a sign
 /// between two letters or digits of one font takes that font if it can. The runs
 /// that this gives are checked again, since they can look different: what a font
-/// loses there goes to the next one, or is refused if there is none.
+/// loses there goes to the next one, or is refused if there is none. A font to which
+/// that happens several times comes after the others.
 ///
 /// Runs stand in the order of the Unicode Bidirectional Algorithm (UAX #9). The
 /// first letter with a direction sets that of its paragraph. Lines start at the
@@ -320,7 +321,7 @@ pub fn lay_out(
         .enumerate()
         .map(|(at, text)| Paragraph::new(at, text, &mut chooser))
         .collect::<Result<Vec<Paragraph>, LayoutError>>()?;
-    // Ends, since each time another character is noted as lost in one of the fonts.
+    // Ends, since a font may lose something only so often (`Paragraph::blame`).
     let (size, lines) = loop {
         // A letter can look different where a line breaks.
         let lost = match set(&paragraphs, fonts, size, area, m) {
@@ -334,13 +335,14 @@ pub fn lay_out(
             Err(Stop::Error(e)) => return Err(e),
             Err(Stop::Lost(lost)) => vec![lost],
         };
-        let mut changed = BTreeSet::new();
-        for lost in lost {
-            changed.insert(lost.paragraph);
-            paragraphs[lost.paragraph].lose(lost.part, lost.font)?;
+        for lost in &lost {
+            paragraphs[lost.paragraph].lose(lost.part.clone(), lost.font)?;
         }
-        for paragraph in changed {
-            paragraphs[paragraph].choose(&mut chooser)?;
+        let blamed: BTreeSet<usize> = lost.iter().map(|lost| lost.font).collect();
+        // A font can lose a letter in each paragraph, one after the other.
+        for p in &mut paragraphs {
+            p.blame(&blamed)?;
+            p.choose(&mut chooser)?;
         }
     };
     let mut used = Vec::new();
@@ -355,6 +357,11 @@ pub fn lay_out(
         lines,
     })
 }
+
+/// After losing something in this many choices, a font comes after the others, and after
+/// twice as many the text is refused. A letter that is lost only at the end of a run
+/// would else make its neighbour the next one to be lost, through all of the text.
+const MAX_LOSSES: usize = 4;
 
 /// Why lines can't be set.
 enum Stop {
@@ -564,6 +571,10 @@ struct Paragraph<'a> {
     fonts: Vec<usize>,
     /// Where a character starts, and a font that doesn't show it there.
     lost: BTreeSet<(usize, usize)>,
+    /// In how many choices each font lost something.
+    losses: Vec<usize>,
+    /// The fonts in the order in which they are tried.
+    order: Vec<usize>,
 }
 
 impl<'a> Paragraph<'a> {
@@ -596,6 +607,8 @@ impl<'a> Paragraph<'a> {
             scripts: scripts(text),
             fonts: vec![0; text.len()],
             lost: BTreeSet::new(),
+            losses: vec![0; chooser.fonts.len()],
+            order: (0..chooser.fonts.len()).collect(),
         };
         paragraph.choose(chooser)?;
         Ok(paragraph)
@@ -615,8 +628,26 @@ impl<'a> Paragraph<'a> {
         }
     }
 
+    /// Counts a choice in which these fonts lost something. One that does so again and
+    /// again is then used only for what no other font shows; a font that loses nothing
+    /// keeps its place, so what it can draw isn't refused.
+    fn blame(&mut self, fonts: &BTreeSet<usize>) -> Result<(), LayoutError> {
+        for font in fonts {
+            self.losses[*font] += 1;
+            if self.losses[*font] >= 2 * MAX_LOSSES {
+                let first = self.lost.iter().find(|(_, f)| f == font);
+                let at = first.map_or(0, |(at, _)| *at);
+                return Err(LayoutError::NoGlyph(self.char(at)));
+            }
+        }
+        let losses = &self.losses;
+        self.order
+            .sort_by_key(|font| (losses[*font] >= MAX_LOSSES, *font));
+        Ok(())
+    }
+
     /// Chooses the fonts, and does so again without those that turn out to lose a
-    /// character in its run. Ends, since each time more characters are noted as lost.
+    /// character in its run.
     fn choose(&mut self, chooser: &mut Chooser<'a>) -> Result<(), LayoutError> {
         loop {
             self.choose_once(chooser)?;
@@ -634,9 +665,11 @@ impl<'a> Paragraph<'a> {
             if lost.is_empty() {
                 return Ok(());
             }
+            let blamed = lost.iter().map(|(_, font)| *font).collect();
             for (part, font) in lost {
                 self.lose(part, font)?;
             }
+            self.blame(&blamed)?;
         }
     }
 
@@ -699,22 +732,23 @@ impl<'a> Paragraph<'a> {
         word: Range<usize>,
         letters: Range<usize>,
     ) -> Result<(), LayoutError> {
-        let all = 0..chooser.fonts.len();
-        if let Some(font) = all.clone().find(|f| self.shows(chooser, *f, &word)) {
+        let mut all = self.order.iter().copied();
+        if let Some(font) = all.find(|f| self.shows(chooser, *f, &word)) {
             self.fonts[word].fill(font);
             return Ok(());
         }
         let (text, to) = (&self.text[word.clone()], direction(self.levels[word.start]));
+        let of = |font: &usize| (*font, chooser.missing(*font, text, to).to_vec());
+        let missing: Vec<(usize, Vec<Range<usize>>)> = self.order.iter().map(of).collect();
         for letter in letters {
             let letter = self.letter(letter);
             let within = letter.start - word.start..letter.end - word.start;
-            let shows = |font: &usize| {
-                let missing = chooser.missing(*font, text, to);
+            let shows = |(font, missing): &&(usize, Vec<Range<usize>>)| {
                 let apart = |m: &Range<usize>| m.end <= within.start || within.end <= m.start;
-                missing.iter().all(apart) && !self.has_lost(*font, &letter)
+                !self.has_lost(*font, &letter) && missing.iter().all(apart)
             };
-            match all.clone().find(shows) {
-                Some(font) => self.fonts[letter].fill(font),
+            match missing.iter().find(shows) {
+                Some((font, _)) => self.fonts[letter].fill(*font),
                 None => self.choose_letter(chooser, letter)?,
             }
         }
@@ -728,14 +762,15 @@ impl<'a> Paragraph<'a> {
         chooser: &mut Chooser<'a>,
         letter: Range<usize>,
     ) -> Result<(), LayoutError> {
-        let all = 0..chooser.fonts.len();
-        if let Some(font) = all.clone().find(|f| self.shows(chooser, *f, &letter)) {
+        let mut all = self.order.iter().copied();
+        if let Some(font) = all.find(|f| self.shows(chooser, *f, &letter)) {
             self.fonts[letter].fill(font);
             return Ok(());
         }
         for (i, c) in self.text[letter.clone()].char_indices() {
             let part = letter.start + i..letter.start + i + c.len_utf8();
-            let font = all.clone().find(|f| self.shows(chooser, *f, &part));
+            let mut all = self.order.iter().copied();
+            let font = all.find(|f| self.shows(chooser, *f, &part));
             self.fonts[part].fill(font.ok_or(LayoutError::NoGlyph(c))?);
         }
         Ok(())

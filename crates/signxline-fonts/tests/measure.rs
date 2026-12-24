@@ -436,32 +436,76 @@ fn a_blank_letter_is_missing_beside_a_sign() {
     assert_eq!(runs_in(&[blank], "हिं"), Ok(vec![(0, "हिं".to_owned())]));
 }
 
-/// A shaper puts a dotted circle under a sign without its letter. Nobody typed it, so
-/// that font doesn't draw the sign, not even if it is the whole value.
+/// Shapers would put a dotted circle under a sign without its letter, and between "अ"
+/// and "ॅ", which many people type for "ॲ". Nobody typed it, so there is none, in what is
+/// measured and in what is drawn.
 #[test]
-fn a_circle_that_nobody_typed_is_refused() {
-    let [sans, serif] = devanagari();
-    for (text, sign) in [
-        ("\u{902}", '\u{902}'),
-        ("\u{93f}स", '\u{93f}'),
-        ("स \u{902}", '\u{902}'),
-        // Only one of the two is typed.
-        ("\u{902}स\u{25cc}", '\u{902}'),
+fn no_circle_is_drawn_that_nobody_typed() {
+    let [sans, _] = devanagari();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::copy(sans, folder.path().join("a.ttf")).unwrap();
+    let fonts = Fonts::load(Some(folder.path())).unwrap();
+    let font = fonts.chain("Arial", false)[3];
+    let glyphs = |run: &str| -> Vec<u32> {
+        let glyphs = fonts.shape(&font, run, direction(run)).unwrap();
+        glyphs.iter().map(|g| g.glyph_id.to_u32()).collect()
+    };
+    let circle = glyphs("\u{25cc}")[0];
+    for (text, typed) in [
+        ("अॅड.", 0),
+        ("अॅड. सिंह", 0),
+        ("\u{902}", 0),
+        ("\u{945}", 0),
+        ("\u{94d}", 0),
+        ("\u{93f}स", 0),
+        ("स \u{902}", 0),
+        ("\u{25cc}", 1),
+        ("\u{902}स\u{25cc}", 1),
+        ("\u{25cc}\u{902}\u{25cc}\u{902}", 2),
     ] {
-        let refused = Err(LayoutError::NoGlyph(sign));
-        assert_eq!(runs_in(from_ref(&sans), text), refused, "{text}");
+        let drawn = glyphs(text);
+        let circles = drawn.iter().filter(|id| **id == circle).count();
+        assert_eq!(circles, typed, "{text}");
+        assert_eq!(fonts.missing(&font, text, direction(text)), []);
+        stays_inside(&fonts, font, text);
     }
-    // This font has no such circle, and draws the sign alone.
-    let laid = runs_in(&[sans.clone(), serif], "\u{902}");
-    assert_eq!(laid, Ok(vec![(1, "\u{902}".to_owned())]));
-    for text in [
-        "\u{25cc}",
-        "\u{25cc}\u{902}",
-        "\u{25cc}\u{902}\u{25cc}\u{902}",
-    ] {
-        let whole = Ok(vec![(0, text.to_owned())]);
-        assert_eq!(runs_in(from_ref(&sans), text), whole, "{text}");
+    // A line that starts with a sign, after a break that was typed or at a space.
+    for (text, last) in [("स\n\u{902}स", "\u{902}स"), ("सस \u{93f}स", " \u{93f}स")] {
+        assert_eq!(stays_inside(&fonts, font, text), last);
     }
+}
+
+/// Draws a text in areas of several sizes and looks at the pixels: signs can reach back
+/// over the pen's start. Gives the last line in the narrowest one.
+fn stays_inside(fonts: &Fonts, font: FontId, text: &str) -> String {
+    let mut last = String::new();
+    for (size, width) in [(40.0, 400.0), (40.0, 60.0), (24.0, 30.0)] {
+        let area = Area {
+            x: PEN.0,
+            y: 10.0,
+            width,
+            height: 180.0,
+            one_line: false,
+        };
+        let laid = lay_out(text, &[font], size, area, fonts).unwrap();
+        let pdf = common::page(|surface| {
+            for line in &laid.lines {
+                let mut pen = line.x;
+                for run in &line.runs {
+                    common::draw_run(surface, fonts, run, (pen, line.baseline), laid.size);
+                    let extent = fonts.measure(&run.font, laid.size, &run.text, run.direction);
+                    pen += extent.unwrap().advance;
+                }
+            }
+        });
+        let [left, top, right, bottom] = visible(pdf).unwrap();
+        let seen = format!("{text} {area:?}: {left} {top} {right} {bottom}");
+        assert!(left >= -0.2 && right <= width + 0.2, "{seen}");
+        assert!(PEN.1 + top >= area.y - 0.2, "{seen}");
+        assert!(PEN.1 + bottom <= area.y + area.height + 0.2, "{seen}");
+        last = laid.lines.last().unwrap().text();
+    }
+    last
 }
 
 fn devanagari() -> [PathBuf; 2] {
