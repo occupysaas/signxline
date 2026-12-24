@@ -249,6 +249,16 @@ ok "they start everything"
 account=$(sed -n 's/^account=//p' "$tmp/readme.log")
 cd "$tmp/tree/examples"
 secrets=$PWD/secrets
+# Pasted once more, in a shell that goes on after an error. A new master key
+# would make every stored document unreadable.
+sed '/^docker compose up/,$d' "$tmp/readme.sh" >"$tmp/again.sh"
+grep -q master_key "$tmp/again.sh" || stop "the README makes the secrets before it starts the server"
+before=$(sha256sum "$secrets"/*)
+for shell in bash zsh; do
+	command -v "$shell" >/dev/null || continue
+	(cd "$tmp/tree" && "$shell" "$tmp/again.sh") >"$tmp/again.log" 2>&1 || true
+	same "a second run keeps the secrets ($shell)" "$(sha256sum "$secrets"/*)" "$before"
+done
 base=https://localhost:$SIGNXLINE_PORT
 container() { docker compose ps -a -q "$1"; }
 server=$(container server)

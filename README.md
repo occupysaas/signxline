@@ -107,12 +107,14 @@ Then make the secrets, each a file of its own, and start everything:
 <!-- scripts/test-image.sh runs the blocks between these two comments as they are. -->
 ```bash
 cd examples
-mkdir -m 700 secrets
-docker compose run --rm -T setup keys generate-master > secrets/master_key
-head -c 24 /dev/urandom | base64 > secrets/db_password
-head -c 24 /dev/urandom | base64 > secrets/admin_password
-docker compose run --rm -T certificate | tar -xf - -C secrets
-chmod a+r compose.config.yaml secrets/*
+mkdir -m 700 secrets && (
+  docker compose run --rm -T setup keys generate-master > secrets/master_key
+  head -c 24 /dev/urandom | base64 > secrets/db_password
+  head -c 24 /dev/urandom | base64 > secrets/admin_password
+  docker compose run --rm -T certificate | tar -xf - -C secrets
+  chmod 444 secrets/*
+)
+chmod a+r compose.config.yaml
 docker compose up -d
 curl --cacert secrets/ca.crt --retry 30 --retry-all-errors --fail https://localhost:8443/readyz
 ```
@@ -128,7 +130,8 @@ docker compose run --rm -T server user create --email admin@example.test --name 
 <!-- end of what scripts/test-image.sh runs -->
 
 - **Keep `secrets/master_key` safe, and apart from the backups.** Without it
-  nobody can read the stored documents. The folder is closed to other users;
+  nobody can read the stored documents, so the commands make secrets only when
+  there is no `secrets` folder yet. The folder is closed to other users;
   the files in it are readable, as the programs in the containers run as users
   of their own.
 - The certificate is for `localhost` and for trying things out. For a real

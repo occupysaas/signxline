@@ -1366,8 +1366,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - Base: Debian 13 (`trixie-slim`), pinned by digest like the image that
     compiles. For `linux/amd64` and `linux/arm64`; both are compiled on the
     machine's own platform, not emulated. Two builds of one commit are not
-    the same bit for bit: the compiler's packages come from Debian's live
-    mirror, and nothing pins them to a day.
+    the same bit for bit: the compiler's packages and the CA certificates in the
+    image come from Debian's live mirror, and nothing pins them to a day.
   - User 10001, without a name. The root can be read-only and all capabilities
     dropped. `/data` is the only place it writes to.
   - The configuration is `/etc/signxline/config.yaml`. The one inside sets
