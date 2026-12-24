@@ -28,8 +28,8 @@ use signxline_core::{RecipientIdGuid, UserId};
 use signxline_mail::{MailError, Mailer, Vars, render};
 use signxline_oauth::random;
 use signxline_store::{
-    Account, EnvelopeRow, Job, MailRow, MailStatus, MailTarget, RecipientRow, SigningLinkRow,
-    StoreError, Tx, Viewer,
+    Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
+    SigningLinkRow, StoreError, Tx, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -38,21 +38,21 @@ use crate::session::own_or;
 use crate::state::SigningState;
 
 /// Sends the mail of `job`. One that is gone or has ended is done; one that no
-/// longer applies is dropped. After the last attempt the mail is given up, once.
-/// The envelope's trail says so, and whether the mail may have arrived: by this
-/// attempt or an earlier one.
+/// longer applies is dropped. A mail that isn't sent stays queued: the caller
+/// may have lost the job to another worker, who sends it. So the caller records
+/// the failure first, which only the job's owner can, and once the job has
+/// failed for good calls [`settle`].
 pub async fn run(
     state: &SigningState,
     mailer: &dyn Mailer,
     job: &Job,
     now: OffsetDateTime,
 ) -> Result<(), JobFailure> {
-    let id = job.payload.get("mail").and_then(Value::as_str);
-    let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
+    let Some(id) = mail_of(job) else {
         let error = "the mail job's payload is not valid";
         return Err(JobFailure::Permanent(error.to_owned()));
     };
-    let failure = match send(state, mailer, id, now).await {
+    Err(match send(state, mailer, id, now).await {
         Ok(()) => return Ok(()),
         Err(Failure::NotSent(failure)) => failure,
         Err(Failure::Refused(failure)) => {
@@ -62,20 +62,12 @@ pub async fn run(
             }
             failure
         }
-        // It hasn't failed. After the last attempt `settle_failed` ends it.
+        // It hasn't failed. After the last attempt [`settle`] ends it.
         Err(Failure::NotRecorded(e)) => {
             tracing::warn!(mail = %id, error = %e, "a mail that was sent could not be recorded");
-            return Err(retry(e));
+            retry(e)
         }
-    };
-    let last = job.attempts >= job.max_attempts;
-    if (last || matches!(failure, JobFailure::Permanent(_)))
-        && let Err(e) = give_up(state, id, now_millis(&*state.api.oauth.clock)).await
-    {
-        // `settle_failed` finds it.
-        tracing::warn!(mail = %id, error = %e, "a mail that failed could not be recorded");
-    }
-    Err(failure)
+    })
 }
 
 /// Why a mail isn't recorded as sent.
@@ -94,9 +86,32 @@ impl From<JobFailure> for Failure {
     }
 }
 
-/// Gives up the mails whose job has failed without saying so: its worker died
-/// at the last attempt, or the result could not be recorded. Returns how many.
-/// One that can't be ended is left for the next call.
+/// Gives up the mail of `job` if that has failed for good, once. The envelope's
+/// trail says so, and whether the mail may have arrived, by whichever attempt.
+/// False if there was nothing to end.
+pub async fn settle(
+    state: &SigningState,
+    job: &Job,
+    now: OffsetDateTime,
+) -> Result<bool, JobFailure> {
+    let stored = state.api.store.get_job(job.id).await.map_err(retry)?;
+    if stored.is_none_or(|job| job.status != JobStatus::Failed) {
+        return Ok(false);
+    }
+    match mail_of(job) {
+        Some(id) => give_up(state, id, now).await.map_err(retry),
+        None => Ok(false),
+    }
+}
+
+fn mail_of(job: &Job) -> Option<Uuid> {
+    let id = job.payload.get("mail").and_then(Value::as_str);
+    id.and_then(|id| Uuid::parse_str(id).ok())
+}
+
+/// [`settle`] for every job that has failed and still has its mail: the worker
+/// died, or the result could not be recorded. Returns how many it ended. One
+/// that can't be ended is left for the next call.
 pub async fn settle_failed(state: &SigningState, now: OffsetDateTime) -> Result<u64, JobFailure> {
     let mut tx = state.api.store.begin().await.map_err(retry)?;
     let mails = tx.mails_of_failed_jobs().await.map_err(retry)?;
@@ -126,8 +141,7 @@ struct Held {
     invited: HashSet<RecipientIdGuid>,
 }
 
-/// Locks the mail's envelope and reads both. None if the mail is gone or has
-/// ended.
+/// Locks the mail's envelope and reads both. None if the mail is gone.
 async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreError> {
     let Some(place) = tx.mail_place(id).await? else {
         return Ok(None);
@@ -153,9 +167,6 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
     let Some(envelope) = tx.get_envelope(account.id, place.envelope, &viewer).await? else {
         return Ok(None);
     };
-    if place.mail.status != MailStatus::Queued {
-        return Ok(None);
-    }
     Ok(Some(Held {
         recipients: tx.recipients(account.id, &viewer, place.envelope).await?,
         mail: place.mail,
@@ -168,6 +179,10 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
 }
 
 impl Held {
+    fn queued(&self) -> bool {
+        self.mail.status == MailStatus::Queued
+    }
+
     fn recipient(&self, guid: RecipientIdGuid) -> Option<&RecipientRow> {
         self.recipients.iter().find(|r| r.recipient_id_guid == guid)
     }
@@ -211,7 +226,8 @@ impl Held {
         }
     }
 
-    /// Ends the mail as `status` and records how. False if it had ended.
+    /// Ends the mail as `status` and records how. False if it had ended, or was
+    /// sent already.
     async fn finish(
         &self,
         tx: &mut (dyn Tx + '_),
@@ -251,6 +267,9 @@ async fn send(
     let Some(held) = hold(&mut *tx, id).await.map_err(retry)? else {
         return Ok(());
     };
+    if !held.queued() {
+        return Ok(());
+    }
     if !held.applies() {
         // One that nobody got needs no word.
         let dropped = match held.in_doubt {
@@ -361,7 +380,9 @@ async fn give_up(state: &SigningState, id: Uuid, now: OffsetDateTime) -> Result<
     end(state, id, false, now).await
 }
 
-/// Ends the mail if it is still queued: as sent, or given up.
+/// Ends the mail: as sent, or given up if it is still queued. One that was
+/// dropped or given up meanwhile was sent all the same, if a mail server took
+/// it from a worker that had lost the job. False if there was nothing to end.
 async fn end(
     state: &SigningState,
     id: Uuid,
@@ -374,7 +395,8 @@ async fn end(
     };
     let (status, end) = match sent {
         true => (MailStatus::Sent, MailEnd::Sent),
-        false => (MailStatus::Failed, held.given_up()),
+        false if held.queued() => (MailStatus::Failed, held.given_up()),
+        false => return Ok(false),
     };
     let ended = held.finish(&mut *tx, state, status, end, now).await?;
     tx.commit().await?;

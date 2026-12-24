@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use common::{Signing, signer, signing, token_in};
 use serde_json::json;
@@ -11,10 +13,11 @@ use signxline_api::jobs::JobFailure;
 use signxline_core::EnvelopeId;
 use signxline_core::audit::Actor;
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
-use signxline_mail::MailError;
+use signxline_mail::{MailError, Mailer, Message};
 use signxline_oauth::{Clock, random};
-use signxline_signing::deliver::settle_failed;
-use signxline_store::{DELIVER_MAIL_KIND, Job, LinkUse, MailStatus};
+use signxline_signing::deliver::{self, settle, settle_failed};
+use signxline_store::{DELIVER_MAIL_KIND, Job, LinkUse, MailStatus, StoreError};
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 fn mail_id(job: &Job) -> Uuid {
@@ -105,9 +108,6 @@ async fn token_is_made_at_the_send() {
 /// The link's row is there, committed, when the mail goes out.
 #[tokio::test]
 async fn the_link_is_stored_first() {
-    use async_trait::async_trait;
-    use signxline_mail::{Mailer, Message};
-
     struct Opens<'a>(&'a Signing);
     #[async_trait]
     impl Mailer for Opens<'_> {
@@ -141,7 +141,7 @@ async fn the_link_is_stored_first() {
     s.sent(vec![signer(1, 1)]).await;
     let job = s.jobs().await.remove(0);
     let opens = Opens(&s);
-    let sent = signxline_signing::deliver::run(&s.state, &opens, &job, s.env.clock.now());
+    let sent = deliver::run(&s.state, &opens, &job, s.env.clock.now());
     sent.await.unwrap();
 }
 
@@ -292,7 +292,7 @@ async fn giving_up_is_recorded() {
     let job = s.jobs().await.remove(0);
     assert_eq!((job.attempts, job.max_attempts), (1, 12));
     s.mailer.answer(refused());
-    let failed = s.deliver(&job).await;
+    let failed = s.work(&job).await;
     assert_eq!(failed, Err(JobFailure::Permanent("refused".to_owned())));
     assert_eq!(status(&s, &job).await, MailStatus::Failed);
     let failure = [event("mail_failed", "invitation", Some("1"))];
@@ -305,7 +305,7 @@ async fn giving_up_is_recorded() {
         assert!(events(&s, envelope).await.is_empty());
         job.attempts = attempt;
         s.mailer.answer(temporary());
-        let failed = s.deliver(&job).await;
+        let failed = s.work(&job).await;
         assert!(matches!(failed, Err(JobFailure::Retry(_))));
     }
     assert_eq!(status(&s, &job).await, MailStatus::Failed);
@@ -335,11 +335,6 @@ async fn a_worker_dies_on_the_last_try() {
 /// taken the mail, leaves it queued; whoever has the job next sends it.
 #[tokio::test]
 async fn a_stopped_worker_loses_no_mail() {
-    use async_trait::async_trait;
-    use signxline_mail::{Mailer, Message};
-    use std::sync::Mutex;
-    use tokio::sync::Notify;
-
     struct Hangs {
         takes: bool,
         taken: Mutex<Vec<Message>>,
@@ -370,7 +365,7 @@ async fn a_stopped_worker_loses_no_mail() {
             reached: Notify::new(),
         };
         {
-            let run = signxline_signing::deliver::run(&s.state, &hangs, &job, s.env.clock.now());
+            let run = deliver::run(&s.state, &hangs, &job, s.env.clock.now());
             tokio::pin!(run);
             tokio::select! {
                 _ = &mut run => panic!("it hangs"),
@@ -422,7 +417,7 @@ async fn no_end_for_whoever_was_not_invited() {
             if let Some(answer) = &answer {
                 for job in &invitations {
                     s.mailer.answer(answer.clone());
-                    assert!(s.deliver(job).await.is_err());
+                    assert!(s.work(job).await.is_err());
                 }
                 assert_eq!(s.mailer.take().len(), 2);
             }
@@ -512,7 +507,7 @@ async fn attempt(s: &Signing, job: &Job, how: Attempt) {
     if how == Attempt::Unrecorded {
         refuse(s, Some(mail_id(job)));
     }
-    let done = s.deliver(job).await;
+    let done = s.work(job).await;
     assert_eq!(done.is_ok(), how == Attempt::Taken, "{how:?}: {done:?}");
     refuse(s, None);
     assert_eq!(s.mailer.take().len(), 1);
@@ -605,17 +600,158 @@ async fn a_refusal_is_known_before_the_end() {
     let envelope = s.sent(vec![signer(1, 1)]).await;
     let job = s.jobs().await.remove(0);
     s.mailer.answer(refused());
-    refuse(&s, Some(mail_id(&job)));
-    assert!(s.deliver(&job).await.is_err());
-    refuse(&s, None);
+    let failed = s.deliver(&job).await;
+    assert!(matches!(failed, Err(JobFailure::Permanent(_))));
+    // Whoever runs a job doesn't end its mail.
+    assert_eq!(status(&s, &job).await, MailStatus::Queued);
+    let now = s.env.clock.now();
+    assert_eq!(settle(&s.state, &job, now).await, Ok(false));
     assert!(events(&s, envelope).await.is_empty());
+
     let lease = job.lease.clone().unwrap();
     let store = &s.env.store;
     store.fail_job(job.id, &lease, "x", true).await.unwrap();
-    let now = s.env.clock.now();
-    assert_eq!(settle_failed(&s.state, now).await, Ok(1));
+    refuse(&s, Some(mail_id(&job)));
+    assert!(settle(&s.state, &job, now).await.is_err());
+    refuse(&s, None);
+    assert!(events(&s, envelope).await.is_empty());
+    // By whoever comes first.
+    assert_eq!(settle(&s.state, &job, now).await, Ok(true));
+    assert_eq!(settle_failed(&s.state, now).await, Ok(0));
     let failure = [event("mail_failed", "invitation", Some("1"))];
     assert_eq!(events(&s, envelope).await, failure);
+}
+
+/// A mail server that says when it has a mail, and answers when it is told to.
+struct Slow {
+    reached: Notify,
+    answer: tokio::sync::Mutex<oneshot::Receiver<Result<(), MailError>>>,
+}
+
+impl Slow {
+    fn new() -> (Slow, oneshot::Sender<Result<(), MailError>>) {
+        let (tell, answer) = oneshot::channel();
+        let slow = Slow {
+            reached: Notify::new(),
+            answer: tokio::sync::Mutex::new(answer),
+        };
+        (slow, tell)
+    }
+}
+
+#[async_trait]
+impl Mailer for Slow {
+    fn message_id(&self, mail: Uuid) -> String {
+        format!("{mail}@example.test")
+    }
+    async fn send(&self, _: &Message) -> Result<(), MailError> {
+        self.reached.notify_one();
+        (&mut *self.answer.lock().await).await.unwrap()
+    }
+}
+
+/// Claims the mail job that is due, for a worker that loses its lease.
+async fn job_for_a_moment(s: &Signing) -> Job {
+    let lease = StdDuration::from_millis(100);
+    let claimed = s.env.store.claim_jobs("a", &[DELIVER_MAIL_KIND], 1, lease);
+    let job = claimed.await.unwrap().remove(0);
+    tokio::time::sleep(lease * 2).await;
+    job
+}
+
+/// Lets `run` go on until `slow` has the mail.
+async fn sending<T: std::fmt::Debug>(mut run: impl Future<Output = T> + Unpin, slow: &Slow) {
+    tokio::select! {
+        done = &mut run => panic!("it waits: {done:?}"),
+        () = slow.reached.notified() => {}
+    }
+}
+
+/// The first worker has lost its lease and is refused, for good or at the last
+/// attempt. The mail is the second one's, before it starts and while it sends.
+#[tokio::test]
+async fn whoever_lost_the_job_ends_no_mail() {
+    let s = signing().await;
+    let now = s.env.clock.now();
+    for answer in [refused(), temporary()] {
+        for second_sends in [false, true] {
+            let what = format!("{answer:?} {second_sends}");
+            let envelope = s.sent(vec![signer(1, 1)]).await;
+            let mut first = job_for_a_moment(&s).await;
+            first.attempts = first.max_attempts;
+            let ((slow_1, tell_1), (slow_2, tell_2)) = (Slow::new(), Slow::new());
+            let mut run_1 = Box::pin(deliver::run(&s.state, &slow_1, &first, now));
+            sending(&mut run_1, &slow_1).await;
+            let second = s.jobs().await.remove(0);
+            assert_eq!(second.id, first.id);
+            let mut run_2 = Box::pin(deliver::run(&s.state, &slow_2, &second, now));
+            if second_sends {
+                sending(&mut run_2, &slow_2).await;
+            }
+
+            tell_1.send(answer.clone()).unwrap();
+            assert!(run_1.await.is_err(), "{what}");
+            let lease = first.lease.as_deref().unwrap();
+            let lost = s.env.store.fail_job(first.id, lease, "x", true).await;
+            assert!(matches!(lost, Err(StoreError::LeaseLost)));
+            assert!(events(&s, envelope).await.is_empty(), "{what}");
+
+            if !second_sends {
+                sending(&mut run_2, &slow_2).await;
+            }
+            tell_2.send(Ok(())).unwrap();
+            run_2.await.unwrap();
+            let sent = [event("mail_sent", "invitation", Some("1"))];
+            assert_eq!(events(&s, envelope).await, sent, "{what}");
+            assert_eq!(status(&s, &first).await, MailStatus::Sent);
+        }
+    }
+}
+
+/// The mail server takes the mail of a worker that has lost its job, after the
+/// mail was dropped or given up in doubt, or sent by another: the trail has it,
+/// once, and they count as invited.
+#[tokio::test]
+async fn a_mail_that_was_taken_late_was_sent() {
+    let s = signing().await;
+    let unknown = event("mail_unconfirmed", "invitation", Some("1"));
+    let sent = event("mail_sent", "invitation", Some("1"));
+    for (how, wanted) in [
+        ("dropped", vec![unknown.clone(), sent.clone()]),
+        ("given up", vec![unknown, sent.clone()]),
+        ("sent", vec![sent]),
+    ] {
+        let envelope = s.sent(vec![signer(1, 1)]).await;
+        let first = job_for_a_moment(&s).await;
+        let (slow, tell) = Slow::new();
+        let mut run = Box::pin(deliver::run(&s.state, &slow, &first, s.env.clock.now()));
+        sending(&mut run, &slow).await;
+        let mut second = s.jobs().await.remove(0);
+        match how {
+            "dropped" => {
+                s.void(envelope).await;
+                s.work(&second).await.unwrap();
+                assert_eq!(status(&s, &first).await, MailStatus::Dropped);
+            }
+            "given up" => {
+                second.attempts = second.max_attempts;
+                s.mailer.answer(temporary());
+                assert!(s.work(&second).await.is_err());
+                assert_eq!(status(&s, &first).await, MailStatus::Failed);
+            }
+            _ => s.work(&second).await.unwrap(),
+        }
+        tell.send(Ok(())).unwrap();
+        run.await.unwrap();
+        assert_eq!(events(&s, envelope).await, wanted, "{how}");
+        assert_eq!(status(&s, &first).await, MailStatus::Sent, "{how}");
+        s.mailer.take();
+        if how != "dropped" {
+            s.void(envelope).await;
+        }
+        let told: Vec<_> = s.mails().await.into_iter().map(|m| m.to).collect();
+        assert_eq!(told, ["signer1@example.test"], "{how}");
+    }
 }
 
 /// One mail that can't be settled doesn't keep the others.

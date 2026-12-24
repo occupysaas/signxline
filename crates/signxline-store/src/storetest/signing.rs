@@ -2076,6 +2076,17 @@ pub(super) async fn mails_end_once(store: Arc<dyn Store>) {
         assert!(!tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Failed)));
         let ended = tx!(s, tx => tx.mail(mail.id)).unwrap();
         assert_eq!(ended.status, status);
+        // The server took it after all: a fact, once.
+        let news = status != MailStatus::Sent;
+        assert_eq!(
+            tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Sent)),
+            news
+        );
+        for status in [MailStatus::Sent, MailStatus::Dropped] {
+            assert!(!tx!(s, tx => tx.finish_mail(mail.id, status)));
+        }
+        let ended = tx!(s, tx => tx.mail(mail.id)).unwrap();
+        assert_eq!(ended.status, MailStatus::Sent);
     }
     assert!(!tx!(s, tx => tx.finish_mail(Uuid::new_v4(), MailStatus::Sent)));
 

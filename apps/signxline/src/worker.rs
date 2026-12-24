@@ -32,9 +32,10 @@ use crate::App;
 use crate::config::email_config;
 use crate::server::signing_state;
 
-/// How often the workers look for access codes whose check never came back. It
-/// is one read by index, so it needs no job.
-const LOST_CODES_PERIOD: Duration = Duration::from_secs(60);
+/// How often the workers look for what a dead one has left: access codes whose
+/// check never came back, and mails whose job has failed. It is two reads by
+/// index, so it needs no job.
+const SETTLE_PERIOD: Duration = Duration::from_secs(60);
 
 const POLL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(60);
@@ -77,6 +78,10 @@ const CONNECT_CLEANUP_PERIOD: Duration = Duration::from_secs(86_400);
 #[async_trait]
 pub trait JobHandler: Send + Sync {
     async fn run(&self, app: &App, job: &Job) -> Result<(), JobError>;
+
+    /// Called once it is recorded that `job` has failed for good, by the worker
+    /// that owned it. If that one dies first, nobody calls it.
+    async fn failed(&self, _app: &App, _job: &Job) {}
 }
 
 #[derive(Debug)]
@@ -141,7 +146,7 @@ impl WorkerPool {
             }
         }
         if self.handlers.contains_key(CLEANUP_KIND) {
-            periodic.spawn(watch_lost_codes(self.app.clone(), shutdown.clone()));
+            periodic.spawn(watch_unsettled(self.app.clone(), shutdown.clone()));
         }
         let mut running = JoinSet::new();
         loop {
@@ -209,16 +214,24 @@ async fn settle_lost_codes(state: &SigningState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Runs [`entry::settle_lost_codes`] at once and then each
-/// [`LOST_CODES_PERIOD`], until `shutdown` is cancelled: the sender should hear
-/// of a locked recipient while the lock lasts. An error is logged and never
-/// stops the pool.
-async fn watch_lost_codes(app: Arc<App>, shutdown: CancellationToken) {
+async fn settle_failed_mails(state: &SigningState, now: OffsetDateTime) -> Result<(), JobFailure> {
+    let settled = deliver::settle_failed(state, now).await?;
+    if settled > 0 {
+        tracing::warn!(settled, "mails whose worker died are given up");
+    }
+    Ok(())
+}
+
+/// Runs [`entry::settle_lost_codes`] and [`deliver::settle_failed`] at once and
+/// then each [`SETTLE_PERIOD`], until `shutdown` is cancelled: the sender should
+/// hear of a locked recipient while the lock lasts, and of a mail that failed.
+/// An error is logged and never stops the pool.
+async fn watch_unsettled(app: Arc<App>, shutdown: CancellationToken) {
     let state = match signing_state(&app) {
         Ok(state) => state,
         // `serve` has refused to start on it already.
         Err(e) => {
-            tracing::error!(error = %e, "nobody looks for lost access codes");
+            tracing::error!(error = %e, "nobody looks for lost access codes and mails");
             return;
         }
     };
@@ -230,7 +243,15 @@ async fn watch_lost_codes(app: Arc<App>, shutdown: CancellationToken) {
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep(LOST_CODES_PERIOD) => {}
+            settled = settle_failed_mails(&state, OffsetDateTime::now_utc()) => {
+                if let Err(JobFailure::Retry(e) | JobFailure::Permanent(e)) = settled {
+                    tracing::warn!(error = %e, "looking for failed mails failed");
+                }
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(SETTLE_PERIOD) => {}
         }
     }
 }
@@ -258,12 +279,7 @@ impl JobHandler for CleanupHandler {
         let deleted = tx.delete_expired_signing(now).await.map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
         tracing::info!(deleted, "expired signing rows deleted");
-        let settled = deliver::settle_failed(&state, now).await;
-        let settled = settled.map_err(job_error)?;
-        if settled > 0 {
-            tracing::warn!(settled, "mails whose worker died are given up");
-        }
-        Ok(())
+        settle_failed_mails(&state, now).await.map_err(job_error)
     }
 }
 
@@ -347,6 +363,14 @@ impl JobHandler for MailHandler {
         deliver::run(&self.state, &*self.mailer, job, OffsetDateTime::now_utc())
             .await
             .map_err(job_error)
+    }
+
+    async fn failed(&self, _app: &App, job: &Job) {
+        let settled = deliver::settle(&self.state, job, OffsetDateTime::now_utc()).await;
+        if let Err(JobFailure::Retry(e) | JobFailure::Permanent(e)) = settled {
+            // `watch_unsettled` finds it.
+            tracing::warn!(error = %e, "a mail that failed could not be recorded");
+        }
     }
 }
 
@@ -677,6 +701,9 @@ async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job) {
         Ok(()) => {
             metrics::counter!("signxline_jobs_total", "kind" => job.kind.clone(), "outcome" => outcome)
                 .increment(1);
+            if outcome == "failed" {
+                handler.failed(&app, &job).await;
+            }
         }
         Err(StoreError::LeaseLost) => {
             tracing::warn!(

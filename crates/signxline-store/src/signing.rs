@@ -295,7 +295,7 @@ pub enum MailStatus {
     Sent,
     /// It no longer applied when it was to be sent.
     Dropped,
-    /// Given up. It may have arrived all the same, see [`MailPlace::in_doubt`].
+    /// Given up, when its job had failed. It may have arrived all the same, see [`MailPlace::in_doubt`].
     Failed,
 }
 
@@ -556,7 +556,9 @@ pub trait SigningTx: Send {
     /// Notes that an attempt was not taken, for certain. It takes back that one
     /// only: another whose result isn't known stays in doubt. False if none was.
     async fn refuse_mail(&mut self, id: Uuid) -> Result<bool, StoreError>;
-    /// Ends a queued mail. False, and nothing changes, if it isn't queued.
+    /// Ends a queued mail. One that has ended otherwise can still turn out to be
+    /// [`Sent`](MailStatus::Sent), and nothing else. False, and nothing changes,
+    /// if it can't.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;

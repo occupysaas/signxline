@@ -29,6 +29,7 @@ use signxline_oauth::{Clock, random};
 use signxline_signing::{SigningConfig, SigningState, deliver, router};
 use signxline_store::{
     CONNECT_DELIVER_KIND, DELIVER_MAIL_KIND, Job, RecipientRow, RecipientViewRow, SessionGrant,
+    StoreError,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -243,6 +244,26 @@ impl Signing {
 
     pub async fn deliver(&self, job: &Job) -> Result<(), JobFailure> {
         deliver::run(&self.state, &self.mailer, job, self.env.clock.now()).await
+    }
+
+    /// Runs the job as the worker pool does: a job that has failed for good is
+    /// recorded so, unless its lease is lost, and then its mail is ended.
+    pub async fn work(&self, job: &Job) -> Result<(), JobFailure> {
+        let done = self.deliver(job).await;
+        let last = job.attempts >= job.max_attempts;
+        if matches!(done, Err(JobFailure::Permanent(_))) || (done.is_err() && last) {
+            let lease = job.lease.as_deref().unwrap();
+            match self.env.store.fail_job(job.id, lease, "x", true).await {
+                Ok(()) => assert!(
+                    deliver::settle(&self.state, job, self.env.clock.now())
+                        .await
+                        .is_ok()
+                ),
+                Err(StoreError::LeaseLost) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        done
     }
 
     /// Runs the mail jobs that are due, and takes the mails.

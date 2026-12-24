@@ -9,12 +9,15 @@ use std::time::Duration;
 use axum::http::Method;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::rest::rest;
+use common::rest::{Rest, rest};
 use serde_json::json;
-use signxline::worker::{CleanupHandler, JobHandler, WorkerPool, handlers};
-use signxline_core::UserId;
+use signxline::worker::{CleanupHandler, JobHandler, WorkerPool, handlers, mail_handlers};
+use signxline_core::mail::MailKind;
+use signxline_core::{EnvelopeId, UserId};
+use signxline_mail::{Driver, EmailConfig, Tls};
 use signxline_store::{
-    CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailStatus, SessionGrant, SigningLinkRow, Viewer,
+    CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailRow, MailStatus, MailTarget, NewJob, SessionGrant,
+    SigningLinkRow, Viewer,
 };
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -151,4 +154,115 @@ async fn a_worker_finds_a_lost_lock() {
     stop.cancel();
     run.await.unwrap();
     assert_eq!(told, 1);
+}
+
+/// An envelope that is out, and the ID of its invitation, whose job may run
+/// once. Its own job is done.
+async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
+    let envelope = json!({
+        "status": "sent",
+        "emailSubject": "Lease",
+        "documents": [{
+            "documentId": "1",
+            "name": "a.pdf",
+            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+        }],
+        "recipients": {"signers": [{
+            "recipientId": "1", "name": "Ben", "email": "ben@example.test",
+        }]},
+    });
+    let made = e.call(Method::POST, "/envelopes", envelope).await;
+    let envelope = made["envelopeId"].as_str().unwrap().parse().unwrap();
+    let store = &e.app.store;
+    let claimed = store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, Duration::from_secs(60));
+    let job = claimed.await.unwrap().remove(0);
+    let lease = job.lease.clone().unwrap();
+    store.complete_job(job.id, &lease).await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let anyone = Viewer {
+        user: UserId::new(),
+        admin: true,
+    };
+    let rows = tx.recipients(e.account, &anyone, envelope).await.unwrap();
+    let mail = MailRow {
+        id: Uuid::new_v4(),
+        to: MailTarget::Recipient(rows[0].recipient_id_guid),
+        kind: MailKind::Invitation,
+        status: MailStatus::Queued,
+    };
+    tx.insert_mail(&mail).await.unwrap();
+    tx.enqueue_job(NewJob {
+        kind: DELIVER_MAIL_KIND.to_owned(),
+        payload: json!({"mail": mail.id}),
+        max_attempts: 1,
+        ..NewJob::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (envelope, mail.id)
+}
+
+/// Runs `pool` until the mail has failed, and returns the trail's word on it.
+async fn until_failed(e: &Rest, pool: WorkerPool, envelope: EnvelopeId, mail: Uuid) -> Vec<String> {
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(pool.run(stop.clone()));
+    let store = &e.app.store;
+    let anyone = Viewer {
+        user: UserId::new(),
+        admin: true,
+    };
+    for _ in 0..200 {
+        let mut tx = store.begin().await.unwrap();
+        let row = tx.mail(mail).await.unwrap().unwrap();
+        drop(tx);
+        if row.status == MailStatus::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.cancel();
+    run.await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let trail = tx.audit_events(e.account, &anyone, envelope).await.unwrap();
+    let actions = trail.into_iter().map(|r| r.record.action);
+    actions.filter(|a| a.starts_with("mail_")).collect()
+}
+
+/// The pool that sends a mail ends it once its job has failed. No clean-up runs
+/// here.
+#[tokio::test]
+async fn a_failed_job_ends_its_mail_at_once() {
+    // Nobody listens there.
+    let e = rest(|config| {
+        config.email = Some(EmailConfig {
+            driver: Driver::Smtp,
+            from: Some("sign@example.test".to_owned()),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(1),
+            tls: Tls::None,
+            ..EmailConfig::dev()
+        });
+    })
+    .await;
+    let (envelope, mail) = last_try(&e).await;
+    let pool = WorkerPool::new(e.app.clone(), mail_handlers(&e.app).unwrap(), 1);
+    let told = until_failed(&e, pool, envelope, mail).await;
+    assert_eq!(told, ["mail_failed"]);
+}
+
+/// Its worker died: the other pool ends the mail without waiting for the hour.
+#[tokio::test]
+async fn a_worker_ends_a_dead_ones_mail() {
+    let e = rest(|_| {}).await;
+    let (envelope, mail) = last_try(&e).await;
+    let store = &e.app.store;
+    let claimed = store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, Duration::from_secs(60));
+    let job = claimed.await.unwrap().remove(0);
+    let lease = job.lease.clone().unwrap();
+    store.fail_job(job.id, &lease, "died", true).await.unwrap();
+    let pool = WorkerPool::new(e.app.clone(), handlers(&e.app.config.api), 1);
+    let told = until_failed(&e, pool, envelope, mail).await;
+    assert_eq!(told, ["mail_failed"]);
 }

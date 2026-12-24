@@ -1023,12 +1023,16 @@ impl SigningTx for SqliteTx {
     }
 
     async fn finish_mail(&mut self, mail: Uuid, status: MailStatus) -> Result<bool, StoreError> {
-        let done = sqlx::query("UPDATE email_outbox SET status = ?2 WHERE id = ?1 AND status = ?3")
-            .bind(mail.to_string())
-            .bind(status.as_str())
-            .bind(MailStatus::Queued.as_str())
-            .execute(&mut *self.tx)
-            .await?;
+        let done = sqlx::query(
+            "UPDATE email_outbox SET status = ?2
+             WHERE id = ?1 AND (status = ?3 OR (?2 = ?4 AND status <> ?4))",
+        )
+        .bind(mail.to_string())
+        .bind(status.as_str())
+        .bind(MailStatus::Queued.as_str())
+        .bind(MailStatus::Sent.as_str())
+        .execute(&mut *self.tx)
+        .await?;
         Ok(done.rows_affected() == 1)
     }
 
