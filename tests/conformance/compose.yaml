@@ -1,0 +1,115 @@
+# The containers of one conformance run (Plan 1.8 spec, section 3). `run.mjs`
+# starts them with a project name, keys and copies of the sources of their own,
+# and gives this file its variables. Don't start it by hand: nothing would
+# check the sources and the networks.
+#
+# No container has a way out, and none has a port on the host.
+
+x-limits: &limits
+  pull_policy: never
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-signxline: &signxline
+  <<: *limits
+  image: ${RUN_SERVER_IMAGE}
+  read_only: true
+
+# One per language. It only waits: `run.mjs` starts the examples in it once
+# the source, the networks and the way out are checked. The source is read-only;
+# what is compiled from it goes to /build.
+x-runner: &runner
+  <<: *limits
+  init: true
+  entrypoint: [sleep, infinity]
+  working_dir: /build
+  networks: [examples]
+
+services:
+  # The database and the run's own accounts. It ends before the server starts.
+  setup:
+    <<: *signxline
+    network_mode: none
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        signxline --config /etc/signxline/config.yaml migrate
+        signxline --config /etc/signxline/config.yaml seed /run/conformance/seed.json
+    volumes: &server-volumes
+      - ${RUN_DIR}/server:/run/conformance:ro,z
+      - ${RUN_DIR}/server/config.yaml:/etc/signxline/config.yaml:ro,z
+      - data:/data
+
+  server:
+    <<: *signxline
+    depends_on:
+      setup: { condition: service_completed_successfully }
+    # The SDKs are told `https://` and a name, so they use port 443. The image's
+    # user may listen there because this container's network, and only that,
+    # has no reserved ports. It needs no capability and no other image.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    volumes: *server-volumes
+    networks:
+      examples:
+        aliases: [account-d.docusign.com, demo.docusign.net]
+      convert:
+
+  # Converts documents to PDF. Never on the examples' network.
+  gotenberg:
+    <<: *limits
+    image: ${RUN_GOTENBERG_IMAGE}
+    networks: [convert]
+
+  node:
+    <<: *runner
+    profiles: [node]
+    image: ${RUN_NODE_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/sources/node:/source:ro,z
+      - ${RUN_DIR}/trust:/trust:ro,z
+      - ./node:/harness:ro,z
+      - build-node:/build
+  python:
+    <<: *runner
+    profiles: [python]
+    image: ${RUN_PYTHON_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/sources/python:/source:ro,z
+      - ${RUN_DIR}/trust:/trust:ro,z
+      - ./python:/harness:ro,z
+      - build-python:/build
+  java:
+    <<: *runner
+    profiles: [java]
+    image: ${RUN_JAVA_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/sources/java:/source:ro,z
+      - ${RUN_DIR}/trust:/trust:ro,z
+      - ./java:/harness:ro,z
+      - build-java:/build
+  csharp:
+    <<: *runner
+    profiles: [csharp]
+    image: ${RUN_CSHARP_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/sources/csharp:/source:ro,z
+      - ${RUN_DIR}/trust:/trust:ro,z
+      - ./csharp:/harness:ro,z
+      - build-csharp:/build
+
+networks:
+  # `isolated`: not even a way to the host.
+  examples: &closed
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  convert: *closed
+
+volumes:
+  data:
+  build-node:
+  build-python:
+  build-java:
+  build-csharp:

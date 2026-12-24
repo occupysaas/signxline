@@ -1,4 +1,5 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz conformance conformance-prepare conformance-test \
+	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
 
@@ -119,6 +120,26 @@ fuzz:
 	cd crates/signxline-api && cargo +$(FUZZ_TOOLCHAIN) fuzz run json \
 		fuzz/corpus/json tests/fixtures -- \
 		-max_total_time=$(FUZZ_SECONDS) -timeout=60
+
+# Run DocuSign's example programs, unchanged, against the Docker image, cut off
+# from the internet: `make conformance LANG=node SCENARIO=1`, or all without
+# them. `conformance-prepare` comes first; it fetches the examples and builds
+# the images, and must be repeated after a change of the server. Both need Node,
+# and Docker 28 or Podman. `conformance-test` tests the harness itself.
+#
+# Every shell has a LANG of its own, so only one given to make counts.
+CONFORMANCE := node tests/conformance/run.mjs
+CONFORMANCE_ARGS = $(if $(filter command,$(firstword $(origin LANG))),--lang '$(LANG)') \
+	$(if $(SCENARIO),--scenario '$(SCENARIO)')
+
+conformance-prepare:
+	$(CONFORMANCE) prepare $(CONFORMANCE_ARGS)
+
+conformance:
+	$(CONFORMANCE) run $(CONFORMANCE_ARGS)
+
+conformance-test:
+	node --test tests/conformance/lib/*.test.mjs
 
 lint:
 	cargo fmt --check

@@ -1,0 +1,141 @@
+// What the tests of the harness have in common.
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fetchSource } from "./source.mjs";
+
+const harness = fileURLToPath(new URL("..", import.meta.url));
+
+// Node (MIT) on Debian stands in for the image of a language.
+export const RUNNER = "docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389";
+
+export const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+// The image of signxline that `make conformance` would test.
+export function signxlineImage() {
+  const cache = process.env.CONFORMANCE_CACHE || join(harness, ".cache");
+  const image = process.env.SIGNXLINE_IMAGE
+    || (existsSync(join(cache, "prepared.json")) && JSON.parse(readFileSync(join(cache, "prepared.json"), "utf8")).server);
+  assert.ok(image, "these tests need an image of signxline: run `make conformance-prepare` first, or set SIGNXLINE_IMAGE");
+  return image;
+}
+
+export function runnerImage() {
+  try {
+    docker("image", "inspect", RUNNER);
+  } catch {
+    docker("pull", "-q", RUNNER);
+  }
+  return RUNNER;
+}
+
+export function folder(t) {
+  const dir = mkdtempSync(join(tmpdir(), "conformance-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// Puts a `docker` in front of the real one, and gives the PATH for it. The
+// script finds the real one in $REAL.
+export function dockerInFront(dir, script) {
+  const real = execFileSync("sh", ["-c", "command -v docker"], { encoding: "utf8" }).trim();
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "docker"), `#!/bin/bash\nREAL='${real}'\n${script}\n`);
+  chmodSync(join(bin, "docker"), 0o755);
+  return `${bin}${delimiter}${process.env.PATH}`;
+}
+
+// A copy of the harness with one language, whose repository holds one file.
+// `build` is what its build.sh does. Nothing of it is in the working copy.
+export async function harnessWith(t, language, build) {
+  const dir = folder(t);
+  const copy = join(dir, "harness");
+  mkdirSync(join(copy, language), { recursive: true });
+  for (const name of ["run.mjs", "lib", "compose.yaml", "compose.podman.yaml", "server.yaml", "pins.toml"]) {
+    cpSync(join(harness, name), join(copy, name), { recursive: true });
+  }
+  writeFileSync(join(copy, language, "Dockerfile"), `FROM ${RUNNER}\n`);
+  writeFileSync(join(copy, language, "build.sh"), `set -eu\n${build}\n`);
+
+  const repository = join(dir, "repository");
+  mkdirSync(repository);
+  writeFileSync(join(repository, "Example"), "unchanged\n");
+  const git = (...args) =>
+    execFileSync("git", ["-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], {
+      encoding: "utf8",
+    }).trim();
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-q", "--no-gpg-sign", "-m", "test");
+  const commit = git("rev-parse", "HEAD");
+  const pins = readFileSync(join(copy, "pins.toml"), "utf8");
+  const pinned = new RegExp(`(\\[${language}\\]\\n.*\\ncommit = ")[0-9a-f]{40}`);
+  assert.match(pins, pinned);
+  writeFileSync(join(copy, "pins.toml"), pins.replace(pinned, `$1${commit}`));
+
+  const cache = join(dir, "cache");
+  const source = join(cache, "sources", language);
+  await fetchSource(source, repository, commit);
+  const prepared = { server: signxlineImage(), runners: { [language]: runnerImage() } };
+  writeFileSync(join(cache, "prepared.json"), JSON.stringify(prepared));
+
+  const temporary = join(dir, "tmp");
+  mkdirSync(temporary);
+  return { dir, copy, cache, source, temporary, language };
+}
+
+// Starts a run. `ended` gives its status and output, `until` waits for a text in it.
+export function start({ copy, cache, temporary, language }, env = {}) {
+  const child = spawn(process.execPath, [join(copy, "run.mjs"), "run", "--lang", language], {
+    env: { ...process.env, SIGNXLINE_IMAGE: "", CONFORMANCE_CACHE: cache, TMPDIR: temporary, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const result = { out: "" };
+  const waiting = [];
+  const look = () => waiting.forEach((check) => check());
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on("data", (data) => {
+      result.out += data;
+      look();
+    });
+  }
+  const ended = new Promise((resolve) => {
+    child.on("close", (status) => {
+      result.status = status;
+      look();
+      resolve(result);
+    });
+  });
+  const until = (text) =>
+    new Promise((resolve, reject) => {
+      const check = () => {
+        if (result.out.includes(text)) {
+          resolve();
+        } else if (result.status !== undefined) {
+          reject(new Error(`the run ended without "${text}": ${result.out}`));
+        }
+      };
+      waiting.push(check);
+      check();
+    });
+  return { child, ended, until, project: () => result.out.match(/^run (\S+),/m)?.[1] };
+}
+
+// Everything on this machine that has the run's name.
+export function leftovers(project, temporary) {
+  assert.match(project, /^signxline-conformance-[0-9a-f]{12}$/);
+  const found = readdirSync(temporary).filter((name) => name.startsWith(project));
+  for (const label of [`com.docker.compose.project=${project}`, `org.signxline.conformance=${project}`]) {
+    for (const list of [["ps", "-a"], ["network", "ls"], ["volume", "ls"]]) {
+      found.push(...docker(...list, "-q", "--filter", `label=${label}`).split("\n").filter(Boolean));
+    }
+  }
+  return found;
+}

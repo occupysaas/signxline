@@ -1,0 +1,7 @@
+# For Podman, which has no isolated gateway and refuses the option (as in
+# examples/compose.podman.yaml). The networks are internal there too.
+networks:
+  examples:
+    driver_opts: !reset {}
+  convert:
+    driver_opts: !reset {}

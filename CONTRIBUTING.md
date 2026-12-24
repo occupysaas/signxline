@@ -22,10 +22,11 @@ changes and what every contribution must agree to.
 - **cargo-deny**, for the licence and advisory checks:
   `cargo install --locked cargo-deny`.
 - **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`), and Docker 28
-  or later for `make test-convert`.
+  or later for `make test-convert` and the `conformance` commands.
 - **make**.
 
-Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
+The `conformance` commands also need Node 22.12 or later, and Linux. Otherwise
+only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
 Linux the development packages of GTK and WebKitGTK, and `cargo-about` to make
 packages. [`apps/desktop/README.md`](apps/desktop/README.md) has the list for
 each platform. The server and its checks need none of it.
@@ -40,6 +41,9 @@ each platform. The server and its checks need none of it.
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
 | `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. Until Plan 1.4b is in, exit status 3 says that the render worker's limits were not checked; `--allow-unchecked worker-limits` accepts that |
+| `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image; add `LANG=node` for one language |
+| `make conformance` | Starts the server from that image without a way out to the internet, to run those programs against it unchanged. Until its scenarios are written it ends with status 3: nothing was tested. Takes `LANG` and `SCENARIO` |
+| `make conformance-test` | Tests that harness itself, after `make conformance-prepare` |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |

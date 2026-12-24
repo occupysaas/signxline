@@ -1,0 +1,199 @@
+// Runs the whole harness, with an example of the tests' own in the place of a language.
+
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { docker, dockerInFront, folder, harnessWith, leftovers, start } from "./fixture.mjs";
+
+// What a language's program does first: it gets a token with the JWT grant, is
+// told the address of the REST API, and uses it as it is, without a port.
+const CLIENT = `
+cat > /build/client.mjs <<'JS'
+import { sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+const app = JSON.parse(readFileSync("/trust/app.json"));
+const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+const now = Math.floor(Date.now() / 1000);
+const claims = { iss: app.integrationKey, sub: app.user, aud: "account-d.docusign.com", iat: now, exp: now + 600,
+  scope: "signature impersonation" };
+const text = b64({ alg: "RS256", typ: "JWT" }) + "." + b64(claims);
+const assertion = text + "." + sign("sha256", Buffer.from(text), readFileSync("/trust/app.key")).toString("base64url");
+const json = async (url, options) => {
+  const answer = await fetch(url, options);
+  if (!answer.ok) throw new Error(url + ": " + answer.status + " " + (await answer.text()));
+  return answer.json();
+};
+const { access_token } = await json("https://account-d.docusign.com/oauth/token", { method: "POST",
+  body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }) });
+const headers = { authorization: "Bearer " + access_token };
+const { accounts } = await json("https://account-d.docusign.com/oauth/userinfo", { headers });
+if (accounts[0].base_uri !== "https://demo.docusign.net") throw new Error(accounts[0].base_uri);
+if (accounts[0].account_id !== app.account) throw new Error("another run's account");
+await json(accounts[0].base_uri + "/restapi/v2.1/accounts/" + app.account + "/envelopes?from_date=2026-01-01", { headers });
+JS
+NODE_EXTRA_CA_CERTS=/trust/ca.crt node /build/client.mjs`;
+
+const assertGone = (run, { temporary }) => assert.deepEqual(leftovers(run.project(), temporary), []);
+
+test("a run reaches signxline on 443, leaves nothing, and is no pass", async (t) => {
+  const harness = await harnessWith(t, "node", `
+    test "$(cat /source/Example)" = unchanged
+    if echo x > /source/Example || echo x > /source/new; then echo "the source can be written"; exit 1; fi 2>/dev/null
+    test ! -e /source/.git
+    ${CLIENT}`);
+  const run = start(harness);
+  const { status, out } = await run.ended;
+  assert.match(out, /^node: the source is commit [0-9a-f]{40}, unchanged$/m);
+  assert.match(out, /^isolation: checked for gotenberg, node, server\nnode: built$/m);
+  assert.match(out, /NOT A RESULT: .* nothing was tested/);
+  assert.equal(status, 3, out);
+  assertGone(run, harness);
+});
+
+test("a build that fails fails the run", async (t) => {
+  const harness = await harnessWith(t, "node", "echo broken >&2; exit 7");
+  const run = start(harness);
+  const { status, out } = await run.ended;
+  assert.match(out, /bash: exit status 7: [^]*broken/);
+  assert.equal(status, 1, out);
+  assertGone(run, harness);
+});
+
+for (const language of ["java", "csharp"]) {
+  test(`a changed ${language} source stops the run before anything starts`, async (t) => {
+    const harness = await harnessWith(t, language, "true");
+    const log = join(harness.dir, "docker.log");
+    const env = { PATH: dockerInFront(harness.dir, `echo "$*" >> '${log}'\nexec "$REAL" "$@"`) };
+    const calls = () => readFileSync(log, "utf8");
+
+    writeFileSync(join(harness.source, "Example"), "changed\n");
+    const changed = await start(harness, env).ended;
+    assert.match(changed.out, new RegExp(`FAILED  ${language}: .* is not commit .*:\n  Example\n`));
+    assert.equal(changed.status, 1, changed.out);
+    assert.doesNotMatch(calls(), /^(run|compose|exec|create|start) /m);
+    assert.deepEqual(readdirSync(harness.temporary), []);
+
+    // The same run with the right source does compile it.
+    writeFileSync(join(harness.source, "Example"), "unchanged\n");
+    const right = await start(harness, env).ended;
+    assert.equal(right.status, 3, right.out);
+    assert.match(calls(), /^exec signxline-conformance-\S+ bash \/harness\/build.sh$/m);
+  });
+}
+
+test("a setting of somebody's own in the source stops the run", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const pins = join(harness.copy, "pins.toml");
+  writeFileSync(pins, readFileSync(pins, "utf8").replace("added = []", 'added = ["config.json"]'));
+  writeFileSync(join(harness.source, "config.json"), "{}");
+  const { status, out } = await start(harness).ended;
+  assert.match(out, /FAILED  node: .*:\n  config.json\n/);
+  assert.equal(status, 1);
+});
+
+// The runner of Node with another setting in compose.yaml, in place of its network.
+const withNetwork = (harness, setting) => {
+  const file = join(harness.copy, "compose.yaml");
+  const text = readFileSync(file, "utf8");
+  const changed = text
+    .replace("  networks: [examples]\n\nservices:", `  ${setting}\n\nservices:`)
+    .replace("\nnetworks:\n", "\nnetworks:\n  normal:\n");
+  assert.ok(changed.includes(setting) && changed.includes("  normal:\n"));
+  writeFileSync(file, changed);
+};
+for (const [what, setting] of [
+  ["on a second, normal network", "networks: [examples, normal]"],
+  ["on the host's network", "network_mode: host"],
+  ["with a port on the host", 'networks: [examples]\n  ports: ["127.0.0.1::80"]'],
+]) {
+  test(`a runner ${what} stops the run before an example runs`, async (t) => {
+    const harness = await harnessWith(t, "node", "true");
+    withNetwork(harness, setting);
+    const run = start(harness);
+    const { status, out } = await run.ended;
+    assert.match(out, new RegExp(`FAILED  These containers have a network or a port .*: ${run.project()}-node-1$`, "m"));
+    assert.doesNotMatch(out, /node: built/);
+    assert.equal(status, 1);
+    assertGone(run, harness);
+  });
+}
+
+test("missing images: exit 2 within 10 s, with the command to run", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const attempt = async (env, message) => {
+    const before = Date.now();
+    const { status, out } = await start(harness, env).ended;
+    assert.ok(Date.now() - before < 10_000);
+    assert.match(out, message);
+    assert.equal(status, 2);
+    assert.deepEqual(readdirSync(harness.temporary), []);
+  };
+  const command = "\n\n  make conformance-prepare LANG=node\n";
+  await attempt({ CONFORMANCE_CACHE: folder(t) },
+    new RegExp(`Missing: the image of signxline, the source for node, the image for node\\. .*${command}`));
+  await attempt({ SIGNXLINE_IMAGE: "signxline-conformance-none" }, new RegExp(`Missing: the image of signxline\\. .*${command}`));
+  // An engine that doesn't answer.
+  await attempt({ PATH: dockerInFront(harness.dir, "exec sleep 60") }, /Docker, or Podman .* is needed: .*no end after 5 s/);
+});
+
+// The names of the volumes of a run's containers, also of those without a label.
+function volumes(project) {
+  const ids = docker("ps", "-a", "-q", "--filter", `label=com.docker.compose.project=${project}`).split("\n").filter(Boolean);
+  const mounts = JSON.parse(docker("container", "inspect", ...ids)).flatMap((container) => container.Mounts);
+  return mounts.filter((mount) => mount.Type === "volume").map((mount) => mount.Name);
+}
+
+test("stopped while an example runs: no container, network, volume or key is left", async (t) => {
+  const harness = await harnessWith(t, "node", "sleep 300");
+  const run = start(harness);
+  await run.until("isolation: checked");
+  const before = leftovers(run.project(), harness.temporary);
+  // The temporary folder, four containers, two networks and the volumes.
+  assert.ok(before.length >= 9, before.join());
+  const [name] = readdirSync(harness.temporary);
+  assert.equal(statSync(join(harness.temporary, name)).mode & 0o777, 0o700);
+  assert.match(readFileSync(join(harness.temporary, name, "trust/app.key"), "utf8"), /PRIVATE KEY/);
+  const used = volumes(run.project());
+  assert.ok(used.length >= 2);
+
+  run.child.kill("SIGINT");
+  // Impatience changes nothing.
+  setTimeout(() => run.child.kill("SIGINT"), 300);
+  const { status } = await run.ended;
+  assert.equal(status, 130);
+  assertGone(run, harness);
+  const all = docker("volume", "ls", "-q").split("\n");
+  assert.deepEqual(used.filter((volume) => all.includes(volume)), []);
+});
+
+test("stopped at any other moment, too", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  // Each signal comes with a call of `docker`, from the first container to the probe's.
+  for (const [signal, status, call] of [
+    ["SIGINT", 130, "run --rm"], ["SIGTERM", 143, "compose"], ["SIGHUP", 129, "network create"], ["SIGINT", 130, "exec"],
+  ]) {
+    const marker = join(harness.dir, `called-${call.replaceAll(" ", "-")}`);
+    const front = folder(t);
+    const PATH = dockerInFront(front, `case "$*" in "${call}"*) touch '${marker}'; kill -${signal} $PPID ;; esac\nexec "$REAL" "$@"`);
+    const run = start(harness, { PATH });
+    const result = await run.ended;
+    assert.ok(statSync(marker));
+    assert.equal(result.status, status, result.out);
+    assertGone(run, harness);
+  }
+  // And the next run works.
+  assert.equal((await start(harness).ended).status, 3);
+});
+
+test("two runs at once don't meet", async (t) => {
+  // Another run's certificate, key or account would be refused.
+  const harnesses = [await harnessWith(t, "node", CLIENT), await harnessWith(t, "node", CLIENT)];
+  const runs = harnesses.map((harness) => start(harness));
+  const results = await Promise.all(runs.map((run) => run.ended));
+  for (const [i, { status, out }] of results.entries()) {
+    assert.equal(status, 3, out);
+    assertGone(runs[i], harnesses[i]);
+  }
+  assert.notEqual(runs[0].project(), runs[1].project());
+});

@@ -1,0 +1,61 @@
+// Reads pins.toml.
+
+export const LANGUAGES = ["node", "python", "java", "csharp"];
+
+// Only the forms of TOML that the file uses. The values are JSON as well.
+function tables(text) {
+  const all = {};
+  let table = null;
+  for (const [index, raw] of text.split("\n").entries()) {
+    const line = raw.trim();
+    const refuse = (why) => {
+      throw new Error(`pins.toml, line ${index + 1}: ${why}`);
+    };
+    if (line === "" || line.startsWith("#")) {
+      continue;
+    }
+    const head = line.match(/^\[([a-z]+)\]$/);
+    if (head) {
+      if (Object.hasOwn(all, head[1])) {
+        refuse(`a second [${head[1]}]`);
+      }
+      table = all[head[1]] = {};
+      continue;
+    }
+    const pair = line.match(/^([a-z]+) = (["[].*)$/);
+    if (!pair || !table || Object.hasOwn(table, pair[1])) {
+      refuse("not a table, or a name with a text or a list of texts");
+    }
+    try {
+      table[pair[1]] = JSON.parse(pair[2]);
+    } catch {
+      refuse("the value can't be read");
+    }
+  }
+  return all;
+}
+
+// `{sources: {node: {repository, commit, sdk, added}, …}, images: {gotenberg}}`
+export function parsePins(text) {
+  const { images = {}, ...languages } = tables(text);
+  const need = (ok, table, name) => {
+    if (!ok) {
+      throw new Error(`pins.toml: [${table}] ${name} is missing or wrong`);
+    }
+  };
+  const matches = (value, pattern) => typeof value === "string" && pattern.test(value);
+  const sources = {};
+  for (const language of LANGUAGES) {
+    need(languages[language], language, "itself");
+    const { repository, commit, sdk, added } = languages[language];
+    // The examples are fetched from there and from nowhere else.
+    need(matches(repository, /^https:\/\/github\.com\/docusign\/[a-z-]+$/), language, "repository");
+    need(matches(commit, /^[0-9a-f]{40}$/), language, "commit");
+    need(matches(sdk, /^\S+ \S+$/), language, "sdk");
+    const relative = (path) => matches(path, /^[^/]/) && !path.split("/").includes("..");
+    need(Array.isArray(added) && added.every(relative), language, "added");
+    sources[language] = { repository, commit, sdk, added };
+  }
+  need(matches(images.gotenberg, /@sha256:[0-9a-f]{64}$/), "images", "gotenberg");
+  return { sources, images };
+}

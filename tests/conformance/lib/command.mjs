@@ -1,0 +1,134 @@
+// Starts other programs, and stops them when the run is stopped.
+//
+// Each gets a process group of its own. So Ctrl-C reaches only the harness,
+// which ends them in order and can still use `docker` to clean up.
+
+import { spawn } from "node:child_process";
+
+const running = new Set();
+let stopped = null;
+
+function end(child, signal) {
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    // It has ended already.
+  }
+}
+
+// Asks a program to end, and makes it if it still runs after 5 s.
+function terminate(child) {
+  end(child, "SIGTERM");
+  setTimeout(() => running.has(child) && end(child, "SIGKILL"), 5000).unref();
+}
+
+// Ends every program. No other starts until `resume`.
+export function stopAll(reason) {
+  stopped = reason;
+  running.forEach(terminate);
+}
+
+export function resume() {
+  stopped = null;
+}
+
+function start(program, args, { env = process.env } = {}) {
+  if (stopped) {
+    throw new Error(stopped);
+  }
+  const child = spawn(program, args, { env, detached: true, stdio: "pipe" });
+  running.add(child);
+  child.on("close", () => running.delete(child));
+  // A program that doesn't read its input isn't an error by itself.
+  child.stdin.on("error", () => {});
+  return child;
+}
+
+// Runs a program to its end and gives `{status, stdout, stderr}`. An exit status
+// other than 0 is an error, unless `check` is false; a program that can't be
+// started or takes longer than `timeout` always is one.
+export function run(program, args, { input = "", timeout = 60_000, check = true, ...options } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = start(program, args, options);
+    const name = [program, ...args.slice(0, 3)].join(" ");
+    const out = { stdout: [], stderr: [] };
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      terminate(child);
+    }, timeout);
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].on("data", (data) => out[stream].push(data));
+    }
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      running.delete(child);
+      reject(new Error(`${name}: ${error.message}`));
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      const stdout = Buffer.concat(out.stdout);
+      const stderr = Buffer.concat(out.stderr).toString();
+      if (stopped) {
+        reject(new Error(stopped));
+      } else if (late) {
+        reject(new Error(`${name}: no end after ${timeout / 1000} s`));
+      } else if (check && status !== 0) {
+        const last = (stderr.trim() || stdout.toString().trim()).slice(-2000);
+        reject(new Error(`${name}: ${signal ?? `exit status ${status}`}: ${last}`));
+      } else {
+        resolve({ status, stdout, stderr });
+      }
+    });
+    child.stdin.end(input);
+  });
+}
+
+// Starts a program that keeps running, and waits for its first line.
+export function serve(program, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = start(program, args, options);
+    let out = "";
+    let err = "";
+    const fail = (why) => {
+      clearTimeout(timer);
+      end(child, "SIGKILL");
+      reject(new Error(`${program}: ${why}: ${err.trim().slice(-2000)}`));
+    };
+    const timer = setTimeout(() => fail("no answer after 10 s"), 10_000);
+    child.stderr.on("data", (data) => (err += data));
+    child.stdout.on("data", (data) => {
+      out += data;
+      if (out.includes("\n")) {
+        clearTimeout(timer);
+        resolve({ line: out.split("\n", 1)[0], stop: () => end(child, "SIGKILL") });
+      }
+    });
+    child.on("error", (error) => {
+      running.delete(child);
+      fail(error.message);
+    });
+    child.on("close", (status) => fail(`it ended with status ${status}`));
+  });
+}
+
+// Starts a program that `stopAll` leaves alone, as cleaning up needs it. Gives
+// the function that ends it.
+export function keepRunning(program, args) {
+  const child = spawn(program, args, { detached: true, stdio: "ignore" });
+  child.on("error", () => {});
+  child.unref();
+  return () => end(child, "SIGTERM");
+}
+
+// What `docker` prints, without the line break at the end.
+export async function docker(args, options) {
+  return (await run("docker", args, options)).stdout.toString().trim();
+}
+
+// Whether `docker` is Podman's command of that name.
+let podman;
+export async function isPodman() {
+  podman ??= /podman/i.test(await docker(["--version"], { timeout: 5000 }));
+  return podman;
+}
