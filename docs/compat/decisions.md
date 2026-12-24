@@ -786,8 +786,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0136: Four system folders, named by their type
 
-- **Status:** Decided (Plan 1.3). D-0183 is to amend the folders' `name`.
-  It waits for the maintainer, so the decision below still holds.
+- **Status:** Decided (Plan 1.3). D-0183 changes the folders' `name`, from
+  Plan 1.8 on.
 - **Context:** Folders are needed for the recycle bin only.
 - **Sources:** developers.docusign.com
   `/docs/esign-rest-api/reference/folders/folders/list/` and
@@ -1086,10 +1086,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0183: Names of the system folders
 
-- **Status:** Waiting for the maintainer. The maintainer accepted the four
-  names on 2026-12-23. A public page contradicts one of them, `Recycle Bin`,
-  so the maintainer is asked again (Plan 1.8 design §11). Not to be built
-  until then.
+- **Status:** Decided (2026-12-23); built in Plan 1.8. The maintainer accepted
+  new display names on that date, with `Recycle Bin` for the bin. The
+  reference page names it `Deleted Items`. The maintainer's rule is to follow
+  what DocuSign publishes, so the page's name is used.
 - **Context:** The examples look up a folder by its name. signxline's system
   folders have their IDs as names (D-0136). The proposal was `Draft`,
   `Inbox`, `Sent Items` and `Recycle Bin`, with the IDs unchanged.
@@ -1119,4 +1119,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Finding:** `Draft`, `Inbox` and `Sent Items` are confirmed as `name`
   values by the reference page. For the recycle bin the page shows the
   `name` `Deleted Items`; "Recycle Bin" is what the prose calls the folder.
-- **Decision:** None yet.
+- **Decision:** The `name`s are `Draft`, `Inbox`, `Sent Items` and
+  `Deleted Items`. The `folderId`s and `type`s stay `draft`, `inbox`,
+  `sentitems` and `recyclebin`.
+- **Rationale:** These are the names in the reference page's responses, and a
+  program that looks a folder up by name finds it. None of the examples looks
+  for the bin by name; they use `recyclebin`. Java's default, `Sent items`,
+  differs in case from the page and still needs the name given.

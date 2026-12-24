@@ -152,7 +152,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
     `file; filename="a;documentid=9"` → none; `file; filename="a;documentid=x` →
     none; `file; filename="a;documentid=1;documentid=2` → 2; a stored file name
     never contains `;documentid=3`
-  - folders: names `Draft`, `Inbox`, `Sent Items`, `Recycle Bin`; IDs and types
+  - folders: names `Draft`, `Inbox`, `Sent Items`, `Deleted Items`; IDs and types
     unchanged; a move by ID works, one by name is still refused
 - [ ] **Step 2:** FAIL (and `folders_are_their_names` changes with it).
 - [ ] **Step 3:** Implement. **Step 4:** `make test` PASS. In the smoke kit a

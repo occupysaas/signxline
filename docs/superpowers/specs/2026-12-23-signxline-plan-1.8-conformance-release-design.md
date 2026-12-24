@@ -186,7 +186,7 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 | b | Field names with capitals: `Status`, `Signers`, `Name`, `DocumentId`. signxline compares names exactly, so the document has no ID and the request is refused. | Node 11 | D-0180: names match in any case |
 | c | `Status` is `Sent`. signxline takes only `sent` and `created`. | Node 11, C# 10 and 11 | D-0181: this value matches in any case |
 | d | A quote that is never closed: `file; filename="a.pdf;documentid=3`. signxline finds no document ID. | C# 3 | D-0182, below |
-| e | The folder is looked up by name: `Sent Items` in C#, `Sent items` in Java, typed by the user in Node. signxline's folders have their IDs as names (D-0136). | Node, Java, C# 13 | D-0183: the names `Draft`, `Inbox`, `Sent Items`, `Recycle Bin`; IDs stay. Java's driver gives the name, which its page also allows. |
+| e | The folder is looked up by name: `Sent Items` in C#, `Sent items` in Java, typed by the user in Node. signxline's folders have their IDs as names (D-0136). | Node, Java, C# 13 | D-0183: the names `Draft`, `Inbox`, `Sent Items`, `Deleted Items` (as the reference page has them); IDs stay. Java's driver gives the name, which its page also allows. |
 | f | `certificate` in the list of documents | 7, 8 | Plan 1.6 spec §7 |
 
 - **D-0180.** Only names that the contract knows are matched, in one place that
