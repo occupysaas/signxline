@@ -156,7 +156,8 @@ export async function probeAgainst(project, servers, control) {
     if ((await ask(control, "127.0.0.1", addresses, [])).reached.length === 0) {
       const tried = addresses.map(({ address }) => address).join(", ");
       throw new Error(
-        `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}`,
+        `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}\n` +
+          "Likely causes: a firewall on this machine, or an older Podman.",
       );
     }
   }

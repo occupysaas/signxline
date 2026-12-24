@@ -182,7 +182,7 @@ test("the probe is an error if it can't show anything", async (t) => {
   // Nobody listens there, so the server outside can't be reached by anybody.
   const nobody = [{ address: "192.0.2.1", port: 9 }];
   const free = project(t).idle("control", "--network", "none");
-  await assert.rejects(probeAgainst(run.name, [nobody], free), /can't be reached by a container that has a way out/);
+  await assert.rejects(probeAgainst(run.name, [nobody], free), /can't be reached by a container that has a way out.*firewall on this machine, or an older Podman/s);
   // A container in which the question itself fails.
   docker("exec", node, "rm", "/usr/bin/timeout");
   await assert.rejects(probe(run.name, signxlineImage()), /can't reach signxline on port 443/);
