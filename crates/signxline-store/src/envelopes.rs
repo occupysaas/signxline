@@ -166,44 +166,12 @@ pub struct CustomFieldRow {
     pub list_items: Vec<String>,
 }
 
-/// A stored audit event: the record, its account and its hash. `Debug` shows
-/// the actor's ID, but neither their name nor the IP address.
-#[derive(Clone, PartialEq, Eq)]
+/// A stored audit event: the record, its account and its hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEventRow {
     pub account_id: AccountId,
     pub record: AuditRecord,
     pub hash: [u8; 32],
-}
-
-impl fmt::Debug for AuditEventRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // By field, so that a new one is a decision here.
-        let AuditRecord {
-            envelope_id,
-            seq,
-            at,
-            actor,
-            action,
-            details: _,
-            client_ip: _,
-            envelope_status,
-            prev_hash: _,
-        } = &self.record;
-        let actor = match actor {
-            Actor::User { id, .. } => format!("user {id}"),
-            Actor::Recipient { guid, .. } => format!("recipient {guid}"),
-            Actor::System => "system".to_owned(),
-        };
-        f.debug_struct("AuditEventRow")
-            .field("account_id", &self.account_id)
-            .field("envelope_id", envelope_id)
-            .field("seq", seq)
-            .field("at", at)
-            .field("actor", &actor)
-            .field("action", action)
-            .field("envelope_status", envelope_status)
-            .finish_non_exhaustive()
-    }
 }
 
 /// An account's consumer disclosure in one language.

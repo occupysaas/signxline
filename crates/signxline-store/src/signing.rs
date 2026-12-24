@@ -25,7 +25,7 @@ use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{StoreError, Viewer};
+use crate::{RecipientRow, StoreError, Viewer};
 
 /// The job kind that sends a mail. Its payload is `{mail}`.
 pub const DELIVER_MAIL_KIND: &str = "deliver_mail";
@@ -346,9 +346,13 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Checked, StoreError>;
-    /// Ends the session, at the time `signing_session` last saw it: a request
-    /// that ends one checks it first.
-    async fn end_signing_session(&mut self, id: Uuid) -> Result<(), StoreError>;
+    /// Ends the session.
+    async fn end_signing_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
 
     /// Counts an attempt at the access code, before the code is checked, in
     /// one conditional statement. The fifth in a row still counts as allowed
@@ -387,7 +391,13 @@ pub trait SigningTx: Send {
     ) -> Result<Save, StoreError>;
     /// The saved values by field ID, without the cleared ones.
     async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
-    async fn delete_signing_values(&mut self, at: &RecipientAt) -> Result<(), StoreError>;
+    /// Deletes the signer's saved values, the cleared ones too.
+    async fn delete_signing_values(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
 
     /// Stores an adoption of the signer. `Refused` as in
     /// [`put_signing_value`](Self::put_signing_value). `Conflict` if the blob
@@ -428,6 +438,23 @@ pub trait SigningTx: Send {
     /// at its greatest age. A row another transaction holds is left for the
     /// next call. Returns how many it deleted.
     async fn delete_expired_signing(&mut self, now: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
+/// Who a recipient is, as far as what they entered depends on it.
+pub(crate) struct Person {
+    pub(crate) guid: String,
+    pub(crate) name: String,
+    pub(crate) email: String,
+    pub(crate) client_user_id: Option<String>,
+}
+
+impl Person {
+    /// Whether `row` makes the recipient someone else.
+    pub(crate) fn is_replaced_by(&self, row: &RecipientRow) -> bool {
+        self.name != row.name
+            || self.email != row.email
+            || self.client_user_id != row.client_user_id
+    }
 }
 
 /// The check of every method that writes for a signer, on both drivers: the

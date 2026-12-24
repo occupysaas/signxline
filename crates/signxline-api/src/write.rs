@@ -738,27 +738,22 @@ async fn write_signing(
         .signer
         .filter(|g| g.at.guid == row.recipient_id_guid && g.at.recipient == row.recipient_id)
         .ok_or_else(|| ApiError::internal("write", &"a signing change of someone else"))?;
+    // Each checks the session once more. It still holds: `attempt` has checked
+    // it in this transaction, and its row is locked.
+    let (idle, now) = (target.state.session_idle, target.now);
+    let mut done = Vec::new();
     if signing.values.is_some() {
-        tx.delete_signing_values(&grant.at)
-            .await
-            .map_err(store_error)?;
+        done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
     match signing.session {
         SessionChange::Keep => {}
-        SessionChange::ReadOnly => {
-            let idle = target.state.session_idle;
-            let done = tx
-                .grant_read_only(&grant, idle, target.now)
-                .await
-                .map_err(store_error)?;
-            if done == Checked::Refused {
-                return Err(WriteError::SessionOver);
-            }
+        SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),
+        SessionChange::End => done.push(tx.end_signing_session(&grant, idle, now).await),
+    }
+    for done in done {
+        if done.map_err(store_error)? == Checked::Refused {
+            return Err(WriteError::SessionOver);
         }
-        SessionChange::End => tx
-            .end_signing_session(grant.session)
-            .await
-            .map_err(store_error)?,
     }
     Ok(())
 }

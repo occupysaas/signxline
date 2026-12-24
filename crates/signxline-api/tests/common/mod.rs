@@ -1088,12 +1088,12 @@ fault_signing_tx! {
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
     allow_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
-    end_signing_session(id: Uuid) -> Result<(), StoreError>;
+    end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
     accept_code(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, attempt: u32) -> Result<Checked, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
-    delete_signing_values(at: &RecipientAt) -> Result<(), StoreError>;
+    delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;

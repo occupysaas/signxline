@@ -20,6 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, t0};
 use serde_json::{Value, json};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
+use signxline_api::jobs::sweep;
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::state::SESSION_IDLE;
@@ -33,8 +34,9 @@ use signxline_core::mail::MailKind;
 use signxline_core::{EnvelopeId, UserId};
 use signxline_oauth::FixedClock;
 use signxline_store::{
-    Account, DELIVER_MAIL_KIND, EnvelopeFilter, EnvelopeRow, MailTarget, RecipientAt, RecipientRow,
-    Role, Save, SessionGrant, SigningSessionRow, Store, User, Viewer,
+    Account, AdoptedSignatureRow, BlobMeta, Checked, DELIVER_MAIL_KIND, EnvelopeFilter,
+    EnvelopeRow, MailTarget, RecipientAt, RecipientRow, Role, Save, SessionGrant,
+    SigningSessionRow, Store, User, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -2962,9 +2964,9 @@ async fn a_signer_without_a_session_writes_nothing() {
     let elsewhere = signer_writer(&e, other, 1).await;
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
-    tx.end_signing_session(ended.signer.unwrap().session)
-        .await
-        .unwrap();
+    let grant = ended.signer.unwrap();
+    let done = tx.end_signing_session(&grant, SESSION_IDLE, t0());
+    assert_eq!(done.await.unwrap(), Checked::Done);
     tx.commit().await.unwrap();
     for writer in [&wrong, &another, &elsewhere, &ended] {
         let result = open(writer, id).await;
@@ -3056,5 +3058,118 @@ async fn final_values_are_refused_for_now() {
             let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
             assert_eq!(after, before);
         }
+    }
+}
+
+/// Stores an image and the signer's adoption of it, and what they typed.
+async fn fill_in(e: &Env, writer: &Writer) -> BlobMeta {
+    let grant = writer.signer.unwrap();
+    let image = e.api.blobs.put(&e.a, "image/png", b"image").await.unwrap();
+    let adopted = AdoptedSignatureRow {
+        id: uuid::Uuid::new_v4(),
+        guid: grant.at.guid,
+        initials: false,
+        method: "drawn".to_owned(),
+        font: None,
+        blob: image.id,
+        sha256: image.sha256,
+        created_at: t0(),
+    };
+    let (field, value) = (uuid::Uuid::new_v4(), json!("x"));
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_blob_meta(&image).await.unwrap();
+    let done = tx.insert_adopted_signature(&grant, SESSION_IDLE, t0(), &adopted);
+    assert_eq!(done.await.unwrap(), Checked::Done);
+    let saved = tx.put_signing_value(&grant, SESSION_IDLE, t0(), field, 1, Some(&value));
+    assert_eq!(saved.await.unwrap(), Save::Saved);
+    tx.commit().await.unwrap();
+    image
+}
+
+/// Runs the sweep at a time when every object is old enough.
+async fn sweep_all(e: &Env) {
+    let later = OffsetDateTime::now_utc() + Duration::days(2);
+    sweep(&*e.api.store, &e.api.blobs, later).await.unwrap();
+}
+
+/// A recipient who has opened the envelope or signed can't be changed or
+/// removed, so what they entered stays.
+#[tokio::test]
+async fn nothing_signed_is_lost() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let writer = signer_writer(&e, id, 1).await;
+    let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
+    assert_eq!(opened.unwrap(), 0);
+    let image = fill_in(&e, &writer).await;
+    let grant = writer.signer.unwrap();
+    let object = e.blob_dir.join(&image.storage_key);
+    for values in [1, 0] {
+        let before = read_recipients(&e, id).await;
+        for change in [
+            json!({"recipientId": "1", "name": "New"}),
+            json!({"recipientId": "1", "email": "new@example.test"}),
+            json!({"recipientId": "1", "clientUserId": "7"}),
+        ] {
+            let put = ("Recipients_PutRecipients", Method::PUT);
+            let body = json!({ "signers": [change] });
+            let got = e.on_envelope(put, id, "/recipients", &token, Some(&body));
+            let (code, answer) = got.await;
+            assert_eq!(code, StatusCode::OK, "{answer}");
+            let result = &answer["recipientUpdateResults"][0];
+            assert_eq!(common::item_code(result), "RECIPIENT_UPDATE_FAILED");
+        }
+        let delete = ("Recipients_DeleteRecipient", Method::DELETE);
+        let got = e.on_envelope(delete, id, "/recipients/1", &token, None);
+        assert_code(&got.await, "ENVELOPE_INVALID_STATUS");
+        assert_eq!(read_recipients(&e, id).await, before);
+        sweep_all(&e).await;
+        assert!(object.exists());
+        let mut tx = e.store.begin().await.unwrap();
+        let adopted = tx.adopted_signatures(&grant.at).await.unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(tx.signing_values(&grant.at).await.unwrap().len(), values);
+        tx.rollback().await.unwrap();
+        if values == 1 {
+            // The finish clears what was saved, and keeps the adoption.
+            let done = sign(&e, &writer, id, completed, SessionChange::End).await;
+            assert_eq!(done.unwrap(), 1);
+        }
+    }
+}
+
+/// The store's own rule, for whoever changes or removes a recipient with
+/// adoptions: the sweep then deletes the images, and nothing else.
+#[tokio::test]
+async fn the_sweep_takes_the_images_of_a_former_person() {
+    for removed in [false, true] {
+        let e = env().await;
+        let token = e.token_a(&e.sender_a).await;
+        let id = create_one(&e, &token, "sent").await;
+        let writer = signer_writer(&e, id, 1).await;
+        let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
+        assert_eq!(opened.unwrap(), 0);
+        let image = fill_in(&e, &writer).await;
+        let object = e.blob_dir.join(&image.storage_key);
+        let all = e.blob_count();
+        sweep_all(&e).await;
+        assert!(object.exists());
+
+        let mut row = read_recipients(&e, id).await.remove(0);
+        row.name = "New".to_owned();
+        let viewer = e.admin_viewer();
+        let mut tx = e.store.begin().await.unwrap();
+        let done = if removed {
+            tx.delete_recipient(e.a.id, &viewer, id, 1).await
+        } else {
+            tx.update_recipient(e.a.id, &viewer, id, &row).await
+        };
+        assert!(done.unwrap());
+        tx.commit().await.unwrap();
+        sweep_all(&e).await;
+        assert!(!object.exists(), "{removed}");
+        assert_eq!(e.blob_count(), all - 1);
+        assert_eq!(stored_documents(&e, id).await, vec![(1, pdf(100))]);
     }
 }

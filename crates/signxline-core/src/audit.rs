@@ -5,10 +5,11 @@
 //! is `serde_json`'s compact output of a private struct whose fields are in
 //! the declaration order of `AuditRecord`, with `at` as RFC 3339 UTC with
 //! exactly three fractional digits and `details` as a `BTreeMap` (sorted
-//! keys). A change of this encoding changes every hash: the test
-//! `audit_hash_pinned` makes it visible.
+//! keys). No `Debug` output goes into it. A change of this encoding changes
+//! every hash: the test `audit_hash_pinned` makes it visible.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::IpAddr;
 
 use serde::Serialize;
@@ -19,15 +20,26 @@ use crate::envelope::EnvelopeStatus;
 use crate::ids::{EnvelopeId, RecipientIdGuid, UserId};
 
 /// Who caused an event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Actor {
     User { id: UserId, name: String },
     Recipient { guid: RecipientIdGuid, name: String },
     System,
 }
 
+impl fmt::Debug for Actor {
+    /// Prints the ID, never the name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Actor::User { id, name: _ } => write!(f, "User({id})"),
+            Actor::Recipient { guid, name: _ } => write!(f, "Recipient({guid})"),
+            Actor::System => f.write_str("System"),
+        }
+    }
+}
+
 /// One stored audit event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub envelope_id: EnvelopeId,
     pub seq: u64,
@@ -40,8 +52,25 @@ pub struct AuditRecord {
     pub prev_hash: [u8; 32],
 }
 
+impl fmt::Debug for AuditRecord {
+    /// Prints whether there is an IP address, never the address.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditRecord")
+            .field("envelope_id", &self.envelope_id)
+            .field("seq", &self.seq)
+            .field("at", &self.at)
+            .field("actor", &self.actor)
+            .field("action", &self.action)
+            .field("details", &self.details)
+            .field("client_ip", &self.client_ip.as_ref().map(|_| "***"))
+            .field("envelope_status", &self.envelope_status)
+            .field("prev_hash", &self.prev_hash)
+            .finish()
+    }
+}
+
 /// The fields of a new event; `next_record` adds `seq` and `prev_hash`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEvent {
     pub envelope_id: EnvelopeId,
     pub at: OffsetDateTime,
@@ -53,6 +82,21 @@ pub struct AuditEvent {
     /// that is not an IP address is not recorded.
     pub client_ip: Option<String>,
     pub envelope_status: EnvelopeStatus,
+}
+
+impl fmt::Debug for AuditEvent {
+    /// Prints whether there is an IP address, never the address.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEvent")
+            .field("envelope_id", &self.envelope_id)
+            .field("at", &self.at)
+            .field("actor", &self.actor)
+            .field("action", &self.action)
+            .field("details", &self.details)
+            .field("client_ip", &self.client_ip.as_ref().map(|_| "***"))
+            .field("envelope_status", &self.envelope_status)
+            .finish()
+    }
 }
 
 /// The hashed body: every field of `AuditRecord` but `prev_hash`, in

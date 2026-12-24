@@ -1905,6 +1905,7 @@ impl Tx for PgTx {
         r: &RecipientRow,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let done = visible_query(
             format!(
                 "UPDATE recipient SET
@@ -1950,7 +1951,13 @@ impl Tx for PgTx {
         .bind(r.disclosure.as_ref().map(to_json))
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {
+            signing::delete_entered(&mut self.tx, account, &person.guid).await?;
+        }
+        Ok(true)
     }
 
     async fn delete_recipient(
@@ -1960,6 +1967,10 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         recipient_id: u32,
     ) -> Result<bool, StoreError> {
+        let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
+            Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
+            None => Vec::new(),
+        };
         let done = visible_query(
             format!(
                 "DELETE FROM recipient
@@ -1974,7 +1985,11 @@ impl Tx for PgTx {
         .bind(u32_to_i32(recipient_id)?)
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        signing::delete_unused_blobs(&mut self.tx, account, &blobs).await?;
+        Ok(true)
     }
 
     async fn documents(

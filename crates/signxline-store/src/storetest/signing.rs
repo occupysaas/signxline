@@ -20,11 +20,13 @@ fn at(n: i64) -> OffsetDateTime {
 
 /// Every store method that writes for a signer. The last two fill in the
 /// envelope and need more than a session.
-const SIGNER_WRITES: [&str; 6] = [
+const SIGNER_WRITES: [&str; 8] = [
     "attempt",
     "accept",
     "allow",
     "read only",
+    "end",
+    "clear",
     "value",
     "adoption",
 ];
@@ -245,6 +247,28 @@ impl Signing {
         }
     }
 
+    async fn adopt(&self, grant: &SessionGrant, adopted: &AdoptedSignatureRow) {
+        let done = tx!(self, tx => tx.insert_adopted_signature(grant, IDLE, at(1), adopted));
+        assert_eq!(done, Checked::Done);
+    }
+
+    async fn end(&self, grant: &SessionGrant, now: OffsetDateTime) {
+        let done = tx!(self, tx => tx.end_signing_session(grant, IDLE, now));
+        assert_eq!(done, Checked::Done);
+    }
+
+    async fn clear(&self, grant: &SessionGrant) {
+        let done = tx!(self, tx => tx.delete_signing_values(grant, IDLE, at(1)));
+        assert_eq!(done, Checked::Done);
+    }
+
+    /// Whether the blob still has its row, without which the sweep deletes its
+    /// object.
+    async fn kept(&self, blob: BlobId) -> bool {
+        let present = tx!(self, tx => tx.blob_ids_present(&[(self.account(), blob)]));
+        present.contains(&blob)
+    }
+
     /// Which of the signer's writes are refused at `now`, each tried in a
     /// transaction that is rolled back.
     async fn refused(&self, grant: &SessionGrant, now: OffsetDateTime) -> Vec<&'static str> {
@@ -266,6 +290,14 @@ impl Signing {
                 }
                 "read only" => {
                     tx.grant_read_only(grant, IDLE, now).await.unwrap() == Checked::Refused
+                }
+                "end" => {
+                    let ended = tx.end_signing_session(grant, IDLE, now).await;
+                    ended.unwrap() == Checked::Refused
+                }
+                "clear" => {
+                    let cleared = tx.delete_signing_values(grant, IDLE, now).await;
+                    cleared.unwrap() == Checked::Refused
                 }
                 "value" => {
                     let saved = tx.put_signing_value(grant, IDLE, now, field, 1, Some(&value));
@@ -638,7 +670,7 @@ pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
     let (row, _) = s.holds(&linked, at(30)).await.unwrap();
     assert!(!row.access_ok && !row.read_only);
 
-    tx!(s, tx => tx.end_signing_session(framed.id));
+    s.end(&grant, at(30)).await;
     assert_eq!(s.holds(&framed, at(31)).await, None);
     assert!(s.holds(&linked, at(31)).await.is_some());
     let ended = SigningSessionRow {
@@ -707,10 +739,9 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
     }
     assert_eq!(s.values(&grant.at).await[1], (field, json!(8)));
 
-    let other = s.at(2).await;
-    tx!(s, tx => tx.delete_signing_values(&other));
+    s.clear(&s.come_in(2).await).await;
     assert_eq!(s.values(&grant.at).await.len(), 2);
-    tx!(s, tx => tx.delete_signing_values(&grant.at));
+    s.clear(&grant).await;
     assert!(s.values(&grant.at).await.is_empty());
 }
 
@@ -778,7 +809,7 @@ pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
     assert_eq!(s.refused(&grant, at(12 * HOUR)).await, all);
 
     let ended = s.come_in(1).await;
-    tx!(s, tx => tx.end_signing_session(ended.session));
+    s.end(&ended, at(1)).await;
     assert_eq!(s.refused(&ended, at(1)).await, all);
 
     s.change(1, |r| r.name = "New".to_owned()).await;
@@ -839,7 +870,7 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     // Long enough for a statement that doesn't wait.
     let waits = Duration::from_millis(300);
 
-    // The save first: the change waits for it, and then sees the value.
+    // The save first: the change waits for it, and then deletes the value.
     let grant = s.come_in(1).await;
     let moved = |email: &str, row: RecipientRow| RecipientRow {
         email: email.to_owned(),
@@ -853,15 +884,15 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
         let mut tx = s.store.begin().await.unwrap();
         assert!(tx.lock_envelope(a, &v, e).await.unwrap());
         assert!(tx.update_recipient(a, &v, e, &row).await.unwrap());
-        let seen = tx.signing_values(&grant.at).await.unwrap();
+        let left = tx.signing_values(&grant.at).await.unwrap();
         tx.commit().await.unwrap();
-        seen
+        left
     };
     tokio::pin!(changing);
     assert!(timeout(waits, &mut changing).await.is_err(), "no wait");
     saving.commit().await.unwrap();
-    let seen = timeout(RACE_WAIT, changing).await.expect("deadlock");
-    assert_eq!(seen, [(field, value.clone())]);
+    let left = timeout(RACE_WAIT, changing).await.expect("deadlock");
+    assert_eq!(left, []);
     assert_eq!(
         s.save(&grant, field, 2, Some(json!("late"))).await,
         Save::Refused
@@ -879,7 +910,7 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     changing.commit().await.unwrap();
     let saved = timeout(RACE_WAIT, saving).await.expect("deadlock");
     assert_eq!(saved, Save::Refused);
-    assert_eq!(s.values(&s.at(1).await).await, [(field, value)]);
+    assert!(s.values(&s.at(1).await).await.is_empty());
 }
 
 pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
@@ -910,7 +941,8 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
                     .await
                     .unwrap()
             );
-            tx.delete_signing_values(&grant.at).await.unwrap();
+            let cleared = tx.delete_signing_values(&grant, IDLE, at(1)).await;
+            assert_eq!(cleared.unwrap(), Checked::Done);
             tx.commit().await.unwrap();
         })
     };
@@ -980,6 +1012,141 @@ pub(super) async fn old_adoptions_stay(store: Arc<dyn Store>) {
     let mut tx = s.store.begin().await.unwrap();
     let result = tx.insert_adopted_signature(&grant, IDLE, at(1), &stolen);
     assert!(result.await.is_err());
+}
+
+/// What a signer entered goes with them, and doesn't come back with their name
+/// or address.
+pub(super) async fn a_new_person_finds_nothing(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.change(2, |r| r.status = RecipientStatus::Delivered).await;
+    let fill_in = async |grant: &SessionGrant| {
+        let saved = s.save(grant, Uuid::new_v4(), 1, Some(json!("x"))).await;
+        assert_eq!(saved, Save::Saved);
+        // A cleared field has a row too.
+        let saved = s.save(grant, Uuid::new_v4(), 1, None).await;
+        assert_eq!(saved, Save::Saved);
+        let adopted = s.adoption(grant.at.guid).await;
+        s.adopt(grant, &adopted).await;
+        adopted.blob
+    };
+    let entered = async |at: &RecipientAt| {
+        let adopted = tx!(s, tx => tx.adopted_signatures(at));
+        (s.values(at).await.len(), adopted.len())
+    };
+    let other = s.come_in(2).await;
+    let others = fill_in(&other).await;
+
+    type Change = fn(&mut RecipientRow);
+    let people: [(&str, Change, Change); 3] = [
+        (
+            "name",
+            |r| r.name = "New".to_owned(),
+            |r| r.name = "Recipient".to_owned(),
+        ),
+        (
+            "email",
+            |r| r.email = "new@example.test".to_owned(),
+            |r| r.email = "old@example.test".to_owned(),
+        ),
+        (
+            "client",
+            |r| r.client_user_id = Some("1".to_owned()),
+            |r| r.client_user_id = None,
+        ),
+    ];
+    for (what, there, back) in people {
+        s.change(1, back).await;
+        let old = s.come_in(1).await;
+        let blob = fill_in(&old).await;
+        assert_eq!(entered(&old.at).await, (1, 1), "{what}");
+        assert!(s.kept(blob).await, "{what}");
+
+        for change in [there, back] {
+            s.change(1, change).await;
+            assert_eq!(entered(&old.at).await, (0, 0), "{what}");
+            assert!(!s.kept(blob).await, "{what}");
+            assert_eq!(s.refused(&old, at(1)).await, SIGNER_WRITES, "{what}");
+        }
+        // Not even the numbers of cleared fields are left.
+        let new = s.come_in(1).await;
+        fill_in(&new).await;
+        s.change(1, there).await;
+        s.change(1, back).await;
+    }
+
+    // The same person with another code, note or order keeps it all.
+    let same = s.come_in(1).await;
+    let blob = fill_in(&same).await;
+    let changes: [Change; 5] = [
+        |r| r.access_code_hash = Some(Secret("h".to_owned())),
+        |r| r.access_code_hash = None,
+        |r| r.note = Some("n".to_owned()),
+        |r| r.routing_order = 5,
+        |r| r.status = RecipientStatus::Completed,
+    ];
+    for change in changes {
+        s.change(1, change).await;
+        assert_eq!(entered(&same.at).await, (1, 1));
+        assert!(s.kept(blob).await);
+    }
+    // And nobody else loses anything.
+    assert_eq!(entered(&other.at).await, (1, 1));
+    assert!(s.kept(others).await);
+}
+
+/// An adoption's blob goes with it, unless a document has it too.
+pub(super) async fn images_go_with_their_adoption(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
+    let mut document_id = 0;
+    for removed in [false, true] {
+        let grant = s.come_in(1).await;
+        let (own, shared, source) = (
+            s.adoption(grant.at.guid).await,
+            blob_meta(&s.team.account),
+            blob_meta(&s.team.account),
+        );
+        s.adopt(&grant, &own).await;
+        let pdf = blob_meta(&s.team.account);
+        for blob in [&shared, &source, &pdf] {
+            tx!(s, tx => tx.insert_blob_meta(blob));
+        }
+        for blob in [&shared, &source] {
+            let adopted = AdoptedSignatureRow {
+                id: Uuid::new_v4(),
+                blob: blob.id,
+                ..own.clone()
+            };
+            s.adopt(&grant, &adopted).await;
+            document_id += 1;
+            let row = document(e, document_id, 1, blob);
+            assert!(tx!(s, tx => tx.insert_document(a, &v, e, &row)));
+        }
+        // The second document is converted: its first blob is the source.
+        let converted = document(e, document_id, 1, &pdf);
+        assert!(tx!(s, tx => tx.store_converted_document(a, &v, e, &converted)));
+
+        // A change nobody may make takes nothing.
+        let mut tx = s.store.begin().await.unwrap();
+        let strangers = RecipientRow {
+            name: "New".to_owned(),
+            ..s.first.clone()
+        };
+        let o = s.team.other();
+        assert!(!tx.update_recipient(a, &o, e, &strangers).await.unwrap());
+        assert!(!tx.delete_recipient(a, &o, e, 1).await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(s.kept(own.blob).await);
+
+        if removed {
+            s.remove(1).await;
+        } else {
+            s.change(1, |r| r.name = "New".to_owned()).await;
+        }
+        assert!(!s.kept(own.blob).await, "{removed}");
+        assert!(s.kept(shared.id).await, "{removed}");
+        assert!(s.kept(source.id).await, "{removed}");
+    }
 }
 
 pub(super) async fn recipient_actor_round_trips(store: Arc<dyn Store>) {
@@ -1130,7 +1297,7 @@ pub(super) async fn expired_signing_rows_go(store: Arc<dyn Store>) {
         }
     };
     assert!(s.holds(&ended, at(30)).await.is_some());
-    tx!(s, tx => tx.end_signing_session(ended.id));
+    s.end(&s.grant(1, &ended).await, at(30)).await;
     assert_eq!(clean(at(30 + day) - ms(1)).await, 0);
     assert_eq!(clean(at(30 + day)).await, 1);
     assert!(row(&ended).await.is_none());

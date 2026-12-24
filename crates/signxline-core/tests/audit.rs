@@ -332,3 +332,35 @@ fn client_ip_canonical() {
     e.client_ip = None;
     assert_eq!(next_record(None, e).client_ip, None);
 }
+
+#[test]
+fn debug_hides_the_name_and_ip_address() {
+    let id = UserId::new();
+    let actors = [
+        Actor::User {
+            id,
+            name: "marker".to_owned(),
+        },
+        Actor::Recipient {
+            guid: RecipientIdGuid(id.0),
+            name: "marker".to_owned(),
+        },
+    ];
+    for actor in actors {
+        let event = AuditEvent {
+            actor: actor.clone(),
+            client_ip: Some("192.0.2.1".to_owned()),
+            ..event("send", fixed_at())
+        };
+        let record = next_record(None, event.clone());
+        for text in [
+            format!("{actor:?}"),
+            format!("{event:?}"),
+            format!("{record:?}"),
+        ] {
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+            assert!(!text.contains("192.0.2.1"), "{text}");
+        }
+    }
+}

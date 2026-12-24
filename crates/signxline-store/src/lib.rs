@@ -461,7 +461,9 @@ pub trait Tx: ConnectTx + SigningTx {
     /// new name, address, client user ID or access code hash raises
     /// `auth_version` and clears the count of wrong codes and the lock; a new
     /// address or client user ID raises `link_version`; each but the code
-    /// clears `disclosure`, whatever the row says.
+    /// clears `disclosure`, whatever the row says, and deletes what the
+    /// recipient has entered: their saved values, and their adopted signatures
+    /// with the `blob` rows that nothing else refers to.
     /// False if there is none or the envelope is not visible.
     async fn update_recipient(
         &mut self,
@@ -470,7 +472,9 @@ pub trait Tx: ConnectTx + SigningTx {
         envelope: EnvelopeId,
         recipient: &RecipientRow,
     ) -> Result<bool, StoreError>;
-    /// False if there is no such recipient or the envelope is not visible.
+    /// Deletes the recipient with everything of theirs, and the `blob` rows of
+    /// their adopted signatures that nothing else refers to. False if there is
+    /// no such recipient or the envelope is not visible.
     async fn delete_recipient(
         &mut self,
         account: AccountId,

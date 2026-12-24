@@ -167,6 +167,8 @@ const CASES: &[(&str, Case)] = cases![
     a_new_address_and_a_save_overlap,
     no_value_after_the_finish,
     old_adoptions_stay,
+    a_new_person_finds_nothing,
+    images_go_with_their_adoption,
     recipient_actor_round_trips,
     mails_end_once,
     invited_at_this_address,

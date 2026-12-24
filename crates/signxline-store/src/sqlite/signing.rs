@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use signxline_core::mail::MailKind;
 use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid};
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -18,8 +18,8 @@ use super::{SqliteTx, VISIBLE, bind_visible, from_millis, millis, opt_millis, op
 use crate::envelopes::{u32_from_db, u64_from_db, u64_to_db};
 use crate::oauth::hash32;
 use crate::signing::{
-    CODE_LOCK, CODES_BEFORE_LOCK, ENDED_SESSION_KEPT, EXPIRED_VIEW_KEPT, SaveStep, address_hash,
-    idle_cutoff, mail_from_db, mail_kind, missing, save_over, session_holds,
+    CODE_LOCK, CODES_BEFORE_LOCK, ENDED_SESSION_KEPT, EXPIRED_VIEW_KEPT, Person, SaveStep,
+    address_hash, idle_cutoff, mail_from_db, mail_kind, missing, save_over, session_holds,
 };
 use crate::time_text::{id, json, to_json};
 use crate::{
@@ -114,6 +114,91 @@ fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
         &r.try_get::<String, _>("kind")?,
         &r.try_get::<String, _>("status")?,
     )
+}
+
+/// The recipient as stored, whoever may see the envelope.
+pub(super) async fn person(
+    conn: &mut SqliteConnection,
+    envelope: EnvelopeId,
+    recipient_id: u32,
+) -> Result<Option<Person>, StoreError> {
+    sqlx::query(
+        "SELECT recipient_id_guid, name, email, client_user_id FROM recipient
+         WHERE envelope_id = ?1 AND recipient_id = ?2",
+    )
+    .bind(envelope.to_string())
+    .bind(i64::from(recipient_id))
+    .fetch_optional(conn)
+    .await?
+    .map(|r| {
+        Ok(Person {
+            guid: r.try_get("recipient_id_guid")?,
+            name: r.try_get("name")?,
+            email: r.try_get("email")?,
+            client_user_id: r.try_get("client_user_id")?,
+        })
+    })
+    .transpose()
+}
+
+async fn delete_values(conn: &mut SqliteConnection, guid: &str) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM signing_value WHERE recipient_guid = ?1")
+        .bind(guid)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Deletes what the recipient has entered: the saved values, and the adopted
+/// signatures with their blobs.
+pub(super) async fn delete_entered(
+    conn: &mut SqliteConnection,
+    account: AccountId,
+    guid: &str,
+) -> Result<(), StoreError> {
+    delete_values(&mut *conn, guid).await?;
+    let blobs = adopted_blobs(&mut *conn, guid).await?;
+    sqlx::query("DELETE FROM adopted_signature WHERE recipient_guid = ?1")
+        .bind(guid)
+        .execute(&mut *conn)
+        .await?;
+    delete_unused_blobs(conn, account, &blobs).await
+}
+
+/// The blobs of the recipient's adoptions.
+pub(super) async fn adopted_blobs(
+    conn: &mut SqliteConnection,
+    guid: &str,
+) -> Result<Vec<String>, StoreError> {
+    let blobs =
+        sqlx::query_scalar("SELECT blob_id FROM adopted_signature WHERE recipient_guid = ?1")
+            .bind(guid)
+            .fetch_all(conn)
+            .await?;
+    Ok(blobs)
+}
+
+/// Deletes the `blob` rows of `blobs` that no other row refers to. The sweep
+/// deletes an object once its row is gone. A new column that refers to `blob`
+/// belongs in this statement; without it the foreign key refuses the delete.
+pub(super) async fn delete_unused_blobs(
+    conn: &mut SqliteConnection,
+    account: AccountId,
+    blobs: &[String],
+) -> Result<(), StoreError> {
+    for blob in blobs {
+        sqlx::query(
+            "DELETE FROM blob WHERE account_id = ?1 AND id = ?2
+               AND NOT EXISTS (SELECT 1 FROM document WHERE blob_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM document WHERE source_blob_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM adopted_signature WHERE blob_id = ?2)",
+        )
+        .bind(account.to_string())
+        .bind(blob)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 impl SqliteTx {
@@ -386,15 +471,23 @@ impl SigningTx for SqliteTx {
         Ok(Checked::Done)
     }
 
-    async fn end_signing_session(&mut self, session: Uuid) -> Result<(), StoreError> {
+    async fn end_signing_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
         sqlx::query(
             "UPDATE signing_session SET ended_at = last_seen_at
              WHERE id = ?1 AND ended_at IS NULL",
         )
-        .bind(session.to_string())
+        .bind(grant.session.to_string())
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        Ok(Checked::Done)
     }
 
     async fn begin_code_attempt(
@@ -527,12 +620,17 @@ impl SigningTx for SqliteTx {
         .collect()
     }
 
-    async fn delete_signing_values(&mut self, at: &RecipientAt) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM signing_value WHERE recipient_guid = ?1")
-            .bind(at.guid.to_string())
-            .execute(&mut *self.tx)
-            .await?;
-        Ok(())
+    async fn delete_signing_values(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
+        delete_values(&mut self.tx, &grant.at.guid.to_string()).await?;
+        Ok(Checked::Done)
     }
 
     async fn insert_adopted_signature(

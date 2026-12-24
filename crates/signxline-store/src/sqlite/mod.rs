@@ -1913,6 +1913,7 @@ impl Tx for SqliteTx {
         r: &RecipientRow,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE recipient SET
                 kind = ?, routing_order = ?, note = ?, email_subject = ?, email_body = ?,
@@ -1957,7 +1958,13 @@ impl Tx for SqliteTx {
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {
+            signing::delete_entered(&mut self.tx, account, &person.guid).await?;
+        }
+        Ok(true)
     }
 
     async fn delete_recipient(
@@ -1967,6 +1974,10 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         recipient_id: u32,
     ) -> Result<bool, StoreError> {
+        let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
+            Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
+            None => Vec::new(),
+        };
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM recipient
              WHERE envelope_id = ? AND recipient_id = ?
@@ -1978,7 +1989,11 @@ impl Tx for SqliteTx {
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        signing::delete_unused_blobs(&mut self.tx, account, &blobs).await?;
+        Ok(true)
     }
 
     async fn documents(
