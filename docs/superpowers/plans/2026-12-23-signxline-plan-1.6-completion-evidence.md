@@ -419,11 +419,16 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   a clock that was ahead, then corrected, by 10 seconds: no error, and
   `thisUpdate` doesn't go back; by 6 minutes: an error that names both times and
   the command, the metric goes up, no certificate or list is written, and the same
-  call works two minutes later; by 3 days: the same error for a new certificate,
-  the renewal and `--revoke`, still after ten minutes; then `keys reset-crl`: a
+  call works two minutes later; by 3 days: the same error for a new certificate
+  and the renewal, still after ten minutes; then `keys reset-crl`: a
   list five minutes before now with a higher number and the same revoked
   certificates, the certificate from the future out of use, and the account's
   next file sealed with a new one; an authority from the future is replaced;
+  `--revoke` while the stored list is a day ahead: it succeeds, the key is
+  unusable at once (`still_good` fails), the new list contains it, with a higher
+  number and the stored list's `thisUpdate`, and the warning names both times and
+  `keys reset-crl`; no new certificate until then; after `keys reset-crl` the list
+  is five minutes before now and still contains it;
   a renewal and `--revoke` at once, in both orders, on both databases: the last
   list has the revoked certificate and the highest number; the same for
   `keys reset-crl` and for a new certificate at once with `--revoke`; the
@@ -503,6 +508,7 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 | `stops_before_the_commit` | a failure injected after each step up to the commit, blob store full included: still `delivered`, then completes |
 | `unclear_commit` | the commit succeeds but reports an error: `completed`, files kept, next run ends quietly, one mail each |
 | `clock_ahead` | the account needs a new seal certificate and the stored list is 3 days ahead: `delivered`, no files; completes after `keys reset-crl` |
+| `revoked_with_a_wrong_clock` | the key is revoked between steps 2 and 4 while the stored list is a day ahead: no `completed`, no files with that key; completes with a new certificate after `keys reset-crl` |
 | `tsa_down` | ten failures: `delivered`, metric 1; the rescue completes it when the authority is back |
 | `rescue_finds_old_ones` | an envelope finished before this plan, without a job, completes |
 | `space_too_small` | a long chain: made again with twice the space; above 128 KB the job fails |

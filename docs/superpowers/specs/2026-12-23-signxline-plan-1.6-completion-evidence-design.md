@@ -303,11 +303,18 @@ certificate says so.
   minutes. The date of a revocation is the real time.
 - **A wrong clock.** If the stored list's `thisUpdate` or the newest `notBefore`
   is ahead of the server's clock, one of the clocks is or was wrong. Then no
-  certificate and no list is made. The error names the server's time, the stored
+  certificate is issued and no list is renewed. The error names the server's time, the stored
   time and `keys reset-crl`. A completion that needs a new certificate, or whose
   certificate hasn't started yet, fails and is retried (§4.1). If a small
-  difference was the cause, a later attempt works by itself. A revocation is
-  refused with the same error, and nothing changes.
+  difference was the cause, a later attempt works by itself.
+- **A revocation always works,** also with a wrong clock, since a key may have
+  leaked. In one transaction under the authority's lock the key is marked revoked
+  and taken out of use, and the new list is made. If a stored time is ahead of
+  the clock, the list takes that time as its `thisUpdate`, by the rule above, and
+  the command warns, naming both times and `keys reset-crl`. pyHanko refuses such
+  a list, but no list shows the revoked certificate as good. The account's new
+  certificate then has to wait for the clock or for `keys reset-crl`; the
+  revocation doesn't wait for it.
 - **`keys reset-crl`** is the way out after a clock that was far ahead has been
   corrected. It prints the server's time and makes a new list for each authority
   as above, but without regard to the time of the list it replaces. Its number
