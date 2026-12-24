@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use signxline_core::mail::MailKind;
-use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid};
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
@@ -18,13 +18,14 @@ use crate::envelopes::{u32_from_db, u32_to_i32, u64_from_db, u64_to_db};
 use crate::oauth::hash32;
 use crate::signing::{
     CODE_LOCK, CODES_BEFORE_LOCK, ENDED_SESSION_KEPT, EXPIRED_VIEW_KEPT, Person, SaveStep,
-    address_hash, idle_cutoff, mail_from_db, mail_kind, missing, save_over, session_holds,
+    address_hash, idle_cutoff, mail_from_db, mail_kind, missing, new_session, save_over,
+    session_holds,
 };
 use crate::time_text::{id, json, to_json};
 use crate::{
-    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
-    RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, SigningLinkRow,
-    SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
+    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailRow, MailStatus,
+    MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
+    SigningLinkRow, SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
 };
 
 const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url,
@@ -47,16 +48,6 @@ fn at_row(r: &PgRow) -> Result<RecipientAt, StoreError> {
         recipient: u32_from_db(i64::from(r.try_get::<i32, _>("at_recipient")?))?,
         guid: id(&r.try_get::<String, _>("at_guid")?)?,
         auth_version: u32_from_db(i64::from(r.try_get::<i32, _>("at_auth_version")?))?,
-    })
-}
-
-fn link_row(r: &PgRow) -> Result<SigningLinkRow, StoreError> {
-    Ok(SigningLinkRow {
-        token_hash: hash32(r.try_get("token_hash")?)?,
-        guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
-        link_version: u32_from_db(i64::from(r.try_get::<i32, _>("link_version")?))?,
-        created_at: r.try_get("created_at")?,
-        expires_at: r.try_get("expires_at")?,
     })
 }
 
@@ -225,6 +216,32 @@ pub(super) async fn delete_unused_blobs(
 }
 
 impl PgTx {
+    /// Locks the rows of the session's envelope and recipient, in this order.
+    /// False if there is no such session. Whatever was read to find them has to
+    /// be read again: the locks may have waited for a change.
+    async fn lock_session(
+        &mut self,
+        session: Uuid,
+        secret_hash: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let place = sqlx::query_as::<_, (String, String)>(
+            "SELECT r.envelope_id, r.recipient_id_guid
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             WHERE s.id = $1 AND s.secret_hash = $2",
+        )
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some((envelope, guid)) = place else {
+            return Ok(false);
+        };
+        lock_envelope_row(&mut self.tx, &envelope).await?;
+        lock_recipient(&mut self.tx, &guid).await?;
+        Ok(true)
+    }
+
     /// [`SigningTx::signing_session`], or with the recipient expected
     /// [`SigningTx::granted_session`].
     async fn hold_session(
@@ -235,17 +252,9 @@ impl PgTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
-        let guid: Option<String> = sqlx::query_scalar(
-            "SELECT recipient_guid FROM signing_session WHERE id = $1 AND secret_hash = $2",
-        )
-        .bind(session.to_string())
-        .bind(secret_hash.to_vec())
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        let Some(guid) = guid else {
+        if !self.lock_session(session, secret_hash).await? {
             return Ok(None);
-        };
-        lock_recipient(&mut self.tx, &guid).await?;
+        }
         if let Some(expected) = expected {
             // Before the update, which would count as activity.
             let at = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -293,6 +302,28 @@ impl PgTx {
         Ok(Some((session_row(&row)?, at_row(&row)?)))
     }
 
+    async fn insert_session(&mut self, s: &SigningSessionRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO signing_session (id, secret_hash, recipient_guid, auth_version,
+                                          view_hash, access_ok, read_only, ended_at, created_at,
+                                          last_seen_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(s.id.to_string())
+        .bind(s.secret_hash.to_vec())
+        .bind(s.guid.to_string())
+        .bind(u32_to_i32(s.auth_version)?)
+        .bind(s.view.map(|v| v.to_vec()))
+        .bind(s.access_ok)
+        .bind(s.read_only)
+        .bind(s.ended_at)
+        .bind(s.created_at)
+        .bind(s.last_seen_at)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Whether the signer may fill in the envelope: their session holds, has
     /// given the access code, if there is one, and is not read-only, and they
     /// have opened the envelope, which is still open.
@@ -302,9 +333,8 @@ impl PgTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        // Before the recipient's lock, which the session takes. A void then
-        // comes before the check or after this transaction.
-        lock_envelope_row(&mut self.tx, &grant.at.envelope.to_string()).await?;
+        // This locks the envelope: a void comes before the check or after this
+        // transaction.
         if !session_holds(self, grant, idle, now).await? {
             return Ok(false);
         }
@@ -359,37 +389,13 @@ impl SigningTx for PgTx {
         Ok(())
     }
 
-    async fn signing_link(
-        &mut self,
-        token_hash: [u8; 32],
-        now: OffsetDateTime,
-    ) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError> {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT l.token_hash, l.recipient_guid, l.link_version, l.created_at, l.expires_at,
-                    {AT_COLUMNS}
-             FROM signing_link l
-             JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
-             WHERE l.token_hash = $1 AND l.expires_at > $2
-               AND l.link_version = r.link_version AND r.client_user_id IS NULL
-               AND e.status IN ('sent', 'delivered')"
-        )))
-        .bind(token_hash.to_vec())
-        .bind(now)
-        .fetch_optional(&mut *self.tx)
-        .await?
-        .as_ref()
-        .map(|r| Ok((link_row(r)?, at_row(r)?)))
-        .transpose()
-    }
-
     async fn open_signing_link(
         &mut self,
         token_hash: [u8; 32],
         session: Uuid,
         secret_hash: [u8; 32],
         now: OffsetDateTime,
-    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
+    ) -> Result<LinkUse, StoreError> {
         let place = sqlx::query_as::<_, (String, String)>(
             "SELECT r.envelope_id, r.recipient_id_guid
              FROM signing_link l
@@ -400,28 +406,34 @@ impl SigningTx for PgTx {
         .fetch_optional(&mut *self.tx)
         .await?;
         let Some((envelope, guid)) = place else {
-            return Ok(None);
+            return Ok(LinkUse::Unknown);
         };
         lock_envelope_row(&mut self.tx, &envelope).await?;
         lock_recipient(&mut self.tx, &guid).await?;
         // A new statement: it sees what the locks have waited for.
-        let Some((_, at)) = self.signing_link(token_hash, now).await? else {
-            return Ok(None);
+        let found = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT e.status IN ('sent', 'delivered') AND r.status <> 'completed' AS open,
+                    {AT_COLUMNS}
+             FROM signing_link l
+             JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE l.token_hash = $1 AND l.expires_at > $2
+               AND l.link_version = r.link_version AND r.client_user_id IS NULL"
+        )))
+        .bind(token_hash.to_vec())
+        .bind(now)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(found) = found else {
+            return Ok(LinkUse::Unknown);
         };
-        let row = SigningSessionRow {
-            id: session,
-            secret_hash,
-            guid: at.guid,
-            auth_version: at.auth_version,
-            view: None,
-            access_ok: false,
-            read_only: false,
-            ended_at: None,
-            created_at: now,
-            last_seen_at: now,
-        };
-        self.insert_signing_session(&row).await?;
-        Ok(Some((row, at)))
+        if !found.try_get::<bool, _>("open")? {
+            return Ok(LinkUse::Ended);
+        }
+        let at = at_row(&found)?;
+        let row = new_session(session, secret_hash, &at, now);
+        self.insert_session(&row).await?;
+        Ok(LinkUse::Opened(Box::new(row), at))
     }
 
     async fn insert_recipient_view(&mut self, v: &RecipientViewRow) -> Result<(), StoreError> {
@@ -458,55 +470,60 @@ impl SigningTx for PgTx {
         .transpose()
     }
 
-    async fn use_recipient_view(
+    async fn open_recipient_view(
         &mut self,
         token_hash: [u8; 32],
+        session: Uuid,
+        secret_hash: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<ViewUse, StoreError> {
-        let Some(view) = self.recipient_view(token_hash).await? else {
+        let place = sqlx::query_as::<_, (String, String)>(
+            "SELECT r.envelope_id, r.recipient_id_guid
+             FROM recipient_view v
+             JOIN recipient r ON r.recipient_id_guid = v.recipient_guid
+             WHERE v.token_hash = $1",
+        )
+        .bind(token_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some((envelope, guid)) = place else {
             return Ok(ViewUse::Unknown);
         };
-        lock_recipient(&mut self.tx, &view.guid.to_string()).await?;
-        let opened = sqlx::query(sqlx::AssertSqlSafe(format!(
+        lock_envelope_row(&mut self.tx, &envelope).await?;
+        lock_recipient(&mut self.tx, &guid).await?;
+        let used = sqlx::query(
             "UPDATE recipient_view SET used_at = $2
              WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2
                AND auth_version = (SELECT r.auth_version FROM recipient r
-                                   WHERE r.recipient_id_guid = recipient_guid)
-             RETURNING {VIEW_COLUMNS}"
-        )))
+                                   WHERE r.recipient_id_guid = recipient_guid)",
+        )
         .bind(token_hash.to_vec())
         .bind(now)
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        if let Some(row) = &opened {
-            return Ok(ViewUse::Opened(view_row(row)?));
-        }
-        Ok(match self.recipient_view(token_hash).await? {
-            Some(view) => ViewUse::Spent(view),
-            None => ViewUse::Unknown,
-        })
-    }
-
-    async fn insert_signing_session(&mut self, s: &SigningSessionRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO signing_session (id, secret_hash, recipient_guid, auth_version,
-                                          view_hash, access_ok, read_only, ended_at, created_at,
-                                          last_seen_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(s.id.to_string())
-        .bind(s.secret_hash.to_vec())
-        .bind(s.guid.to_string())
-        .bind(u32_to_i32(s.auth_version)?)
-        .bind(s.view.map(|v| v.to_vec()))
-        .bind(s.access_ok)
-        .bind(s.read_only)
-        .bind(s.ended_at)
-        .bind(s.created_at)
-        .bind(s.last_seen_at)
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        let Some(view) = self.recipient_view(token_hash).await? else {
+            return Ok(ViewUse::Unknown);
+        };
+        if used.rows_affected() == 0 {
+            return Ok(ViewUse::Spent(view));
+        }
+        let place = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT e.status NOT IN ('sent', 'delivered') OR r.status = 'completed' AS over,
+                    {AT_COLUMNS}
+             FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+             WHERE r.recipient_id_guid = $1"
+        )))
+        .bind(view.guid.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        let at = at_row(&place)?;
+        let row = SigningSessionRow {
+            view: Some(token_hash),
+            read_only: place.try_get("over")?,
+            ..new_session(session, secret_hash, &at, now)
+        };
+        self.insert_session(&row).await?;
+        Ok(ViewUse::Opened(Box::new(view), Box::new(row), at))
     }
 
     async fn granted_session(
@@ -578,22 +595,6 @@ impl SigningTx for PgTx {
         stored.map_or(Ok(Vec::new()), |s| json(&s))
     }
 
-    async fn allow_signing_session(
-        &mut self,
-        grant: &SessionGrant,
-        idle: Duration,
-        now: OffsetDateTime,
-    ) -> Result<Checked, StoreError> {
-        if !session_holds(self, grant, idle, now).await? {
-            return Ok(Checked::Refused);
-        }
-        sqlx::query("UPDATE signing_session SET access_ok = TRUE WHERE id = $1")
-            .bind(grant.session.to_string())
-            .execute(&mut *self.tx)
-            .await?;
-        Ok(Checked::Done)
-    }
-
     async fn end_signing_session(
         &mut self,
         grant: &SessionGrant,
@@ -623,8 +624,8 @@ impl SigningTx for PgTx {
         if !session_holds(self, grant, idle, now).await? {
             return Ok(CodeAttempt::Refused);
         }
-        let asked = sqlx::query(
-            "SELECT 1
+        let asked: Option<String> = sqlx::query_scalar(
+            "SELECT r.access_code_hash
              FROM signing_session s
              JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
              WHERE s.id = $1 AND NOT s.access_ok
@@ -633,9 +634,9 @@ impl SigningTx for PgTx {
         .bind(grant.session.to_string())
         .fetch_optional(&mut *self.tx)
         .await?;
-        if asked.is_none() {
+        let Some(hash) = asked else {
             return Ok(CodeAttempt::Refused);
-        }
+        };
         if let Some(until) = self.code_locked_until(&grant.at, now).await? {
             return Ok(CodeAttempt::Locked { until });
         }
@@ -656,9 +657,18 @@ impl SigningTx for PgTx {
         .bind(now + CODE_LOCK)
         .fetch_one(&mut *self.tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO code_attempt (recipient_guid, number, session_id) VALUES ($1, $2, $3)",
+        )
+        .bind(grant.at.guid.to_string())
+        .bind(number)
+        .bind(grant.session.to_string())
+        .execute(&mut *self.tx)
+        .await?;
         Ok(CodeAttempt::Allowed {
             attempt: u32_from_db(count)?,
             number: u64_from_db(number)?,
+            hash: Secret(hash),
         })
     }
 
@@ -678,34 +688,76 @@ impl SigningTx for PgTx {
         Ok(until)
     }
 
-    async fn accept_code(
+    async fn settle_code_attempt(
         &mut self,
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
         number: u64,
-    ) -> Result<Checked, StoreError> {
-        if !session_holds(self, grant, idle, now).await? {
-            return Ok(Checked::Refused);
+        right: bool,
+    ) -> Result<Settled, StoreError> {
+        // Before anything else, for the locks. A wrong code counts whether the
+        // session still holds or not.
+        let holds = session_holds(self, grant, idle, now).await?;
+        let open = sqlx::query(
+            "DELETE FROM code_attempt
+             WHERE recipient_guid = $1 AND number = $2 AND session_id = $3
+               AND EXISTS (SELECT 1 FROM signing_session s
+                           WHERE s.id = $3 AND s.secret_hash = $4)",
+        )
+        .bind(grant.at.guid.to_string())
+        .bind(u64_to_db(number)?)
+        .bind(grant.session.to_string())
+        .bind(grant.secret_hash.to_vec())
+        .execute(&mut *self.tx)
+        .await?;
+        if open.rows_affected() == 0 {
+            return Ok(Settled::Refused);
         }
-        // A lock that has run out settles every attempt before it.
-        sqlx::query(
-            "UPDATE recipient SET
-                code_settled = CASE WHEN locked_until <= $2 THEN code_attempts
-                                    ELSE GREATEST(code_settled, LEAST($3, code_attempts)) END,
-                locked_until = CASE WHEN locked_until > $2
-                                     AND code_attempts
-                                         - GREATEST(code_settled, LEAST($3, code_attempts)) >= $4
-                                    THEN locked_until END
-             WHERE recipient_id_guid = $1",
+        if right {
+            // A lock that has run out settles every attempt before it.
+            sqlx::query(
+                "UPDATE recipient SET
+                    code_settled = CASE WHEN locked_until <= $2 THEN code_attempts
+                                        ELSE GREATEST(code_settled, LEAST($3, code_attempts)) END,
+                    locked_until = CASE WHEN locked_until > $2
+                                         AND code_attempts
+                                             - GREATEST(code_settled, LEAST($3, code_attempts)) >= $4
+                                        THEN locked_until END
+                 WHERE recipient_id_guid = $1",
+            )
+            .bind(grant.at.guid.to_string())
+            .bind(now)
+            .bind(u64_to_db(number)?)
+            .bind(CODES_BEFORE_LOCK)
+            .execute(&mut *self.tx)
+            .await?;
+            if !holds {
+                return Ok(Settled::Over);
+            }
+            sqlx::query("UPDATE signing_session SET access_ok = TRUE WHERE id = $1")
+                .bind(grant.session.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+            return Ok(Settled::Right);
+        }
+        // Nothing can be begun while the lock stands, so the attempts that led
+        // to it only get fewer, and one of them is the last.
+        let locks = sqlx::query(
+            "SELECT 1 FROM recipient r
+             WHERE r.recipient_id_guid = $1 AND r.locked_until > $2 AND r.code_settled < $3
+               AND NOT EXISTS (SELECT 1 FROM code_attempt a
+                               WHERE a.recipient_guid = r.recipient_id_guid
+                                 AND a.number > r.code_settled)",
         )
         .bind(grant.at.guid.to_string())
         .bind(now)
         .bind(u64_to_db(number)?)
-        .bind(CODES_BEFORE_LOCK)
-        .execute(&mut *self.tx)
+        .fetch_optional(&mut *self.tx)
         .await?;
-        Ok(Checked::Done)
+        Ok(Settled::Wrong {
+            locks: locks.is_some(),
+        })
     }
 
     async fn put_signing_value(

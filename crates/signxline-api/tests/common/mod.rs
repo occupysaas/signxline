@@ -49,11 +49,11 @@ use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
     Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow,
     DeliveryRow, DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow,
-    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LoginSession, MailRow, MailStatus,
-    Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow, RecipientViewRow,
-    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, SigningKey,
-    SigningLinkRow, SigningSessionRow, SigningTx, Store, StoreError, Tx, User, UserStatus, ViewUse,
-    Viewer,
+    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, MailRow,
+    MailStatus, Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow,
+    RecipientViewRow, RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState,
+    SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, Store,
+    StoreError, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -737,7 +737,7 @@ pub enum CommitMode {
     /// Commits.
     Pass,
     /// Commits the inner transaction, signals [`Faults::committed`], then
-    /// waits for a signal that never comes, so the caller never sees `Ok`.
+    /// waits for [`Faults::release`]; without it the caller never sees `Ok`.
     CommitThenHold,
     /// Returns an error without committing (the inner transaction rolls
     /// back when it is dropped).
@@ -759,8 +759,8 @@ pub struct Faults {
     commit: Mutex<CommitMode>,
     /// Signalled once a held commit has committed.
     pub committed: Notify,
-    /// Never signalled: a held commit waits on it.
-    release: Notify,
+    /// A held commit waits for this.
+    pub release: Notify,
     /// How many `insert_envelope` calls there were.
     pub insert_envelope_calls: AtomicUsize,
     /// How many Connect deliveries were added, also in a transaction that
@@ -1078,22 +1078,19 @@ macro_rules! fault_signing_tx {
 fault_signing_tx! {
     lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
     insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
-    signing_link(token_hash: [u8; 32], now: OffsetDateTime) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError>;
     insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;
     recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
-    use_recipient_view(token_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
-    insert_signing_session(session: &SigningSessionRow) -> Result<(), StoreError>;
+    open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
-    allow_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
-    accept_code(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64) -> Result<Checked, StoreError>;
+    settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, right: bool) -> Result<Settled, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
-    open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;

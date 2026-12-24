@@ -19,6 +19,7 @@ pub mod connect;
 pub mod custom_fields;
 pub mod disclosure;
 pub mod documents;
+pub mod entry;
 pub mod envelopes;
 pub mod error;
 pub mod fields;

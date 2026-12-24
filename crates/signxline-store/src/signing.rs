@@ -5,9 +5,10 @@
 //! account and the envelope come from the joins, never from the row.
 //!
 //! **Lock order.** The envelope, the recipient, the session, then the rest.
-//! On PostgreSQL each method that needs a recipient's row lock takes it before
-//! it touches a row of theirs; whoever also writes the envelope takes that
-//! lock first ([`SigningTx::lock_envelope`]). A SQLite transaction holds the
+//! On PostgreSQL each method that works on a session, or opens one, takes the
+//! row locks of its envelope and its recipient before it checks anything;
+//! whoever else writes the envelope takes that lock first
+//! ([`SigningTx::lock_envelope`]). A SQLite transaction holds the
 //! whole database's write lock.
 //!
 //! **Secrets.** Tokens and session secrets come in as SHA-256 only. No `Debug`
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use signxline_core::mail::MailKind;
-use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid};
+use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -37,7 +38,7 @@ pub const DELIVER_MAIL_MAX_ATTEMPTS: u32 = 12;
 pub const SIGNING_SESSION_MAX: time::Duration = time::Duration::hours(12);
 
 /// The wrong access codes in a row that lock a recipient.
-pub const CODES_BEFORE_LOCK: i32 = 5;
+pub(crate) const CODES_BEFORE_LOCK: i32 = 5;
 
 /// How long that lock lasts.
 pub(crate) const CODE_LOCK: time::Duration = time::Duration::minutes(15);
@@ -176,15 +177,17 @@ pub enum Checked {
 }
 
 /// Whether an access code may be tried.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodeAttempt {
     /// It is counted already.
     Allowed {
         /// How many there are by now since the last right code: the fifth
         /// locks the recipient.
         attempt: u32,
-        /// Names it for [`SigningTx::accept_code`]. It only grows.
+        /// Names it for [`SigningTx::settle_code_attempt`]. It only grows.
         number: u64,
+        /// The hash to check the code against.
+        hash: Secret,
     },
     Locked {
         until: OffsetDateTime,
@@ -194,10 +197,40 @@ pub enum CodeAttempt {
     Refused,
 }
 
+/// What became of an attempt at the access code.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The session has given the code.
+    Right,
+    Wrong {
+        /// This was the last open one of the five that lock the recipient, and
+        /// none of them was right. True once for each lock.
+        locks: bool,
+    },
+    /// Right, but the session is over by now, so it was given nothing. The
+    /// attempts up to this one don't count any more.
+    Over,
+    /// The session has no such attempt open. Nothing was settled.
+    Refused,
+}
+
+/// The result of opening a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkUse {
+    Opened(Box<SigningSessionRow>, RecipientAt),
+    /// It would open, but there is nothing left to sign: the envelope is
+    /// final, or the recipient has signed. No more is told.
+    Ended,
+    /// There is none, it has expired, or it is from before a change of the
+    /// recipient.
+    Unknown,
+}
+
 /// The result of opening a view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewUse {
-    Opened(RecipientViewRow),
+    Opened(Box<RecipientViewRow>, Box<SigningSessionRow>, RecipientAt),
     /// Opened before, expired, or made for the recipient as they were.
     Spent(RecipientViewRow),
     Unknown,
@@ -271,9 +304,9 @@ impl fmt::Debug for AdoptedSignatureRow {
 /// The signing part of a [`Tx`](crate::Tx).
 ///
 /// The methods that write for a signer take a [`SessionGrant`]. Each first
-/// checks, under the recipient's row lock, that its session holds at `now`, as
-/// [`signing_session`](Self::signing_session) says, and is the one of
-/// `grant.at`. If not, the answer is `Refused` and nothing is written; an error
+/// checks, under the row locks of the envelope and the recipient, that its
+/// session holds at `now`, as [`signing_session`](Self::signing_session) says,
+/// and is the one of `grant.at`. If not, the answer is `Refused` and nothing is written; an error
 /// is only ever a fault.
 #[async_trait]
 pub trait SigningTx: Send {
@@ -288,26 +321,18 @@ pub trait SigningTx: Send {
     ) -> Result<bool, StoreError>;
 
     async fn insert_signing_link(&mut self, link: &SigningLinkRow) -> Result<(), StoreError>;
-    /// The link, if it has not expired, is at its recipient's `link_version`,
-    /// the recipient has no `client_user_id` and the envelope is open. One
-    /// whose recipient has finished their part still counts. For looking
-    /// only: a session comes from [`open_signing_link`](Self::open_signing_link).
-    async fn signing_link(
-        &mut self,
-        token_hash: [u8; 32],
-        now: OffsetDateTime,
-    ) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError>;
-
-    /// Opens a session by the link, if [`signing_link`](Self::signing_link)
-    /// gives it. Takes the locks of the envelope and the recipient first, so
-    /// that a void at the same moment either comes later or ends the link.
+    /// Opens a session by the link, if it has not expired, is at its
+    /// recipient's `link_version`, the recipient has no `client_user_id` and
+    /// hasn't signed, and the envelope is open. Takes the locks of the envelope
+    /// and the recipient first, so that a void at the same moment either comes
+    /// later or ends the link.
     async fn open_signing_link(
         &mut self,
         token_hash: [u8; 32],
         session: Uuid,
         secret_hash: [u8; 32],
         now: OffsetDateTime,
-    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    ) -> Result<LinkUse, StoreError>;
 
     async fn insert_recipient_view(&mut self, view: &RecipientViewRow) -> Result<(), StoreError>;
     /// The view, whether it can still be opened or not.
@@ -315,18 +340,17 @@ pub trait SigningTx: Send {
         &mut self,
         token_hash: [u8; 32],
     ) -> Result<Option<RecipientViewRow>, StoreError>;
-    /// Opens the view, in one conditional statement: of two at once, one gets
-    /// `Opened`. Insert its session in the same transaction.
-    async fn use_recipient_view(
+    /// Opens a session by the view, which then is used: of two at once, one
+    /// gets `Opened`. The session may only read if there was nothing left to
+    /// sign by then. Locks as [`open_signing_link`](Self::open_signing_link).
+    async fn open_recipient_view(
         &mut self,
         token_hash: [u8; 32],
+        session: Uuid,
+        secret_hash: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<ViewUse, StoreError>;
 
-    async fn insert_signing_session(
-        &mut self,
-        session: &SigningSessionRow,
-    ) -> Result<(), StoreError>;
     /// The session of `grant`, if it holds at `now` as
     /// [`signing_session`](Self::signing_session) says, and is the one of the
     /// whole `grant.at`. One that isn't stays as it was: a refused call is no
@@ -338,11 +362,10 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
     ) -> Result<Option<SigningSessionRow>, StoreError>;
     /// The session, for whoever knows only its ID and secret, if it holds at
-    /// `now`: not ended, seen less than `idle`
-    /// ago, no older than [`SIGNING_SESSION_MAX`], and at its recipient's
-    /// `auth_version`. Moves its `last_seen_at`. Takes the recipient's row
-    /// lock first, so what it says stays true until the end of the
-    /// transaction.
+    /// `now`: not ended, seen less than `idle` ago, no older than [`SIGNING_SESSION_MAX`], and at its recipient's
+    /// `auth_version`. Moves its `last_seen_at`. Takes the row locks of the
+    /// envelope and the recipient first, so what it says stays true until the
+    /// end of the transaction, which may go on to write either.
     async fn signing_session(
         &mut self,
         id: Uuid,
@@ -368,13 +391,6 @@ pub trait SigningTx: Send {
     ) -> Result<Checked, StoreError>;
     /// Those of the view that opened the session; none for a link.
     async fn session_frame_ancestors(&mut self, id: Uuid) -> Result<Vec<String>, StoreError>;
-    /// Records that the access code was given in this session.
-    async fn allow_signing_session(
-        &mut self,
-        grant: &SessionGrant,
-        idle: Duration,
-        now: OffsetDateTime,
-    ) -> Result<Checked, StoreError>;
     /// Ends the session.
     async fn end_signing_session(
         &mut self,
@@ -396,19 +412,23 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
-    /// The code of attempt `number` was right: it and those before it don't
-    /// count any more, those begun later do, and the lock is lifted if fewer
-    /// than 5 are left. In whatever order right ones come, the latest decides.
-    /// One from before a lock that has run out changes nothing in the count
-    /// that started after it. `Refused` once the code has changed, as that ends
-    /// the session.
-    async fn accept_code(
+    /// Ends the open attempt `number` of the session, once: whether its code
+    /// was `right`. The caller has checked it against the attempt's `hash`.
+    ///
+    /// A right one lets the session in. It and those before it don't count any
+    /// more, those begun later do, and the lock is lifted if fewer than 5 are
+    /// left. In whatever order right ones come, the latest decides. One from
+    /// before a lock that has run out changes nothing in the count that started
+    /// after it. A new code ends the session, so the right old one gives
+    /// nothing.
+    async fn settle_code_attempt(
         &mut self,
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
         number: u64,
-    ) -> Result<Checked, StoreError>;
+        right: bool,
+    ) -> Result<Settled, StoreError>;
     /// Until when no code can be tried, if the recipient is locked at `now`.
     async fn code_locked_until(
         &mut self,
@@ -498,9 +518,30 @@ impl Person {
     }
 }
 
+/// A session as it begins, by a link.
+pub(crate) fn new_session(
+    id: Uuid,
+    secret_hash: [u8; 32],
+    at: &RecipientAt,
+    now: OffsetDateTime,
+) -> SigningSessionRow {
+    SigningSessionRow {
+        id,
+        secret_hash,
+        guid: at.guid,
+        auth_version: at.auth_version,
+        view: None,
+        access_ok: false,
+        read_only: false,
+        ended_at: None,
+        created_at: now,
+        last_seen_at: now,
+    }
+}
+
 /// The check of every method that writes for a signer, on both drivers: the
-/// session of `grant` holds at `now` and is the one of `grant.at`. The
-/// recipient's row stays locked until the end of the transaction.
+/// session of `grant` holds at `now` and is the one of `grant.at`. The rows of
+/// the envelope and the recipient stay locked until the end of the transaction.
 pub(crate) async fn session_holds(
     tx: &mut impl SigningTx,
     grant: &SessionGrant,
@@ -680,8 +721,14 @@ mod tests {
             sha256: hash,
             created_at: at,
         };
-        let opened = ViewUse::Opened(view.clone());
-        let text = format!("{link:?} {grant:?} {view:?} {session:?} {adopted:?} {opened:?}");
+        let opened = ViewUse::Opened(Box::new(view.clone()), Box::new(session.clone()), grant.at);
+        let attempt = CodeAttempt::Allowed {
+            attempt: 1,
+            number: 1,
+            hash: Secret("marker".to_owned()),
+        };
+        let text =
+            format!("{link:?} {grant:?} {view:?} {session:?} {adopted:?} {opened:?} {attempt:?}");
         assert!(text.contains(&guid.to_string()), "{text}");
         for hidden in ["171, 171", "marker"] {
             assert!(!text.contains(hidden), "{hidden} in {text}");

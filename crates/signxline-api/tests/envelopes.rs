@@ -19,25 +19,27 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, t0};
 use serde_json::{Value, json};
+use signxline_api::entry::{CodeEntry, Door, Opened, Opening, enter_code, leave, open};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
 use signxline_api::jobs::sweep;
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::state::SESSION_IDLE;
 use signxline_api::write::{
-    Barred, Change, Entry, Fresh, Retry, SessionChange, SignerView, SigningChange, Target,
-    WriteError, Writer, record_entry, write_envelope,
+    Barred, Change, Fresh, Retry, SessionChange, SignerView, SigningChange, Target, WriteError,
+    Writer, write_envelope,
 };
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
 use signxline_core::envelope::{Action, EnvelopeStatus, Folder, RecipientStatus, apply};
 use signxline_core::mail::MailKind;
 use signxline_core::{EnvelopeId, UserId};
-use signxline_oauth::FixedClock;
+use signxline_oauth::password::hash_password;
+use signxline_oauth::{FixedClock, random};
 use signxline_store::{
     Account, AdoptedSignatureRow, BlobMeta, Checked, CodeAttempt, DELIVER_MAIL_KIND,
-    EnvelopeFilter, EnvelopeRow, MailTarget, RecipientAt, RecipientRow, Role, Save, SessionGrant,
-    SigningSessionRow, Store, User, Viewer,
+    EnvelopeFilter, EnvelopeRow, LinkUse, MailTarget, RecipientRow, RecipientViewRow, Role, Save,
+    SessionGrant, Settled, SigningLinkRow, Store, User, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -2823,33 +2825,37 @@ async fn signer_writer(e: &Env, id: EnvelopeId, recipient_id: u32) -> Writer {
         .iter()
         .find(|r| r.recipient_id == recipient_id)
         .unwrap();
-    let session = SigningSessionRow {
-        id: uuid::Uuid::new_v4(),
-        secret_hash: [7; 32],
-        guid: row.recipient_id_guid,
-        auth_version: row.auth_version,
-        view: None,
-        access_ok: false,
-        read_only: false,
-        ended_at: None,
-        created_at: t0(),
-        last_seen_at: t0(),
-    };
+    let (token, secret_hash) = (link(e, row).await, [7; 32]);
     let mut tx = e.store.begin().await.unwrap();
-    tx.insert_signing_session(&session).await.unwrap();
+    let hash = random::hash(&token);
+    let opened = tx.open_signing_link(hash, uuid::Uuid::new_v4(), secret_hash, t0());
+    let LinkUse::Opened(session, at) = opened.await.unwrap() else {
+        panic!("the link opens");
+    };
     tx.commit().await.unwrap();
     let grant = SessionGrant {
         session: session.id,
-        secret_hash: session.secret_hash,
-        at: RecipientAt {
-            account: e.a.id,
-            envelope: id,
-            recipient: recipient_id,
-            guid: row.recipient_id_guid,
-            auth_version: row.auth_version,
-        },
+        secret_hash,
+        at,
     };
     Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+}
+
+/// The token of a new link of the recipient.
+async fn link(e: &Env, row: &RecipientRow) -> String {
+    let token = random::token().expose().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_signing_link(&SigningLinkRow {
+        token_hash: random::hash(&token),
+        guid: row.recipient_id_guid,
+        link_version: row.link_version,
+        created_at: t0(),
+        expires_at: t0() + Duration::days(1),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    token
 }
 
 /// Applies `action` of the writer's recipient as the signing page will, and
@@ -3259,9 +3265,13 @@ async fn a_signer_reads_with_their_session() {
         Ok(SignerView::AccessCode { locked_until: None })
     ));
     let mut tx = e.store.begin().await.unwrap();
+    let mut last = 0;
     for _ in 0..5 {
         let tried = tx.begin_code_attempt(&grant, SESSION_IDLE, t0()).await;
-        tried.unwrap();
+        let CodeAttempt::Allowed { number, .. } = tried.unwrap() else {
+            panic!("it is allowed");
+        };
+        last = number;
     }
     tx.commit().await.unwrap();
     let until = t0() + Duration::minutes(15);
@@ -3271,8 +3281,8 @@ async fn a_signer_reads_with_their_session() {
         Ok(SignerView::AccessCode { locked_until: Some(at) }) if at == until
     ));
     let mut tx = e.store.begin().await.unwrap();
-    let done = tx.allow_signing_session(&grant, SESSION_IDLE, t0()).await;
-    assert_eq!(done.unwrap(), Checked::Done);
+    let done = tx.settle_code_attempt(&grant, SESSION_IDLE, t0(), last, true);
+    assert_eq!(done.await.unwrap(), Settled::Right);
     tx.commit().await.unwrap();
     let got = read(&writer, id).await;
     assert!(matches!(got, Ok(SignerView::Envelope(_))));
@@ -3283,20 +3293,54 @@ async fn a_signer_reads_with_their_session() {
     assert!(matches!(got, Ok(SignerView::Waiting)));
 }
 
+/// The actions of the signers in the envelope's trail.
+async fn signers_trail(e: &Env, id: EnvelopeId) -> Vec<String> {
+    let records = audit_records(e, id).await.into_iter();
+    records
+        .filter(|r| matches!(r.actor, Actor::Recipient { .. }))
+        .map(|r| {
+            assert_eq!(r.client_ip.as_deref(), Some("192.0.2.7"));
+            assert_eq!(r.details["recipient_id"], "1");
+            assert_eq!(r.envelope_status, EnvelopeStatus::Sent);
+            r.action
+        })
+        .collect()
+}
+
+fn from_there() -> Option<String> {
+    Some("192.0.2.7".to_owned())
+}
+
+/// Sets recipient 1's access code.
+async fn set_code(e: &Env, id: EnvelopeId, code: &str) {
+    let hash = hash_password(&signxline_core::Secret(code.to_owned())).unwrap();
+    set_first(e, id, |r| r.access_code_hash = Some(hash)).await;
+}
+
+/// Comes in by a new link of recipient 1.
+async fn come_in(e: &Env, id: EnvelopeId) -> Opened {
+    let token = link(e, &read_recipients(e, id).await[0]).await;
+    match open(&e.api, Door::Link, &token, from_there()).await {
+        Ok(Opening::Opened(opened)) => *opened,
+        _ => panic!("the link opens"),
+    }
+}
+
+async fn try_code(e: &Env, writer: &Writer, code: &str) -> Result<CodeEntry, WriteError> {
+    let code = signxline_core::Secret(code.to_owned());
+    enter_code(e.api.clone(), writer.clone(), from_there(), code).await
+}
+
 /// Before their turn and before the access code a signer reads and writes
-/// nothing of the envelope. What they do then is recorded all the same.
+/// nothing of the envelope.
 #[tokio::test]
 async fn a_signer_is_barred_until_the_code() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "sent").await;
-    set_first(&e, id, |r| {
-        r.access_code_hash = Some(signxline_core::Secret("h".to_owned()));
-    })
-    .await;
-    let writer = signer_writer(&e, id, 1).await;
-    let grant = writer.signer.unwrap();
-    let target = Target::new(&e.api, &writer, id, Some("192.0.2.7".to_owned()));
+    set_code(&e, id, "right").await;
+    let writer = come_in(&e, id).await.writer;
+    let target = Target::new(&e.api, &writer, id, from_there());
     let write = async || {
         let runs = AtomicUsize::new(0);
         let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
@@ -3305,18 +3349,6 @@ async fn a_signer_is_barred_until_the_code() {
         })
         .await;
         (written, runs.into_inner())
-    };
-    let trail = async || {
-        let records = audit_records(&e, id).await.into_iter();
-        records
-            .filter(|r| r.actor == writer.actor)
-            .map(|r| {
-                assert_eq!(r.client_ip.as_deref(), Some("192.0.2.7"));
-                assert_eq!(r.details["recipient_id"], "1");
-                assert_eq!(r.envelope_status, EnvelopeStatus::Sent);
-                r.action
-            })
-            .collect::<Vec<_>>()
     };
     let before = (read_envelope(&e, id).await, read_recipients(&e, id).await);
 
@@ -3334,7 +3366,7 @@ async fn a_signer_is_barred_until_the_code() {
         "{opened:?}"
     );
 
-    // Waiting comes first, and the code doesn't help.
+    // Waiting comes first, and no code is looked at.
     set_first(&e, id, |r| r.status = RecipientStatus::Created).await;
     let read = Fresh::load_for_signer(&target).await;
     assert!(matches!(read, Ok(SignerView::Waiting)));
@@ -3344,74 +3376,214 @@ async fn a_signer_is_barred_until_the_code() {
         "{written:?}"
     );
     assert_eq!(runs, 0);
-    for entry in [Entry::LinkOpened, Entry::ViewOpened] {
-        record_entry(&target, entry).await.unwrap();
-    }
-    assert_eq!(trail().await, ["link_opened", "view_opened"]);
+    let entry = try_code(&e, &writer, "right").await;
+    assert_eq!(entry.unwrap(), CodeEntry::NotTried);
     set_first(&e, id, |r| r.status = RecipientStatus::Sent).await;
 
-    // Four wrong ones, a fifth that locks, and one of them right after all.
-    let mut numbers = Vec::new();
-    let mut tx = e.store.begin().await.unwrap();
-    for _ in 0..5 {
-        let tried = tx.begin_code_attempt(&grant, SESSION_IDLE, t0()).await;
-        let CodeAttempt::Allowed { attempt, number } = tried.unwrap() else {
-            panic!("it is allowed");
-        };
-        numbers.push((attempt, number));
-    }
-    tx.commit().await.unwrap();
-    for (attempt, _) in &numbers[3..] {
-        let entry = Entry::CodeWrong { attempt: *attempt };
-        record_entry(&target, entry).await.unwrap();
-    }
-    let codes = [
-        "access_code_failed",
-        "access_code_failed",
-        "recipient_locked",
-    ];
-    assert_eq!(trail().await[2..], codes);
+    assert_eq!(
+        try_code(&e, &writer, "wrong").await.unwrap(),
+        CodeEntry::Wrong
+    );
     let (written, _) = write().await;
     assert!(matches!(written, Err(WriteError::Barred(_))));
-    let entry = Entry::CodeRight {
-        number: numbers[2].1,
-    };
-    record_entry(&target, entry).await.unwrap();
-    assert_eq!(trail().await[5..], ["access_code_accepted"]);
+    assert_eq!(
+        try_code(&e, &writer, "right").await.unwrap(),
+        CodeEntry::Right
+    );
     let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
     assert_eq!(after, before);
-
-    // The lock is lifted, and the envelope is open to them.
-    let mut tx = e.store.begin().await.unwrap();
-    let locked = tx.code_locked_until(&grant.at, t0()).await;
-    assert_eq!(locked.unwrap(), None);
-    tx.rollback().await.unwrap();
     let read = Fresh::load_for_signer(&target).await;
     assert!(matches!(read, Ok(SignerView::Envelope(_))));
     let (written, runs) = write().await;
     assert!(written.is_ok());
     assert_eq!(runs, 1);
-    // The code doesn't make it their turn.
+    // They aren't asked again, and the code doesn't make it their turn.
+    let entry = try_code(&e, &writer, "wrong").await;
+    assert_eq!(entry.unwrap(), CodeEntry::NotTried);
     set_first(&e, id, |r| r.status = RecipientStatus::Created).await;
     let (written, runs) = write().await;
     assert!(matches!(written, Err(WriteError::Barred(Barred::Waiting))));
     assert_eq!(runs, 0);
+    let trail = signers_trail(&e, id).await;
+    assert_eq!(
+        trail,
+        ["link_opened", "access_code_failed", "access_code_accepted"]
+    );
+}
 
-    // Leaving ends the session, and then nothing is recorded any more.
-    let count = trail().await.len();
-    record_entry(&target, Entry::Left).await.unwrap();
+/// A session and its event come together, and only by a token.
+#[tokio::test]
+async fn an_opening_is_recorded_once() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let first = read_recipients(&e, id).await.remove(0);
+    let by_link = link(&e, &first).await;
+    let by_view = random::token().expose().to_owned();
+    let view = RecipientViewRow {
+        token_hash: random::hash(&by_view),
+        guid: first.recipient_id_guid,
+        auth_version: first.auth_version,
+        return_url: "https://app.example/back".to_owned(),
+        frame_ancestors: Vec::new(),
+        authentication: json!({}),
+        created_at: t0(),
+        expires_at: t0() + Duration::minutes(5),
+        used_at: None,
+    };
     let mut tx = e.store.begin().await.unwrap();
-    let session = tx.session_for_redirect(grant.session, grant.secret_hash);
+    tx.insert_recipient_view(&view).await.unwrap();
+    tx.commit().await.unwrap();
+    let go = async |door, token: &str| open(&e.api, door, token, from_there()).await.unwrap();
+
+    for (door, token) in [
+        (Door::Link, "nonsense"),
+        (Door::View, "nonsense"),
+        (Door::Link, by_view.as_str()),
+        (Door::View, by_link.as_str()),
+    ] {
+        assert!(matches!(go(door, token).await, Opening::Unknown));
+    }
+    assert!(signers_trail(&e, id).await.is_empty());
+
+    let Opening::Opened(linked) = go(Door::Link, &by_link).await else {
+        panic!("the link opens");
+    };
+    assert_eq!(linked.view, None);
+    assert_eq!(
+        random::hash(linked.secret.expose()),
+        linked.session.secret_hash
+    );
+    let Opening::Opened(viewed) = go(Door::View, &by_view).await else {
+        panic!("the view opens");
+    };
+    let used = RecipientViewRow {
+        used_at: Some(t0()),
+        ..view
+    };
+    assert_eq!(viewed.view.as_ref(), Some(&used));
+    for opened in [&linked, &viewed] {
+        let target = Target::new(&e.api, &opened.writer, id, None);
+        let read = Fresh::load_for_signer(&target).await;
+        assert!(matches!(read, Ok(SignerView::Envelope(_))));
+    }
+    // The view is spent; the link opens again.
+    assert!(matches!(
+        go(Door::View, &by_view).await,
+        Opening::Spent(view) if *view == used
+    ));
+    assert_eq!(signers_trail(&e, id).await, ["link_opened", "view_opened"]);
+    assert!(matches!(go(Door::Link, &by_link).await, Opening::Opened(_)));
+    assert_eq!(signers_trail(&e, id).await.len(), 3);
+
+    // If the event can't be written, there is no session either.
+    e.faults.set_commit(CommitMode::Fail);
+    let failed = open(&e.api, Door::Link, &by_link, from_there()).await;
+    assert!(matches!(failed, Err(WriteError::AtCommit(_))));
+    e.faults.set_commit(CommitMode::Pass);
+    assert_eq!(signers_trail(&e, id).await.len(), 3);
+
+    let void = json!({"status": "voided", "voidedReason": "R"});
+    assert_updated(&update(&e, &token, id, "", &void).await, id);
+    assert!(matches!(go(Door::Link, &by_link).await, Opening::Ended));
+}
+
+/// Codes tried at once: five are looked at, and the lock is recorded once.
+#[tokio::test]
+async fn wrong_codes_at_once_lock_once() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    set_code(&e, id, "right").await;
+    let writer = come_in(&e, id).await.writer;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (api, writer) = (e.api.clone(), writer.clone());
+        let code = signxline_core::Secret("wrong".to_owned());
+        tasks.spawn(enter_code(api, writer, from_there(), code));
+    }
+    let entries: Vec<_> = tasks.join_all().await;
+    let count = |wanted| {
+        let entries = entries.iter().map(|entry| entry.as_ref().unwrap());
+        entries.filter(|entry| **entry == wanted).count()
+    };
+    assert_eq!(
+        (count(CodeEntry::Wrong), count(CodeEntry::NotTried)),
+        (5, 3)
+    );
+    let mut wanted = vec!["link_opened"];
+    wanted.extend(["access_code_failed"; 5]);
+    wanted.push("recipient_locked");
+    assert_eq!(signers_trail(&e, id).await, wanted);
+
+    // The right code is refused until the lock ends.
+    let target = Target::new(&e.api, &writer, id, None);
+    let until = t0() + Duration::minutes(15);
+    assert!(matches!(
+        Fresh::load_for_signer(&target).await,
+        Ok(SignerView::AccessCode { locked_until: Some(at) }) if at == until
+    ));
+    let entry = try_code(&e, &writer, "right").await;
+    assert_eq!(entry.unwrap(), CodeEntry::NotTried);
+    e.clock.set(until);
+    let entry = try_code(&e, &writer, "right").await;
+    assert_eq!(entry.unwrap(), CodeEntry::Right);
+    wanted.push("access_code_accepted");
+    assert_eq!(signers_trail(&e, id).await, wanted);
+}
+
+/// A signer who hangs up while the code is checked is in the trail all the
+/// same.
+#[tokio::test]
+async fn hanging_up_hides_no_code() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    set_code(&e, id, "right").await;
+    let writer = come_in(&e, id).await.writer;
+    // The attempt is committed, and the caller is gone before it goes on.
+    e.faults.set_commit(CommitMode::CommitThenHold);
+    {
+        let entry = try_code(&e, &writer, "wrong");
+        tokio::pin!(entry);
+        tokio::select! {
+            _ = &mut entry => panic!("it is held"),
+            () = e.faults.committed.notified() => {}
+        }
+    }
+    e.faults.set_commit(CommitMode::Pass);
+    e.faults.release.notify_one();
+    let recorded = async {
+        while signers_trail(&e, id).await.len() < 2 {
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(StdDuration::from_secs(20), recorded)
+        .await
+        .expect("it is recorded");
+    let trail = signers_trail(&e, id).await;
+    assert_eq!(trail, ["link_opened", "access_code_failed"]);
+}
+
+/// Leaving ends the session, once, and then nothing is recorded any more.
+#[tokio::test]
+async fn leaving_ends_the_session() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    set_code(&e, id, "right").await;
+    let opened = come_in(&e, id).await;
+    let target = Target::new(&e.api, &opened.writer, id, from_there());
+    leave(&target).await.unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    let session = tx.session_for_redirect(opened.session.id, opened.session.secret_hash);
     assert!(session.await.unwrap().unwrap().ended_at.is_some());
     tx.rollback().await.unwrap();
-    for entry in [
-        Entry::LinkOpened,
-        Entry::CodeWrong { attempt: 5 },
-        Entry::CodeRight { number: 9 },
-        Entry::Left,
-    ] {
-        let done = record_entry(&target, entry).await;
-        assert!(matches!(done, Err(WriteError::SessionOver)), "{entry:?}");
+    let again = leave(&target).await;
+    assert!(matches!(again, Err(WriteError::SessionOver)), "{again:?}");
+    for code in ["right", "wrong"] {
+        let entry = try_code(&e, &opened.writer, code).await;
+        assert!(matches!(entry, Err(WriteError::SessionOver)), "{entry:?}");
     }
-    assert_eq!(trail().await.len(), count);
+    assert_eq!(signers_trail(&e, id).await, ["link_opened"]);
 }

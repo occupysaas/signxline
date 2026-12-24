@@ -66,6 +66,16 @@ CREATE INDEX signing_session_recipient ON signing_session (recipient_guid);
 CREATE INDEX signing_session_view ON signing_session (view_hash);
 CREATE INDEX signing_session_created ON signing_session (created_at);
 
+-- The codes being checked, by the number of the attempt. A row goes once its
+-- result is known, so each is settled once, by the session that began it.
+CREATE TABLE code_attempt (
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    number BIGINT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES signing_session (id) ON DELETE CASCADE,
+    PRIMARY KEY (recipient_guid, number)
+);
+CREATE INDEX code_attempt_session ON code_attempt (session_id);
+
 -- What a signer has filled in so far, by the ID of the field. That ID has no
 -- foreign key, as there is no table of fields (tabs) before Plan 1.4b; whoever
 -- saves a value checks it against the recipient's fields. A `value` of NULL
