@@ -161,25 +161,38 @@ beside them. Modify: `lib.rs`.
 /// None if someone still has to act or the envelope is final.
 pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeState>;
 
-/// One shaped run, as `krilla` will draw it. None: a character has no glyph.
-pub trait Metrics { fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent>; }
+pub enum Direction { LeftToRight, RightToLeft }
+/// One run, shaped in this direction, as `krilla` will draw it. None: a character
+/// has no glyph; U+200E and U+200F need none. Extents are in proportion to the size.
+pub trait Metrics {
+    fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
+}
 /// `advance` moves the pen; `ink_*` bound what is visible, from the pen's start.
 pub struct Extent { pub advance: f32, pub ink_left: f32, pub ink_right: f32,
     pub ascent: f32, pub descent: f32 }
 pub struct FontId { pub sha256: [u8; 32], pub index: u32 } // of the font file's bytes
 /// `one_line`: the tab has no height; its text isn't wrapped and has no line breaks.
+/// The area then reaches to the page's end; text shrinks only for its width, and the
+/// line takes the height its fonts need, from the top (`TooLong` past the page's end).
 pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub one_line: bool }
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
-pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<(FontId, String)> }
+/// `runs` from left to right, as they are drawn; `Line::text()` has the entered order.
+pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<Run> }
+/// One font and one direction. `text` in the entered order; `at`: its place in the
+/// line's text, in bytes.
+pub struct Run { pub font: FontId, pub direction: Direction, pub text: String, pub at: usize }
 /// `NotDrawable`: a font refuses a run though it has each character.
 /// `BadNumber`: a size (6 to 72), area or measure out of range; not the text's fault.
-/// Debug and Display never show the character or, for `Line`, the text.
+/// Debug and Display never show the character or, for `Run`, the text.
 pub enum LayoutError { NoGlyph(char), NotDrawable, LineBreak, TooLong, BadNumber }
 pub fn area(tab: &TabBox, others: &[TabBox], page: (f32, f32)) -> Area;
 pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metrics)
     -> Result<Laid, LayoutError>;
 ```
 `TabBox` has position, optional width and height, and the font size.
+Runs are ordered by UAX #9 (`unicode-bidi`), each paragraph in the direction of
+its first strong letter; lines still start at the area's left edge. Characters
+that force a direction (U+202A–202E, U+2066–2069) are refused as `NoGlyph`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -187,10 +200,11 @@ pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metr
 |---|---|
 | `project_equals_finalize` | the same state as applying `Finalize` at that time, carbon copies included |
 | `project_refuses` | `None` with an open signer; `None` when voided or completed |
-| `area_from_the_tab` | both given: exactly those; no height: one line; no width: to the next tab on that line, else to the page's edge |
+| `area_from_the_tab` | both given: exactly those; no height: one line, down to the page's end; no width: to the next tab on that line, else to the page's edge |
 | `wraps_at_spaces_then_letters` | a long word is broken; no character is lost: joined lines equal the text without the breaking spaces |
 | `shrinks_to_six_points` | fits at 7: size 7; fits only at 5.9: `TooLong` |
 | `falls_back_per_character` | "Nguyễn 李" with two fonts gives two runs; without the second, `NoGlyph('李')` |
+| `runs_stand_in_visual_order` | Hebrew, Arabic, Latin and digits in one text, at many widths: the runs of each line as UAX #9 orders them |
 | `line_breaks_in_the_text` | `\r\n`, `\n` start a line; other control characters are refused as `NoGlyph` |
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
@@ -276,8 +290,8 @@ are new, made like `IntegrationKeyId`; `SealedSecret` is the store's type for th
 `Fonts::with(&self, kept: Vec<Vec<u8>>) -> Fonts`;
 `impl Metrics for Fonts`; `Fonts::chain(name: &str, bold: bool) -> Vec<FontId>`;
 `Fonts::bytes(&FontId) -> &[u8]`;
-`Fonts::shape(&FontId, run: &str) -> Option<Vec<KrillaGlyph>>`: the glyphs that
-were measured, for `krilla`'s `draw_glyphs`. `krilla`'s own shaping stays off,
+`Fonts::shape(&FontId, run: &str, Direction) -> Option<Vec<KrillaGlyph>>`: the
+glyphs that were measured, from left to right, for `krilla`'s `draw_glyphs`. `krilla`'s own shaping stays off,
 since it needs `rustybuzz`, which is unmaintained (RUSTSEC-2026-0206).
 
 - [ ] **Step 1: Failing tests:** each documented tab font name gives a chain
@@ -311,6 +325,10 @@ pub enum Drawn { Text { page: u32, laid: Laid }, Image { page: u32, area: Area, 
     Check { page: u32, area: Area, on: bool }, Radio { page: u32, area: Area, on: bool } }
 pub struct Meta { pub envelope_id: String, pub audit_hash: Option<[u8; 32]>, pub stamp: bool }
 ```
+Each `Run` of a line is drawn with `Fonts::shape(&run.font, &run.text,
+run.direction)` and `krilla`'s `draw_glyphs`, in the order of `runs`: the pen starts
+at `Line::x` and moves by the run's `advance`.
+
 New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearance`,
 `LayersNotSupported`.
 

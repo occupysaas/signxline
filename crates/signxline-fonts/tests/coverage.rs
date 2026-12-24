@@ -5,12 +5,16 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{fixtures, fonts};
+use common::{direction, fixtures, fonts};
 use signxline_core::layout::{Area, FontId, LayoutError, Metrics, lay_out};
 use signxline_fonts::{FontError, Fonts};
 
 fn advance(fonts: &Fonts, font: &FontId, run: &str) -> f32 {
-    fonts.measure(font, 1000.0, run).unwrap().advance.round()
+    fonts
+        .measure(font, 1000.0, run, direction(run))
+        .unwrap()
+        .advance
+        .round()
 }
 
 /// The widths of `a`, `b` and `i` in thousandths of the font size, as the
@@ -89,12 +93,15 @@ fn bundled_fonts_cover_european_scripts() {
     for bold in [false, true] {
         for font in fonts.chain("Default", bold) {
             for letter in &letters {
-                let extent = fonts.measure(&font, 10.0, letter);
+                let extent = fonts.measure(&font, 10.0, letter, direction(letter));
                 assert!(extent.is_some(), "{letter:?} in {font:?}");
             }
             // Vietnamese names, also with their accents apart.
             for run in ["Nguyễn Thị Ánh", "Nguye\u{302}\u{303}n"] {
-                assert!(fonts.measure(&font, 10.0, run).is_some(), "{run:?}");
+                assert!(
+                    fonts.measure(&font, 10.0, run, direction(run)).is_some(),
+                    "{run:?}"
+                );
             }
         }
     }
@@ -216,7 +223,7 @@ fn kept_fonts_only_draw() {
         .unwrap();
 
     let bundled = Fonts::load(None).unwrap();
-    assert_eq!(bundled.measure(&id, 10.0, "李"), None);
+    assert_eq!(bundled.measure(&id, 10.0, "李", direction("李")), None);
     assert!(bundled.bytes(&id).is_empty());
 
     let sans = bundled.chain("Arial", false)[0];
@@ -226,7 +233,10 @@ fn kept_fonts_only_draw() {
         b"no font".to_vec(),
     ]);
     assert_eq!(kept.bytes(&id), han);
-    assert_eq!(kept.measure(&id, 10.0, "李"), more.measure(&id, 10.0, "李"));
+    assert_eq!(
+        kept.measure(&id, 10.0, "李", direction("李")),
+        more.measure(&id, 10.0, "李", direction("李"))
+    );
     assert_eq!(kept.bytes(&sans), bundled.bytes(&sans));
     for bold in [false, true] {
         assert_eq!(kept.chain("Arial", bold), bundled.chain("Arial", bold));

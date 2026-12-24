@@ -3362,6 +3362,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "unicode-bidi",
  "unicode-segmentation",
  "uuid",
 ]

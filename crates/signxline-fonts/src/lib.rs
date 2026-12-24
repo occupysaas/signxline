@@ -14,7 +14,7 @@ use std::sync::Arc;
 use harfrust::{Buffer, ShapeOptions, ShaperFont};
 use krilla::text::KrillaGlyph;
 use sha2::{Digest, Sha256};
-use signxline_core::layout::{Extent, FontId, Metrics};
+use signxline_core::layout::{Direction, Extent, FontId, Metrics};
 use skrifa::attribute::Weight;
 use skrifa::bitmap::BitmapStrikes;
 use skrifa::instance::{LocationRef, Size};
@@ -135,20 +135,25 @@ impl Face {
     }
 
     /// The run's glyphs, from left to right, in font units. `None` if one of its
-    /// characters has no glyph.
-    fn shape(&self, font: &FontRef, run: &str) -> Option<Buffer> {
+    /// characters has no glyph. The marks for a direction need none.
+    fn shape(&self, font: &FontRef, run: &str, direction: Direction) -> Option<Buffer> {
         let characters = font.charmap();
         let has = |c| {
-            characters
-                .map(c)
-                .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
+            matches!(c, '\u{200e}' | '\u{200f}')
+                || characters
+                    .map(c)
+                    .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
         };
         if !run.chars().all(has) {
             return None;
         }
         let mut buffer = Buffer::new();
         buffer.push_str(run);
-        // From its first letter that belongs to a script.
+        buffer.set_direction(match direction {
+            Direction::LeftToRight => harfrust::Direction::LeftToRight,
+            Direction::RightToLeft => harfrust::Direction::RightToLeft,
+        });
+        // The script, from the first letter that belongs to one.
         buffer.guess_segment_properties();
         let shaper = ShaperFont::new(&self.shaped);
         harfrust::shape(&shaper, &mut buffer, ShapeOptions::new()).ok()?;
@@ -273,11 +278,11 @@ impl Fonts {
     }
 
     /// The glyphs of a run, for `krilla`'s `Surface::draw_glyphs` with this font
-    /// and this run. They are those that [`measure`](Metrics::measure) measures;
+    /// and this run, from left to right. They are those that [`measure`](Metrics::measure) measures;
     /// only draw a run that has a measure. `None`: a character has no glyph.
-    pub fn shape(&self, id: &FontId, run: &str) -> Option<Vec<KrillaGlyph>> {
+    pub fn shape(&self, id: &FontId, run: &str, direction: Direction) -> Option<Vec<KrillaGlyph>> {
         let (face, font) = self.face(id)?;
-        let glyphs = face.shape(&font, run)?;
+        let glyphs = face.shape(&font, run, direction)?;
         let units = f32::from(font.head().ok()?.units_per_em());
 
         // A cluster is the text of one glyph or of several together. It ends
@@ -326,9 +331,9 @@ fn font_files(folder: &Path) -> Result<Vec<PathBuf>, FontError> {
 impl Metrics for Fonts {
     /// `None` also for a character that the font has only as a picture or in
     /// colours, for an unknown font, and if a number would not be finite.
-    fn measure(&self, id: &FontId, size: f32, run: &str) -> Option<Extent> {
+    fn measure(&self, id: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent> {
         let (face, font) = self.face(id)?;
-        let glyphs = face.shape(&font, run)?;
+        let glyphs = face.shape(&font, run, direction)?;
         let outlines = Outlines::new(&font);
 
         // In font units.

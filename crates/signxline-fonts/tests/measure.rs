@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{PAGE, PEN, draw, fixtures, fonts};
+use common::{PAGE, PEN, direction, draw, fixtures, fonts};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object};
 use signxline_core::layout::{Area, FontId, Metrics, lay_out};
@@ -14,7 +14,7 @@ fn font_for(fonts: &Fonts, name: &str, bold: bool, run: &str) -> FontId {
     let chain = fonts.chain(name, bold);
     *chain
         .iter()
-        .find(|font| fonts.measure(font, 10.0, run).is_some())
+        .find(|font| fonts.measure(font, 10.0, run, direction(run)).is_some())
         .unwrap()
 }
 
@@ -134,7 +134,10 @@ fn advance_is_that_of_the_drawn_run() {
         for (what, name, run) in RUNS {
             let font = font_for(&fonts, name, bold, run);
             for size in [6.0, 10.5, 40.0] {
-                let measured = fonts.measure(&font, size, run).unwrap().advance;
+                let measured = fonts
+                    .measure(&font, size, run, direction(run))
+                    .unwrap()
+                    .advance;
                 let drawn = pen_after(&draw(&fonts, &font, size, run)) - PEN.0;
                 assert!(
                     near(measured, drawn, 0.01),
@@ -151,7 +154,7 @@ fn runs_are_shaped() {
     let fonts = fonts();
     for (run, shaped) in [("AVAToYou, LTa", true), ("لام", true), ("Hamburg", false)] {
         let font = font_for(&fonts, "Arial", false, run);
-        let width = |s: &str| fonts.measure(&font, 40.0, s).unwrap().advance;
+        let width = |s: &str| fonts.measure(&font, 40.0, s, direction(s)).unwrap().advance;
         let letters: f32 = run.chars().map(|c| width(&c.to_string())).sum();
         assert_eq!(!near(width(run), letters, 1.0), shaped, "{run}");
     }
@@ -167,14 +170,14 @@ fn ink_is_that_of_the_pixels() {
     for bold in [false, true] {
         for (what, name, run) in RUNS.into_iter().chain([high, deep, han]) {
             let font = font_for(&fonts, name, bold, run);
-            let extent = fonts.measure(&font, 40.0, run).unwrap();
+            let extent = fonts.measure(&font, 40.0, run, direction(run)).unwrap();
             let [left, top, right, bottom] = visible(draw(&fonts, &font, 40.0, run)).unwrap();
             let seen = format!("{what}: {extent:?}, pixels {left} {top} {right} {bottom}");
             assert!(near(extent.ink_left, left, 0.5), "{seen}");
             assert!(near(extent.ink_right, right, 0.5), "{seen}");
 
             // The font's own height, unless something visible is outside it.
-            let line = fonts.measure(&font, 40.0, " ").unwrap();
+            let line = fonts.measure(&font, 40.0, " ", direction(" ")).unwrap();
             assert!(near(extent.ascent, line.ascent.max(-top), 0.5), "{seen}");
             assert!(
                 near(extent.descent, line.descent.max(bottom), 0.5),
@@ -192,7 +195,7 @@ fn ink_is_that_of_the_pixels() {
     }
     // An overhang on each side, or the test above shows nothing.
     let font = font_for(&fonts, "TimesNewRoman", false, "jaſ");
-    let extent = fonts.measure(&font, 40.0, "jaſ").unwrap();
+    let extent = fonts.measure(&font, 40.0, "jaſ", direction("jaſ")).unwrap();
     assert!(extent.ink_left < -0.5 && extent.ink_right > extent.advance + 0.5);
 }
 
@@ -201,11 +204,17 @@ fn nothing_visible_has_no_ink() {
     let fonts = fonts();
     let font = fonts.chain("Arial", false)[0];
     for run in ["", "  "] {
-        let extent = fonts.measure(&font, 40.0, run).unwrap();
+        let extent = fonts.measure(&font, 40.0, run, direction(run)).unwrap();
         assert_eq!((extent.ink_left, extent.ink_right), (0.0, 0.0));
         assert!(extent.ascent > 30.0 && extent.descent > 5.0, "{extent:?}");
     }
-    assert_eq!(fonts.measure(&font, 40.0, "").unwrap().advance, 0.0);
+    assert_eq!(
+        fonts
+            .measure(&font, 40.0, "", direction(""))
+            .unwrap()
+            .advance,
+        0.0
+    );
 }
 
 #[test]
@@ -222,7 +231,11 @@ fn what_cannot_be_drawn_has_no_measure() {
         (sans, "a\u{fe0f}"),
         (sans, "a\u{e0041}"),
     ] {
-        assert_eq!(fonts.measure(&font, 10.0, run), None, "{run:?}");
+        assert_eq!(
+            fonts.measure(&font, 10.0, run, direction(run)),
+            None,
+            "{run:?}"
+        );
     }
     let unknown = FontId {
         sha256: [0; 32],
@@ -230,11 +243,11 @@ fn what_cannot_be_drawn_has_no_measure() {
     };
     let no_index = FontId { index: 1, ..sans };
     for font in [unknown, no_index] {
-        assert_eq!(fonts.measure(&font, 10.0, "a"), None);
+        assert_eq!(fonts.measure(&font, 10.0, "a", direction("a")), None);
     }
     // No number that isn't finite.
     for size in [f32::NAN, f32::INFINITY, f32::MAX] {
-        assert_eq!(fonts.measure(&sans, size, "ab"), None);
+        assert_eq!(fonts.measure(&sans, size, "ab", direction("ab")), None);
     }
 }
 
@@ -243,9 +256,9 @@ fn what_cannot_be_drawn_has_no_measure() {
 fn coloured_glyphs_have_no_measure() {
     let fonts = Fonts::load(Some(&fixtures().join("colour"))).unwrap();
     let font = fonts.chain("Arial", false)[3];
-    assert!(fonts.measure(&font, 10.0, "李").is_some());
-    assert_eq!(fonts.measure(&font, 10.0, "龙"), None);
-    assert_eq!(fonts.measure(&font, 10.0, "李龙"), None);
+    assert!(fonts.measure(&font, 10.0, "李", direction("李")).is_some());
+    assert_eq!(fonts.measure(&font, 10.0, "龙", direction("龙")), None);
+    assert_eq!(fonts.measure(&font, 10.0, "李龙", direction("李龙")), None);
 }
 
 /// Alone, lam is wider than when alef joins it.
@@ -254,7 +267,7 @@ fn a_joined_word_is_not_split() {
     let fonts = fonts();
     let font = font_for(&fonts, "Arial", false, "لا");
     let width = |run| {
-        let extent = fonts.measure(&font, 40.0, run).unwrap();
+        let extent = fonts.measure(&font, 40.0, run, direction(run)).unwrap();
         extent
             .advance
             .max(extent.ink_right - extent.ink_left.min(0.0))
@@ -268,9 +281,8 @@ fn a_joined_word_is_not_split() {
         one_line: false,
     };
     let laid = lay_out("لا لا", &[font], 40.0, area, &fonts).unwrap();
-    let runs: Vec<_> = laid.lines.iter().map(|line| &line.runs[..]).collect();
-    let word = [(font, "لا".to_owned())];
-    assert_eq!((laid.size, runs), (40.0, vec![&word[..], &word[..]]));
+    let lines: Vec<String> = laid.lines.iter().map(|line| line.text()).collect();
+    assert_eq!((laid.size, lines), (40.0, vec!["لا".to_owned(); 2]));
 }
 
 /// So that the text can be searched for and copied.
@@ -286,7 +298,7 @@ fn glyphs_name_their_text() {
         ("אבג", vec!["ג", "ב", "א"]),
     ] {
         let font = font_for(&fonts, "Arial", false, run);
-        let glyphs = fonts.shape(&font, run).unwrap();
+        let glyphs = fonts.shape(&font, run, direction(run)).unwrap();
         let texts: Vec<&str> = glyphs.iter().map(|g| &run[g.text_range.clone()]).collect();
         assert_eq!(texts, expected);
     }

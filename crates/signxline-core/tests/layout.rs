@@ -1,8 +1,9 @@
 use std::cell::Cell;
 
 use signxline_core::layout::{
-    Area, Extent, FontId, Laid, LayoutError, Line, Metrics, TabBox, area, lay_out,
+    Area, Direction, Extent, FontId, Laid, LayoutError, Line, Metrics, Run, TabBox, area, lay_out,
 };
+use unicode_bidi::ParagraphBidiInfo;
 use unicode_segmentation::UnicodeSegmentation;
 
 const LATIN: FontId = FontId {
@@ -25,7 +26,7 @@ const EMOJI: FontId = FontId {
 struct Fake;
 
 impl Metrics for Fake {
-    fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent> {
+    fn measure(&self, font: &FontId, size: f32, run: &str, _: Direction) -> Option<Extent> {
         let latin = *font == LATIN;
         let has = |c: char| match *font {
             CJK => matches!(c, '李' | '𠮷' | ' '),
@@ -33,6 +34,7 @@ impl Metrics for Fake {
             // As real fonts do, it draws something for a control character.
             _ => c < '\u{2000}',
         };
+        let run = &run.replace(['\u{200e}', '\u{200f}'], "");
         if !run.chars().all(has) {
             return None;
         }
@@ -77,10 +79,16 @@ fn latin(text: &str, size: f32, area: Area) -> Result<Laid, LayoutError> {
 }
 
 fn texts(laid: &Laid) -> Vec<String> {
-    laid.lines
-        .iter()
-        .map(|l| l.runs.iter().map(|(_, s)| s.as_str()).collect())
-        .collect()
+    laid.lines.iter().map(Line::text).collect()
+}
+
+fn too_long() -> Result<Laid, LayoutError> {
+    Err(LayoutError::TooLong)
+}
+
+/// The fonts and texts of a line's runs, from left to right.
+fn runs(line: &Line) -> Vec<(FontId, &str)> {
+    line.runs.iter().map(|r| (r.font, &r.text[..])).collect()
 }
 
 fn tab(x: f32, y: f32, width: Option<f32>, height: Option<f32>) -> TabBox {
@@ -112,22 +120,16 @@ fn area_from_the_tab() {
         at(100.0, 200.0, 80.0, 30.0, false)
     );
 
-    // No height: one line of the tab's font size.
+    // No height: one line, which has the page down to its end.
     let one_line = tab(100.0, 200.0, Some(80.0), None);
     assert_eq!(
         area(&one_line, &[], page),
-        at(100.0, 200.0, 80.0, 12.0, true)
+        at(100.0, 200.0, 80.0, 592.0, true)
     );
-    // Small text has a line that any font fits in at 6 points.
-    let small = TabBox {
-        font_size: 7.0,
-        ..one_line
-    };
-    assert_eq!(area(&small, &[], page).height, 9.0);
 
     // No width: to the next tab on that line, else to the page's edge.
     let open = tab(100.0, 200.0, None, None);
-    assert_eq!(area(&open, &[], page), at(100.0, 200.0, 512.0, 12.0, true));
+    assert_eq!(area(&open, &[], page), at(100.0, 200.0, 512.0, 592.0, true));
     let others = [
         open,
         tab(300.0, 200.0, None, None),
@@ -181,6 +183,8 @@ fn no_character_is_lost() {
         "𠮷𠮷 𠮷a𠮷 𠮷𠮷𠮷𠮷",
         "👩\u{200d}👩\u{200d}👧👩\u{200d}👩\u{200d}👧 and 👩\u{200d}👧",
         "10\u{a0}000\u{a0}EUR a\u{a0}b c",
+        "שלום  (abc 12.5)  עולם, and   גם  李 כן  ",
+        "محمد 123  سلام\nabc שלום  \u{200f} (עולם)",
     ];
     let fonts = [LATIN, CJK, EMOJI];
     for text in texts {
@@ -200,13 +204,14 @@ fn no_character_is_lost() {
                     }
                 }
                 let mut pen = line.x - area.x;
-                for (font, run) in &line.runs {
-                    let extent = Fake.measure(font, laid.size, run).unwrap();
+                for run in &line.runs {
+                    let extent = Fake.measure(&run.font, laid.size, &run.text, run.direction);
+                    let extent = extent.unwrap();
                     assert!(pen + extent.ink_left >= 0.0);
                     assert!(pen + extent.ink_right <= area.width);
                     pen += extent.advance;
-                    rest = rest.strip_prefix(run.as_str()).unwrap();
                 }
+                rest = rest.strip_prefix(line.text().as_str()).unwrap();
                 // No letter is parted from its accents.
                 let at = whole.len() - rest.len();
                 let whole_letters = whole.grapheme_indices(true).any(|(i, _)| i == at);
@@ -217,13 +222,115 @@ fn no_character_is_lost() {
     }
 }
 
+/// The runs are where the bidirectional algorithm of the `unicode-bidi` crate
+/// puts the characters of the line.
+#[test]
+fn runs_stand_in_visual_order() {
+    let texts = [
+        "abc שלום עולם 123 def, (ghi) עוד.  ",
+        "שלום  abc def  12.5 € (עולם)  [abc]  כן  ",
+        "محمد 123 سلام  abc 李  محمد",
+        "(שלום) \u{200f}! 1-2 \u{200e}? abc",
+        "אב\u{200d} \u{200d} abc \u{200d}",
+    ];
+    for text in texts {
+        let bidi = ParagraphBidiInfo::new(text, None);
+        for width in 40..250 {
+            let area = room(width as f32, 100_000.0);
+            let laid = lay_out(text, &[LATIN, CJK, EMOJI], 10.0, area, &Marks).unwrap();
+            let mut from = 0;
+            for (i, line) in laid.lines.iter().enumerate() {
+                let logical = line.text();
+                if i > 0 && text[from..].starts_with(' ') {
+                    from += 1;
+                }
+                let range = from..from + logical.len();
+                if range.is_empty() {
+                    continue;
+                }
+                let (levels, expected) = bidi.visual_runs(range.clone());
+                let read = |part: &str, rtl: bool| -> String {
+                    if rtl {
+                        part.chars().rev().collect()
+                    } else {
+                        part.to_owned()
+                    }
+                };
+                let expected: String = expected
+                    .into_iter()
+                    .map(|r| read(&text[r.clone()], levels[r.start].is_rtl()))
+                    .collect();
+                let ours: String = line
+                    .runs
+                    .iter()
+                    .map(|r| read(&r.text, r.direction == Direction::RightToLeft))
+                    .collect();
+                assert_eq!(ours, expected, "{text:?} at {width}");
+                for run in &line.runs {
+                    assert!(logical[run.at..].starts_with(&run.text));
+                }
+                from = range.end;
+            }
+            assert_eq!(from, text.len());
+        }
+    }
+}
+
+/// `Fake`, in which `LATIN` also has a joiner and a sign.
+struct Marks;
+
+impl Metrics for Marks {
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+        let mut shown = run.to_owned();
+        if *font == LATIN {
+            shown.retain(|c| !['\u{200d}', '€'].contains(&c));
+        }
+        Fake.measure(font, size, &shown, to)
+    }
+}
+
+#[test]
+fn text_that_hides_its_order_is_refused() {
+    let hidden = ('\u{202a}'..='\u{202e}').chain('\u{2066}'..='\u{2069}');
+    for c in hidden.chain(['\u{2028}', '\u{2029}']) {
+        // Although the font has it.
+        let laid = lay_out(&format!("a{c}b"), &[LATIN], 10.0, room(50.0, 50.0), &Any);
+        assert_eq!(laid, Err(LayoutError::NoGlyph(c)));
+    }
+}
+
+/// They need no glyph, and don't part a word from its font.
+#[test]
+fn marks_for_a_direction_stay() {
+    let fonts = [LATIN, CJK];
+    for mark in ['\u{200e}', '\u{200f}'] {
+        for (text, count) in [("李M 李", 1), ("M李", 2), ("李M", 1), ("aMb", 1), ("M", 1)] {
+            let text = text.replace('M', &mark.to_string());
+            let laid = lay_out(&text, &fonts, 10.0, room(100.0, 50.0), &Fake).unwrap();
+            assert_eq!(texts(&laid), [text.as_str()]);
+            let mut used: Vec<FontId> = laid.lines[0].runs.iter().map(|r| r.font).collect();
+            used.dedup();
+            assert_eq!(used.len(), count, "{text:?}");
+        }
+    }
+}
+
+/// A font that has every character.
+struct Any;
+
+impl Metrics for Any {
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+        Fake.measure(font, size, &"a".repeat(run.chars().count()), to)
+    }
+}
+
 /// Counts the characters it measures.
 struct Counting(Cell<usize>);
 
 impl Metrics for Counting {
-    fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent> {
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
         self.0.set(self.0.get() + run.chars().count());
-        Fake.measure(font, size, run)
+        Fake.measure(font, size, run, to)
     }
 }
 
@@ -240,12 +347,44 @@ fn long_text_is_measured_in_parts() {
             (room(200.0, 100.0), 72.0, 150_000),
             (room(200.0, 100_000.0), 12.0, 60_000),
             (room(30.0, 100_000.0), 12.0, 60_000),
-            // Once for each size.
-            (one_line, 72.0, 550_000),
+            // Not once for each size.
+            (one_line, 72.0, 15_000),
         ] {
             let m = Counting(Cell::new(0));
             let _ = lay_out(text, &[LATIN], size, area, &m);
             assert!(m.0.get() < most, "{} for {area:?}", m.0.get());
+        }
+    }
+}
+
+/// Skipping sizes that are clearly too large changes nothing.
+#[test]
+fn skipped_sizes_would_not_fit() {
+    /// Has no measure for an empty run, so that nothing is skipped.
+    struct Each;
+    impl Metrics for Each {
+        fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            Fake.measure(font, size, (!run.is_empty()).then_some(run)?, to)
+        }
+    }
+    let texts = [
+        "a",
+        "jf",
+        "a b c d e f g",
+        "     a     ",
+        "李 李李 a",
+        "one\ntwo three\n\nfour",
+        "jab abf abqc jf jf abq",
+        "שלום abc 李 עולם",
+        "The undersigned agrees to pay 1,250.00 within thirty days",
+    ];
+    for text in texts {
+        for width in (10..300).step_by(29) {
+            for height in (10..300).step_by(17) {
+                let area = room(width as f32, height as f32);
+                let laid = |m| lay_out(text, &[LATIN, CJK], 72.0, area, m);
+                assert_eq!(laid(&Fake), laid(&Each), "{text:?} in {area:?}");
+            }
         }
     }
 }
@@ -268,6 +407,15 @@ fn a_tab_without_a_height_has_one_line() {
     for text in ["a\nb", "a\r\nb", "a\n"] {
         assert_eq!(latin(text, 12.0, area), Err(LayoutError::LineBreak));
     }
+
+    // Only the width makes it smaller. The line takes the height it needs, from
+    // the top, and is refused if that passes the end of the page.
+    let high = |height| Area { height, ..area };
+    let laid = latin("abcdef", 12.0, high(12.0)).unwrap();
+    assert_eq!((laid.size, laid.lines[0].baseline), (12.0, 209.0));
+    assert_eq!(latin("abcdef", 12.0, high(11.9)), too_long());
+    let laid = lay_out("李", &[LATIN, CJK], 12.0, high(18.0), &Fake).unwrap();
+    assert_eq!((laid.size, laid.lines[0].baseline), (12.0, 212.0));
 }
 
 #[test]
@@ -322,16 +470,53 @@ fn an_area_of_odd_numbers_is_refused() {
         refused(&good, &[], (n, 792.0));
         refused(&good, &[], (612.0, n));
     }
-    // To the right of the page.
+    // To the right of the page, and below it.
     refused(&tab(700.0, 200.0, None, None), &[], page);
+    refused(&tab(100.0, 800.0, None, None), &[], page);
+}
+
+/// A sign between two letters of one font takes that font, and an accent that of
+/// its letter.
+#[test]
+fn a_word_keeps_its_font() {
+    let wide = room(300.0, 40.0);
+    // Both fonts have the space, and the first would draw it.
+    let of = |text| lay_out(text, &[LATIN, CJK], 10.0, wide, &Fake).unwrap();
+    assert_eq!(runs(&of("李 李").lines[0]), [(CJK, "李 李")]);
+    assert_eq!(runs(&of("李  𠮷").lines[0]), [(CJK, "李  𠮷")]);
+    assert_eq!(
+        runs(&of("a 李 b").lines[0]),
+        [(LATIN, "a "), (CJK, "李"), (LATIN, " b")]
+    );
+    // `CJK` has no comma, but still the space.
+    assert_eq!(
+        runs(&of("李, 李").lines[0]),
+        [(CJK, "李"), (LATIN, ","), (CJK, " 李")]
+    );
+    let fonts = [LATIN, EMOJI];
+    let laid = lay_out("👩\u{301}", &fonts, 10.0, wide, &Accent).unwrap();
+    assert_eq!(runs(&laid.lines[0]), [(EMOJI, "👩\u{301}")]);
+}
+
+/// `Fake`, in which `EMOJI` has an accent too.
+struct Accent;
+
+impl Metrics for Accent {
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+        let run = match *font {
+            EMOJI => run.replace('\u{301}', "\u{200d}"),
+            _ => run.to_owned(),
+        };
+        Fake.measure(font, size, &run, to)
+    }
 }
 
 /// Changes what `Fake` says.
 struct Changed<F>(F);
 
 impl<F: Fn(&str, Extent) -> Option<Extent>> Metrics for Changed<F> {
-    fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent> {
-        self.0(run, Fake.measure(font, size, run)?)
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+        self.0(run, Fake.measure(font, size, run, to)?)
     }
 }
 
@@ -373,7 +558,20 @@ fn debug_and_errors_hide_the_value() {
     let line = Line {
         x: 1.5,
         baseline: 2.5,
-        runs: vec![(LATIN, "Šecret ".into()), (CJK, "李".into())],
+        runs: vec![
+            Run {
+                font: LATIN,
+                direction: Direction::LeftToRight,
+                text: "Šecret ".into(),
+                at: 0,
+            },
+            Run {
+                font: CJK,
+                direction: Direction::LeftToRight,
+                text: "李".into(),
+                at: 8,
+            },
+        ],
     };
     let laid = Laid {
         fonts: vec![LATIN, CJK],
@@ -383,7 +581,8 @@ fn debug_and_errors_hide_the_value() {
     for text in [format!("{line:?}"), format!("{laid:?}")] {
         assert!(!text.contains("ecret") && !text.contains('李'), "{text}");
         assert!(text.contains("x: 1.5, baseline: 2.5"), "{text}");
-        assert!(text.contains("characters: 8"), "{text}");
+        assert!(text.contains("characters: 7"), "{text}");
+        assert!(text.contains("characters: 1"), "{text}");
         assert!(text.contains("index: 3"), "{text}");
     }
 
@@ -447,10 +646,7 @@ fn a_word_that_fits_is_not_split() {
 fn falls_back_per_character() {
     let wide = room(200.0, 40.0);
     let laid = lay_out("Nguyễn 李", &[LATIN, CJK], 10.0, wide, &Fake).unwrap();
-    assert_eq!(
-        laid.lines[0].runs,
-        [(LATIN, "Nguyễn ".to_owned()), (CJK, "李".to_owned())]
-    );
+    assert_eq!(runs(&laid.lines[0]), [(LATIN, "Nguyễn "), (CJK, "李")]);
     assert_eq!(laid.fonts, [LATIN, CJK]);
     // The highest run sets the line.
     assert_eq!(laid.lines[0].baseline, 210.0);
@@ -461,10 +657,7 @@ fn falls_back_per_character() {
     // The first font that has the character draws it, and only fonts that
     // are used are named.
     let laid = lay_out("李 a", &[CJK, LATIN], 10.0, wide, &Fake).unwrap();
-    assert_eq!(
-        laid.lines[0].runs,
-        [(CJK, "李 ".to_owned()), (LATIN, "a".to_owned())]
-    );
+    assert_eq!(runs(&laid.lines[0]), [(CJK, "李 "), (LATIN, "a")]);
     let laid = lay_out("abc", &[CJK, LATIN], 10.0, wide, &Fake).unwrap();
     assert_eq!(laid.fonts, [LATIN]);
 

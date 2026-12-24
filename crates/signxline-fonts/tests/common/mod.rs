@@ -7,7 +7,7 @@ use krilla::Document;
 use krilla::geom::Point;
 use krilla::page::PageSettings;
 use krilla::text::Font;
-use signxline_core::layout::FontId;
+use signxline_core::layout::{Direction, FontId};
 use signxline_fonts::Fonts;
 
 /// Small parts of real fonts: tests/fixtures/README.md.
@@ -20,6 +20,15 @@ pub fn fonts() -> Fonts {
     Fonts::load(Some(&fixtures())).unwrap()
 }
 
+/// The direction of a run that has letters of one direction only.
+pub fn direction(run: &str) -> Direction {
+    if run.chars().any(|c| ('\u{590}'..'\u{700}').contains(&c)) {
+        Direction::RightToLeft
+    } else {
+        Direction::LeftToRight
+    }
+}
+
 /// The page that [`draw`] makes, in points.
 pub const PAGE: (f32, f32) = (600.0, 200.0);
 
@@ -28,7 +37,7 @@ pub const PEN: (f32, f32) = (100.0, 120.0);
 
 /// A page with one run on it.
 pub fn draw(fonts: &Fonts, font: &FontId, size: f32, run: &str) -> Vec<u8> {
-    let glyphs = fonts.shape(font, run).unwrap();
+    let glyphs = fonts.shape(font, run, direction(run)).unwrap();
     let bytes = Arc::new(fonts.bytes(font).to_vec());
     let font = Font::new(bytes.into(), font.index).unwrap();
     let mut document = Document::new();
