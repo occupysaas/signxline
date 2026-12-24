@@ -518,7 +518,7 @@ pub(crate) async fn enqueue(
 
     let any = |f: fn(&Settings) -> bool| wanted.iter().any(|(_, s, _)| f(s));
     let snapshot = if any(Settings::wants_summary) {
-        let now = Fresh::read(&mut *tx, target).await?;
+        let now = Fresh::read_held(&mut *tx, target).await?;
         let summary = envelope_response(
             &now.envelope,
             any(|s| s.wants("recipients") || s.wants("tabs")).then_some(&*now.recipients),

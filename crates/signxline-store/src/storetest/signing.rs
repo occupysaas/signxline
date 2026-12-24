@@ -31,6 +31,9 @@ const SIGNER_WRITES: [&str; 8] = [
     "adoption",
 ];
 const FILLS_IN: &[&str] = &["value", "adoption"];
+/// What a session that isn't asked for a code is refused.
+const NO_CODE: &[&str] = &["attempt"];
+const NO_CODE_FILLS_IN: &[&str] = &["attempt", "value", "adoption"];
 
 /// A sent envelope with two signers, the first of whom has opened it.
 struct Signing {
@@ -227,8 +230,47 @@ impl Signing {
         tx!(self, tx => tx.begin_code_attempt(grant, IDLE, now))
     }
 
-    async fn accept(&self, grant: &SessionGrant, attempt: u32) -> Checked {
-        tx!(self, tx => tx.accept_code(grant, IDLE, at(1), attempt))
+    /// The number of an attempt that is allowed, as the `nth` in a row.
+    async fn begin(&self, grant: &SessionGrant, now: OffsetDateTime, nth: u32) -> u64 {
+        match self.try_code(grant, now).await {
+            CodeAttempt::Allowed { attempt, number } => {
+                assert_eq!(attempt, nth);
+                number
+            }
+            other => panic!("{nth}: {other:?}"),
+        }
+    }
+
+    async fn accept(&self, grant: &SessionGrant, now: OffsetDateTime, number: u64) -> Checked {
+        tx!(self, tx => tx.accept_code(grant, IDLE, now, number))
+    }
+
+    async fn locked_until(&self, at: &RecipientAt, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        tx!(self, tx => tx.code_locked_until(at, now))
+    }
+
+    /// Sets an access code, whose hash the store never looks into.
+    async fn set_code(&self, recipient_id: u32, code: &str) {
+        let hash = Some(Secret(code.to_owned()));
+        self.change(recipient_id, |r| r.access_code_hash = hash)
+            .await;
+    }
+
+    async fn set_envelope(&self, change: impl FnOnce(&mut EnvelopeRow)) {
+        let v = self.team.sender();
+        let id = self.envelope.id;
+        let mut row = tx!(self, tx => tx.get_envelope(self.account(), id, &v)).unwrap();
+        change(&mut row);
+        let version = row.version;
+        assert!(tx!(self, tx => tx.update_envelope_if_version(self.account(), &v, &row, version)));
+    }
+
+    async fn open(
+        &self,
+        link: &SigningLinkRow,
+        now: OffsetDateTime,
+    ) -> Option<(SigningSessionRow, RecipientAt)> {
+        tx!(self, tx => tx.open_signing_link(link.token_hash, Uuid::new_v4(), hash(), now))
     }
 
     /// A new blob of the account, and an adoption of it by `guid`, not stored.
@@ -419,6 +461,96 @@ pub(super) async fn link_follows_the_address(store: Arc<dyn Store>) {
     assert_eq!(s.follows(&link, at(1)).await, None);
 }
 
+/// Voiding, declining or completing the envelope ends its links; the end of
+/// one signer's part doesn't.
+pub(super) async fn a_final_envelope_ends_its_links(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let link = s.link(1).await;
+    for status in [
+        RecipientStatus::Created,
+        RecipientStatus::Sent,
+        RecipientStatus::Delivered,
+        RecipientStatus::Completed,
+    ] {
+        s.change(1, |r| r.status = status).await;
+        assert!(s.follows(&link, at(1)).await.is_some(), "{status:?}");
+        let (session, here) = s.open(&link, at(1)).await.unwrap();
+        assert_eq!(here, s.at(1).await);
+        assert_eq!((session.created_at, session.view), (at(1), None));
+        assert!(!session.access_ok && !session.read_only);
+        assert_eq!(s.holds(&session, at(1)).await, Some((session, here)));
+    }
+    for status in [
+        EnvelopeStatus::Voided,
+        EnvelopeStatus::Declined,
+        EnvelopeStatus::Completed,
+    ] {
+        for folder in [Folder::SentItems, Folder::RecycleBin] {
+            s.set_envelope(|e| (e.status, e.folder) = (status, folder))
+                .await;
+            assert_eq!(s.follows(&link, at(1)).await, None, "{status:?}");
+            assert_eq!(s.open(&link, at(1)).await, None, "{status:?}");
+        }
+        for status in [EnvelopeStatus::Sent, EnvelopeStatus::Delivered] {
+            s.set_envelope(|e| (e.status, e.folder) = (status, Folder::SentItems))
+                .await;
+            assert!(s.open(&link, at(1)).await.is_some(), "{status:?}");
+        }
+    }
+    assert_eq!(s.open(&link, link.expires_at).await, None);
+    s.change(1, |r| r.email = "new@example.test".to_owned())
+        .await;
+    assert_eq!(s.open(&link, at(1)).await, None);
+}
+
+/// Whichever of a void and a link's opening commits second sees the first.
+pub(super) async fn a_void_and_a_link_overlap(store: Arc<dyn Store>) {
+    if store.driver() == Driver::Sqlite {
+        // One writer at a time: nothing overlaps.
+        return;
+    }
+    let s = signing(store).await;
+    let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
+    let link = s.link(1).await;
+    // Long enough for a statement that doesn't wait.
+    let waits = Duration::from_millis(300);
+    let voided = EnvelopeRow {
+        status: EnvelopeStatus::Voided,
+        ..s.envelope.clone()
+    };
+
+    // The link first: the void waits, and leaves the session.
+    let mut opening = s.store.begin().await.unwrap();
+    let opened = opening.open_signing_link(link.token_hash, Uuid::new_v4(), hash(), at(1));
+    let (session, _) = opened.await.unwrap().unwrap();
+    let voiding = async {
+        let mut tx = s.store.begin().await.unwrap();
+        let won = tx.update_envelope_if_version(a, &v, &voided, 1).await;
+        // What a rolled-back void has seen.
+        let held = tx.signing_session(session.id, session.secret_hash, IDLE, at(1));
+        let seen = held.await.unwrap().is_some();
+        tx.rollback().await.unwrap();
+        (won.unwrap(), seen)
+    };
+    tokio::pin!(voiding);
+    assert!(timeout(waits, &mut voiding).await.is_err(), "no wait");
+    opening.commit().await.unwrap();
+    let done = timeout(RACE_WAIT, voiding).await.expect("deadlock");
+    assert_eq!(done, (true, true));
+
+    // The void first: the opening waits, and finds the link ended.
+    let mut voiding = s.store.begin().await.unwrap();
+    assert!(voiding.lock_envelope(a, &v, e).await.unwrap());
+    let won = voiding.update_envelope_if_version(a, &v, &voided, 1).await;
+    assert!(won.unwrap());
+    let opening = s.open(&link, at(1));
+    tokio::pin!(opening);
+    assert!(timeout(waits, &mut opening).await.is_err(), "no wait");
+    voiding.commit().await.unwrap();
+    let opened = timeout(RACE_WAIT, opening).await.expect("deadlock");
+    assert_eq!(opened, None);
+}
+
 pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
     let s = signing(store).await;
     type Change = fn(&mut RecipientRow);
@@ -446,18 +578,18 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         ),
         ("client cleared", |r| r.client_user_id = None, true, true),
         (
-            "code set",
-            |r| r.access_code_hash = Some(Secret("1".to_owned())),
-            true,
-            false,
-        ),
-        (
             "code changed",
             |r| r.access_code_hash = Some(Secret("2".to_owned())),
             true,
             false,
         ),
         ("code cleared", |r| r.access_code_hash = None, true, false),
+        (
+            "code set",
+            |r| r.access_code_hash = Some(Secret("1".to_owned())),
+            true,
+            false,
+        ),
         ("note", |r| r.note = Some("n".to_owned()), false, false),
         ("order", |r| r.routing_order = 5, false, false),
         (
@@ -468,6 +600,7 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         ),
         ("nothing", |_| {}, false, false),
     ];
+    s.set_code(1, "0").await;
     let accepted = json!({ "language": "en", "hash": "00" });
     for (what, change, ends, forgets) in changes {
         s.change(1, |r| r.disclosure = Some(accepted.clone())).await;
@@ -493,41 +626,35 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         assert_eq!(matches!(used, ViewUse::Spent(_)), ends, "{what}: {used:?}");
         // The count of wrong codes starts again with who is asked for one.
         let next = s.come_in(1).await;
-        let attempt = if ends { 1 } else { 4 };
-        assert_eq!(
-            s.try_code(&next, at(3)).await,
-            CodeAttempt::Allowed { attempt },
-            "{what}"
-        );
-        assert_eq!(s.accept(&next, 5).await, Checked::Done);
+        if after.access_code_hash.is_some() {
+            let number = s.begin(&next, at(3), if ends { 1 } else { 4 }).await;
+            assert_eq!(s.accept(&next, at(3), number).await, Checked::Done);
+        } else {
+            assert_eq!(s.try_code(&next, at(3)).await, CodeAttempt::Refused);
+        }
     }
 
     // A new code lifts the lock.
     let old = s.come_in(1).await;
-    for _ in 0..5 {
-        s.try_code(&old, at(4)).await;
+    for nth in 1..=5 {
+        s.begin(&old, at(4), nth).await;
     }
     assert!(matches!(
         s.try_code(&old, at(5)).await,
         CodeAttempt::Locked { .. }
     ));
-    s.change(1, |r| r.access_code_hash = Some(Secret("3".to_owned())))
-        .await;
+    s.set_code(1, "3").await;
     let new = s.come_in(1).await;
-    assert_eq!(
-        s.try_code(&new, at(6)).await,
-        CodeAttempt::Allowed { attempt: 1 }
-    );
+    let number = s.begin(&new, at(6), 1).await;
     // The right old code says nothing about the new one.
-    assert_eq!(s.accept(&old, 1).await, Checked::Refused);
-    assert_eq!(
-        s.try_code(&new, at(7)).await,
-        CodeAttempt::Allowed { attempt: 2 }
-    );
+    assert_eq!(s.accept(&old, at(6), number).await, Checked::Refused);
+    s.begin(&new, at(7), 2).await;
 }
 
 pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
     let s = signing(store).await;
+    s.set_code(1, "h").await;
+    s.set_code(2, "h").await;
     let here = s.come_in(1).await;
     // As in `overlap_gate`: on SQLite the transactions can't overlap.
     let gate = (s.store.driver() == Driver::Postgres).then(|| Arc::new(Barrier::new(8)));
@@ -550,7 +677,7 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
     let until = at(15 * MINUTE);
     for task in tasks {
         match timeout(RACE_WAIT, task).await.expect("deadlock").unwrap() {
-            CodeAttempt::Allowed { attempt } => attempts.push(attempt),
+            CodeAttempt::Allowed { attempt, .. } => attempts.push(attempt),
             CodeAttempt::Locked { until: u } => {
                 assert_eq!(u, until);
                 locked += 1;
@@ -565,43 +692,148 @@ pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
         CodeAttempt::Locked { until }
     );
     // Another recipient isn't locked.
-    assert_eq!(
-        s.try_code(&s.come_in(2).await, at(1)).await,
-        CodeAttempt::Allowed { attempt: 1 }
-    );
-    assert_eq!(
-        s.try_code(&here, until).await,
-        CodeAttempt::Allowed { attempt: 1 }
-    );
+    s.begin(&s.come_in(2).await, at(1), 1).await;
+    s.begin(&here, until, 1).await;
 }
 
 pub(super) async fn codes_count_from_the_right_one(store: Arc<dyn Store>) {
     let s = signing(store).await;
+    s.set_code(1, "h").await;
     let here = s.come_in(1).await;
-    let allowed = |attempt| CodeAttempt::Allowed { attempt };
-    // The fifth was right: it lifts the lock it set.
-    for n in 1..=5 {
-        assert_eq!(s.try_code(&here, at(0)).await, allowed(n));
+    let mut last = 0;
+    for nth in 1..=5 {
+        let number = s.begin(&here, at(0), nth).await;
+        assert!(number > last, "{number}");
+        last = number;
     }
-    assert_eq!(s.accept(&here, 5).await, Checked::Done);
-    assert_eq!(s.try_code(&here, at(1)).await, allowed(1));
+    // The fifth was right: it lifts the lock it set.
+    assert_eq!(s.accept(&here, at(0), last).await, Checked::Done);
+    let first = s.begin(&here, at(1), 1).await;
+    assert!(first > last, "{first}");
     // The first was right, and four wrong ones began while it was checked.
-    for n in 2..=5 {
-        assert_eq!(s.try_code(&here, at(1)).await, allowed(n));
+    for nth in 2..=5 {
+        last = s.begin(&here, at(1), nth).await;
     }
     assert!(matches!(
         s.try_code(&here, at(2)).await,
         CodeAttempt::Locked { .. }
     ));
-    assert_eq!(s.accept(&here, 1).await, Checked::Done);
-    assert_eq!(s.try_code(&here, at(2)).await, allowed(5));
-    // Two right ones at once don't go below none.
-    assert_eq!(s.accept(&here, 5).await, Checked::Done);
-    assert_eq!(s.accept(&here, 5).await, Checked::Done);
-    assert_eq!(s.try_code(&here, at(3)).await, allowed(1));
+    assert_eq!(s.accept(&here, at(2), first).await, Checked::Done);
+    last = s.begin(&here, at(2), 5).await.max(last);
+    // Accepted twice: none is left, not fewer.
+    for _ in 0..2 {
+        assert_eq!(s.accept(&here, at(2), last).await, Checked::Done);
+    }
+    s.begin(&here, at(3), 1).await;
 
     s.remove(1).await;
     assert_eq!(s.try_code(&here, at(4)).await, CodeAttempt::Refused);
+}
+
+/// Two right codes and three wrong ones after them, all begun before any is
+/// checked: the three stay counted, whichever right one ends first.
+pub(super) async fn right_codes_at_once_leave_the_wrong_ones(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    let here = s.come_in(1).await;
+    for order in [[0, 1], [1, 0]] {
+        let mut numbers = Vec::new();
+        for nth in 1..=5 {
+            numbers.push(s.begin(&here, at(1), nth).await);
+        }
+        assert!(s.locked_until(&here.at, at(1)).await.is_some());
+        for right in order {
+            let done = s.accept(&here, at(2), numbers[right]).await;
+            assert_eq!(done, Checked::Done);
+        }
+        assert_eq!(s.locked_until(&here.at, at(2)).await, None);
+        s.begin(&here, at(3), 4).await;
+        let last = s.begin(&here, at(3), 5).await;
+        assert!(matches!(
+            s.try_code(&here, at(3)).await,
+            CodeAttempt::Locked { .. }
+        ));
+        assert_eq!(s.accept(&here, at(3), last).await, Checked::Done);
+    }
+}
+
+/// A right code that is found right only after its lock has run out changes
+/// nothing about the count that started anew.
+pub(super) async fn a_late_right_code_leaves_a_later_lock(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    let here = s.come_in(1).await;
+    let mut old = 0;
+    for nth in 1..=5 {
+        let number = s.begin(&here, at(0), nth).await;
+        if nth == 3 {
+            old = number;
+        }
+    }
+    let until = 15 * MINUTE;
+    let locked = s.locked_until(&here.at, at(until) - ms(1)).await;
+    assert_eq!(locked, Some(at(until)));
+    assert_eq!(s.locked_until(&here.at, at(until)).await, None);
+
+    // Before a new attempt: still a new count, not the two that were left.
+    assert_eq!(s.accept(&here, at(until), old).await, Checked::Done);
+    // After some.
+    s.begin(&here, at(until), 1).await;
+    s.begin(&here, at(until), 2).await;
+    assert_eq!(s.accept(&here, at(until), old).await, Checked::Done);
+    for nth in 3..=5 {
+        s.begin(&here, at(until), nth).await;
+    }
+    // After the next lock.
+    let next = at(until + 15 * MINUTE);
+    assert_eq!(s.locked_until(&here.at, at(until)).await, Some(next));
+    assert_eq!(s.accept(&here, at(until + 1), old).await, Checked::Done);
+    assert_eq!(s.locked_until(&here.at, at(until + 1)).await, Some(next));
+    assert_eq!(
+        s.try_code(&here, at(until + 1)).await,
+        CodeAttempt::Locked { until: next }
+    );
+}
+
+/// By the steps of the spec's §6: the code comes after waiting for one's turn
+/// and before everything else.
+pub(super) async fn a_code_only_when_asked_for(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    // There is none.
+    let without = s.come_in(1).await;
+    assert_eq!(s.try_code(&without, at(1)).await, CodeAttempt::Refused);
+
+    s.set_code(1, "h").await;
+    let here = s.come_in(1).await;
+    let stranger = SessionGrant {
+        secret_hash: hash(),
+        ..here
+    };
+    assert_eq!(s.try_code(&stranger, at(1)).await, CodeAttempt::Refused);
+    s.change(1, |r| r.status = RecipientStatus::Created).await;
+    assert_eq!(s.try_code(&here, at(1)).await, CodeAttempt::Refused);
+    // Refused, so not counted. One who has acted gives it too, before the
+    // read-only view.
+    let asked = [
+        RecipientStatus::Sent,
+        RecipientStatus::Delivered,
+        RecipientStatus::Completed,
+        RecipientStatus::Declined,
+    ];
+    for (status, nth) in asked.into_iter().zip(1..) {
+        s.change(1, |r| r.status = status).await;
+        s.begin(&here, at(1), nth).await;
+    }
+    // Also when the envelope is over.
+    s.set_envelope(|e| e.status = EnvelopeStatus::Voided).await;
+    let last = s.begin(&here, at(1), 5).await;
+    assert_eq!(s.accept(&here, at(1), last).await, Checked::Done);
+
+    // This session has given it, another one has not.
+    let allowed = tx!(s, tx => tx.allow_signing_session(&here, IDLE, at(1)));
+    assert_eq!(allowed, Checked::Done);
+    assert_eq!(s.try_code(&here, at(1)).await, CodeAttempt::Refused);
+    s.begin(&s.come_in(1).await, at(1), 1).await;
 }
 
 pub(super) async fn session_ends(store: Arc<dyn Store>) {
@@ -749,7 +981,7 @@ pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let all = SIGNER_WRITES.to_vec();
     let good = s.come_in(1).await;
-    assert!(s.refused(&good, at(1)).await.is_empty());
+    assert_eq!(s.refused(&good, at(1)).await, NO_CODE);
 
     let here = good.at;
     let with = |at| SessionGrant { at, ..good };
@@ -795,7 +1027,7 @@ pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
         assert_eq!(s.refused(&grant, at(1)).await, all, "{what}");
     }
     let idle = i64::try_from(IDLE.as_secs()).unwrap();
-    assert!(s.refused(&good, at(idle - 1)).await.is_empty());
+    assert_eq!(s.refused(&good, at(idle - 1)).await, NO_CODE);
     assert_eq!(s.refused(&good, at(idle)).await, all);
 
     let busy = s.session(1, None).await;
@@ -805,7 +1037,7 @@ pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
         now += idle / 2;
         assert!(s.holds(&busy, at(now)).await.is_some());
     }
-    assert!(s.refused(&grant, at(12 * HOUR - 1)).await.is_empty());
+    assert_eq!(s.refused(&grant, at(12 * HOUR - 1)).await, NO_CODE);
     assert_eq!(s.refused(&grant, at(12 * HOUR)).await, all);
 
     let ended = s.come_in(1).await;
@@ -826,12 +1058,12 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
     let s = signing(store).await;
     // The second signer hasn't opened the envelope.
     let unopened = s.come_in(2).await;
-    assert_eq!(s.refused(&unopened, at(1)).await, FILLS_IN);
+    assert_eq!(s.refused(&unopened, at(1)).await, NO_CODE_FILLS_IN);
 
     let reader = s.come_in(1).await;
     let limited = tx!(s, tx => tx.grant_read_only(&reader, IDLE, at(1)));
     assert_eq!(limited, Checked::Done);
-    assert_eq!(s.refused(&reader, at(1)).await, FILLS_IN);
+    assert_eq!(s.refused(&reader, at(1)).await, NO_CODE_FILLS_IN);
 
     // With a code, only a session that gave it.
     s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
@@ -840,7 +1072,7 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
     assert_eq!(s.refused(&grant, at(1)).await, FILLS_IN);
     let allowed = tx!(s, tx => tx.allow_signing_session(&grant, IDLE, at(1)));
     assert_eq!(allowed, Checked::Done);
-    assert!(s.refused(&grant, at(1)).await.is_empty());
+    assert_eq!(s.refused(&grant, at(1)).await, NO_CODE);
 
     // An adoption is the signer's own.
     let other = s.adoption(s.second.recipient_id_guid).await;
@@ -855,7 +1087,7 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
         ..s.envelope.clone()
     };
     assert!(tx!(s, tx => tx.update_envelope_if_version(s.account(), &v, &voided, 1)));
-    assert_eq!(s.refused(&grant, at(1)).await, FILLS_IN);
+    assert_eq!(s.refused(&grant, at(1)).await, NO_CODE_FILLS_IN);
 }
 
 /// Whichever of a new address and a save commits second sees the first.

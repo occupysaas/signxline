@@ -18,8 +18,12 @@ ALTER TABLE recipient ADD COLUMN user_agent TEXT;
 ALTER TABLE recipient ADD COLUMN disclosure TEXT;
 ALTER TABLE recipient ADD COLUMN decline_reason TEXT;
 ALTER TABLE recipient ADD COLUMN signed_hash BLOB;
--- Access codes tried since the last right one, and the lock they led to.
-ALTER TABLE recipient ADD COLUMN failed_codes INTEGER NOT NULL DEFAULT 0;
+-- The access codes tried are numbered: `code_attempts` is the last number
+-- given and only grows. Those up to `code_settled` don't count any more: a
+-- right code came at or after them, or their lock has run out. The rest led
+-- to the lock.
+ALTER TABLE recipient ADD COLUMN code_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE recipient ADD COLUMN code_settled INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE recipient ADD COLUMN locked_until INTEGER;
 
 CREATE TABLE signing_link (

@@ -25,7 +25,8 @@ use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::state::SESSION_IDLE;
 use signxline_api::write::{
-    Change, Fresh, Retry, SessionChange, SigningChange, Target, WriteError, Writer, write_envelope,
+    Change, Fresh, Retry, SessionChange, SignerView, SigningChange, Target, WriteError, Writer,
+    write_envelope,
 };
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
@@ -3172,4 +3173,112 @@ async fn the_sweep_takes_the_images_of_a_former_person() {
         assert_eq!(e.blob_count(), all - 1);
         assert_eq!(stored_documents(&e, id).await, vec![(1, pdf(100))]);
     }
+}
+
+/// Changes recipient 1 in the store.
+async fn set_first(e: &Env, id: EnvelopeId, change: impl FnOnce(&mut RecipientRow)) {
+    let mut row = read_recipients(e, id).await.remove(0);
+    change(&mut row);
+    let v = e.admin_viewer();
+    let mut tx = e.store.begin().await.unwrap();
+    let done = tx.update_recipient(e.a.id, &v, id, &row).await;
+    assert!(done.unwrap());
+    tx.commit().await.unwrap();
+}
+
+/// A signer reads through their session: nothing without one that holds, and
+/// nothing of the envelope before their turn and their access code.
+#[tokio::test]
+async fn a_signer_reads_with_their_session() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let other = create_one(&e, &token, "sent").await;
+    let read = async |writer: &Writer, id| {
+        Fresh::load_for_signer(&Target::new(&e.api, writer, id, None)).await
+    };
+
+    let writer = signer_writer(&e, id, 1).await;
+    let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
+    assert_eq!(opened.unwrap(), 0);
+    fill_in(&e, &writer).await;
+    e.clock.set(t0() + Duration::minutes(19));
+    let Ok(SignerView::Envelope(fresh)) = read(&writer, id).await else {
+        panic!("they may read it");
+    };
+    assert_eq!(fresh.envelope.id, id);
+    assert_eq!((fresh.signing_values.len(), fresh.adopted.len()), (1, 1));
+    assert_eq!(
+        fresh.session.unwrap().id,
+        writer.signer.as_ref().unwrap().session
+    );
+    // What reads for a user reads nothing for a signer.
+    let target = Target::new(&e.api, &writer, id, None);
+    assert!(Fresh::load(&target).await.is_err());
+    // Reading is activity.
+    e.clock.set(t0() + Duration::minutes(38));
+    assert!(read(&writer, id).await.is_ok());
+    e.clock.set(t0());
+
+    let foreign = signer_writer(&e, other, 1).await;
+    let mut disguised = signer_writer(&e, other, 1).await;
+    disguised.signer.as_mut().unwrap().at.envelope = id;
+    let mut wrong = signer_writer(&e, id, 1).await;
+    wrong.signer.as_mut().unwrap().secret_hash = [8; 32];
+    let mut second = signer_writer(&e, id, 1).await;
+    second.signer.as_mut().unwrap().at.guid = read_recipients(&e, id).await[1].recipient_id_guid;
+    let ended = signer_writer(&e, id, 1).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let grant = ended.signer.unwrap();
+    let done = tx.end_signing_session(&grant, SESSION_IDLE, t0());
+    assert_eq!(done.await.unwrap(), Checked::Done);
+    tx.commit().await.unwrap();
+    for (what, writer) in [
+        ("foreign", &foreign),
+        ("disguised", &disguised),
+        ("secret", &wrong),
+        ("recipient", &second),
+        ("ended", &ended),
+    ] {
+        let got = read(writer, id).await;
+        assert!(matches!(got, Err(WriteError::SessionOver)), "{what}");
+    }
+
+    // With a code, first the code.
+    set_first(&e, id, |r| {
+        r.access_code_hash = Some(signxline_core::Secret("h".to_owned()));
+    })
+    .await;
+    let got = read(&writer, id).await;
+    assert!(matches!(got, Err(WriteError::SessionOver)));
+    let writer = signer_writer(&e, id, 1).await;
+    let grant = writer.signer.unwrap();
+    let got = read(&writer, id).await;
+    assert!(matches!(
+        got,
+        Ok(SignerView::AccessCode { locked_until: None })
+    ));
+    let mut tx = e.store.begin().await.unwrap();
+    for _ in 0..5 {
+        let tried = tx.begin_code_attempt(&grant, SESSION_IDLE, t0()).await;
+        tried.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let until = t0() + Duration::minutes(15);
+    let got = read(&writer, id).await;
+    assert!(matches!(
+        got,
+        Ok(SignerView::AccessCode { locked_until: Some(at) }) if at == until
+    ));
+    let mut tx = e.store.begin().await.unwrap();
+    let done = tx.allow_signing_session(&grant, SESSION_IDLE, t0()).await;
+    assert_eq!(done.unwrap(), Checked::Done);
+    tx.commit().await.unwrap();
+    let got = read(&writer, id).await;
+    assert!(matches!(got, Ok(SignerView::Envelope(_))));
+
+    // Waiting comes before everything.
+    set_first(&e, id, |r| r.status = RecipientStatus::Created).await;
+    let got = read(&writer, id).await;
+    assert!(matches!(got, Ok(SignerView::Waiting)));
 }

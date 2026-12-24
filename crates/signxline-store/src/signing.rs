@@ -178,14 +178,19 @@ pub enum Checked {
 /// Whether an access code may be tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeAttempt {
-    /// It is counted already, as `attempt` in a row.
+    /// It is counted already.
     Allowed {
+        /// How many there are by now since the last right code: the fifth
+        /// locks the recipient.
         attempt: u32,
+        /// Names it for [`SigningTx::accept_code`]. It only grows.
+        number: u64,
     },
     Locked {
         until: OffsetDateTime,
     },
-    /// The session doesn't hold. Nothing was counted.
+    /// The session doesn't hold, or isn't asked for a code. Nothing was
+    /// counted.
     Refused,
 }
 
@@ -283,13 +288,26 @@ pub trait SigningTx: Send {
     ) -> Result<bool, StoreError>;
 
     async fn insert_signing_link(&mut self, link: &SigningLinkRow) -> Result<(), StoreError>;
-    /// The link, if it has not expired, is at its recipient's `link_version`
-    /// and the recipient has no `client_user_id`.
+    /// The link, if it has not expired, is at its recipient's `link_version`,
+    /// the recipient has no `client_user_id` and the envelope is open. One
+    /// whose recipient has finished their part still counts. For looking
+    /// only: a session comes from [`open_signing_link`](Self::open_signing_link).
     async fn signing_link(
         &mut self,
         token_hash: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError>;
+
+    /// Opens a session by the link, if [`signing_link`](Self::signing_link)
+    /// gives it. Takes the locks of the envelope and the recipient first, so
+    /// that a void at the same moment either comes later or ends the link.
+    async fn open_signing_link(
+        &mut self,
+        token_hash: [u8; 32],
+        session: Uuid,
+        secret_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
 
     async fn insert_recipient_view(&mut self, view: &RecipientViewRow) -> Result<(), StoreError>;
     /// The view, whether it can still be opened or not.
@@ -354,26 +372,38 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
     ) -> Result<Checked, StoreError>;
 
-    /// Counts an attempt at the access code, before the code is checked, in
-    /// one conditional statement. The fifth in a row still counts as allowed
-    /// and locks the recipient for 15 minutes; after that the count starts
-    /// again. Commit it before checking the code.
+    /// Counts an attempt at the access code, before the code is checked, under
+    /// the recipient's lock. The fifth in a row still counts as allowed and
+    /// locks the recipient for 15 minutes; after that the count starts again.
+    /// Commit it before checking the code. `Refused`, and not counted, unless
+    /// the session is asked for one: there is a code, the session has not given
+    /// it, and the recipient isn't waiting for their turn. Whether they or the
+    /// envelope have finished doesn't matter: the code comes first.
     async fn begin_code_attempt(
         &mut self,
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
-    /// The code of `attempt` was right: takes that many off the count, so that
-    /// wrong ones begun later stay counted, and lifts the lock if fewer than 5
-    /// are left. `Refused` once the code has changed, as that ends the session.
+    /// The code of attempt `number` was right: it and those before it don't
+    /// count any more, those begun later do, and the lock is lifted if fewer
+    /// than 5 are left. In whatever order right ones come, the latest decides.
+    /// One from before a lock that has run out changes nothing in the count
+    /// that started after it. `Refused` once the code has changed, as that ends
+    /// the session.
     async fn accept_code(
         &mut self,
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
-        attempt: u32,
+        number: u64,
     ) -> Result<Checked, StoreError>;
+    /// Until when no code can be tried, if the recipient is locked at `now`.
+    async fn code_locked_until(
+        &mut self,
+        at: &RecipientAt,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError>;
 
     /// Saves what the signer entered in `field`, or with `None` that they
     /// cleared it, if `seq` is above the stored one. The same number with the

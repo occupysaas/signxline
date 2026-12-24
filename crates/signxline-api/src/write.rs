@@ -43,8 +43,8 @@ use serde_json::{Value, json};
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
 use signxline_core::connect::net_events;
 use signxline_core::envelope::{
-    Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
-    Transition,
+    Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientStatus, RecipientTimes,
+    StatusTimes, Transition,
 };
 use signxline_core::mail::{MailRecipient, MailSide, MailTo, mails};
 use signxline_core::{EnvelopeId, UserId};
@@ -184,8 +184,7 @@ pub struct Fresh {
     /// of, always in the same order.
     pub documents: Vec<DocumentRow>,
     pub custom_fields: Vec<CustomFieldRow>,
-    /// The signer's session as the write that is running found it. None for a
-    /// user, and none outside a write.
+    /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
     /// What the signer has saved so far, by field ID. Empty for a user.
     pub signing_values: Vec<(Uuid, Value)>,
@@ -193,9 +192,25 @@ pub struct Fresh {
     pub adopted: Vec<AdoptedSignatureRow>,
 }
 
+/// What a signer may be told, by the first steps of the spec's table (Plan 1.5
+/// spec §6). Until they have given the code, nothing of the envelope is in it.
+pub enum SignerView {
+    /// It isn't their turn: someone was put before them.
+    Waiting,
+    /// The session has not given the access code.
+    AccessCode {
+        /// Set while no code can be tried.
+        locked_until: Option<OffsetDateTime>,
+    },
+    /// Past the code. The further steps follow from it.
+    Envelope(Box<Fresh>),
+}
+
 impl Fresh {
     /// [`Fresh::read`] in a transaction of its own, which ends before this
     /// returns.
+    ///
+    /// [`Fresh::load_for_signer`] is the one for a signer.
     pub async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
         let mut tx = target.state.store.begin().await.map_err(store_error)?;
         let fresh = Fresh::read(&mut *tx, target).await?;
@@ -203,9 +218,56 @@ impl Fresh {
         Ok(fresh)
     }
 
-    /// Reads the target in `tx`. One the caller may not see is
-    /// `ENVELOPE_DOES_NOT_EXIST`, as one that does not exist (D-0130).
+    /// What the signer who reads the target may be told. The session is
+    /// checked in the transaction that reads: it holds, and is one of this
+    /// account, envelope and recipient, or this is
+    /// [`WriteError::SessionOver`]. It counts as activity of the session.
+    pub async fn load_for_signer(target: &Target<'_>) -> Result<SignerView, WriteError> {
+        let Some(grant) = &target.writer.signer else {
+            return Err(ApiError::internal("read", &"a signer without a session").into());
+        };
+        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let session = check_session(&mut *tx, target, grant).await?;
+        let mut fresh = Fresh::read_held(&mut *tx, target).await?;
+        let locked_until = tx
+            .code_locked_until(&grant.at, target.now)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        let signer = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id_guid == grant.at.guid)
+            .ok_or_else(|| ApiError::internal("read", &"a session without its recipient"))?;
+        if signer.status == RecipientStatus::Created {
+            return Ok(SignerView::Waiting);
+        }
+        if signer.access_code_hash.is_some() && !session.access_ok {
+            return Ok(SignerView::AccessCode { locked_until });
+        }
+        fresh.session = Some(session);
+        Ok(SignerView::Envelope(Box::new(fresh)))
+    }
+
+    /// Reads the target in `tx` for a user. One the caller may not see is
+    /// `ENVELOPE_DOES_NOT_EXIST`, as one that does not exist (D-0130). A signer
+    /// is refused: this checks no session.
     pub async fn read(tx: &mut (dyn Tx + '_), target: &Target<'_>) -> Result<Fresh, ApiError> {
+        if target.writer.signer.is_some() {
+            return Err(ApiError::internal(
+                "read",
+                &"a signer's session is not checked",
+            ));
+        }
+        Fresh::read_held(tx, target).await
+    }
+
+    /// [`Fresh::read`] for a signer too, without checking anything: only for a
+    /// transaction that has checked their session and holds its locks.
+    pub(crate) async fn read_held(
+        tx: &mut (dyn Tx + '_),
+        target: &Target<'_>,
+    ) -> Result<Fresh, ApiError> {
         let account = target.writer.account.id;
         let viewer = target.writer.viewer;
         let envelope = tx
@@ -614,7 +676,7 @@ where
         Some(grant) => Some(check_session(&mut *tx, target, grant).await?),
         None => None,
     };
-    let mut fresh = Fresh::read(&mut *tx, target).await?;
+    let mut fresh = Fresh::read_held(&mut *tx, target).await?;
     fresh.session = session;
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);

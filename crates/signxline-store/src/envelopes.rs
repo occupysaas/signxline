@@ -298,11 +298,21 @@ pub(crate) fn u64_from_db(n: i64) -> Result<u64, StoreError> {
 }
 
 /// The actor's columns `actor_kind`, `actor_user_id` and `actor_name`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct ActorColumns {
     pub(crate) kind: Option<&'static str>,
     pub(crate) id: Option<String>,
     pub(crate) name: Option<String>,
+}
+
+/// Leaves out the name.
+impl fmt::Debug for ActorColumns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorColumns")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `actor_kind` of a recipient. A user and the system have none.
@@ -382,6 +392,9 @@ mod tests {
             },
         ];
         for actor in actors {
+            let columns = format!("{:?}", actor_to_db(&actor));
+            assert!(columns.contains(&id.to_string()), "{columns}");
+            assert!(!columns.contains("marker"), "{columns}");
             let row = AuditEventRow {
                 account_id: AccountId(Uuid::nil()),
                 record: AuditRecord {

@@ -1925,7 +1925,7 @@ impl Tx for SqliteTx {
                                   THEN new.disclosure END,
                 auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
-                failed_codes = CASE WHEN {SAME_AUTH} THEN failed_codes ELSE 0 END,
+                code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                 locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
                           ? AS disclosure) new

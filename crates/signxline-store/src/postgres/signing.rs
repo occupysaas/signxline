@@ -290,7 +290,8 @@ impl SigningTx for PgTx {
              JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
              JOIN envelope e ON e.id = r.envelope_id
              WHERE l.token_hash = $1 AND l.expires_at > $2
-               AND l.link_version = r.link_version AND r.client_user_id IS NULL"
+               AND l.link_version = r.link_version AND r.client_user_id IS NULL
+               AND e.status IN ('sent', 'delivered')"
         )))
         .bind(token_hash.to_vec())
         .bind(now)
@@ -299,6 +300,50 @@ impl SigningTx for PgTx {
         .as_ref()
         .map(|r| Ok((link_row(r)?, at_row(r)?)))
         .transpose()
+    }
+
+    async fn open_signing_link(
+        &mut self,
+        token_hash: [u8; 32],
+        session: Uuid,
+        secret_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
+        let place = sqlx::query_as::<_, (String, String)>(
+            "SELECT r.envelope_id, r.recipient_id_guid
+             FROM signing_link l
+             JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
+             WHERE l.token_hash = $1",
+        )
+        .bind(token_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some((envelope, guid)) = place else {
+            return Ok(None);
+        };
+        sqlx::query("SELECT 1 FROM envelope WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(envelope)
+            .execute(&mut *self.tx)
+            .await?;
+        lock_recipient(&mut self.tx, &guid).await?;
+        // A new statement: it sees what the locks have waited for.
+        let Some((_, at)) = self.signing_link(token_hash, now).await? else {
+            return Ok(None);
+        };
+        let row = SigningSessionRow {
+            id: session,
+            secret_hash,
+            guid: at.guid,
+            auth_version: at.auth_version,
+            view: None,
+            access_ok: false,
+            read_only: false,
+            ended_at: None,
+            created_at: now,
+            last_seen_at: now,
+        };
+        self.insert_signing_session(&row).await?;
+        Ok(Some((row, at)))
     }
 
     async fn insert_recipient_view(&mut self, v: &RecipientViewRow) -> Result<(), StoreError> {
@@ -521,39 +566,63 @@ impl SigningTx for PgTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError> {
+        // This takes the recipient's lock.
         if !session_holds(self, grant, idle, now).await? {
             return Ok(CodeAttempt::Refused);
         }
-        let guid = grant.at.guid.to_string();
-        let counted: Option<i32> = sqlx::query_scalar(
-            "UPDATE recipient SET
-                failed_codes = CASE WHEN locked_until IS NULL THEN failed_codes + 1 ELSE 1 END,
-                locked_until = CASE WHEN locked_until IS NULL AND failed_codes + 1 >= $3
-                                    THEN $4 END
-             WHERE recipient_id_guid = $1 AND (locked_until IS NULL OR locked_until <= $2)
-             RETURNING failed_codes",
+        let asked = sqlx::query(
+            "SELECT 1
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             WHERE s.id = $1 AND NOT s.access_ok
+               AND r.access_code_hash IS NOT NULL AND r.status <> 'created'",
         )
-        .bind(&guid)
-        .bind(now)
+        .bind(grant.session.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if asked.is_none() {
+            return Ok(CodeAttempt::Refused);
+        }
+        if let Some(until) = self.code_locked_until(&grant.at, now).await? {
+            return Ok(CodeAttempt::Locked { until });
+        }
+        // A lock that is still there has run out.
+        let (number, count): (i64, i64) = sqlx::query_as(
+            "UPDATE recipient SET
+                code_attempts = code_attempts + 1,
+                code_settled = CASE WHEN locked_until IS NULL THEN code_settled
+                                    ELSE code_attempts END,
+                locked_until = CASE WHEN locked_until IS NULL
+                                     AND code_attempts + 1 - code_settled >= $2
+                                    THEN $3 END
+             WHERE recipient_id_guid = $1
+             RETURNING code_attempts, code_attempts - code_settled",
+        )
+        .bind(grant.at.guid.to_string())
         .bind(CODES_BEFORE_LOCK)
         .bind(now + CODE_LOCK)
-        .fetch_optional(&mut *self.tx)
+        .fetch_one(&mut *self.tx)
         .await?;
-        if let Some(count) = counted {
-            return Ok(CodeAttempt::Allowed {
-                attempt: u32_from_db(i64::from(count))?,
-            });
-        }
+        Ok(CodeAttempt::Allowed {
+            attempt: u32_from_db(count)?,
+            number: u64_from_db(number)?,
+        })
+    }
+
+    async fn code_locked_until(
+        &mut self,
+        at: &RecipientAt,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
         let until: Option<OffsetDateTime> = sqlx::query_scalar(
             "SELECT locked_until FROM recipient
-             WHERE recipient_id_guid = $1 AND locked_until IS NOT NULL",
+             WHERE recipient_id_guid = $1 AND locked_until > $2",
         )
-        .bind(&guid)
+        .bind(at.guid.to_string())
+        .bind(now)
         .fetch_optional(&mut *self.tx)
         .await?;
-        Ok(CodeAttempt::Locked {
-            until: until.ok_or_else(|| missing("the recipient"))?,
-        })
+        Ok(until)
     }
 
     async fn accept_code(
@@ -561,19 +630,25 @@ impl SigningTx for PgTx {
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
-        attempt: u32,
+        number: u64,
     ) -> Result<Checked, StoreError> {
         if !session_holds(self, grant, idle, now).await? {
             return Ok(Checked::Refused);
         }
+        // A lock that has run out settles every attempt before it.
         sqlx::query(
             "UPDATE recipient SET
-                failed_codes = GREATEST(failed_codes - $2, 0),
-                locked_until = CASE WHEN failed_codes - $2 >= $3 THEN locked_until END
+                code_settled = CASE WHEN locked_until <= $2 THEN code_attempts
+                                    ELSE GREATEST(code_settled, LEAST($3, code_attempts)) END,
+                locked_until = CASE WHEN locked_until > $2
+                                     AND code_attempts
+                                         - GREATEST(code_settled, LEAST($3, code_attempts)) >= $4
+                                    THEN locked_until END
              WHERE recipient_id_guid = $1",
         )
         .bind(grant.at.guid.to_string())
-        .bind(u32_to_i32(attempt)?)
+        .bind(now)
+        .bind(u64_to_db(number)?)
         .bind(CODES_BEFORE_LOCK)
         .execute(&mut *self.tx)
         .await?;
