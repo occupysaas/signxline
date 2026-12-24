@@ -139,7 +139,7 @@ conformance:
 	$(CONFORMANCE) run $(CONFORMANCE_ARGS)
 
 # Writes the table of docs/compat/matrix.md from the report of a full run.
-REPORT = tests/conformance/.cache/report/report.json
+REPORT = $(or $(CONFORMANCE_CACHE),tests/conformance/.cache)/report/report.json
 conformance-matrix:
 	node tests/conformance/lib/results.mjs matrix $(REPORT)
 

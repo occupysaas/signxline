@@ -2,14 +2,15 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import { folder } from "./fixture.mjs";
 import { LANGUAGES, parsePins } from "./pins.mjs";
 import {
-  check, checkLogs, intoMatrix, kindOf, redact, required, toMatrix, verdicts, writeLog, writeReport,
+  check, checkLogs, intoMatrix, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
 } from "./results.mjs";
 
 const script = fileURLToPath(new URL("results.mjs", import.meta.url));
@@ -33,6 +34,13 @@ function cell(scenario, language) {
     log: `logs/${scenario}-${language}-${part}-${level}.txt`,
   }));
   return { scenario, language, result: "pass", reason: "", runs };
+}
+
+// The folder of a report, with a log for each of its runs.
+function withLogs(t, of) {
+  const dir = folder(t);
+  of.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
+  return dir;
 }
 
 const SCENARIOS = Array.from({ length: 13 }, (_, i) => i + 1);
@@ -242,9 +250,10 @@ test("a result from a named image, or of a part, isn't a full run", () => {
   assert.equal(kindOf({ ...all, weekly: true }), "weekly");
 });
 
-test("a release needs exactly the 52 cells, all passed", () => {
+test("a release needs exactly the 52 cells, all passed", (t) => {
   const matrix = intoMatrix(matrixText, toMatrix(report(), pins));
-  const release = (made, more = {}) => check(made, { release: true, matrix, pins, ...more });
+  const folderOfLogs = withLogs(t, report());
+  const release = (made, more = {}) => check(made, { release: true, matrix, pins, folder: folderOfLogs, ...more });
   assert.deepEqual(release(report()), { problems: [], compared: 52 });
   const changes = {
     "a cell less": (r) => r.cells.pop(),
@@ -265,6 +274,16 @@ test("a release needs exactly the 52 cells, all passed", () => {
   find(failed, 3, "node").runs[0].result = "fail";
   const agreeing = intoMatrix(matrixText, toMatrix(failed, pins));
   assert.deepEqual(release(failed, { matrix: agreeing }).problems, ["3, node: fail: driver didn't pass"]);
+  // Nor does one without its logs.
+  assert.match(release(report(), { folder: undefined }).problems.join(), /logs/);
+  assert.match(release(report(), { folder: folder(t) }).problems.join(), /no such log/);
+  // The table names the image and the commits that were tested.
+  const other = release({ ...report(), image: `sha256:${"b".repeat(64)}` });
+  assert.deepEqual(other.problems, ["the matrix names another image or other commits than this report"]);
+  for (const changed of [matrix.replace(pins.sources.java.commit, "0".repeat(40)), matrix.replace("aaaa", "bbbb")]) {
+    assert.notEqual(changed, matrix);
+    assert.deepEqual(release(report(), { matrix: changed }).problems, other.problems);
+  }
   // The table must hold the results too.
   assert.notDeepEqual(release(report(), { matrix: matrixText }).problems, []);
 });
@@ -364,6 +383,7 @@ test("links, tokens and codes are removed", () => {
     "access code, prose": `The access code: 4711abc`,
     "authorization code": `Location: http://localhost:5000/callback?code=${opaque}&state=1`,
     "authorization code, short": `GET /cb?state=1&code=4711abc`,
+    "authorization code, letters only": `GET /cb?code=4711abc&code=vQzKpWmXj`,
     "authorization code, form": `grant_type=authorization_code&code=${opaque}`,
     "authorization code, on its own": `body: code=${opaque}`,
     "authorization code, JSON": `{"code":"${opaque}"}`,
@@ -376,7 +396,7 @@ test("links, tokens and codes are removed", () => {
     const result = redact(text);
     assert.match(result, /\[removed\]/, what);
     // No piece of a secret, also not of one that was split.
-    for (const secret of [opaque, jwt, Buffer.from(`key:${opaque}`).toString("base64"), "4711abc"]) {
+    for (const secret of [opaque, jwt, Buffer.from(`key:${opaque}`).toString("base64"), "4711abc", "vQzKpWmXj"]) {
       for (let at = 0; at + 7 <= secret.length; at++) {
         assert.ok(!result.includes(secret.slice(at, at + 7)), `${what}: ${result}`);
       }
@@ -417,14 +437,14 @@ test("ordinary text stays as it is", () => {
 
 test("logs and reports are redacted before they are written", (t) => {
   const dir = folder(t);
-  writeLog(dir, "logs/1-node-driver-B-T.txt", Buffer.from(`Authorization: Bearer ${opaque}\ndone\n`));
+  writeLog(dir, "logs/1-node-driver-B-T.txt", Buffer.from(`Authorization: Bearer ${opaque}\ndone\n`), []);
   assert.equal(readFileSync(join(dir, "logs/1-node-driver-B-T.txt"), "utf8"), "Authorization: Bearer [removed]\ndone\n");
-  assert.throws(() => writeLog(dir, "../x.txt", "x"));
-  assert.throws(() => writeLog(dir, "/tmp/x.txt", "x"));
+  assert.throws(() => writeLog(dir, "../x.txt", "x", []));
+  assert.throws(() => writeLog(dir, "/tmp/x.txt", "x", []));
 
   const made = report(["node"]);
   find(made, 3, "node").reason = `error: no https://sign.example.test/s/${opaque} for "${jwt}"`;
-  writeReport(dir, made);
+  writeReport(dir, made, []);
   const written = readFileSync(join(dir, "report.json"), "utf8");
   assert.ok(!written.includes(opaque) && !written.includes(jwt.slice(-30)));
   const back = JSON.parse(written);
@@ -435,11 +455,11 @@ test("each run has a log beside the report, and it is redacted", (t) => {
   const dir = folder(t);
   const made = report(["node"]);
   const logs = made.cells.flatMap((c) => c.runs.map((run) => run.log));
-  logs.forEach((log) => writeLog(dir, log, "done\n"));
+  logs.forEach((log) => writeLog(dir, log, "done\n", []));
   assert.deepEqual(checkLogs(made, dir), []);
   writeFileSync(join(dir, logs[0]), `Bearer ${opaque}\n`);
   assert.match(checkLogs(made, dir).join(), /is not redacted/);
-  writeLog(dir, logs[0], "done\n");
+  writeFileSync(join(dir, logs[0]), "done\n");
   delete made.cells[0].runs[0].log;
   made.cells[1].runs[0].log = "logs/none.txt";
   assert.equal(checkLogs(made, dir).length, 2);
@@ -452,7 +472,7 @@ test("make conformance-matrix writes the table from a full run only", (t) => {
   // With the pins of this repository, which name no tests yet, the suites fail.
   const made = report(LANGUAGES, { pins: parsePins(read("../pins.toml")) });
   const write = (of) => {
-    writeReport(dir, of);
+    writeReport(dir, of, []);
     return execFileSync(process.execPath, [script, "matrix", join(dir, "report.json"), target], {
       encoding: "utf8",
       stdio: "pipe",
@@ -460,10 +480,213 @@ test("make conformance-matrix writes the table from a full run only", (t) => {
   };
   assert.throws(() => write(made), /has no log|no such log|ENOENT/);
   mkdirSync(join(dir, "logs"));
-  made.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n"));
+  made.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
   assert.throws(() => write({ ...made, kind: "partial" }), /not a full run/);
   assert.equal(readFileSync(target, "utf8"), matrixText);
   write(made);
   assert.match(readFileSync(target, "utf8"), /^\| 3 \| Send binary documents \| pass \| pass \| pass \| pass \|$/m);
   assert.match(readFileSync(target, "utf8"), /^\| 1 \| Embedded signing \| fail \| fail \| fail \| fail \|$/m);
+});
+
+// 43 characters, as a link's token of 256 bits has.
+const token = opaque.slice(0, 43);
+
+const gone = (result, secret, what) => {
+  for (let at = 0; at + 7 <= secret.length; at++) {
+    assert.ok(!result.includes(secret.slice(at, at + 7)), `${what}: ${result}`);
+  }
+};
+
+test("secrets under names without quotes are removed", () => {
+  const long = { "Node, query": { query: { code: token } }, "Node, token": { token }, "Node, deep": { a: { token } } };
+  const texts = {
+    ...Object.fromEntries(Object.entries(long).map(([what, value]) => [what, [inspect(value), token]])),
+    "Node, code": [inspect({ code: "4711abc" }), "4711abc"],
+    "code:": [`code: ${token}`, token],
+    "code =": ["code = 4711abc", "4711abc"],
+    "authorization_code": [`authorization_code: ${token}`, token],
+    authorizationCode: ["authorizationCode=4711abc", "4711abc"],
+    "token=": [`token=${token}`, token],
+    "?token=": [`GET /x?token=${token}&a=1`, token],
+    "access token:": [`access token: ${token}`, token],
+    "bearer:": [`bearer: ${token}`, token],
+    "access code": ["access code 4711abc", "4711abc"],
+    "access code is": ["The access code is 4711abc.", "4711abc"],
+    "--access-code": ["run --access-code 4711 --x", "4711"],
+  };
+  for (const [what, [text, secret]] of Object.entries(texts)) {
+    const result = redact(text);
+    assert.match(result, /\[removed\]/, `${what}: ${result}`);
+    gone(result, secret, what);
+    assert.ok(!result.includes(secret), what);
+    assert.equal(redact(result), result, what);
+  }
+});
+
+test("more ways of writing a link or a token", () => {
+  const half = [token.slice(0, 20), token.slice(20)];
+  const texts = {
+    "\\u002F": `{"url":"https:\\u002F\\u002Fx.test\\u002Fs\\u002F${token}"}`,
+    "bearer, twice encoded": `h=Bearer%2520${token}`,
+    "a backslash at the line's end": `Bearer ${half[0]}\\\n${half[1]} refused`,
+    "a link, backslash": `GET /signing/view/${half[0]}\\\n  ${half[1]} 200`,
+    "concatenation": `url = "https://x.test/s/${half[0]}" +\n    "${half[1]}";`,
+    "concatenation, Node": `token: '${half[0]}' +\n    '${half[1]}'`,
+    "concatenation after the slash": `"https://x.test/s/" + "${token}"`,
+  };
+  for (const [what, text] of Object.entries(texts)) {
+    const result = redact(text);
+    assert.match(result, /\[removed\]/, what);
+    gone(result, token, what);
+    assert.ok(!result.includes(half[1]), `${what}: ${result}`);
+  }
+});
+
+test("the line after a whole link stays, and a short path is no link", () => {
+  assert.equal(redact(`GET /s/${token}\ntest_sign_1 PASSED`), "GET /s/[removed]\ntest_sign_1 PASSED");
+  assert.equal(redact(`GET /signing/d/${token}\nTest9Passed ok`), "GET /signing/d/[removed]\nTest9Passed ok");
+  for (const text of [
+    "at load (/build/src/s/index.js:4:2)",
+    "Unexpected token: identifier",
+    "token_type: Bearer",
+    "{ code: 'ECONNREFUSED', errno: -111 }",
+    "code: 'ERR_HTTP2_STREAM_ERROR'",
+    "{ statusCode: 401, code: 401 }",
+    "The access code is wrong. Enter the access code again.",
+  ]) {
+    assert.equal(redact(text), text, text);
+  }
+});
+
+// A value that no pattern knows as a secret, with what URLs and JSON change.
+const known = "Zz9 pass/word+={x}é";
+const plain = "hunter2-hunter2";
+const all = (text) => [...text].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+
+test("the run's own secrets are removed, however they are written", () => {
+  for (const secret of [known, plain, token]) {
+    const once = encodeURIComponent(secret);
+    const b64s = ["base64", "base64url"].map((kind) => Buffer.from(secret).toString(kind));
+    const forms = {
+      "as it is": secret,
+      encoded: once,
+      "encoded twice": encodeURIComponent(once),
+      "a form": once.replaceAll("%20", "+"),
+      base64: b64s[0],
+      base64url: b64s[1],
+      "within base64": Buffer.from(`user:${secret}`).toString("base64"),
+      "within base64, one more": Buffer.from(`users:${secret}`).toString("base64"),
+      json: JSON.stringify(secret).slice(1, -1),
+      "json slashes": secret.replaceAll("/", "\\/"),
+      "json \\u002F": secret.replaceAll("/", "\\u002F"),
+      "all \\u": all(secret),
+      split: wrapped(secret, 5),
+      "split, \\n": secret.match(/.{1,5}/g).join("\\n"),
+      "split, backslash": secret.match(/.{1,5}/g).join("\\\n"),
+      "split, concatenated": `"${secret.match(/.{1,5}/g).join('" +\n "')}"`,
+    };
+    for (const [what, form] of Object.entries(forms)) {
+      const result = redact(`x <<${form}>> y`, [secret]);
+      assert.match(result, /^x <<"?.{0,8}\[removed\].{0,8}"?>> y$/s, `${what}: ${result}`);
+      assert.equal(redact(result, [secret]), result, what);
+    }
+  }
+  assert.equal(redact(`a ${plain} b ${plain}`, [plain]), "a [removed] b [removed]");
+  assert.equal(redact("nothing here", [plain, known]), "nothing here");
+  const key = "-----BEGIN KEY-----\nAbCd1234EfGh\nIjKl5678MnOp\n-----END KEY-----\n";
+  assert.equal(redact(`{"key":${JSON.stringify(key)}}`, [key]), '{"key":"[removed]\\n"}');
+});
+
+test("a secret too short to be told from text is refused", () => {
+  assert.equal(SHORTEST_SECRET, 6);
+  for (const secret of ["", "4711a", "  a  b ", 471100, null]) {
+    assert.throws(() => redact("x", [secret]), /secret/, String(secret));
+  }
+  assert.equal(redact("x 4711ab", ["4711ab"]), "x [removed]");
+});
+
+test("nothing is written without the list of the run's secrets", (t) => {
+  const dir = folder(t);
+  assert.throws(() => writeLog(dir, "logs/a.txt", "x"), /secrets/);
+  assert.throws(() => writeReport(dir, report(["node"])), /secrets/);
+  assert.ok(!existsSync(join(dir, "logs/a.txt")) && !existsSync(join(dir, "report.json")));
+  writeLog(dir, "logs/a.txt", `x ${plain} y`, [plain]);
+  assert.equal(readFileSync(join(dir, "logs/a.txt"), "utf8"), "x [removed] y");
+  const made = report(["node"]);
+  find(made, 3, "node").reason = `no ${plain}`;
+  writeReport(dir, made, [plain]);
+  assert.ok(!readFileSync(join(dir, "report.json"), "utf8").includes(plain));
+});
+
+test("no text makes redact slow", () => {
+  const texts = [
+    "access_code=abc1\n" + "%20".repeat(17) + "|",
+    "access_code=abc1\n" + "%20".repeat(30_000) + "|",
+    "\\".repeat(80_000),
+    '"code' + "\\".repeat(80_000),
+    "token:" + " ".repeat(80_000),
+    "Bearer" + " +".repeat(40_000),
+    "/s/".repeat(30_000),
+    "code:".repeat(30_000),
+    "eyJ.".repeat(30_000),
+    "Bearer abcd1234" + "\nabcd1234".repeat(10_000) + "|",
+    "' + ".repeat(30_000),
+    "a1\\n".repeat(30_000),
+  ];
+  for (const text of texts) {
+    const before = Date.now();
+    redact(text, [plain, token]);
+    assert.ok(Date.now() - before < 1500, `${Date.now() - before} ms: ${text.slice(0, 30)}`);
+  }
+});
+
+test("a source without its list of added files is not the pinned one", () => {
+  for (const added of [undefined, null, "evil.js", "", 3, {}, [3], ["evil.js"]]) {
+    const made = report();
+    made.sources[0].added = added;
+    assert.equal(verdict(made, 3).result, "fail", JSON.stringify(added));
+    assert.throws(() => toMatrix(made, pins), /not a full run/, JSON.stringify(added));
+  }
+});
+
+test("a log serves one run only", (t) => {
+  const made = report();
+  find(made, 3, "node").runs[0].log = find(made, 11, "node").runs[0].log;
+  for (const scenario of [3, 11]) {
+    assert.deepEqual(verdict(made, scenario).reason.endsWith("shares its log with another run"), true);
+  }
+  const dir = withLogs(t, report());
+  assert.match(checkLogs(made, dir).join(), /used twice/);
+  const { log } = made.cells[0].runs[0];
+  assert.throws(() => writeLog(dir, log, "again", []), /used twice/);
+  assert.equal(readFileSync(join(dir, log), "utf8"), "done\n");
+});
+
+test("a cell that is none is a named problem", (t) => {
+  for (const junk of [null, 3, "cell", { scenario: 3, language: "ruby" }, { scenario: 99, language: "node" }]) {
+    const made = report();
+    made.cells.push(junk);
+    assert.throws(() => toMatrix(made, pins), /no such cell|is no cell/, JSON.stringify(junk));
+    assert.equal(verdicts(made, pins).at(-1).result, "fail");
+    assert.match(check(made, { languages: ["node"], matrix: matrixText, pins }).problems.join(), /cell/);
+    assert.ok(Array.isArray(checkLogs(made, folder(t))));
+  }
+  const nulls = report();
+  nulls.sources.push(null);
+  find(nulls, 3, "node").runs = [null];
+  assert.equal(verdict(nulls, 3).result, "fail");
+  assert.match(checkLogs(nulls, folder(t)).join(), /3, node: a run has no log/);
+});
+
+test("without a report, the command says that a full run comes first", (t) => {
+  const dir = folder(t);
+  assert.throws(
+    () => execFileSync(process.execPath, [script, "matrix", join(dir, "report.json")], { stdio: "pipe" }),
+    (error) => /[Nn]o report at .*report\.json: a full run must come first/.test(error.stderr.toString()),
+  );
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  const planned = (env) =>
+    execFileSync("make", ["-n", "-C", root, "conformance-matrix"], { encoding: "utf8", env: { ...process.env, ...env } });
+  assert.ok(planned({ CONFORMANCE_CACHE: dir }).includes(`matrix ${dir}/report/report.json`));
+  assert.ok(planned({ CONFORMANCE_CACHE: "" }).includes("matrix tests/conformance/.cache/report/report.json"));
 });

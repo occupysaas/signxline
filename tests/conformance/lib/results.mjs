@@ -11,6 +11,9 @@
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
 //        "result": "pass|fail|not_run", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
 //
+// No log is written for two runs. `writeLog` and `writeReport` are given the
+// secrets of the run, which `redact` then describes.
+//
 // `tests` names the tests of DocuSign's suite that ran and passed. One that was
 // skipped or failed is not among them.
 //
@@ -66,15 +69,31 @@ export function kindOf({ languages, scenario, named, standIn, weekly }) {
 
 const list = (value) => (Array.isArray(value) ? value : []);
 const cellsFor = (report, scenario, language) =>
-  list(report.cells).filter((cell) => cell.scenario === scenario && cell.language === language);
+  list(report.cells).filter((cell) => cell?.scenario === scenario && cell?.language === language);
+const isCell = (cell) => NUMBERS.includes(cell?.scenario) && LANGUAGES.includes(cell?.language);
+const nameCell = (cell) =>
+  cell && typeof cell === "object" ? `${cell.scenario}, ${cell.language}: there is no such cell` : `${cell} is no cell`;
 const nameOf = ({ part, level }) => (level ? `${part} ${level}` : part);
 const isLog = (path) => typeof path === "string" && /^logs\/\w[\w.-]*\.txt$/.test(path);
 
+// The logs that more than one run of the report names.
+function sharedLogs(report) {
+  const seen = new Set();
+  const shared = new Set();
+  for (const run of list(report.cells).flatMap((cell) => list(cell?.runs))) {
+    if (isLog(run?.log)) {
+      (seen.has(run.log) ? shared : seen).add(run.log);
+    }
+  }
+  return shared;
+}
+
 // Whether the examples of this language were those of the pins.
 function sourceIsPinned(report, language, pins) {
-  const [source, ...more] = list(report.sources).filter((entry) => entry.language === language);
+  const [source, ...more] = list(report.sources).filter((entry) => entry?.language === language);
   const { commit, added } = pins.sources[language];
-  return more.length === 0 && source?.commit === commit && list(source.added).every((file) => added.includes(file));
+  const listed = Array.isArray(source?.added) && source.added.every((file) => added.includes(file));
+  return more.length === 0 && source?.commit === commit && listed;
 }
 
 // Why this run is no pass, or nothing.
@@ -121,16 +140,18 @@ function judge(report, scenario, language, pins) {
     return answer("fail", "the examples were not those of the pinned commit");
   }
   const runs = list(cell.runs);
-  if (runs.every((run) => run.result === "not_run")) {
+  if (runs.every((run) => run?.result === "not_run")) {
     return cell.result === "fail" ? answer("fail", "the report says that it failed") : answer("not_run", "nothing was run");
   }
   const needed = required(scenario);
   for (const need of needed) {
-    const found = runs.filter((run) => run.part === need.part && run.level === need.level);
+    const found = runs.filter((run) => run?.part === need.part && run?.level === need.level);
     if (found.length !== 1) {
       return answer("fail", `${nameOf(need)} is ${found.length === 0 ? "missing" : "there twice"}`);
     }
-    const why = fault(found[0], scenario, language, pins);
+    const why = sharedLogs(report).has(found[0].log)
+      ? "shares its log with another run"
+      : fault(found[0], scenario, language, pins);
     if (why) {
       return answer("fail", `${nameOf(need)} ${why}`);
     }
@@ -146,10 +167,12 @@ function judge(report, scenario, language, pins) {
 
 // Each cell of the report's languages, worked out from its runs.
 export function verdicts(report, pins = ownPins()) {
-  return list(report.cells).map(({ scenario, language }) => ({
-    scenario,
-    language,
-    ...judge(report, scenario, language, pins),
+  return list(report.cells).map((cell) => ({
+    scenario: cell?.scenario,
+    language: cell?.language,
+    ...(isCell(cell)
+      ? judge(report, cell.scenario, cell.language, pins)
+      : { result: "fail", reason: "there is no such cell" }),
   }));
 }
 
@@ -164,12 +187,7 @@ function cellProblems(report, languages) {
       }
     }
   }
-  for (const { scenario, language } of list(report.cells)) {
-    if (!NUMBERS.includes(scenario) || !LANGUAGES.includes(language)) {
-      problems.push(`${scenario}, ${language}: there is no such cell`);
-    }
-  }
-  return problems;
+  return [...problems, ...list(report.cells).filter((cell) => !isCell(cell)).map(nameCell)];
 }
 
 // Why this is not a full run of the pins.
@@ -200,6 +218,15 @@ const BEGIN = "<!-- conformance:begin -->\n";
 const END = "<!-- conformance:end -->";
 const EMPTY = "No full run has been made";
 
+// The lines of the block that name what was tested.
+function heading(report, pins) {
+  const commits = LANGUAGES.map((language) => `${NAMES[language]} \`${pins.sources[language].commit}\``);
+  return [
+    `From a full run of the image \`sha256:${String(report.image).replace(/^sha256:/, "")}\`, in dev mode.`,
+    `Examples at these commits: ${commits.join(", ")}.`,
+  ];
+}
+
 // What the marked block of the matrix gets. Only a full run of the pins gives
 // it, and the same report always the same.
 export function toMatrix(report, pins = ownPins()) {
@@ -209,15 +236,13 @@ export function toMatrix(report, pins = ownPins()) {
   }
   const all = NUMBERS.map((scenario) => LANGUAGES.map((language) => judge(report, scenario, language, pins)));
   const row = (cells) => `| ${cells.join(" | ")} |`;
-  const commits = LANGUAGES.map((language) => `${NAMES[language]} \`${pins.sources[language].commit}\``);
   const reasons = all.flatMap((cells, i) =>
     cells.flatMap(({ result, reason }, j) =>
       result === "pass" ? [] : [`- ${i + 1}, ${NAMES[LANGUAGES[j]]}: ${SHOWN[result]}: ${reason}`],
     ),
   );
   return [
-    `From a full run of the image \`sha256:${report.image.replace(/^sha256:/, "")}\`, in dev mode.`,
-    `Examples at these commits: ${commits.join(", ")}.`,
+    ...heading(report, pins),
     "",
     row(["#", "Scenario", ...LANGUAGES.map((language) => NAMES[language])]),
     "|---|----------|------|--------|------|----|",
@@ -267,10 +292,11 @@ function table(text) {
 }
 
 // Holds a report against the matrix. `release` needs a full run in which all 52
-// passed; `languages` compares only the cells of those. `problems` is empty if
+// passed, with its logs in `folder`, and the matrix of that image and those
+// commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
 // which is none before the first full run.
-export function check(report, { release, languages, matrix = readFileSync(MATRIX, "utf8"), pins = ownPins() }) {
+export function check(report, { release, languages, folder, matrix = readFileSync(MATRIX, "utf8"), pins = ownPins() }) {
   if (!release && !languages?.length) {
     throw new Error("check needs release or languages");
   }
@@ -289,6 +315,11 @@ export function check(report, { release, languages, matrix = readFileSync(MATRIX
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");
+  } else if (release && !parts(matrix)[1].startsWith(`${heading(report, pins).join("\n")}\n`)) {
+    problems.push("the matrix names another image or other commits than this report");
+  }
+  if (release) {
+    problems.push(...(folder ? checkLogs(report, folder) : ["a release needs the folder with the report's logs"]));
   }
   let compared = 0;
   for (const scenario of NUMBERS) {
@@ -312,51 +343,196 @@ export function check(report, { release, languages, matrix = readFileSync(MATRIX
 // --- What is kept
 
 const GONE = "[removed]";
-// What a token is written with, also URL-encoded.
-const CHAR = String.raw`(?:[A-Za-z0-9_.~+/=-]|%[0-9A-Fa-f]{0,2})`;
-// A token that was broken over lines goes on in the next one: with 8 or more such
-// characters, a letter and a digit among them, whatever follows, or with others
-// if nothing follows. A date at the start of a line is no part of it.
+
+// Two layers. First the run's own secrets, by their exact values, however they
+// are written. Then patterns, for what the harness doesn't know. Patterns will
+// always miss some form, so the harness must pass `redact` every secret that it
+// holds or reads:
+//
+//   - access codes
+//   - access and refresh tokens, JWT assertions and authorization codes
+//   - the tokens of signing and download links, read from mails and answers
+//   - private keys and the master key: each whole, and each line of its base64
+//   - passwords, client secrets and session cookies
+//
+// A secret is at least 6 characters long without its spaces, as a shorter one
+// can't be told from ordinary text: the harness makes its access codes at least
+// that long, with a digit.
+export const SHORTEST_SECRET = 6;
+
+// Takes what URLs and JSON add out of a text. Each step replaces what it finds
+// with the text that its function gives. All white space goes, so that a secret
+// broken over lines is whole again.
+const UNDONE = [
+  [/\\{1,16}u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))],
+  // Line breaks as JSON writes them, and the backslashes of other escapes.
+  [/\\{1,16}[nrt]?/g, () => ""],
+  [/%25(?=[0-9a-fA-F]{2})/g, () => "%"],
+  [
+    // One character in UTF-8.
+    /%(?:[0-7][0-9a-f]|[cd][0-9a-f]%[89ab][0-9a-f]|e[0-9a-f](?:%[89ab][0-9a-f]){2}|f[0-7](?:%[89ab][0-9a-f]){3})/gi,
+    (code) => {
+      try {
+        return decodeURIComponent(code);
+      } catch {
+        return code;
+      }
+    },
+  ],
+  // Two strings that are joined.
+  [/["'`]\s*\+\s*["'`]/g, () => ""],
+  [/\s+/g, () => ""],
+];
+
+// The text without all that, and for each of its characters where it starts and
+// ends in the original.
+function undo(text) {
+  let plain = text;
+  let from = Array.from({ length: text.length }, (_, i) => i);
+  let to = from.map((i) => i + 1);
+  for (const [pattern, give] of UNDONE) {
+    let out = "";
+    const starts = [];
+    const ends = [];
+    let done = 0;
+    const keep = (until) => {
+      out += plain.slice(done, until);
+      for (; done < until; done++) {
+        starts.push(from[done]);
+        ends.push(to[done]);
+      }
+    };
+    for (const found of plain.matchAll(pattern)) {
+      keep(found.index);
+      const instead = give(...found);
+      done = found.index + found[0].length;
+      for (let i = 0; i < instead.length; i++) {
+        out += instead[i];
+        starts.push(from[found.index]);
+        ends.push(to[done - 1]);
+      }
+    }
+    keep(plain.length);
+    [plain, from, to] = [out, starts, ends];
+  }
+  return { plain, from, to };
+}
+
+// What a secret is looked for as, after `undo`.
+function formsOf(secret) {
+  if (typeof secret !== "string" || undo(secret).plain.length < SHORTEST_SECRET) {
+    throw new Error(`a secret to remove must be a text of at least ${SHORTEST_SECRET} characters`);
+  }
+  // As a form writes spaces.
+  const forms = [secret, secret.replaceAll(" ", "+")];
+  const bytes = Buffer.from(secret);
+  for (const encoding of ["base64", "base64url"]) {
+    forms.push(bytes.toString(encoding));
+    // Within a longer text, as in a Basic header, a secret starts at one of
+    // three places. These are the characters that only its own bytes decide.
+    for (const offset of [0, 1, 2]) {
+      const moved = Buffer.concat([Buffer.alloc(offset), bytes]).toString(encoding);
+      forms.push(moved.slice(Math.ceil((offset * 8) / 6), Math.floor(((offset + bytes.length) * 8) / 6)));
+    }
+  }
+  return forms.map((form) => undo(form).plain).filter((form) => form.length >= SHORTEST_SECRET);
+}
+
+function removeKnown(text, secrets) {
+  const forms = new Set(secrets.flatMap(formsOf));
+  if (forms.size === 0) {
+    return text;
+  }
+  const { plain, from, to } = undo(text);
+  const found = [];
+  for (const form of forms) {
+    for (let at = plain.indexOf(form); at >= 0; at = plain.indexOf(form, at + form.length)) {
+      found.push([from[at], to[at + form.length - 1]]);
+    }
+  }
+  let out = "";
+  let done = 0;
+  let last = -1;
+  for (const [start, end] of found.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+    if (start >= last) {
+      out += text.slice(done, start) + GONE;
+    }
+    done = last = Math.max(last, end);
+  }
+  return out + text.slice(done);
+}
+
+// What a token is written with, also URL-encoded. `%` is a character like the
+// others: a pattern that can read a text in two ways takes exponential time.
+const CHAR = String.raw`[A-Za-z0-9_.~+/=%-]`;
+// Where a token was certainly broken: a backslash ends the line, or two strings
+// are joined.
+const JOINED = String.raw`(?:\\\r?\n|["'\x60]\s*\+\s*["'\x60])[ \t]*`;
+// A token that was only broken over lines goes on in the next one: with 8 or
+// more such characters, a letter and a digit among them, whatever follows, or
+// with others if nothing follows. A date at the start of a line is no part of it.
 const BREAK = String.raw`(?:\r?\n|\\r\\n|\\n)[ \t]*`;
 const DIGIT = String.raw`(?=[A-Za-z_.~+/=%-]*[0-9])`;
 const LAST = String.raw`(?=[ \t]*(?:$|[\r\n"'<>,;)&}\]]|\\[rn"]))`;
 const LETTER = String.raw`(?=[0-9_.~+/=%-]*[A-Za-z])`;
 const MORE =
-  String.raw`(?:${BREAK}(?!\d{4}-\d\d)` +
+  `(?:${JOINED}${CHAR}+|${BREAK}` +
+  String.raw`(?!\d{4}-\d\d)` +
   `(?:(?=${CHAR}{8})${DIGIT}${LETTER}${CHAR}+|(?:(?=${CHAR}{16})|${DIGIT})${CHAR}+${LAST}))*`;
 const VALUE = `${CHAR}+${MORE}`;
-const SLASH = String.raw`(?:/|\\/|%2F|%252F)`;
-const SPACE = String.raw`(?:\s|\+|%20|\\n)`;
+// Backslashes are counted, as any number of them would take quadratic time.
+const SLASH = String.raw`(?:/|\\{1,8}/|\\{1,8}u002F|%2F|%252F)`;
+const SPACE = String.raw`(?:\s|\+|%20|%2520|\\n)`;
 // A name can follow an encoded character, such as %22.
 const START = String.raw`(?:(?<![A-Za-z])|(?<=%[0-9A-F]{2}))`;
-const QUOTE = String.raw`(?:\\*["']|%22)`;
-const SECRET =
-  "(?:access(?:[ _+-]|%20)?code|access_?token|refresh_?token|id_?token|client_?secret|code_?verifier|assertion)";
+const QUOTE = String.raw`(?:\\{0,16}["']|%22)`;
+const IS = String.raw`(?:=>?|:|%3D|%3A|%253D)`;
+const ACCESS_CODE = "access(?:[ _+-]|%20)?code";
+const SECRET = `(?:${ACCESS_CODE}|access_?token|refresh_?token|id_?token|client_?secret|code_?verifier|assertion)`;
 
 const long = (value, at) => value.replace(/\\[rn]|\s/g, "").length >= at;
+// Such as ECONNREFUSED or ERR_MODULE_NOT_FOUND, or an HTTP status.
+const isErrorCode = (value) => /^(E[A-Z]+|[A-Z]+(_[A-Z0-9]+)+|\d{1,3})$/.test(value);
 
 // Each rule has what stays in its first group and what goes in its last. A third
 // function says whether it is a secret at all.
 const RULES = [
-  // Signing and download links.
-  [`(${SLASH}(?:s|signing${SLASH}(?:view|d))${SLASH}(?:${BREAK}(?=${CHAR}{16}))?)(${VALUE})`],
+  // Signing and download links. A link's token has 43 characters, so after that
+  // many the next line is no part of it. A short path is no link.
+  [
+    `(${SLASH}(?:s|signing${SLASH}(?:view|d))${SLASH}(?:(?:${JOINED}|${BREAK})(?=${CHAR}{16}))?)` +
+      `([A-Za-z0-9_-]{43}${CHAR}*|${VALUE})`,
+    (value) => long(value, 16),
+  ],
   [String.raw`(Cookie["']?\s*[:=]\s*)([^\r\n]+)`],
   [String.raw`(Authorization${QUOTE}?\s*[:=]\s*${QUOTE}?(?:Bearer|Basic)${SPACE}+)(${VALUE})`],
   // Without its header, "Bearer" is also a word of ordinary text.
   [`(Bearer${SPACE}+)(${VALUE})`, (value) => long(value, 8) && /[^a-z.]/.test(value)],
   // Codes and tokens by their names, in quotes and without.
-  [String.raw`(${START}${SECRET}${QUOTE}?\s*(?:=>?|:|%3D|%3A|%253D)\s*(\\*["']))((?:(?!\2)(?:\\.|[^\r\n\\]))+${MORE})`],
+  [String.raw`(${START}${SECRET}${QUOTE}?\s*${IS}\s*(\\{0,16}["']))((?:(?!\2)(?:\\.|[^\r\n\\]))+${MORE})`],
   [String.raw`(${START}${SECRET}(?:%22)?(?:=|%3D|%3A|%253D)%22)((?:(?!%22)[^\s&"'])+)`],
-  [String.raw`(${START}${SECRET}${QUOTE}?\s*(?:=>?|:|%3D|%3A|%253D)\s*)(?!%22)([^\s"'&,;{}()\[\]<>\\]+${MORE})`],
-  [String.raw`(\\*["'](?:link_?)?token\\*["']\s*:\s*\\*["'])(${VALUE})`, (value) => long(value, 16)],
+  [String.raw`(${START}${SECRET}${QUOTE}?\s*${IS}\s*)(?!%22)([^\s"'&,;{}()\[\]<>\\]+${MORE})`],
+  // In a sentence or after a flag. Only with a digit: "the access code is wrong".
+  [
+    String.raw`(${ACCESS_CODE}(?:[ \t]+is)?[ \t]+["']?)(${VALUE})`,
+    (value) => long(value, 4) && /\d/.test(value),
+  ],
+  // "token" at the end of any name, and "bearer" as one.
+  [
+    String.raw`((?:token|bearer)(?![A-Za-z0-9_])${QUOTE}?\s*${IS}\s*(?:\\{0,16}["'\x60])?)(${VALUE})`,
+    (value) => long(value, 16) || (long(value, 8) && /\d/.test(value)),
+  ],
   // Authorization codes, and the access code as the signing app sends it. "code"
   // is also the name of an error's code.
   [`((?:[?&]|&amp;|%3F|%26)code(?:=|%3D))(${VALUE})`],
-  [`((?<![A-Za-z0-9_])code=)(${VALUE})`, (value) => long(value, 16)],
   [
-    String.raw`(\\*["'](?:authorization_?)?code\\*["']\s*:\s*(\\*["']))((?:(?!\2)(?:\\.|[^\r\n\\]))+${MORE})`,
-    // Such as ECONNREFUSED or ERR_MODULE_NOT_FOUND.
-    (value) => !/^(E[A-Z]+|[A-Z]+(_[A-Z0-9]+)+)$/.test(value),
+    String.raw`(\\{0,16}["'](?:authorization_?)?code\\{0,16}["']\s*:\s*(\\{0,16}["']))((?:(?!\2)(?:\\.|[^\r\n\\]))+${MORE})`,
+    (value) => !isErrorCode(value),
+  ],
+  [
+    String.raw`((?:(?<![A-Za-z0-9_])|(?<=%[0-9A-F]{2}))(?:authorization[_ -]?)?code${QUOTE}?\s*${IS}\s*` +
+      String.raw`(?:\\{0,16}["'\x60])?)(${VALUE})`,
+    (value) => !isErrorCode(value) && (/\d/.test(value) || long(value, 16)),
   ],
   // JWTs, wherever they stand. They begin with `{"` in base64.
   [
@@ -365,9 +541,9 @@ const RULES = [
   ],
 ].map(([pattern, secret = () => true]) => ({ pattern: new RegExp(pattern, "gi"), secret }));
 
-// The text without signing and download links, tokens, and access and
-// authorization codes.
-export function redact(text) {
+// The text without the run's `secrets`, and without signing and download links,
+// tokens, and access and authorization codes.
+export function redact(text, secrets = []) {
   return RULES.reduce(
     (all, { pattern, secret }) =>
       all.replace(pattern, (match, ...found) => {
@@ -375,44 +551,70 @@ export function redact(text) {
         const value = groups.at(-1);
         return secret(value) ? match.slice(0, match.length - value.length) + GONE : match;
       }),
-    String(text),
+    removeKnown(String(text), secrets),
   );
 }
 
-// Writes a log of the report in `folder`. Nothing is written before `redact`.
-export function writeLog(folder, path, text) {
+// Forgetting the secrets must not look like having none.
+function needSecrets(secrets) {
+  if (!Array.isArray(secrets)) {
+    throw new Error("the list of the run's secrets is needed, empty if it has none");
+  }
+}
+
+// Writes a log of the report in `folder`, which no other run may have written.
+// Nothing is written before `redact`.
+export function writeLog(folder, path, text, secrets) {
+  needSecrets(secrets);
   if (!isLog(path)) {
     throw new Error(`not the path of a log: ${path}`);
   }
+  const clean = redact(text, secrets);
   mkdirSync(join(folder, "logs"), { recursive: true });
-  writeFileSync(join(folder, path), redact(text));
+  try {
+    writeFileSync(join(folder, path), clean, { flag: "wx" });
+  } catch (error) {
+    throw error.code === "EEXIST" ? new Error(`${path}: the log is used twice`) : error;
+  }
 }
 
-export function writeReport(folder, report) {
-  const clean = (_, value) => (typeof value === "string" ? redact(value) : value);
+export function writeReport(folder, report, secrets) {
+  needSecrets(secrets);
+  const clean = (_, value) => (typeof value === "string" ? redact(value, secrets) : value);
+  const text = `${JSON.stringify(report, clean, 2)}\n`;
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "report.json"), `${JSON.stringify(report, clean, 2)}\n`);
+  writeFileSync(join(folder, "report.json"), text);
 }
 
 // What is wrong with the logs beside a report.
 export function checkLogs(report, folder) {
-  return list(report.cells).flatMap((cell) =>
-    list(cell.runs).flatMap(({ log }) => {
-      if (!isLog(log)) {
-        return [`${cell.scenario}, ${cell.language}: a run has no log`];
-      }
-      if (!existsSync(join(folder, log))) {
-        return [`${log}: no such log`];
-      }
-      const text = readFileSync(join(folder, log), "utf8");
-      return redact(text) === text ? [] : [`${log}: is not redacted`];
-    }),
+  const twice = [...sharedLogs(report)].map((log) => `${log}: the log is used twice`);
+  return twice.concat(
+    list(report.cells).flatMap((cell) =>
+      list(cell?.runs).flatMap((run) => {
+        const log = run?.log;
+        if (!isLog(log)) {
+          return [`${cell.scenario}, ${cell.language}: a run has no log`];
+        }
+        if (!existsSync(join(folder, log))) {
+          return [`${log}: no such log`];
+        }
+        const text = readFileSync(join(folder, log), "utf8");
+        return redact(text) === text ? [] : [`${log}: is not redacted`];
+      }),
+    ),
   );
 }
 
 function main([command, file, target = MATRIX, ...rest]) {
   if (command !== "matrix" || !file || rest.length > 0) {
     throw new Error("usage: node results.mjs matrix <report.json> [<matrix.md>]");
+  }
+  if (!existsSync(file)) {
+    throw new Error(
+      `There is no report at ${file}: a full run must come first ` +
+        "(make conformance-prepare, then make conformance).",
+    );
   }
   const report = JSON.parse(readFileSync(file, "utf8"));
   const problems = checkLogs(report, dirname(resolve(file)));
