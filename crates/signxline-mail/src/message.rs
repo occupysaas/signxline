@@ -5,6 +5,7 @@ use std::fmt;
 use lettre::Address;
 use lettre::address::Envelope;
 use lettre::message::{Mailbox, MultiPart};
+use uuid::Uuid;
 
 use crate::MailError;
 
@@ -17,7 +18,7 @@ pub struct Message {
     pub text: String,
     pub html: String,
     /// Without angle brackets
-    /// ([`EmailConfig::message_id`](crate::EmailConfig::message_id)).
+    /// ([`Mailer::message_id`](crate::Mailer::message_id)).
     pub message_id: String,
 }
 
@@ -56,6 +57,11 @@ impl Message {
             ))
             .map_err(|_| permanent("the mail can't be put together"))
     }
+}
+
+/// [`Mailer::message_id`](crate::Mailer::message_id) of a mail from `from`.
+pub(crate) fn message_id(from: &Mailbox, mail: Uuid) -> String {
+    format!("{mail}@{}", from.email.domain())
 }
 
 /// The address with its domain in ASCII (punycode), which every server takes.

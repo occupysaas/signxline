@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -21,6 +21,7 @@ signxline-connect = { path = "crates/signxline-connect" }
 signxline-convert = { path = "crates/signxline-convert" }
 signxline-mail = { path = "crates/signxline-mail" }
 signxline-api = { path = "crates/signxline-api" }
+signxline-signing = { path = "crates/signxline-signing" }
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"

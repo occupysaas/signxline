@@ -183,6 +183,7 @@ const CASES: &[(&str, Case)] = cases![
     images_go_with_their_adoption,
     recipient_actor_round_trips,
     mails_end_once,
+    a_mail_knows_its_place,
     invited_at_this_address,
     expired_signing_rows_go,
     a_removed_recipient_leaves_only_the_trail,

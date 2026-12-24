@@ -1,6 +1,6 @@
 //! The HTTP API: health, readiness, request IDs and metrics, the OAuth
-//! routes and the REST routes. Later plans `.merge()` their routes into
-//! [`router`].
+//! routes, the REST routes and the signing routes. Later plans `.merge()`
+//! their routes into [`router`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,12 +17,13 @@ use axum::{Json, Router};
 use signxline_api::ApiState;
 use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
+use signxline_signing::SigningState;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::{check_serve_config, dev_http};
+use crate::config::{ConfigError, check_serve_config, dev_http, signing_config};
 use crate::worker::{JobHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
@@ -30,33 +31,65 @@ const REQUEST_ID: &str = "x-request-id";
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
 /// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
-/// REST routes (`/restapi`) on the REST hosts only. Both use one OAuth
-/// state (its keys, clock, hosts, rate limits and scope log).
+/// REST routes (`/restapi`) on the REST hosts only, the signing routes on the
+/// host of `signing.url` only. All use one OAuth state
+/// (its keys, clock, hosts, rate limits and scope log).
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
     let shared = Arc::new(oauth_state(&app));
-    let mut api_state = ApiState::new(
-        shared.clone(),
-        app.store.clone(),
-        app.blobs.clone(),
-        app.config.api,
-        app.config.connect,
-    );
+    let mut api_state = api_state(&app, shared.clone());
     match converter(&app.config.convert) {
         Ok(converter) => api_state.converter = converter,
         // `serve` has refused to start on it already.
         Err(e) => tracing::error!(error = %e, "no document can be converted"),
     }
     let oauth = signxline_oauth::router(shared);
-    let api = signxline_api::router(Arc::new(api_state));
+    let api_state = Arc::new(api_state);
+    let api = signxline_api::router(api_state.clone());
+    let signing = match signing_config(&app.config) {
+        Ok(config) => signxline_signing::router(Arc::new(SigningState {
+            api: api_state,
+            config: config.clone(),
+        })),
+        // `serve` has refused to start on it already.
+        Err(e) => {
+            tracing::error!(error = %e, "nobody can sign");
+            Router::new()
+        }
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state::<()>(app)
         .merge(oauth)
         .merge(api)
+        .merge(signing)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
+}
+
+/// The REST routes' state, without the converter.
+fn api_state(app: &App, oauth: Arc<OAuthState>) -> ApiState {
+    let mut state = ApiState::new(
+        oauth,
+        app.store.clone(),
+        app.blobs.clone(),
+        app.config.api,
+        app.config.connect,
+    );
+    if let Some(signing) = &app.config.signing {
+        state.session_idle = signing.session_idle();
+    }
+    state
+}
+
+/// What the worker's mail jobs need.
+pub fn signing_state(app: &App) -> Result<SigningState, ConfigError> {
+    let config = signing_config(&app.config)?.clone();
+    Ok(SigningState {
+        api: Arc::new(api_state(app, Arc::new(oauth_state(app)))),
+        config,
+    })
 }
 
 /// The converter of `convert`: a client of the sidecar, or one that accepts
@@ -132,13 +165,25 @@ fn request_id(given: Option<&HeaderValue>) -> String {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
+/// The path as the log shows it. A link's or a view's token opens an envelope,
+/// so those show their route only.
+fn logged_path(path: &str) -> &str {
+    if path.starts_with("/s/") {
+        "/s/{token}"
+    } else if path.starts_with("/signing/view/") {
+        "/signing/view/{token}"
+    } else {
+        path
+    }
+}
+
 async fn track(mut req: Request, next: Next) -> Response {
     let started = Instant::now();
     let id = request_id(req.headers().get(REQUEST_ID));
     let header = HeaderValue::from_str(&id).expect("request IDs are visible ASCII");
     req.headers_mut().insert(REQUEST_ID, header.clone());
     let method = req.method().clone();
-    let span = tracing::info_span!("request", request_id = %id, method = %method, path = %req.uri().path());
+    let span = tracing::info_span!("request", request_id = %id, method = %method, path = %logged_path(req.uri().path()));
     let mut res = next.run(req).instrument(span.clone()).await;
     res.headers_mut().insert(REQUEST_ID, header);
     let route = res
@@ -161,10 +206,12 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
 /// worker pool; the second sends webhook messages
-/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
-/// up to 30 s. With any role it first refuses the `api` and `connect` ranges
-/// that [`check_api`](crate::config::check_api) and
-/// [`check_connect`](crate::config::check_connect) refuse; with role `api` or
+/// ([`connect_handlers`](crate::worker::connect_handlers)) and the third mails
+/// ([`mail_handlers`](crate::worker::mail_handlers)). Jobs in flight get
+/// up to 30 s. With any role it first refuses what
+/// [`check_api`](crate::config::check_api),
+/// [`check_connect`](crate::config::check_connect) and
+/// [`check_mail_config`](crate::config::check_mail_config) refuse; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read, before it creates
 /// or binds anything. The API is
@@ -203,7 +250,9 @@ async fn run(
     // Every role: the worker's jobs read `api` too.
     crate::config::check_api(&app.config.api)?;
     crate::config::check_connect(&app.config.connect)?;
-    if role != ServeRole::Worker {
+    if role == ServeRole::Worker {
+        crate::config::check_mail_config(&app.config)?;
+    } else {
         check_serve_config(&app.config)?;
         converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
@@ -283,6 +332,7 @@ async fn run(
                 usize::try_from(connect.workers)?,
             )
             .per_lane(connect.workers.div_ceil(2)),
+            WorkerPool::new(app.clone(), crate::worker::mail_handlers(&app)?, 4),
         ];
         for pool in pools {
             let stop = shutdown.clone();

@@ -7,7 +7,7 @@ pub mod rest;
 use std::path::Path;
 use std::sync::Arc;
 
-use signxline::config::{Config, HostsConfig, Mode};
+use signxline::config::{Config, EmailConfig, HostsConfig, Mode, SigningConfig};
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{MasterKey, Secret};
 use signxline_store::BlobConfig;
@@ -28,6 +28,11 @@ pub fn config(dir: &Path) -> Config {
     c.blobs = BlobConfig::Disk {
         path: dir.join("blobs"),
     };
+    c.email = Some(EmailConfig {
+        dir: dir.join("mail"),
+        ..EmailConfig::dev()
+    });
+    c.signing = Some(SigningConfig::new("http://localhost:8080".parse().unwrap()));
     c.crypto.master_key = Some(Secret(MasterKey::generate().to_base64()));
     c
 }

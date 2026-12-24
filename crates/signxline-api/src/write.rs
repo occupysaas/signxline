@@ -154,6 +154,19 @@ impl Writer {
             signer: Some(grant),
         }
     }
+
+    /// The server itself, which sees every envelope of the account.
+    pub fn system(account: Account) -> Writer {
+        Writer {
+            account,
+            viewer: Viewer {
+                user: UserId::new(),
+                admin: true,
+            },
+            actor: Actor::System,
+            signer: None,
+        }
+    }
 }
 
 /// Who writes which envelope, when and from where.
@@ -801,7 +814,7 @@ pub(crate) async fn check_session(
 
 /// Appends `events` to the envelope's audit chain in `tx`, which holds the lock
 /// of the envelope's row.
-pub(crate) async fn append_audit(
+pub async fn append_audit(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     events: Vec<(Effect, EnvelopeStatus)>,

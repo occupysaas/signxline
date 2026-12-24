@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use lettre::message::Mailbox;
 use uuid::Uuid;
 
+use crate::message::message_id;
 use crate::{EmailConfig, MailError, Mailer, Message};
 
 /// The files hold working links, so only their owner may read them: the folder
@@ -33,6 +34,10 @@ impl LogMailer {
 
 #[async_trait]
 impl Mailer for LogMailer {
+    fn message_id(&self, mail: Uuid) -> String {
+        message_id(&self.from, mail)
+    }
+
     async fn send(&self, message: &Message) -> Result<(), MailError> {
         let mail = message.to_email(&self.from)?.formatted();
         let dir = self.dir.clone();

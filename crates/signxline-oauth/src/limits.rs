@@ -54,6 +54,8 @@ pub enum Kind {
     TokenAccount,
     /// Token requests from one client address.
     TokenIp,
+    /// A signer's access codes from one client address (Plan 1.5 spec §5.4).
+    AccessCodeIp,
 }
 
 /// How long a refused client should wait before the next request, in whole

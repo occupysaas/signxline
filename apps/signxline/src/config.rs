@@ -16,6 +16,7 @@ pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
 pub use signxline_mail::EmailConfig;
 pub use signxline_oauth::{HostsConfig, LimitsConfig};
+pub use signxline_signing::SigningConfig;
 
 /// The whole configuration. Its `Debug` output never shows a secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +51,10 @@ pub struct Config {
     /// [`email_config`], which knows what holds without the section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<EmailConfig>,
+    /// Where the signing pages are, and how long a way in lasts (Plan 1.5 spec
+    /// §5). `serve` needs it ([`signing_config`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +212,7 @@ impl Default for Config {
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
             email: None,
+            signing: None,
         }
     }
 }
@@ -262,8 +268,8 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 /// above 0 (checked with or without TLS, though only the TLS listener uses
 /// them);
 /// the ranges of `api` (`check_api`); `server.tls`, which only `dev`
-/// mode on a loopback address may leave out; and `email`
-/// ([`email_config`]). One name may be in both host lists.
+/// mode on a loopback address may leave out; and what the worker needs too
+/// ([`check_mail_config`]). One name may be in both host lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
@@ -314,7 +320,30 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
         }
         Mode::Dev => {}
     }
-    email_config(config).map(drop)
+    check_mail_config(config)
+}
+
+/// `email` and `signing`, which every role of `serve` needs: the API opens the
+/// links, and the worker writes them into the mails it sends.
+pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
+    email_config(config)?;
+    signing_config(config)?;
+    Ok(())
+}
+
+/// `signing`, checked. It has no default: the links in the mails hold its
+/// `url`.
+pub fn signing_config(config: &Config) -> Result<&SigningConfig, ConfigError> {
+    let Some(signing) = &config.signing else {
+        return Err(ConfigError::Invalid(
+            "signing.url is not set; it is the address recipients sign at, as \
+             https://sign.example.com"
+                .into(),
+        ));
+    };
+    let checked = signing.check(config.server.mode == Mode::Dev);
+    checked.map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    Ok(signing)
 }
 
 /// How mails are sent: `email`, checked, or without it files in

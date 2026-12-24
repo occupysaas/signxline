@@ -17,7 +17,9 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParam
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailParameter};
 use lettre::transport::smtp::response::{Response, Severity};
+use uuid::Uuid;
 
+use crate::message::message_id;
 use crate::{EmailConfig, MailError, Mailer, Message, Tls};
 
 /// What isn't in the configuration.
@@ -200,6 +202,10 @@ impl SmtpMailer {
 
 #[async_trait]
 impl Mailer for SmtpMailer {
+    fn message_id(&self, mail: Uuid) -> String {
+        message_id(&self.from, mail)
+    }
+
     async fn send(&self, message: &Message) -> Result<(), MailError> {
         let mail = message.to_email(&self.from)?;
         let mut connection = self.connect().await?;

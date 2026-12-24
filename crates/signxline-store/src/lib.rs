@@ -47,8 +47,9 @@ pub use oauth::{
 };
 pub use signing::{
     AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS,
-    LinkUse, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX,
-    Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
+    LinkUse, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow,
+    SIGNING_SESSION_MAX, Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx,
+    ViewUse,
 };
 
 /// A database: SQLite or PostgreSQL.

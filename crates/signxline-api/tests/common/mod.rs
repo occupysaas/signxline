@@ -49,11 +49,11 @@ use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
     Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow,
     DeliveryRow, DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow,
-    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, MailRow,
-    MailStatus, Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow,
-    RecipientViewRow, RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState,
-    SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, Store,
-    StoreError, Tx, User, UserStatus, ViewUse, Viewer,
+    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, MailPlace,
+    MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt,
+    RecipientRow, RecipientViewRow, RefreshToken, RefreshUse, Role, RsaPublicKey, Save,
+    SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx,
+    Store, StoreError, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -1083,7 +1083,7 @@ fault_signing_tx! {
     open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
-    session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
+    session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
     end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
@@ -1097,6 +1097,7 @@ fault_signing_tx! {
     insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
+    mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
     finish_mail(id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;

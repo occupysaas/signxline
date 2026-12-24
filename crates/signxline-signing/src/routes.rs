@@ -1,0 +1,119 @@
+//! The signing routes. They answer only on the host of `signing.url`, and what
+//! changes something only to that page itself.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State as Shared};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use signxline_oauth::host::request_host;
+
+use crate::access::access_code;
+use crate::error::SigningError;
+use crate::open::{open, page};
+use crate::session::Visit;
+use crate::state::{SigningState, State};
+
+/// It is `1`. A page of another site can't send a header of its own without
+/// asking first, and nothing here says yes to that.
+const HEADER: &str = "x-signxline-signing";
+
+/// The largest body of a request here: a token or a code.
+const MAX_BODY: usize = 16 * 1024;
+
+/// The routes, for the app to merge.
+pub fn router(state: Arc<SigningState>) -> Router {
+    let api = Router::new()
+        .route("/signing/api/sessions", post(open))
+        .route("/signing/api/sessions/{id}", get(look))
+        .route("/signing/api/sessions/{id}/access-code", post(access_code))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(state.clone(), own_page));
+    let inner = Router::new()
+        .merge(api)
+        .route("/s/{token}", get(page))
+        .route("/signing/view/{token}", get(page))
+        .route("/signing/s/{id}", get(page))
+        .with_state(state.clone())
+        .layer(middleware::from_fn(headers))
+        .layer(middleware::from_fn_with_state(state, own_host))
+        .into_service::<Body>();
+    // The host is checked before the method: another host gets a 404 always.
+    Router::new()
+        .route_service("/s/{token}", inner.clone())
+        .route_service("/signing/{*rest}", inner)
+}
+
+/// `GET /signing/api/sessions/{id}`: the state. It counts as activity.
+async fn look(
+    Shared(state): Shared<Arc<SigningState>>,
+    visit: Visit,
+) -> Result<Json<State>, SigningError> {
+    Ok(Json(visit.state(&state).await?))
+}
+
+async fn own_host(Shared(state): Shared<Arc<SigningState>>, req: Request, next: Next) -> Response {
+    let host = request_host(&req);
+    if host.is_some() && host.as_deref() == state.config.url.host_str() {
+        next.run(req).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+/// Every request but a `GET` needs the header and the origin of `signing.url`,
+/// whatever its cookie's `SameSite` is. Around the whole API, so that no route
+/// can be forgotten.
+async fn own_page(Shared(state): Shared<Arc<SigningState>>, req: Request, next: Next) -> Response {
+    if req.method() == Method::GET {
+        return next.run(req).await;
+    }
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let own = state.config.origin();
+    let same = origins
+        .next()
+        .is_some_and(|o| o.as_bytes() == own.as_bytes());
+    let marked = req.headers().get(HEADER).is_some_and(|v| v == "1");
+    if same && origins.next().is_none() && marked {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+async fn headers(req: Request, next: Next) -> Response {
+    let mut answer = next.run(req).await;
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        answer
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    answer
+}
+
+/// The client's address, from the server's `ConnectInfo` or a test layer.
+pub(crate) struct Peer(pub(crate) Option<SocketAddr>);
+
+impl<S: Sync> FromRequestParts<S> for Peer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Peer, Infallible> {
+        let real = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        let mock = parts.extensions.get::<MockConnectInfo<SocketAddr>>();
+        Ok(Peer(
+            real.map(|info| info.0).or_else(|| mock.map(|info| info.0)),
+        ))
+    }
+}

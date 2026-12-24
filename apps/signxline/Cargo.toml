@@ -28,6 +28,7 @@ signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-mail.workspace = true
 signxline-oauth.workspace = true
+signxline-signing.workspace = true
 signxline-store.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -40,6 +41,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# To see that nothing takes the log crate's lines (tests/logs_signing.rs).
+log = "0.4"
 aws-lc-rs.workspace = true
 base64.workspace = true
 figment = { workspace = true, features = ["test"] }
@@ -50,3 +53,4 @@ sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+url.workspace = true

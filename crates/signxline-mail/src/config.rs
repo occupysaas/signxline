@@ -8,7 +8,6 @@ use lettre::message::Mailbox;
 use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use signxline_core::Secret;
-use uuid::Uuid;
 
 use crate::MailError;
 
@@ -145,12 +144,6 @@ impl EmailConfig {
             );
         }
         Ok(())
-    }
-
-    /// The `Message-ID` of a mail, without angle brackets: the same at each
-    /// attempt, so that a receiver can drop a mail that comes twice.
-    pub fn message_id(&self, mail: Uuid) -> Result<String, EmailConfigError> {
-        Ok(format!("{mail}@{}", self.sender()?.email.domain()))
     }
 
     /// `email.from`, read. Its address is ASCII, as every server takes it.

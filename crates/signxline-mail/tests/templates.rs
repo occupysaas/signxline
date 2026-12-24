@@ -5,6 +5,7 @@ mod common;
 use std::path::Path;
 
 use common::Eml;
+use signxline_core::email::email_is_valid;
 use signxline_core::mail::MailKind;
 use signxline_mail::{Driver, EmailConfig, LogMailer, MailError, Mailer, Message, Vars, render};
 
@@ -237,9 +238,10 @@ fn each_kind_says_what_it_is_about() {
 
 #[tokio::test]
 async fn a_mail_has_its_id_and_both_texts() {
-    let config = log(Path::new("unused"));
+    let dir = tempfile::tempdir().unwrap();
+    let mailer = LogMailer::new(&log(&dir.path().join("mail"))).unwrap();
     let mail = uuid::Uuid::new_v4();
-    let id = config.message_id(mail).unwrap();
+    let id = mailer.message_id(mail);
     assert_eq!(id, format!("{mail}@localhost"));
 
     let body = "First line\nSecond line, which is so long that it can't stay on one line of a mail as it is sent.";
@@ -330,13 +332,10 @@ fn settings_are_checked() {
     };
     smtp.check().unwrap();
     EmailConfig::dev().check().unwrap();
-    assert_eq!(
-        smtp.message_id(uuid::Uuid::nil())
-            .unwrap()
-            .split('@')
-            .nth(1),
-        Some("example.test")
-    );
+    let id = signxline_mail::mailer(&smtp)
+        .unwrap()
+        .message_id(uuid::Uuid::nil());
+    assert_eq!(id, format!("{}@example.test", uuid::Uuid::nil()));
 
     let with = |change: fn(&mut EmailConfig)| {
         let mut c = smtp.clone();
@@ -416,4 +415,52 @@ fn a_password_of_digits_needs_quotes() {
         error.contains("quotes") && !error.contains("8675309"),
         "{error}"
     );
+}
+
+/// What an envelope takes as an address, a mail can go to: else it would fail
+/// only once it is sent, for good.
+#[tokio::test]
+async fn every_valid_address_can_be_mailed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailer = LogMailer::new(&log(&dir.path().join("mail"))).unwrap();
+    let long = |local: usize, label: usize| {
+        let (local, label) = ("a".repeat(local), "b".repeat(label));
+        format!("{local}@{label}.example.com")
+    };
+    // Whether core takes it, and whether the mailer does.
+    for (address, valid, mailed) in [
+        ("a@example.com", true, true),
+        ("a.b+c@sub.example.com", true, true),
+        ("o'neil_!#$%&*/=?^`{|}~-@example.com", true, true),
+        ("zoë@example.com", true, true),
+        ("a@bücher.example", true, true),
+        ("a@xn--bcher-kva.example", true, true),
+        ("a@my_host.example.com", true, true),
+        (&long(64, 63), true, true),
+        (&long(65, 63), false, false),
+        (&long(64, 64), false, false),
+        ("a..b@example.com", false, false),
+        (".a@example.com", false, false),
+        ("a.@example.com", false, false),
+        ("a(b)@example.com", false, false),
+        ("a,b@example.com", false, false),
+        ("<a>@example.com", false, false),
+        ("\"a b\"@example.com", false, true),
+        ("a@-example.com", false, false),
+        ("a@example-.com", false, false),
+        ("a@exam(ple.com", false, false),
+        ("a@bücher..example", false, false),
+        ("a@bü<cher.example", false, false),
+        ("a@\u{ff11}.2.3.4", false, false),
+        ("a@\u{200d}.example", false, false),
+        // The mailer is less strict here.
+        ("\"a\"@example.com", false, true),
+        ("a@localhost", false, true),
+        ("a@[127.0.0.1]", false, true),
+    ] {
+        assert_eq!(email_is_valid(address), valid, "{address}");
+        let m = render(MailKind::Voided, (address, ""), &vars(), "1@x".to_owned());
+        assert_eq!(mailer.send(&m).await.is_ok(), mailed, "{address}: mailer");
+        assert!(mailed || !valid, "{address}");
+    }
 }

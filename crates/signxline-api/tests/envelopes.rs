@@ -2937,7 +2937,7 @@ async fn a_signer_writes_with_their_session() {
     let session = tx
         .session_for_redirect(grant.session, grant.secret_hash)
         .await;
-    assert!(session.unwrap().unwrap().ended_at.is_some());
+    assert!(session.unwrap().unwrap().0.ended_at.is_some());
     tx.rollback().await.unwrap();
 
     // The trail names the recipient, and where they were.
@@ -3577,7 +3577,7 @@ async fn leaving_ends_the_session() {
     leave(&target).await.unwrap();
     let mut tx = e.store.begin().await.unwrap();
     let session = tx.session_for_redirect(opened.session.id, opened.session.secret_hash);
-    assert!(session.await.unwrap().unwrap().ended_at.is_some());
+    assert!(session.await.unwrap().unwrap().0.ended_at.is_some());
     tx.rollback().await.unwrap();
     let again = leave(&target).await;
     assert!(matches!(again, Err(WriteError::SessionOver)), "{again:?}");

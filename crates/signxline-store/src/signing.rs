@@ -275,6 +275,17 @@ pub struct MailRow {
     pub status: MailStatus,
 }
 
+/// A mail with where it belongs, from the joins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailPlace {
+    pub mail: MailRow,
+    pub account: AccountId,
+    pub envelope: EnvelopeId,
+    /// The recipient still has the address they had when the mail was stored.
+    /// True for a mail to the sender.
+    pub same_address: bool,
+}
+
 /// Never updated. The newest one is offered for further fields.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AdoptedSignatureRow {
@@ -373,7 +384,8 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
-    /// The row of a session whatever its state, only for where its page goes
+    /// The row of a session whatever its state, with its recipient as they are
+    /// now, only for where its page goes
     /// after [`signing_session`](Self::signing_session) gave none. It never
     /// authorises anything: it checks neither that the session holds nor that
     /// it is over. A row is kept 24 hours after its end.
@@ -381,7 +393,7 @@ pub trait SigningTx: Send {
         &mut self,
         id: Uuid,
         secret_hash: [u8; 32],
-    ) -> Result<Option<SigningSessionRow>, StoreError>;
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     /// Gives the session the right to read only.
     async fn grant_read_only(
         &mut self,
@@ -481,6 +493,9 @@ pub trait SigningTx: Send {
     /// have now.
     async fn insert_mail(&mut self, mail: &MailRow) -> Result<(), StoreError>;
     async fn mail(&mut self, id: Uuid) -> Result<Option<MailRow>, StoreError>;
+    /// The mail, and where it belongs. For the server's own work: it checks
+    /// nobody's right to see the envelope.
+    async fn mail_place(&mut self, id: Uuid) -> Result<Option<MailPlace>, StoreError>;
     /// Ends a queued mail. False, and nothing changes, if it isn't queued.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     /// The mails still queued whose job has failed for good.

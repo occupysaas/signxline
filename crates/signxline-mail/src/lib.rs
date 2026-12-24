@@ -14,6 +14,7 @@ mod templates;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 pub use config::{Driver, EmailConfig, EmailConfigError, Tls};
 pub use log::LogMailer;
@@ -35,6 +36,11 @@ pub enum MailError {
 
 #[async_trait]
 pub trait Mailer: Send + Sync {
+    /// The `Message-ID` of the mail with this ID in the outbox, without angle
+    /// brackets: the same at each attempt, so that a receiver can drop a mail
+    /// that comes twice.
+    fn message_id(&self, mail: Uuid) -> String;
+
     /// `Ok` once the mail is handed over. After an error the receiver may have
     /// it all the same, for example when the server's last answer is lost.
     async fn send(&self, message: &Message) -> Result<(), MailError>;

@@ -3207,6 +3207,7 @@ dependencies = [
  "figment",
  "hyper",
  "hyper-util",
+ "log",
  "metrics",
  "metrics-exporter-prometheus",
  "rcgen",
@@ -3221,6 +3222,7 @@ dependencies = [
  "signxline-mail",
  "signxline-oauth",
  "signxline-pdf",
+ "signxline-signing",
  "signxline-store",
  "sqlx",
  "tempfile",
@@ -3233,6 +3235,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "uuid",
 ]
 
@@ -3258,6 +3261,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-test",
+ "url",
  "uuid",
 ]
 
@@ -3325,6 +3329,7 @@ dependencies = [
  "aes-gcm",
  "aws-lc-rs",
  "base64 0.23.1",
+ "idna",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -3389,6 +3394,33 @@ dependencies = [
  "png",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "signxline-signing"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "signxline-api",
+ "signxline-apitool",
+ "signxline-connect",
+ "signxline-convert",
+ "signxline-core",
+ "signxline-mail",
+ "signxline-oauth",
+ "signxline-store",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4154,6 +4186,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

@@ -96,6 +96,11 @@ key for the JWT grant.
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
   OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
   `https://` and the first REST host. One name may be in both lists.
+- **Signing.** Every role of `serve` needs `signing.url`, the scheme, host and
+  port that recipients reach the signing pages at. It must be `https`, except on
+  a loopback address in `dev` mode. The signing pages answer only on its host.
+  `link_days` (120) says how long the link in a mail works and
+  `session_idle_minutes` (20) when a session without a request ends.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
@@ -183,7 +188,9 @@ key for the JWT grant.
 - **Rate limits.** `limits.login_per_minute` (default 10) limits sign-in
   per email address and per client address, and the TOTP step per user;
   `limits.token_per_minute` (default 60) limits the token address per
-  integration key, per account and per client address. The buckets live in
+  integration key, per account and per client address;
+  `limits.access_code_per_minute` (default 10) limits the access codes of
+  signers per client address. The buckets live in
   each process, so a deployment with several API processes allows that
   many times the limit (D-0128). The client address is the connection's
   peer: behind a reverse proxy every client shares the proxy's address,

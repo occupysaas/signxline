@@ -23,9 +23,9 @@ use crate::signing::{
 };
 use crate::time_text::{id, json, to_json};
 use crate::{
-    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailRow, MailStatus,
-    MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
-    SigningLinkRow, SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
+    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailPlace, MailRow,
+    MailStatus, MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant,
+    Settled, SigningLinkRow, SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
 };
 
 const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url,
@@ -553,9 +553,12 @@ impl SigningTx for PgTx {
         &mut self,
         session: Uuid,
         secret_hash: [u8; 32],
-    ) -> Result<Option<SigningSessionRow>, StoreError> {
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SESSION_COLUMNS} FROM signing_session s
+            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
              WHERE s.id = $1 AND s.secret_hash = $2"
         )))
         .bind(session.to_string())
@@ -563,7 +566,7 @@ impl SigningTx for PgTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
-        .map(session_row)
+        .map(|r| Ok((session_row(r)?, at_row(r)?)))
         .transpose()
     }
 
@@ -933,6 +936,38 @@ impl SigningTx for PgTx {
         .as_ref()
         .map(mail_row)
         .transpose()
+    }
+
+    async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MAIL_COLUMNS}, m.address_hash, r.email, e.account_id AS at_account,
+                    e.id AS at_envelope
+             FROM email_outbox m
+             LEFT JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
+             JOIN envelope e ON e.id = COALESCE(m.envelope_id, r.envelope_id)
+             WHERE m.id = $1"
+        )))
+        .bind(mail.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mail = mail_row(&row)?;
+        let same_address = match mail.to {
+            MailTarget::Sender(_) => true,
+            MailTarget::Recipient(guid) => {
+                let email: String = row.try_get("email")?;
+                let stored: Option<Vec<u8>> = row.try_get("address_hash")?;
+                stored.as_deref() == Some(&address_hash(&guid.to_string(), &email)[..])
+            }
+        };
+        Ok(Some(MailPlace {
+            mail,
+            account: id(&row.try_get::<String, _>("at_account")?)?,
+            envelope: id(&row.try_get::<String, _>("at_envelope")?)?,
+            same_address,
+        }))
     }
 
     async fn finish_mail(&mut self, mail: Uuid, status: MailStatus) -> Result<bool, StoreError> {

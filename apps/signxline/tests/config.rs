@@ -5,8 +5,9 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, TlsConfig,
-    check_serve_config, dev_http, email_config, load_config,
+    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, SigningConfig,
+    TlsConfig, check_mail_config, check_serve_config, dev_http, email_config, load_config,
+    signing_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -116,7 +117,12 @@ fn serving() -> Config {
         oauth: vec!["auth.example".to_owned()],
         rest: vec!["api.example".to_owned()],
     };
+    c.signing = Some(signing("https://sign.example"));
     c
+}
+
+fn signing(url: &str) -> SigningConfig {
+    SigningConfig::new(url.parse().unwrap())
 }
 
 fn names(hosts: &[&str]) -> Vec<String> {
@@ -661,6 +667,7 @@ fn email_section_loads() {
         jail.create_file(
             "c.yaml",
             "server:\n  mode: dev\nhosts:\n  oauth: [localhost]\n  rest: [localhost]\n\
+             signing:\n  url: https://sign.example\n\
              email:\n  driver: smtp\n  from: signxline <sign@example.test>\n  \
              host: mail.example.test\n  tls: implicit\n  user: app\n",
         )?;
@@ -694,6 +701,43 @@ fn email_section_loads() {
         jail.create_file("bad.yaml", "email:\n  from: sign@example.test\n")?;
         let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
         assert!(err.to_string().contains("driver"), "{err}");
+        Ok(())
+    });
+}
+
+#[test]
+fn serve_needs_a_signing_url() {
+    let mut c = serving();
+    c.signing = None;
+    // The worker too: it writes the links.
+    let err = check_mail_config(&c).unwrap_err().to_string();
+    assert!(err.contains("signing.url"), "{err}");
+    assert_eq!(refused(&c), err);
+
+    c.signing = Some(signing("http://localhost:8080"));
+    check_serve_config(&c).unwrap();
+    c.email = Some(EmailConfig::dev());
+    c.server.mode = Mode::Prod;
+    c.server.tls = tls();
+    assert!(refused(&c).contains("signing.url needs https"));
+    c.signing = Some(signing("https://sign.example"));
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn signing_section_loads() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "signing:\n  url: https://sign.example:8443\n")?;
+        let load = || load_config(Some("c.yaml".as_ref()));
+        let cfg = load().unwrap();
+        let signing = signing_config(&cfg).unwrap();
+        assert_eq!((signing.link_days, signing.session_idle_minutes), (120, 20));
+        assert_eq!(cfg.limits.access_code_per_minute, 10);
+        jail.set_env("SIGNXLINE_SIGNING__LINK_DAYS", "0");
+        let err = signing_config(&load().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("signing.link_days"), "{err}");
+        jail.set_env("SIGNXLINE_SIGNING__URL", "sign.example");
+        assert!(load().is_err());
         Ok(())
     });
 }

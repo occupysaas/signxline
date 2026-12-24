@@ -5,9 +5,9 @@ use signxline_core::mail::MailKind;
 
 use super::*;
 use crate::{
-    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailRow, MailStatus,
-    MailTarget, RecipientAt, RecipientViewRow, Save, SessionGrant, Settled, SigningLinkRow,
-    SigningSessionRow, ViewUse,
+    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailPlace, MailRow,
+    MailStatus, MailTarget, RecipientAt, RecipientViewRow, Save, SessionGrant, Settled,
+    SigningLinkRow, SigningSessionRow, ViewUse,
 };
 
 const IDLE: Duration = Duration::from_secs(20 * 60);
@@ -736,7 +736,10 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
     // The right old code says nothing about the new one.
     assert_eq!(s.settle(&old, at(6), right, true).await, Settled::Over);
     let session = tx!(s, tx => tx.session_for_redirect(old.session, old.secret_hash));
-    assert!(!session.unwrap().access_ok);
+    let (session, now) = session.unwrap();
+    assert!(!session.access_ok);
+    // Where its recipient is now.
+    assert_eq!(now, new.at);
     s.begin(&new, at(7), 2).await;
 }
 
@@ -898,7 +901,7 @@ pub(super) async fn an_attempt_is_settled_once(store: Arc<dyn Store>) {
     let (here, other) = (s.come_in(1).await, s.come_in(1).await);
     let given = async |grant: &SessionGrant| {
         let row = tx!(s, tx => tx.session_for_redirect(grant.session, grant.secret_hash));
-        row.unwrap().access_ok
+        row.unwrap().0.access_ok
     };
     // There is no attempt.
     for number in [0, 1, 2] {
@@ -1131,7 +1134,7 @@ pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
     };
     assert_eq!(
         tx!(s, tx => tx.session_for_redirect(framed.id, framed.secret_hash)),
-        Some(ended)
+        Some((ended, grant.at))
     );
     assert_eq!(
         tx!(s, tx => tx.session_for_redirect(framed.id, hash())),
@@ -1325,7 +1328,7 @@ pub(super) async fn a_refused_grant_is_no_activity(store: Arc<dyn Store>) {
     ];
     let last_seen = async || {
         let row = tx!(s, tx => tx.session_for_redirect(good.session, good.secret_hash));
-        row.unwrap().last_seen_at
+        row.unwrap().0.last_seen_at
     };
     for at_wrong in wrong {
         let grant = SessionGrant {
@@ -1845,6 +1848,33 @@ pub(super) async fn mails_end_once(store: Arc<dyn Store>) {
         status: MailStatus::Queued,
     };
     assert!(tx.insert_mail(&lost).await.is_err());
+}
+
+/// A mail leads to its envelope, and knows an address that has changed.
+pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let to_first = MailTarget::Recipient(s.first.recipient_id_guid);
+    let to_sender = MailTarget::Sender(s.envelope.id);
+    let old = s.queue(to_first, MailKind::Invitation).await;
+    let sender = s.queue(to_sender, MailKind::Declined).await;
+    let place = |mail: &MailRow, same_address| MailPlace {
+        mail: mail.clone(),
+        account: s.envelope.account_id,
+        envelope: s.envelope.id,
+        same_address,
+    };
+    for mail in [&old, &sender] {
+        let found = tx!(s, tx => tx.mail_place(mail.id));
+        assert_eq!(found, Some(place(mail, true)));
+    }
+    s.change(1, |r| r.email = "new@example.test".to_owned())
+        .await;
+    let new = s.queue(to_first, MailKind::Invitation).await;
+    for (mail, same) in [(&old, false), (&sender, true), (&new, true)] {
+        let found = tx!(s, tx => tx.mail_place(mail.id));
+        assert_eq!(found, Some(place(mail, same)));
+    }
+    assert_eq!(tx!(s, tx => tx.mail_place(Uuid::new_v4())), None);
 }
 
 pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {

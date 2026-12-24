@@ -1,0 +1,378 @@
+//! The signing routes and the mail job on the REST tests' environment
+//! (`signxline-api/tests/common`), with a mailer that keeps what it is given.
+
+#![allow(dead_code)]
+
+#[path = "../../../signxline-api/tests/common/mod.rs"]
+pub mod rest;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use rest::{Env, account_path, env_built, t0};
+use serde_json::{Value, json};
+use signxline_api::ApiConfig;
+use signxline_api::jobs::JobFailure;
+use signxline_core::EnvelopeId;
+use signxline_core::audit::AuditRecord;
+use signxline_mail::{MailError, Mailer, Message};
+use signxline_oauth::{Clock, random};
+use signxline_signing::{SigningConfig, SigningState, deliver, router};
+use signxline_store::{DELIVER_MAIL_KIND, Job, RecipientRow, RecipientViewRow};
+use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
+use url::Url;
+use uuid::Uuid;
+
+pub const URL: &str = "https://sign.example";
+pub const HOST: &str = "sign.example";
+pub const RETURN_URL: &str = "https://app.example/back?s=1";
+
+pub struct Signing {
+    pub env: Env,
+    pub state: Arc<SigningState>,
+    pub http: Router,
+    pub mailer: Outbox,
+    pub token: String,
+}
+
+/// A mailer that keeps the mails, and first answers with `answers`.
+#[derive(Default)]
+pub struct Outbox {
+    pub sent: Mutex<Vec<Message>>,
+    pub answers: Mutex<VecDeque<Result<(), MailError>>>,
+}
+
+#[async_trait]
+impl Mailer for Outbox {
+    fn message_id(&self, mail: Uuid) -> String {
+        format!("{mail}@example.test")
+    }
+
+    async fn send(&self, message: &Message) -> Result<(), MailError> {
+        self.sent.lock().unwrap().push(message.clone());
+        self.answers.lock().unwrap().pop_front().unwrap_or(Ok(()))
+    }
+}
+
+impl Outbox {
+    pub fn answer(&self, answer: Result<(), MailError>) {
+        self.answers.lock().unwrap().push_back(answer);
+    }
+
+    /// Takes the mails out.
+    pub fn take(&self) -> Vec<Message> {
+        std::mem::take(&mut self.sent.lock().unwrap())
+    }
+}
+
+/// The token of the link in a mail.
+pub fn token_in(mail: &Message) -> String {
+    let start = format!("{URL}/s/");
+    let (_, rest) = mail.text.split_once(&start).expect("it has a link");
+    rest.split_whitespace().next().unwrap().to_owned()
+}
+
+pub async fn signing() -> Signing {
+    signing_at(URL).await
+}
+
+pub async fn signing_at(url: &str) -> Signing {
+    let config = SigningConfig::new(Url::parse(url).unwrap());
+    let idle = config.session_idle();
+    let env = env_built(ApiConfig::default(), |api| api.session_idle = idle).await;
+    let state = Arc::new(SigningState {
+        api: env.api.clone(),
+        config,
+    });
+    let peer: SocketAddr = ([192, 0, 2, 7], 4711).into();
+    let token = env.token_a(&env.admin_a).await;
+    let signing = Signing {
+        http: router(state.clone()).layer(MockConnectInfo(peer)),
+        env,
+        state,
+        mailer: Outbox::default(),
+        token,
+    };
+    // Most tests are about other steps.
+    signing.disclosure(json!({"enableEsign": "false"})).await;
+    signing
+}
+
+pub fn signer(id: u32, order: u32) -> Value {
+    json!({
+        "recipientId": id.to_string(),
+        "routingOrder": order.to_string(),
+        "name": format!("Signer {id}"),
+        "email": format!("signer{id}@example.test"),
+    })
+}
+
+/// An answer of the signing API.
+#[derive(Debug)]
+pub struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+}
+
+impl Answer {
+    /// The cookie of an opened session, as a browser sends it back.
+    pub fn cookie(&self) -> String {
+        let set = self.headers[header::SET_COOKIE].to_str().unwrap();
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    pub fn id(&self) -> &str {
+        self.body["id"].as_str().expect("it opened")
+    }
+
+    pub fn error(&self) -> &str {
+        self.body["error"].as_str().unwrap_or("")
+    }
+}
+
+/// A browser in a session.
+pub struct Browser {
+    pub id: String,
+    pub cookie: String,
+    pub opened: Answer,
+}
+
+impl Signing {
+    pub async fn rest(&self, method: Method, path: &str, body: &Value) -> Value {
+        let path = account_path(self.env.a.id, path);
+        let token = Some(self.token.as_str());
+        let sent = self
+            .env
+            .send(rest::REST_HOST, method, &path, token, Some(body));
+        let (status, _, bytes) = sent.await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    /// Sets the account's disclosure.
+    pub async fn disclosure(&self, body: Value) {
+        self.rest(Method::PUT, "/consumer_disclosure/en", &body)
+            .await;
+    }
+
+    /// Sends an envelope to `signers`.
+    pub async fn sent(&self, signers: Vec<Value>) -> EnvelopeId {
+        let body = json!({
+            "status": "sent",
+            "emailSubject": "The lease",
+            "emailBlurb": "Please read it.",
+            "documents": [{
+                "documentId": "1",
+                "name": "lease.pdf",
+                "documentBase64": STANDARD.encode(b"%PDF-1.7\n"),
+            }],
+            "recipients": {"signers": signers},
+        });
+        let made = self.rest(Method::POST, "/envelopes", &body).await;
+        made["envelopeId"].as_str().unwrap().parse().unwrap()
+    }
+
+    pub async fn change(&self, envelope: EnvelopeId, signer: Value) {
+        let path = format!("/envelopes/{envelope}/recipients");
+        let body = json!({ "signers": [signer] });
+        self.rest(Method::PUT, &path, &body).await;
+    }
+
+    pub async fn void(&self, envelope: EnvelopeId) {
+        let body = json!({"status": "voided", "voidedReason": "Never mind"});
+        let path = format!("/envelopes/{envelope}");
+        self.rest(Method::PUT, &path, &body).await;
+    }
+
+    pub async fn recipients(&self, envelope: EnvelopeId) -> Vec<RecipientRow> {
+        let viewer = self.env.admin_viewer();
+        let mut tx = self.env.store.begin().await.unwrap();
+        let rows = tx.recipients(self.env.a.id, &viewer, envelope).await;
+        tx.rollback().await.unwrap();
+        rows.unwrap()
+    }
+
+    /// Changes recipient 1 behind the API's back.
+    pub async fn set_first(&self, envelope: EnvelopeId, change: impl FnOnce(&mut RecipientRow)) {
+        let mut row = self.recipients(envelope).await.remove(0);
+        change(&mut row);
+        let viewer = self.env.admin_viewer();
+        let mut tx = self.env.store.begin().await.unwrap();
+        let done = tx.update_recipient(self.env.a.id, &viewer, envelope, &row);
+        assert!(done.await.unwrap());
+        tx.commit().await.unwrap();
+    }
+
+    pub async fn trail(&self, envelope: EnvelopeId) -> Vec<AuditRecord> {
+        let viewer = self.env.admin_viewer();
+        let mut tx = self.env.store.begin().await.unwrap();
+        let rows = tx.audit_events(self.env.a.id, &viewer, envelope).await;
+        tx.rollback().await.unwrap();
+        rows.unwrap().into_iter().map(|row| row.record).collect()
+    }
+
+    /// How often each action is in the envelope's trail.
+    pub async fn count(&self, envelope: EnvelopeId, action: &str) -> usize {
+        let trail = self.trail(envelope).await;
+        trail.iter().filter(|r| r.action == action).count()
+    }
+
+    /// Claims the mail jobs that are due.
+    pub async fn jobs(&self) -> Vec<Job> {
+        let lease = StdDuration::from_secs(60);
+        let claimed = self
+            .env
+            .store
+            .claim_jobs("w", &[DELIVER_MAIL_KIND], 20, lease);
+        claimed.await.unwrap()
+    }
+
+    pub async fn deliver(&self, job: &Job) -> Result<(), JobFailure> {
+        deliver::run(&self.state, &self.mailer, job, self.env.clock.now()).await
+    }
+
+    /// Runs the mail jobs that are due, and takes the mails.
+    pub async fn mails(&self) -> Vec<Message> {
+        for job in self.jobs().await {
+            self.deliver(&job).await.unwrap();
+        }
+        self.mailer.take()
+    }
+
+    /// The token of the only mail there is.
+    pub async fn invitation(&self) -> String {
+        let mails = self.mails().await;
+        assert_eq!(mails.len(), 1);
+        token_in(&mails[0])
+    }
+
+    /// A view of recipient 1, as `createRecipientView` will make it.
+    pub async fn view(&self, envelope: EnvelopeId, frame_ancestors: &[&str]) -> String {
+        let row = self.recipients(envelope).await.remove(0);
+        let token = random::token().expose().to_owned();
+        let now = self.env.clock.now();
+        let view = RecipientViewRow {
+            token_hash: random::hash(&token),
+            guid: row.recipient_id_guid,
+            auth_version: row.auth_version,
+            return_url: RETURN_URL.to_owned(),
+            frame_ancestors: frame_ancestors.iter().map(|&s| s.to_owned()).collect(),
+            authentication: json!({}),
+            created_at: now,
+            expires_at: now + Duration::minutes(5),
+            used_at: None,
+        };
+        let mut tx = self.env.store.begin().await.unwrap();
+        tx.insert_recipient_view(&view).await.unwrap();
+        tx.commit().await.unwrap();
+        token
+    }
+
+    /// A request as given, on the signing host.
+    pub async fn request(&self, req: Request<Body>) -> Answer {
+        let answer = self.http.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        let bytes = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        Answer {
+            status,
+            headers,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        }
+    }
+
+    /// A request as the page sends it.
+    pub async fn page(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&Value>,
+    ) -> Answer {
+        let mut req = Request::builder()
+            .method(&method)
+            .uri(path)
+            .header(header::HOST, HOST);
+        if method != Method::GET {
+            req = req
+                .header(
+                    header::ORIGIN,
+                    self.state.config.url.origin().ascii_serialization(),
+                )
+                .header("x-signxline-signing", "1");
+        }
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        let req = match body {
+            Some(body) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => req.body(Body::empty()),
+        };
+        self.request(req.unwrap()).await
+    }
+
+    pub async fn open(&self, kind: &str, token: &str) -> Answer {
+        let body = json!({"kind": kind, "token": token});
+        self.page(Method::POST, "/signing/api/sessions", None, Some(&body))
+            .await
+    }
+
+    /// Opens a session, which must work.
+    pub async fn enter(&self, kind: &str, token: &str) -> Browser {
+        let opened = self.open(kind, token).await;
+        assert_eq!(opened.status, StatusCode::CREATED, "{opened:?}");
+        Browser {
+            id: opened.id().to_owned(),
+            cookie: opened.cookie(),
+            opened,
+        }
+    }
+
+    pub async fn look(&self, browser: &Browser) -> Answer {
+        let path = format!("/signing/api/sessions/{}", browser.id);
+        self.page(Method::GET, &path, Some(&browser.cookie), None)
+            .await
+    }
+
+    pub async fn code(&self, browser: &Browser, code: &str) -> Answer {
+        let path = format!("/signing/api/sessions/{}/access-code", browser.id);
+        let body = json!({ "code": code });
+        self.page(Method::POST, &path, Some(&browser.cookie), Some(&body))
+            .await
+    }
+
+    pub fn advance(&self, by: Duration) {
+        let now: OffsetDateTime = self.env.clock.now();
+        self.env.clock.set(now + by);
+    }
+}
+
+/// `t0()`, for tests that need the start.
+pub fn start() -> OffsetDateTime {
+    t0()
+}
+
+/// The parts of a `Set-Cookie` after its value.
+pub fn attributes(answer: &Answer) -> BTreeMap<String, String> {
+    let set = answer.headers[header::SET_COOKIE].to_str().unwrap();
+    set.split(';')
+        .skip(1)
+        .map(|part| {
+            let (name, value) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
+            (name.to_owned(), value.to_owned())
+        })
+        .collect()
+}

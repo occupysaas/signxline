@@ -11,20 +11,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
 use signxline_core::{Secret, UserId};
 use signxline_oauth::password::verify_password;
 use signxline_oauth::random;
 use signxline_store::{
-    Checked, CodeAttempt, LinkUse, RecipientAt, RecipientViewRow, SessionGrant, Settled,
-    SigningSessionRow, Tx, ViewUse, Viewer,
+    Checked, CodeAttempt, LinkUse, RecipientAt, RecipientRow, RecipientViewRow, SessionGrant,
+    Settled, SigningSessionRow, Tx, ViewUse, Viewer,
 };
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::envelopes::store_error;
+use crate::connect;
+use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::state::ApiState;
-use crate::write::{Target, WriteError, Writer, append_audit, audit_effect, check_session};
+use crate::views::return_to;
+use crate::write::{Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_session};
 
 /// What a token is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +80,7 @@ pub async fn open(
 ) -> Result<Opening, WriteError> {
     let (id, secret) = (Uuid::new_v4(), random::token());
     let (token, hash) = (random::hash(token), random::hash(secret.expose()));
-    let now = crate::envelopes::now_millis(&*state.oauth.clock);
+    let now = now_millis(&*state.oauth.clock);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let (action, session, at, view) = match door {
         Door::Link => {
@@ -120,6 +123,66 @@ pub async fn open(
     })))
 }
 
+/// The signer whose session `id` holds, for whoever has its secret; else
+/// [`WriteError::SessionOver`]. This says nothing about how far they are.
+pub async fn resume(
+    state: &ApiState,
+    id: Uuid,
+    secret_hash: [u8; 32],
+) -> Result<Writer, WriteError> {
+    let now = now_millis(&*state.oauth.clock);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = tx.signing_session(id, secret_hash, state.session_idle, now);
+    let (_, at) = held
+        .await
+        .map_err(store_error)?
+        .ok_or(WriteError::SessionOver)?;
+    let grant = SessionGrant {
+        session: id,
+        secret_hash,
+        at,
+    };
+    let writer = signer(&mut *tx, grant).await?;
+    commit(tx).await?;
+    Ok(writer)
+}
+
+/// Where the page of the session `id` goes with `event`, or at a session that
+/// doesn't hold, without one, with the event that fits. None without a view,
+/// and for whoever hasn't the session's secret.
+pub async fn way_back(
+    state: &ApiState,
+    id: Uuid,
+    secret_hash: [u8; 32],
+    event: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let found = tx.session_for_redirect(id, secret_hash).await;
+    let Some((session, at)) = found.map_err(store_error)? else {
+        return Ok(None);
+    };
+    let view = match session.view {
+        Some(hash) => tx.recipient_view(hash).await.map_err(store_error)?,
+        None => None,
+    };
+    let Some(view) = view else {
+        return Ok(None);
+    };
+    let event = match event {
+        Some(event) => event,
+        // The sender has changed the recipient.
+        None if session.auth_version != at.auth_version => "exception",
+        None if session.ended_at.is_none() => "session_timeout",
+        None if session.read_only => "viewing_complete",
+        None => match recipient(&mut *tx, &at).await?.status {
+            RecipientStatus::Completed => "signing_complete",
+            RecipientStatus::Declined => "decline",
+            _ => "cancel",
+        },
+    };
+    Ok(Some(return_to(&view, event)))
+}
+
 /// Takes `code` as the signer `writer` typed it. The attempt is counted and
 /// committed before the code is looked at, so that codes tried at once all
 /// count (spec §5.4).
@@ -155,7 +218,13 @@ async fn try_code(
     };
     commit(tx).await?;
 
-    let check = move || verify_password(&hash, code.expose());
+    // Codes are not case-sensitive (D-0152). One from before that was so is
+    // stored as it was typed.
+    let check = move || {
+        let lower = code.expose().to_lowercase();
+        verify_password(&hash, code.expose())
+            || lower != code.expose() && verify_password(&hash, &lower)
+    };
     let right = tokio::task::spawn_blocking(check)
         .await
         .map_err(|e| ApiError::internal("access code check", &e))?;
@@ -163,7 +232,8 @@ async fn try_code(
     target.stamp();
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let settled = tx.settle_code_attempt(&grant, idle, target.now, number, right);
-    let (entry, actions): (_, &[&'static str]) = match settled.await.map_err(store_error)? {
+    let settled = settled.await.map_err(store_error)?;
+    let (entry, actions): (_, &[&'static str]) = match settled {
         Settled::Right => (Ok(CodeEntry::Right), &["access_code_accepted"]),
         Settled::Wrong { locks: false } => (Ok(CodeEntry::Wrong), &["access_code_failed"]),
         Settled::Wrong { locks: true } => (
@@ -175,8 +245,41 @@ async fn try_code(
         Settled::Refused => return Err(WriteError::SessionOver),
     };
     record(&mut *tx, &target, &grant.at, actions).await?;
+    if settled == (Settled::Wrong { locks: true }) {
+        announce_lock(&mut *tx, &target, &grant.at).await?;
+    }
     commit(tx).await?;
     entry
+}
+
+/// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock.
+/// The trail has its own events for the codes, so the core's isn't added.
+async fn announce_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+) -> Result<(), ApiError> {
+    let fresh = Fresh::read_held(&mut *tx, target).await?;
+    let action = Action::AuthenticationFailed {
+        recipient_id: at.recipient,
+    };
+    // Refused once they or the envelope have finished. The code is still asked
+    // for then, but nobody waits for them any more.
+    let Ok(next) = apply(&fresh.state(), &action, target.now) else {
+        return Ok(());
+    };
+    let events: Vec<_> = next
+        .effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => Some((event, recipient_id)),
+            _ => None,
+        })
+        .collect();
+    connect::enqueue(tx, target, fresh.envelope.sender_user_id, &events).await
 }
 
 /// Ends the session of the target's signer, who leaves.
@@ -197,25 +300,33 @@ fn grant(writer: &Writer) -> Result<SessionGrant, ApiError> {
         .ok_or_else(|| ApiError::internal("entry", &"a signer without a session"))
 }
 
-/// The writer that the signer of `grant` is.
-async fn signer(tx: &mut (dyn Tx + '_), grant: SessionGrant) -> Result<Writer, ApiError> {
-    let gone = || ApiError::internal("entry", &"a session without its envelope");
-    let at = grant.at;
-    // Who holds the session's secret may be told who the sender is only later;
-    // this is for the server itself.
-    let anyone = Viewer {
+fn gone() -> ApiError {
+    ApiError::internal("entry", &"a session without its envelope")
+}
+
+/// Who may see every envelope: only for the server's own reads, whose answers
+/// the signer doesn't get.
+fn anyone() -> Viewer {
+    Viewer {
         user: UserId::new(),
         admin: true,
-    };
+    }
+}
+
+async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<RecipientRow, ApiError> {
+    let rows = tx.recipients(at.account, &anyone(), at.envelope).await;
+    let mut rows = rows.map_err(store_error)?.into_iter();
+    rows.find(|r| r.recipient_id_guid == at.guid)
+        .ok_or_else(gone)
+}
+
+/// The writer that the signer of `grant` is.
+async fn signer(tx: &mut (dyn Tx + '_), grant: SessionGrant) -> Result<Writer, ApiError> {
+    let at = grant.at;
+    let anyone = anyone();
     let account = tx.get_account(at.account).await.map_err(store_error)?;
     let envelope = tx.get_envelope(at.account, at.envelope, &anyone).await;
-    let recipients = tx.recipients(at.account, &anyone, at.envelope).await;
-    let name = recipients
-        .map_err(store_error)?
-        .into_iter()
-        .find(|r| r.recipient_id_guid == at.guid)
-        .map(|r| r.name)
-        .ok_or_else(gone)?;
+    let name = recipient(&mut *tx, &at).await?.name;
     Ok(Writer::recipient(
         account.ok_or_else(gone)?,
         envelope

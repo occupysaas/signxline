@@ -1217,6 +1217,9 @@ mod tests {
             "a@.test",
             "a@example.",
             "a@example..test",
+            "a..b@example.test",
+            ".a@example.test",
+            "a.@example.test",
             long.as_str(),
         ] {
             assert!(!email_is_valid(bad), "{bad:?}");

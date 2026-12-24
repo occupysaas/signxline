@@ -426,6 +426,8 @@ async fn write_new(
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
 pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
+    // Codes are not case-sensitive (D-0152).
+    let code = Secret(code.expose().to_lowercase());
     tokio::task::spawn_blocking(move || hash_password(&code))
         .await
         .map_err(|e| ApiError::internal("access code hash task", &e))?
