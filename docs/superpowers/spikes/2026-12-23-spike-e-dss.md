@@ -43,9 +43,15 @@ expected and isn't needed.
 | leaf on the list | `B-B` | 1 | REVOKED | INDETERMINATE/REVOKED_NO_POE, "The certificate is revoked!" |
 | timestamp over another hash | `B-T` | 1 | timestamp: HASH_FAILURE | timestamp: FAILED/HASH_FAILURE |
 | *extra:* the authority's list is missing | `B-B` | 1 | no revocation information could be found | INDETERMINATE, "No revocation data found" |
+| *extra:* list from before the certificate | `B-B` | 1 | VALID, TRUSTED | INDETERMINATE, "issued before the certificate's issuance time" |
+| *extra:* list past its `nextUpdate` | `B-B` | 1 | TRY_LATER | TOTAL_PASSED |
+| *extra:* list from an hour ahead | `B-B` | 1 | "CRL is too recent" | TOTAL_PASSED |
 
-The last row isn't in the plan. It shows that both validators really ask for
-the list. The runner checks the reason of each failure, not only the exit code.
+The last four rows aren't in the plan. The first of them shows that both
+validators really ask for the list. In the others, each validator's own answer is
+checked. If a trusted certificate or a list can't be read, neither validator
+judges the file, and `validate.sh` ends with 2. The runner checks the reason of
+each failure, not only the exit code.
 
 The two passes, word for word:
 
@@ -77,9 +83,15 @@ if the policy in the library has another one.
 
 ## What the design needs
 
-These were measured with a temporary version of the spike that could shift
-dates and leave out extensions. That version is not in the repository. Its
-certificates didn't name the address of the authority's certificate yet.
+**The spike sets its times back.** Its certificates start one hour before now and
+its lists five minutes before now (one minute in the first runs). The passes
+above depend on that: with a list from a clock that is ahead, pyHanko refuses a
+good file.
+
+Apart from the rows above, these were measured with a temporary version of the
+spike that could shift dates and leave out extensions. That version is not in the
+repository. Its certificates didn't name the address of the authority's
+certificate yet.
 
 | Change | pyHanko | DSS |
 |---|---|---|
@@ -97,7 +109,9 @@ For section 6.2 of the design:
 1. **Sign a new list whenever a seal certificate is issued**, not only with the
    authority, at a revocation and weekly. Its `thisUpdate` must not be before
    the certificate's `notBefore`. Without this, DSS refuses the seals of a new
-   account until the next weekly list, for up to a week.
+   account until the next weekly list, for up to a week. It must not be ahead of the
+   validator's clock either, or pyHanko refuses it. So certificates and lists
+   need to be set back, by different amounts.
 2. Renewing in time matters: pyHanko refuses a list past its `nextUpdate`.
 3. The authority's certificate, as tested: basic constraints (CA, path length
    0) and key usage `keyCertSign` and `cRLSign`, both critical, and a subject

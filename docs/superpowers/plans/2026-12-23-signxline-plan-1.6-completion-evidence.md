@@ -40,7 +40,8 @@ Reviewed by codex3 on 2026-12-23; its findings are worked in.
   points; signature space = certificates + 16 KB, doubled up to 128 KB; TSA 15 s,
   64 KB, 5 minutes of clock difference; authority 20 years, seal certificate 5,
   renewed 1 year before its end, authority renewed below 5 years; CRL with each
-  seal certificate, at a revocation and weekly, valid 30 days; 10 attempts,
+  seal certificate, at a revocation and weekly, valid 30 days; certificates start
+  1 hour before now, lists 5 minutes before now (spec §6.2); 10 attempts,
   then an hourly rescue; download link 90 days;
   download session 20 minutes; recorded client text 256 characters.
 - One migration, `NNNN_completion.sql`, the same number in both folders of
@@ -396,12 +397,13 @@ pub struct Tsa { pub url: Url, pub roots: Vec<Certificate>, pub client: reqwest:
 hourly and daily jobs, `README.md`.
 
 **Interfaces — Produces:** `Keys::current(&self, AccountId) -> Result<SealIdentity>`
-(makes authority and key when missing or due; a new seal certificate and a new
-list are written in one transaction that locks the authority), `Keys::still_good(&mut dyn Tx,
-&SealIdentity) -> Result<bool>`; `GET /seal/{authority}.crl` with
+(makes authority and key when missing or due); one function makes every list, in
+a transaction that locks the authority and reads the revoked certificates under
+that lock (spec §6.2: new certificate, revocation, renewal, command);
+`Keys::still_good(&mut dyn Tx, &SealIdentity) -> Result<bool>`; `GET /seal/{authority}.crl` with
 `application/pkix-crl` and `GET /seal/{authority}.cer` with
 `application/pkix-cert` (DER); commands `keys rotate seal --account <id> [--revoke]`,
-`keys export-ca`, `keys export-crl`; config `seal.{public_url, tsa_url,
+`keys export-ca`, `keys export-crl`, `keys reset-crl`; config `seal.{public_url, tsa_url,
 tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
 
 - [ ] **Step 1: Failing tests:** two servers at first use make one authority and
@@ -410,8 +412,21 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   the old one's list is still served and renewed; `--revoke` puts the serial on
   the list at once; a job that began with the revoked key fails `still_good`;
   issuing a seal certificate signs a new list in the same transaction, with a
-  higher number and a `thisUpdate` not before the certificate's `notBefore`, also
-  when two accounts get theirs at once from servers whose clocks differ; the
+  higher number; a certificate starts one hour before now and the list five
+  minutes before now; two accounts at once from servers whose clocks differ by 4
+  minutes: both work, and the list isn't before either `notBefore` nor ahead of
+  either clock;
+  a clock that was ahead, then corrected, by 10 seconds: no error, and
+  `thisUpdate` doesn't go back; by 6 minutes: an error that names both times and
+  the command, the metric goes up, no certificate or list is written, and the same
+  call works two minutes later; by 3 days: the same error for a new certificate,
+  the renewal and `--revoke`, still after ten minutes; then `keys reset-crl`: a
+  list five minutes before now with a higher number and the same revoked
+  certificates, the certificate from the future out of use, and the account's
+  next file sealed with a new one; an authority from the future is replaced;
+  a renewal and `--revoke` at once, in both orders, on both databases: the last
+  list has the revoked certificate and the highest number; the same for
+  `keys reset-crl` and for a new certificate at once with `--revoke`; the
   extensions and list fields of spec §6.2, each checked; both addresses in the
   certificate answer with the list and the authority's certificate; empty
   `public_url`: neither address in the certificate; with a moved clock: the list is
@@ -487,6 +502,7 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 | `a_void_wins` | voided between steps 2 and 4: no `completed`, no files, no mail |
 | `stops_before_the_commit` | a failure injected after each step up to the commit, blob store full included: still `delivered`, then completes |
 | `unclear_commit` | the commit succeeds but reports an error: `completed`, files kept, next run ends quietly, one mail each |
+| `clock_ahead` | the account needs a new seal certificate and the stored list is 3 days ahead: `delivered`, no files; completes after `keys reset-crl` |
 | `tsa_down` | ten failures: `delivered`, metric 1; the rescue completes it when the authority is back |
 | `rescue_finds_old_ones` | an envelope finished before this plan, without a job, completes |
 | `space_too_small` | a long chain: made again with twice the space; above 128 KB the job fails |
@@ -600,7 +616,8 @@ done screen, `templates.rs`, `strings.ts`, e2e tests.
   browser signs, `combined` passes both validators.
 - [ ] **Step 4:** Write D-0160 to D-0168, the matrix, the amended SP1 design §10
   and the README: trusting the authority, the addresses of the revocation list and
-  the authority's certificate, what a revocation does to sealed files, a
+  the authority's certificate, what a revocation does to sealed files,
+  synchronised clocks and `keys reset-crl`, a
   timestamp authority, and what the seal doesn't protect against (spec §6.1).
 - [ ] **Step 5:** Run every suite once. Open a sealed file in Adobe Reader and
   another reader, by hand, and note what each says.

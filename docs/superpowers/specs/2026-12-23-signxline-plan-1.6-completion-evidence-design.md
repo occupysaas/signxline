@@ -285,16 +285,38 @@ certificate says so.
   revoked, and without an answer it may not give a full pass. So each authority
   signs a revocation list: made with the authority, **again whenever it issues a
   seal certificate**, at once when a key is revoked, and else weekly, valid for
-  30 days. If renewal fails, a warning and a metric say so. All authorities' lists are served at
+  30 days. All authorities' lists are served at
   `<seal.public_url>/seal/<authority>.crl`, and the certificates name that
   address. It must stay reachable for as long as files are checked.
-- **The list and the certificate go together.** DSS refuses a list whose
-  `thisUpdate` is before the certificate's `notBefore`, so without a new list a
-  new account's seals would fail for up to a week. The certificate and the new
-  list are written in one transaction that locks the authority. A list's
-  `thisUpdate` is never before the `notBefore` of a certificate the authority
-  has issued, nor before that of the list it replaces, even if servers' clocks
-  differ.
+- **How a list is made.** Always in one transaction that locks the authority and
+  reads the revoked certificates under that lock, whether the reason is a new
+  certificate, a revocation, the weekly renewal or the command below. Otherwise
+  a renewal could overwrite a revocation. A new certificate or a revocation is
+  written in the same transaction as its list.
+- **Times.** DSS refuses a list whose `thisUpdate` is before the certificate's
+  `notBefore`. pyHanko refuses one whose `thisUpdate` is more than a second
+  ahead of its own clock. So every certificate starts one hour before now, the
+  authority's too. A list's `thisUpdate` is the latest of: five minutes before
+  now, the newest `notBefore` of the authority and its certificates in use, and
+  the `thisUpdate` of the list it replaces. Normally that is five minutes before
+  now, so it is after every `notBefore`, and clocks may differ by up to five
+  minutes. The date of a revocation is the real time.
+- **A wrong clock.** If the stored list's `thisUpdate` or the newest `notBefore`
+  is ahead of the server's clock, one of the clocks is or was wrong. Then no
+  certificate and no list is made. The error names the server's time, the stored
+  time and `keys reset-crl`. A completion that needs a new certificate, or whose
+  certificate hasn't started yet, fails and is retried (§4.1). If a small
+  difference was the cause, a later attempt works by itself. A revocation is
+  refused with the same error, and nothing changes.
+- **`keys reset-crl`** is the way out after a clock that was far ahead has been
+  corrected. It prints the server's time and makes a new list for each authority
+  as above, but without regard to the time of the list it replaces. Its number
+  still grows, and the revoked certificates stay on it. Certificates that start
+  in the future are taken out of use, and the next completion makes new ones; an
+  authority that starts in the future is replaced in the same way, and has to be
+  trusted anew. Files sealed with such a certificate don't pass before its start.
+- **If a list can't be made**, for any reason, a warning is logged and the metric
+  `signxline_crl_renewal_failed` goes up.
 - **What the certificates and the list hold.** Authority: basic constraints (CA,
   path length 0) and key usage `keyCertSign` and `cRLSign`, both critical, and a
   subject key identifier. Seal certificate: basic constraints (not a CA), key
