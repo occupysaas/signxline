@@ -78,7 +78,7 @@ impl FieldKind {
 }
 
 /// A field of a recipient.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Field {
     pub id: Uuid,
     pub kind: FieldKind,
@@ -90,6 +90,21 @@ pub struct Field {
     pub options: Vec<String>,
     /// The sender's value, or the server's own.
     pub initial: Option<Value>,
+}
+
+impl fmt::Debug for Field {
+    /// Prints the number of options, never the options: one may be the value.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Field")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("required", &self.required)
+            .field("locked", &self.locked)
+            .field("max_length", &self.max_length)
+            .field("options_len", &self.options.len())
+            .field("initial", &self.initial)
+            .finish()
+    }
 }
 
 impl Field {
@@ -140,7 +155,7 @@ mod adopted {
 }
 
 /// Where a field stands; a radio group has one place per option.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Place {
     pub document: u32,
     pub page: u32,
@@ -149,6 +164,21 @@ pub struct Place {
     pub width: f64,
     pub height: f64,
     pub option: Option<String>,
+}
+
+impl fmt::Debug for Place {
+    /// Prints whether there is an option, never the option.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Place")
+            .field("document", &self.document)
+            .field("page", &self.page)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("has_option", &self.option.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -248,7 +278,7 @@ fn is_numerical(text: &str) -> bool {
     is_decimal(text)
 }
 
-/// A day of the calendar as `MM/dd/yyyy`.
+/// A day of the calendar as `MM/dd/yyyy`, from the year 1 on.
 fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('/').collect();
     let &[month, day, year] = parts.as_slice() else {
@@ -261,12 +291,15 @@ fn is_date(text: &str) -> bool {
     let (Ok(month), Ok(day), Ok(year)) = (month.parse::<u8>(), day.parse(), year.parse()) else {
         return false;
     };
-    Month::try_from(month).is_ok_and(|month| Date::from_calendar_date(year, month, day).is_ok())
+    year > 0
+        && Month::try_from(month)
+            .is_ok_and(|month| Date::from_calendar_date(year, month, day).is_ok())
 }
 
-/// IDs of the required fields without a value, in the order given. A field
-/// the signer can't fill is never missing; an unchecked checkbox and a blank
-/// text are no value.
+/// IDs of the required fields without a value, in the order given. `values`
+/// are the [`effective`] ones, not only those saved: a sender's value that the
+/// signer left alone fills its field. A field the signer can't fill is never
+/// missing; an unchecked checkbox and a blank text are no value.
 pub fn missing(fields: &[Field], values: &BTreeMap<Uuid, Value>) -> Vec<Uuid> {
     let filled = |field: &Field| match values.get(&field.id) {
         Some(Value::Text(text)) => !text.trim().is_empty(),

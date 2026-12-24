@@ -105,6 +105,7 @@ fn remote(id: u32) -> MailRecipient {
         guid: RecipientIdGuid(Uuid::from_u128(id.into())),
         email: format!("r{id}@example.test"),
         embedded: false,
+        invited_before: false,
     }
 }
 
@@ -262,6 +263,50 @@ fn one_put_back_and_activated_again_is_invited_again() {
 
     // Within one change nothing has happened to them.
     assert_eq!(change(&first, &waiting.without(2)), []);
+}
+
+/// Signer 1 was invited, then waits again behind signer 2, whose turn it is.
+fn put_back() -> Env {
+    let env = Env::sent(vec![signer(1, 2), signer(3, 3)])
+        .adding(signer(2, 1), remote(2))
+        .with(1, |r| r.invited_before = true);
+    assert_eq!(env.status(1), RecipientStatus::Created);
+    env
+}
+
+#[test]
+fn one_put_back_is_told_how_it_ended() {
+    let env = put_back();
+    for action in [void(), Action::Move(Folder::RecycleBin)] {
+        let after = env.then(action);
+        assert_eq!(change(&env, &after), to(MailKind::Voided, &[2, 1]));
+    }
+    let after = env.then(Action::Declined { recipient_id: 2 });
+    assert_eq!(change(&env, &after), declined(&[1]));
+
+    // Not one who signs in the sender's app since, nor a carbon copy.
+    let env = env.embedded(1, true);
+    let after = env.then(void());
+    assert_eq!(change(&env, &after), to(MailKind::Voided, &[2]));
+    let env = Env::sent(vec![signer(1, 1), cc(2, 1)]).with(2, |r| r.invited_before = true);
+    let after = env.then(void());
+    assert_eq!(change(&env, &after), to(MailKind::Voided, &[1]));
+}
+
+#[test]
+fn an_earlier_invitation_does_not_change_when_they_are_sent() {
+    let env = put_back();
+    assert_eq!(resend(&env), invitations(&[2]));
+    let again = env.signed(2);
+    assert_eq!(change(&env, &again), invitations(&[1]));
+}
+
+#[test]
+fn debug_hides_addresses() {
+    let env = put_back();
+    let shown = format!("{:?}", env.side());
+    assert!(shown.contains("MailRecipient"));
+    assert!(!shown.contains("example.test"), "{shown}");
 }
 
 #[test]

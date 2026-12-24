@@ -100,6 +100,10 @@ fn values_as_json() {
 fn debug_hides_values() {
     let field = with_initial(FieldKind::Text, text("secret words"));
     assert!(!format!("{field:?}").contains("secret"));
+    let mut radio = placed(with_options(FieldKind::RadioGroup));
+    radio.places[0].option = Some("Red".to_owned());
+    let shown = format!("{radio:?}");
+    assert!(!shown.contains("Red") && !shown.contains("Blue"), "{shown}");
     assert_eq!(
         format!("{:?}", Value::Checked(true)),
         format!("{:?}", Value::Checked(false))
@@ -203,6 +207,7 @@ fn malformed_texts_are_refused() {
         "02/29/2027",
         "13/01/2026",
         "00/10/2026",
+        "01/01/0000",
         "1/2/2026",
         "2026-12-23",
         "12/23/26",

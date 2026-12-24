@@ -1,5 +1,8 @@
 //! Which mails a change of an envelope causes (Plan 1.5 spec §7.4, D-0153).
 
+use std::collections::HashMap;
+use std::fmt;
+
 use crate::envelope::{EnvelopeState, EnvelopeStatus, RecipientState, RecipientStatus};
 use crate::ids::RecipientIdGuid;
 
@@ -26,13 +29,30 @@ pub struct Mail {
 }
 
 /// What the mails depend on that the state machine doesn't know.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MailRecipient {
     pub recipient_id: u32,
     pub guid: RecipientIdGuid,
     pub email: String,
     /// Has a `clientUserId`: signs in the sender's app and gets no mail.
     pub embedded: bool,
+    /// An invitation was queued earlier for this GUID at this address, so it
+    /// is false once the address has changed. The store fills it from the mail
+    /// rows: the state forgets it when the recipient goes back to waiting.
+    pub invited_before: bool,
+}
+
+impl fmt::Debug for MailRecipient {
+    /// Prints that there is an address, never the address.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailRecipient")
+            .field("recipient_id", &self.recipient_id)
+            .field("guid", &self.guid)
+            .field("email", &"***")
+            .field("embedded", &self.embedded)
+            .field("invited_before", &self.invited_before)
+            .finish()
+    }
 }
 
 /// An envelope before or after a change.
@@ -45,28 +65,27 @@ pub struct MailSide<'a> {
 impl<'a> MailSide<'a> {
     /// The recipients who get mail at all, by routing order, then ID.
     fn mailed(self) -> Vec<(&'a MailRecipient, &'a RecipientState)> {
+        let states = self.state.recipients.iter();
+        let states: HashMap<u32, &RecipientState> = states.map(|r| (r.recipient_id, r)).collect();
         let mut out: Vec<_> = self
             .recipients
             .iter()
             .filter(|row| !row.embedded)
-            .filter_map(|row| {
-                let mut states = self.state.recipients.iter();
-                let state = states.find(|r| r.recipient_id == row.recipient_id)?;
-                state.kind.can_act().then_some((row, state))
-            })
+            .filter_map(|row| Some((row, *states.get(&row.recipient_id)?)))
+            .filter(|(_, state)| state.kind.can_act())
             .collect();
         out.sort_by_key(|(_, state)| (state.routing_order, state.recipient_id));
         out
     }
 
-    /// The same person's row, if their turn had come here and they were told
-    /// by mail. The GUID says who it is: a `recipientId` can be used again.
-    fn invited(self, guid: RecipientIdGuid) -> Option<&'a MailRecipient> {
-        let mailed = self.mailed().into_iter();
-        mailed
+    /// The addresses of those whose turn has come and who were told by mail.
+    /// The GUID says who it is: a `recipientId` can be used again.
+    fn invited(self) -> HashMap<RecipientIdGuid, &'a str> {
+        self.mailed()
+            .into_iter()
             .filter(|(_, state)| state.status != RecipientStatus::Created)
-            .map(|(row, _)| row)
-            .find(|row| row.guid == guid)
+            .map(|(row, _)| (row.guid, row.email.as_str()))
+            .collect()
     }
 }
 
@@ -79,7 +98,11 @@ impl<'a> MailSide<'a> {
 pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) -> Vec<Mail> {
     let status = after.state.status;
     let changed = before.is_none_or(|before| before.state.status != status);
-    let invited = |row: &MailRecipient| before.and_then(|before| before.invited(row.guid));
+    let invited = before.map(MailSide::invited).unwrap_or_default();
+    // Those told how it ended. An invitation from before they were put back
+    // to waiting counts here, but doesn't replace the one for their new turn.
+    let holds_invitation =
+        |row: &MailRecipient| row.invited_before || invited.contains_key(&row.guid);
     let to_recipient = |kind, id| Mail {
         kind,
         to: MailTo::Recipient(id),
@@ -94,7 +117,7 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
                     RecipientStatus::Sent | RecipientStatus::Delivered
                 )
             })
-            .filter(|(row, _)| resend || invited(row).is_none_or(|old| old.email != row.email))
+            .filter(|(row, _)| resend || invited.get(&row.guid) != Some(&row.email.as_str()))
             .map(|(row, _)| to_recipient(MailKind::Invitation, row.recipient_id))
             .collect(),
         EnvelopeStatus::Declined if changed => {
@@ -106,7 +129,7 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
                 .mailed()
                 .into_iter()
                 .filter(|(row, state)| {
-                    state.status != RecipientStatus::Declined && invited(row).is_some()
+                    state.status != RecipientStatus::Declined && holds_invitation(row)
                 })
                 .map(|(row, _)| to_recipient(MailKind::Declined, row.recipient_id));
             std::iter::once(sender).chain(others).collect()
@@ -114,7 +137,7 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
         EnvelopeStatus::Voided if changed => after
             .mailed()
             .into_iter()
-            .filter(|(row, _)| invited(row).is_some())
+            .filter(|(row, _)| holds_invitation(row))
             .map(|(row, _)| to_recipient(MailKind::Voided, row.recipient_id))
             .collect(),
         _ => Vec::new(),
