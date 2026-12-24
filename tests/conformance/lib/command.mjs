@@ -4,9 +4,14 @@
 // which ends them in order and can still use `docker` to clean up.
 
 import { spawn } from "node:child_process";
+import { hide } from "./secrets.mjs";
 
 const running = new Set();
 let stopped = null;
+
+// The end of what a program said. The cut comes last: a secret without its start
+// is not recognised.
+const lastWords = (text) => hide(text.trim()).slice(-2000);
 
 function end(child, signal) {
   try {
@@ -50,7 +55,7 @@ function start(program, args, { env = process.env } = {}) {
 export function run(program, args, { input = "", timeout = 60_000, check = true, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const child = start(program, args, options);
-    const name = [program, ...args.slice(0, 3)].join(" ");
+    const name = hide([program, ...args.slice(0, 3)].join(" "));
     const out = { stdout: [], stderr: [] };
     let late = false;
     const timer = setTimeout(() => {
@@ -74,7 +79,7 @@ export function run(program, args, { input = "", timeout = 60_000, check = true,
       } else if (late) {
         reject(new Error(`${name}: no end after ${timeout / 1000} s`));
       } else if (check && status !== 0) {
-        const last = (stderr.trim() || stdout.toString().trim()).slice(-2000);
+        const last = lastWords(stderr.trim() ? stderr : stdout.toString());
         reject(new Error(`${name}: ${signal ?? `exit status ${status}`}: ${last}`));
       } else {
         resolve({ status, stdout, stderr });
@@ -93,7 +98,7 @@ export function serve(program, args, options = {}) {
     const fail = (why) => {
       clearTimeout(timer);
       end(child, "SIGKILL");
-      reject(new Error(`${program}: ${why}: ${err.trim().slice(-2000)}`));
+      reject(new Error(`${program}: ${why}: ${lastWords(err)}`));
     };
     const timer = setTimeout(() => fail("no answer after 10 s"), 10_000);
     child.stderr.on("data", (data) => (err += data));

@@ -352,7 +352,7 @@ const GONE = "[removed]";
 //   - access codes
 //   - access and refresh tokens, JWT assertions and authorization codes
 //   - the tokens of signing and download links, read from mails and answers
-//   - private keys and the master key: each whole, and each line of its base64
+//   - private keys and the master key, as `keySecrets` gives them
 //   - passwords, client secrets and session cookies
 //
 // A secret is at least 6 characters long without its spaces, as a shorter one
@@ -360,13 +360,33 @@ const GONE = "[removed]";
 // that long, with a digit.
 export const SHORTEST_SECRET = 6;
 
-// Takes what URLs and JSON add out of a text. Each step replaces what it finds
-// with the text that its function gives. All white space goes, so that a secret
-// broken over lines is whole again.
-const UNDONE = [
-  [/\\{1,16}u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))],
+// What to remove of a key: the whole, and each line of its base64. A last line
+// that is too short for a secret is left out. So it stays in a text that has
+// it alone, where it gives nothing away; in the whole key it goes.
+export function keySecrets(key) {
+  const lines = key.split("\n").map((line) => line.trim());
+  return [key, ...lines.filter((line) => line.length >= SHORTEST_SECRET && !line.startsWith("-"))];
+}
+
+const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const ESCAPES = [
+  [
+    /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos));/gi,
+    (entity, decimal, hex, name) => {
+      const code = decimal ? Number(decimal) : parseInt(hex, 16);
+      return name ? NAMED[name.toLowerCase()] : code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    },
+  ],
+  [/\\{1,16}(?:u([0-9a-f]{4})|x([0-9a-f]{2}))/gi, (_, long, short) => String.fromCharCode(parseInt(long ?? short, 16))],
   // Line breaks as JSON writes them, and the backslashes of other escapes.
   [/\\{1,16}[nrt]?/g, () => ""],
+];
+
+// Takes what URLs, JSON and HTML add out of a text. Each step replaces what it
+// finds with the text that its function gives. All white space goes, so that a
+// secret broken over lines is whole again.
+const UNDONE = [
+  ...ESCAPES,
   [/%25(?=[0-9a-fA-F]{2})/g, () => "%"],
   [
     // One character in UTF-8.
@@ -379,18 +399,26 @@ const UNDONE = [
       }
     },
   ],
+  // Those that were inside the URL encoding.
+  ...ESCAPES,
   // Two strings that are joined.
   [/["'`]\s*\+\s*["'`]/g, () => ""],
   [/\s+/g, () => ""],
 ];
 
+// Quoted-printable, as in mails: `=` before a line break that isn't one, and
+// before each byte in hex. That is a second way to read a text, as base64 can
+// have a `=` at the end of a line too.
+const PRINTABLE = /=(?:\r?\n|(?:\\{1,8}r)?\\{1,8}n|([0-9a-f]{2}))/i;
+const UNDONE_IN_MAILS = [[new RegExp(PRINTABLE, "gi"), (_, hex) => (hex ? `%${hex}` : "")], ...UNDONE];
+
 // The text without all that, and for each of its characters where it starts and
 // ends in the original.
-function undo(text) {
+function undo(text, steps = UNDONE) {
   let plain = text;
   let from = Array.from({ length: text.length }, (_, i) => i);
   let to = from.map((i) => i + 1);
-  for (const [pattern, give] of UNDONE) {
+  for (const [pattern, give] of steps) {
     let out = "";
     const starts = [];
     const ends = [];
@@ -438,16 +466,17 @@ function formsOf(secret) {
   return forms.map((form) => undo(form).plain).filter((form) => form.length >= SHORTEST_SECRET);
 }
 
-function removeKnown(text, secrets) {
-  const forms = new Set(secrets.flatMap(formsOf));
+function removeKnown(text, forms) {
   if (forms.size === 0) {
     return text;
   }
-  const { plain, from, to } = undo(text);
   const found = [];
-  for (const form of forms) {
-    for (let at = plain.indexOf(form); at >= 0; at = plain.indexOf(form, at + form.length)) {
-      found.push([from[at], to[at + form.length - 1]]);
+  for (const steps of PRINTABLE.test(text) ? [UNDONE, UNDONE_IN_MAILS] : [UNDONE]) {
+    const { plain, from, to } = undo(text, steps);
+    for (const form of forms) {
+      for (let at = plain.indexOf(form); at >= 0; at = plain.indexOf(form, at + form.length)) {
+        found.push([from[at], to[at + form.length - 1]]);
+      }
     }
   }
   let out = "";
@@ -491,11 +520,14 @@ const ACCESS_CODE = "access(?:[ _+-]|%20)?code";
 const SECRET = `(?:${ACCESS_CODE}|access_?token|refresh_?token|id_?token|client_?secret|code_?verifier|assertion)`;
 
 const long = (value, at) => value.replace(/\\[rn]|\s/g, "").length >= at;
-// Such as ECONNREFUSED or ERR_MODULE_NOT_FOUND, or an HTTP status.
-const isErrorCode = (value) => /^(E[A-Z]+|[A-Z]+(_[A-Z0-9]+)+|\d{1,3})$/.test(value);
+// Such as ECONNREFUSED or ERR_MODULE_NOT_FOUND, an HTTP status, or a number of
+// .NET's. The exit code of a program can be any number.
+const isErrorCode = (value, before = "") =>
+  /^(E[A-Z]+|[A-Z]+(_[A-Z0-9]+)+|\d{1,3}|0x[0-9a-fA-F]{1,8})\.?$/.test(value) ||
+  (/^exit/i.test(before) && /^-?\d{1,10}\.?$/.test(value));
 
 // Each rule has what stays in its first group and what goes in its last. A third
-// function says whether it is a secret at all.
+// function says whether it is a secret at all; it gets that and what is before it.
 const RULES = [
   // Signing and download links. A link's token has 43 characters, so after that
   // many the next line is no part of it. A short path is no link.
@@ -530,9 +562,9 @@ const RULES = [
     (value) => !isErrorCode(value),
   ],
   [
-    String.raw`((?:(?<![A-Za-z0-9_])|(?<=%[0-9A-F]{2}))(?:authorization[_ -]?)?code${QUOTE}?\s*${IS}\s*` +
+    String.raw`((?:(?<![A-Za-z0-9_])|(?<=%[0-9A-F]{2}))(?:authorization[_ -]?|exit )?code${QUOTE}?\s*${IS}\s*` +
       String.raw`(?:\\{0,16}["'\x60])?)(${VALUE})`,
-    (value) => !isErrorCode(value) && (/\d/.test(value) || long(value, 16)),
+    (value, before) => !isErrorCode(value, before) && (/\d/.test(value) || long(value, 16)),
   ],
   // JWTs, wherever they stand. They begin with `{"` in base64.
   [
@@ -541,19 +573,37 @@ const RULES = [
   ],
 ].map(([pattern, secret = () => true]) => ({ pattern: new RegExp(pattern, "gi"), secret }));
 
-// The text without the run's `secrets`, and without signing and download links,
-// tokens, and access and authorization codes.
-export function redact(text, secrets = []) {
-  return RULES.reduce(
+const removePatterns = (text) =>
+  RULES.reduce(
     (all, { pattern, secret }) =>
       all.replace(pattern, (match, ...found) => {
-        const groups = found.slice(0, -2);
-        const value = groups.at(-1);
-        return secret(value) ? match.slice(0, match.length - value.length) + GONE : match;
+        const value = found.slice(0, -2).at(-1);
+        const before = match.slice(0, match.length - value.length);
+        return secret(value, before) ? before + GONE : match;
       }),
-    removeKnown(String(text), secrets),
+    text,
   );
+
+// Gives `redact` for these secrets. For many texts, as the forms of the secrets
+// are then worked out only once.
+function redactor(secrets) {
+  const forms = new Set(secrets.flatMap(formsOf));
+  return (text) => {
+    // What is removed can show a pattern in what is left. Each round leaves
+    // less, so this ends.
+    let last;
+    let clean = String(text);
+    do {
+      last = clean;
+      clean = removePatterns(removeKnown(last, forms));
+    } while (clean !== last);
+    return clean;
+  };
 }
+
+// The text without the run's `secrets`, and without signing and download links,
+// tokens, and access and authorization codes. A second time changes nothing.
+export const redact = (text, secrets = []) => redactor(secrets)(text);
 
 // Forgetting the secrets must not look like having none.
 function needSecrets(secrets) {
@@ -580,8 +630,8 @@ export function writeLog(folder, path, text, secrets) {
 
 export function writeReport(folder, report, secrets) {
   needSecrets(secrets);
-  const clean = (_, value) => (typeof value === "string" ? redact(value, secrets) : value);
-  const text = `${JSON.stringify(report, clean, 2)}\n`;
+  const clean = redactor(secrets);
+  const text = `${JSON.stringify(report, (_, value) => (typeof value === "string" ? clean(value) : value), 2)}\n`;
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "report.json"), text);
 }

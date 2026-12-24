@@ -10,7 +10,7 @@ import { inspect } from "node:util";
 import { folder } from "./fixture.mjs";
 import { LANGUAGES, parsePins } from "./pins.mjs";
 import {
-  check, checkLogs, intoMatrix, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
+  check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
 } from "./results.mjs";
 
 const script = fileURLToPath(new URL("results.mjs", import.meta.url));
@@ -420,6 +420,9 @@ test("ordinary text stays as it is", () => {
     '{"code":"ECONNREFUSED","statusCode":"401"}',
     '{"code":401}',
     "exit code=1\nstatus code: 401",
+    "error code: 0x80131500",
+    "Unhandled exception, error code: 0x80131500.",
+    "The test host ended with exit code: 1234\nexit code: -1073741819",
     `commit ${"079c5eb22f931932bc4480d14843071d3a3f2d01"} image sha256:${"b".repeat(64)}`,
     "envelopeId: 6f9619ff-8b86-d011-b42d-00c04fc964ff",
     "/restapi/v2.1/accounts/6f9619ff/envelopes/1/documents/combined",
@@ -563,6 +566,13 @@ const known = "Zz9 pass/word+={x}é";
 const plain = "hunter2-hunter2";
 const all = (text) => [...text].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
 
+// As in a mail: `=` and what isn't ASCII by their bytes, and `=` where a line is broken.
+const quotedPrintable = (text, size, end) =>
+  text
+    .match(new RegExp(`.{1,${size}}`, "g"))
+    .map((line) => line.replace(/[=é]/g, (c) => [...Buffer.from(c)].map((b) => `=${b.toString(16).toUpperCase()}`).join("")))
+    .join(`=${end}`);
+
 test("the run's own secrets are removed, however they are written", () => {
   for (const secret of [known, plain, token]) {
     const once = encodeURIComponent(secret);
@@ -584,6 +594,14 @@ test("the run's own secrets are removed, however they are written", () => {
       "split, \\n": secret.match(/.{1,5}/g).join("\\n"),
       "split, backslash": secret.match(/.{1,5}/g).join("\\\n"),
       "split, concatenated": `"${secret.match(/.{1,5}/g).join('" +\n "')}"`,
+      "json slashes, encoded": encodeURIComponent(secret.replaceAll("/", "\\/")),
+      "all \\u, encoded": encodeURIComponent(all(secret)),
+      "all \\x": [...Buffer.from(secret, "latin1")].map((byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join(""),
+      "quoted-printable": quotedPrintable(secret, 5, "\r\n"),
+      "quoted-printable, \\n": quotedPrintable(secret, 9, "\n"),
+      "quoted-printable in JSON": quotedPrintable(secret, 5, "\\r\\n"),
+      html: secret.replaceAll("/", "&#x2F;").replaceAll("+", "&#43;").replaceAll("=", "&#61;"),
+      "all html": [...secret].map((c) => `&#${c.codePointAt(0)};`).join(""),
     };
     for (const [what, form] of Object.entries(forms)) {
       const result = redact(`x <<${form}>> y`, [secret]);
@@ -595,6 +613,19 @@ test("the run's own secrets are removed, however they are written", () => {
   assert.equal(redact("nothing here", [plain, known]), "nothing here");
   const key = "-----BEGIN KEY-----\nAbCd1234EfGh\nIjKl5678MnOp\n-----END KEY-----\n";
   assert.equal(redact(`{"key":${JSON.stringify(key)}}`, [key]), '{"key":"[removed]\\n"}');
+});
+
+test("a key is removed whole and line by line", () => {
+  const lines = ["AbCd1234EfGh/+IjKl", "MnOp5678QrSt/+UvWx", "Yz0="];
+  const key = `-----BEGIN KEY-----\n${lines.join("\n")}\n-----END KEY-----\n`;
+  const secrets = keySecrets(key);
+  // The last line is too short to be told from text.
+  assert.deepEqual(secrets, [key, lines[0], lines[1]]);
+  assert.equal(redact(key, secrets), "[removed]\n");
+  assert.equal(redact(`a ${lines[1]} b`, secrets), "a [removed] b");
+  assert.equal(redact("-----BEGIN KEY-----", secrets), "-----BEGIN KEY-----");
+  // A line that ends in `=`, before a line break.
+  assert.equal(redact("x AbCd1234EfGh==\ny", ["AbCd1234EfGh=="]), "x [removed]\ny");
 });
 
 test("a secret too short to be told from text is refused", () => {
@@ -618,6 +649,41 @@ test("nothing is written without the list of the run's secrets", (t) => {
   assert.ok(!readFileSync(join(dir, "report.json"), "utf8").includes(plain));
 });
 
+test("a text that was redacted stays as it is", () => {
+  for (const text of [
+    "Authorization: Bearer +access code token",
+    "code=Authorization: Bearer +code: \n\n' + '\"bearer ",
+    `"Authorization: Bearer +/s/\\n`,
+  ]) {
+    const once = redact(text);
+    assert.match(once, /\[removed\]/);
+    assert.equal(redact(once), once, text);
+  }
+  // Texts from the pieces that the patterns look for.
+  const pieces = [
+    "code", "code=", "code: ", "token=", "token: ", "bearer ", "Bearer ", "Authorization: Bearer ", "/s/", "%2Fs%2F",
+    "Cookie: ", "access code is ", "access_code=", "'", '"', "\\", '\\"', "%22", "\n", "\\n", " ", "+", "' + '", "abc1",
+    "4711abc", jwt, "a".repeat(28), "&", ".", "=", "{", "[removed]", "?code=", plain,
+  ];
+  let seed = 1;
+  const next = (below) => (seed = (seed * 48271) % 2147483647) % below;
+  for (let i = 0; i < 20_000; i++) {
+    const text = Array.from({ length: 1 + next(9) }, () => pieces[next(pieces.length)]).join("");
+    const once = redact(text, [plain]);
+    // `checkLogs` doesn't know the secrets.
+    assert.equal(redact(once), once, JSON.stringify(text));
+  }
+});
+
+test("a report with many texts and secrets is written at once", (t) => {
+  const made = report();
+  made.cells.forEach((c) => (c.reason = "nothing to see"));
+  const secrets = Array.from({ length: 2000 }, (_, i) => `${plain}-${i}`);
+  const before = Date.now();
+  writeReport(folder(t), made, secrets);
+  assert.ok(Date.now() - before < 3000, `${Date.now() - before} ms`);
+});
+
 test("no text makes redact slow", () => {
   const texts = [
     "access_code=abc1\n" + "%20".repeat(17) + "|",
@@ -632,6 +698,8 @@ test("no text makes redact slow", () => {
     "Bearer abcd1234" + "\nabcd1234".repeat(10_000) + "|",
     "' + ".repeat(30_000),
     "a1\\n".repeat(30_000),
+    "&#".repeat(40_000),
+    "=\\".repeat(40_000),
   ];
   for (const text of texts) {
     const before = Date.now();

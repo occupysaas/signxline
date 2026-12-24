@@ -29,6 +29,8 @@ import { readCheckout } from "./lib/checkout.mjs";
 import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
+import { keySecrets } from "./lib/results.mjs";
+import { hide, keep } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -244,6 +246,9 @@ async function makeSecrets(project, image, dir) {
   ]);
   await run("tar", ["-xf", "-", "--no-same-owner", "-C", server], { input: stdout });
   await rename(join(server, "ca.crt"), join(trust, "ca.crt"));
+  for (const file of ["tls.key", "master_key"]) {
+    keep(...keySecrets(await readFile(join(server, file), "utf8")));
+  }
 
   // In the form in which DocuSign gives out such keys, which all SDKs read.
   const app = generateKeyPairSync("rsa", {
@@ -251,6 +256,7 @@ async function makeSecrets(project, image, dir) {
     publicKeyEncoding: { type: "spki", format: "pem" },
     privateKeyEncoding: { type: "pkcs1", format: "pem" },
   });
+  keep(...keySecrets(app.privateKey));
   const [account, user, key] = [randomUUID(), randomUUID(), randomUUID()];
   const scopes = ["signature", "impersonation"];
   // JSON is YAML too.
@@ -531,7 +537,7 @@ try {
   }
 } catch (error) {
   if (!signalled) {
-    console.error(error instanceof Failed ? `FAILED  ${error.message}` : error.message);
+    console.error(hide(error instanceof Failed ? `FAILED  ${error.message}` : error.message));
   }
   process.exitCode = error instanceof CannotStart ? 2 : 1;
 }
