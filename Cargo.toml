@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-api", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -19,6 +19,7 @@ signxline-oauth = { path = "crates/signxline-oauth" }
 signxline-apitool = { path = "crates/signxline-apitool" }
 signxline-connect = { path = "crates/signxline-connect" }
 signxline-convert = { path = "crates/signxline-convert" }
+signxline-mail = { path = "crates/signxline-mail" }
 signxline-api = { path = "crates/signxline-api" }
 
 tokio = { version = "1.54", features = ["full"] }
@@ -36,6 +37,8 @@ object_store = { version = "0.14", features = ["aws"] }
 # As object_store builds it: rustls with aws-lc-rs and the system's roots. No
 # `system-proxy`.
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+# SMTP and MIME. Not `tracing`: it logs whole mails, with their links.
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 aes-gcm = "0.11"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 argon2 = "0.6"

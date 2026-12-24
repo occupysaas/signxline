@@ -1,0 +1,25 @@
+[package]
+name = "signxline-mail"
+description = "signxline mails: their texts, SMTP and a driver that writes files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+lettre.workspace = true
+serde.workspace = true
+signxline-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true

@@ -165,6 +165,17 @@ key for the JWT grant.
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
   to convert, 120 s at most. A shutdown gives running requests 30 s; a send it
   cuts off has sent nothing.
+- **Mail.** The `email` section says how invitations and notices are sent.
+  `driver: smtp` needs `from` and `host`, and usually `user` and `password`
+  (`SIGNXLINE_EMAIL__PASSWORD`; put a password of digits alone in quotes).
+  `tls` is `starttls` (the default, port 587) or `implicit` (port 465), and the
+  server's certificate must be valid for `host` and trusted by the system. A
+  server that doesn't offer TLS gets no mail. `tls: none` is for a server on
+  `127.0.0.1` or `::1` only. `driver: log` sends nothing and writes each mail to
+  an `.eml` file in `dir` (`./data/mail`), a folder that nobody else may be able
+  to open. It is the default in `dev` mode; in `prod` mode `serve` refuses to
+  start until a driver is chosen. **A link in a mail is a key to its envelope:**
+  treat those files and the mail server's archive accordingly.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

@@ -5,8 +5,8 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, ConnectConfig, ConvertConfig, HostsConfig, Mode, TlsConfig,
-    check_serve_config, dev_http, load_config,
+    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, TlsConfig,
+    check_serve_config, dev_http, email_config, load_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -233,6 +233,7 @@ fn serve_refuses_plain_http_in_prod() {
 
     // With `server.tls`, prod is accepted on any address.
     c.server.tls = tls();
+    c.email = Some(EmailConfig::dev());
     for listen in ["127.0.0.1:8443", "0.0.0.0:8443", "[::]:8443"] {
         c.server.listen = listen.parse().unwrap();
         check_serve_config(&c).unwrap();
@@ -632,4 +633,67 @@ fn convert_checked() {
         assert!(error.contains(&format!("convert.{key}")), "{error}");
         assert!(!error.contains("marker"), "{error}");
     }
+}
+
+#[test]
+fn email_needs_a_driver_outside_dev_mode() {
+    let mut c = serving();
+    assert_eq!(c.email, None);
+    // In dev mode the mails become files.
+    let email = email_config(&c).unwrap();
+    assert_eq!(email.driver, signxline_mail::Driver::Log);
+    assert_eq!(email.dir, std::path::Path::new("./data/mail"));
+    check_serve_config(&c).unwrap();
+
+    c.server.mode = Mode::Prod;
+    c.server.tls = tls();
+    let err = refused(&c);
+    assert!(err.contains("email.driver"), "{err}");
+    assert_eq!(email_config(&c).unwrap_err().to_string(), err);
+    // Chosen, `log` is fine there too.
+    c.email = Some(EmailConfig::dev());
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn email_section_loads() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "server:\n  mode: dev\nhosts:\n  oauth: [localhost]\n  rest: [localhost]\n\
+             email:\n  driver: smtp\n  from: signxline <sign@example.test>\n  \
+             host: mail.example.test\n  tls: implicit\n  user: app\n",
+        )?;
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "mail-hunter2");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        check_serve_config(&cfg).unwrap();
+        let email = email_config(&cfg).unwrap();
+        assert_eq!(email.tls, signxline_mail::Tls::Implicit);
+        assert_eq!(email.password.unwrap().expose(), "mail-hunter2");
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("mail-hunter2"), "{shown}");
+
+        // Plain SMTP leaves this machine only over TLS, in dev mode too.
+        jail.set_env("SIGNXLINE_EMAIL__TLS", "none");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert!(refused(&cfg).contains("email.tls"));
+        jail.set_env("SIGNXLINE_EMAIL__HOST", "127.0.0.1");
+        check_serve_config(&load_config(Some("c.yaml".as_ref())).unwrap()).unwrap();
+
+        // Digits alone are read as a number, without their leading zero.
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "08675309");
+        let err = load_config(Some("c.yaml".as_ref()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quotes") && !err.contains("8675309"), "{err}");
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "\"08675309\"");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.email.unwrap().password.unwrap().expose(), "08675309");
+
+        // No driver is chosen here, and it isn't guessed.
+        jail.create_file("bad.yaml", "email:\n  from: sign@example.test\n")?;
+        let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("driver"), "{err}");
+        Ok(())
+    });
 }

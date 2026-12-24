@@ -1,0 +1,203 @@
+//! What the mails say. The wording is signxline's own.
+
+use signxline_core::mail::MailKind;
+
+use crate::Message;
+use crate::message::breaks_line;
+
+/// What a mail tells. All of it is text: markup in it is shown, not used.
+/// It has no `Debug`, because of the link and the reason.
+#[derive(Clone, Copy)]
+pub struct Vars<'a> {
+    /// The name of the account the envelope was sent from.
+    pub account: &'a str,
+    /// The name of the user who sent it.
+    pub sender: &'a str,
+    /// The recipient the mail is about: the one who is invited, the one who
+    /// declined, or the one who no longer has to act.
+    pub recipient: &'a str,
+    /// The envelope's subject, or the recipient's own.
+    pub subject: &'a str,
+    /// The sender's message; an invitation shows it, if it isn't blank.
+    pub body: &'a str,
+    /// Where to sign; only an invitation shows it.
+    pub link: Option<&'a str>,
+    /// Why someone declined; only `Declined` shows it. **For the sender's mail
+    /// only:** pass `None` for everyone else.
+    pub reason: Option<&'a str>,
+}
+
+/// The mail of this kind to `to`, an address and a name.
+pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: String) -> Message {
+    let (to, to_name) = (one_line(to.0), one_line(to.1));
+    let [account, sender, recipient, subject] =
+        [vars.account, vars.sender, vars.recipient, vars.subject].map(one_line);
+    let vars = Vars {
+        account: &account,
+        sender: &sender,
+        recipient: &recipient,
+        subject: &subject,
+        ..*vars
+    };
+    let blocks = blocks(kind, &to_name, &vars);
+    Message {
+        subject: subject_line(kind, &vars),
+        text: text(&blocks),
+        html: html(&blocks),
+        to,
+        to_name,
+        message_id,
+    }
+}
+
+/// A part of a mail, the same in both forms.
+enum Block<'a> {
+    Paragraph(String),
+    /// Someone's own words, below a line that says whose.
+    Quote(String, &'a str),
+    /// A link, with the words of its button.
+    Link(&'static str, &'a str),
+}
+
+fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
+    let Vars {
+        sender,
+        recipient,
+        subject,
+        ..
+    } = vars;
+    match kind {
+        MailKind::Invitation if subject.trim().is_empty() => format!("Documents from {sender}"),
+        MailKind::Invitation => (*subject).to_owned(),
+        MailKind::Declined => format!("{recipient} declined to sign: {subject}"),
+        MailKind::Voided => format!("Cancelled by {sender}: {subject}"),
+    }
+}
+
+fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> {
+    use Block::{Link, Paragraph, Quote};
+    let Vars {
+        account,
+        sender,
+        recipient,
+        subject,
+        ..
+    } = vars;
+    let quote = |title: String, words: Option<&'a str>| {
+        let words = words.filter(|words| !words.trim().is_empty());
+        words.map(|words| Quote(title, words))
+    };
+    let greeting = |name: &str| {
+        let name = name.trim();
+        let space = if name.is_empty() { "" } else { " " };
+        Paragraph(format!("Hello{space}{name},"))
+    };
+    let mut out = Vec::new();
+    match kind {
+        MailKind::Invitation => {
+            out.push(greeting(recipient));
+            out.push(Paragraph(format!(
+                "{sender} ({account}) has sent you “{subject}” and is waiting for you to go \
+                 through it."
+            )));
+            out.extend(quote(format!("Message from {sender}:"), Some(vars.body)));
+            if let Some(link) = vars.link {
+                out.push(Paragraph(
+                    "Follow this link to read the documents and do your part:".to_owned(),
+                ));
+                out.push(Link("Open the documents", link));
+                out.push(Paragraph(
+                    "The link is meant for you alone. Whoever has it can act in your name, so \
+                     please don't pass this mail on."
+                        .to_owned(),
+                ));
+            }
+            out.push(Paragraph(
+                "Were you not expecting this? Ask the sender in another way before you open \
+                 anything."
+                    .to_owned(),
+            ));
+        }
+        MailKind::Declined => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!(
+                "{recipient} declined to sign “{subject}”, sent by {sender} ({account})."
+            )));
+            out.extend(quote(format!("Reason given by {recipient}:"), vars.reason));
+            out.push(Paragraph(format!(
+                "That ends it for everyone: nobody can sign these documents any more. To try \
+                 again, {sender} has to send them anew."
+            )));
+        }
+        MailKind::Voided => {
+            out.push(greeting(recipient));
+            out.push(Paragraph(format!(
+                "{sender} ({account}) has cancelled “{subject}”."
+            )));
+            out.push(Paragraph(
+                "You don't need to do anything. Links from earlier mails about it no longer \
+                 work."
+                    .to_owned(),
+            ));
+        }
+    }
+    out
+}
+
+fn text(blocks: &[Block<'_>]) -> String {
+    let blocks = blocks.iter().map(|block| match block {
+        Block::Paragraph(words) => words.clone(),
+        Block::Quote(title, words) => format!("{title}\n{words}"),
+        Block::Link(_, link) => (*link).to_owned(),
+    });
+    blocks.collect::<Vec<_>>().join("\n\n") + "\n"
+}
+
+fn html(blocks: &[Block<'_>]) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"></head>\n\
+         <body style=\"font-family: sans-serif; font-size: 16px; line-height: 1.5; \
+         color: #1a1a1a; max-width: 36em\">\n",
+    );
+    for block in blocks {
+        out += &match block {
+            Block::Paragraph(words) => format!("<p>{}</p>\n", escape(words)),
+            Block::Quote(title, words) => format!(
+                "<p>{}</p>\n<blockquote style=\"white-space: pre-wrap; margin: 0 0 1em; \
+                 padding-left: 1em; border-left: 3px solid #767676\">{}</blockquote>\n",
+                escape(title),
+                escape(words)
+            ),
+            // The address too, for those who want to see it or copy it.
+            Block::Link(words, link) => {
+                let link = escape(link);
+                format!(
+                    "<p><a href=\"{link}\" style=\"display: inline-block; padding: 0.6em 1.2em; \
+                     background: #1a4f8b; color: #ffffff\">{words}</a></p>\n\
+                     <p style=\"word-break: break-all\">{link}</p>\n"
+                )
+            }
+        };
+    }
+    out + "</body>\n</html>\n"
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out += "&amp;",
+            '<' => out += "&lt;",
+            '>' => out += "&gt;",
+            '"' => out += "&quot;",
+            '\'' => out += "&#39;",
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A space for each character that would end a line.
+fn one_line(text: &str) -> String {
+    text.replace(breaks_line, " ")
+}

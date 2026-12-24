@@ -41,3 +41,14 @@ hosts:
 #   gotenberg_url: http://gotenberg:3000
 #   timeout_secs: 30               # one document; for more raise Gotenberg's --api-timeout too
 #   max_output_bytes: 52428800     # the largest PDF taken from it
+# Mails to recipients. In dev mode, without this section, each mail becomes an
+# .eml file in ./data/mail and none is sent. The files hold working links.
+# email:
+#   driver: smtp                   # or log, which writes the files
+#   from: signxline <sign@example.com>
+#   host: mail.example.com
+#   port: 587                      # the default for starttls; 465 for implicit
+#   tls: starttls                  # or implicit; none is for a server on 127.0.0.1 or ::1 only
+#   user: signxline                # leave out both if the server asks for none
+#   password: "..."                # or SIGNXLINE_EMAIL__PASSWORD
+#   dir: ./data/mail               # for log; nobody else may be able to open it (mode 0700)
