@@ -8,6 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readCheckout } from "./checkout.mjs";
 import { fetchSource } from "./source.mjs";
 
 const harness = fileURLToPath(new URL("..", import.meta.url));
@@ -52,11 +53,34 @@ export function dockerInFront(dir, script) {
   return `${bin}${delimiter}${process.env.PATH}`;
 }
 
+const git = (dir, ...args) =>
+  execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], {
+    encoding: "utf8",
+  }).trim();
+
+export function commitAll(dir) {
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "--no-gpg-sign", "-m", "test");
+  return git(dir, "rev-parse", "HEAD");
+}
+
+// A checkout of signxline, as far as the harness looks at it. Gives its commit.
+export function checkout(root) {
+  mkdirSync(join(root, "crates/one"), { recursive: true });
+  cpSync(join(harness, "../../.dockerignore"), join(root, ".dockerignore"));
+  writeFileSync(join(root, ".gitignore"), "*.log\n");
+  writeFileSync(join(root, "Dockerfile"), "FROM scratch\n");
+  writeFileSync(join(root, "crates/one/lib.rs"), "");
+  git(root, "init", "-q");
+  return commitAll(root);
+}
+
 // A copy of the harness with one language, whose repository holds one file.
 // `build` is what its build.sh does. Nothing of it is in the working copy.
 export async function harnessWith(t, language, build) {
   const dir = folder(t);
-  const copy = join(dir, "harness");
+  const root = join(dir, "checkout");
+  const copy = join(root, "tests/conformance");
   mkdirSync(join(copy, language), { recursive: true });
   for (const name of ["run.mjs", "lib", "compose.yaml", "compose.podman.yaml", "server.yaml", "pins.toml"]) {
     cpSync(join(harness, name), join(copy, name), { recursive: true });
@@ -67,14 +91,8 @@ export async function harnessWith(t, language, build) {
   const repository = join(dir, "repository");
   mkdirSync(repository);
   writeFileSync(join(repository, "Example"), "unchanged\n");
-  const git = (...args) =>
-    execFileSync("git", ["-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], {
-      encoding: "utf8",
-    }).trim();
-  git("init", "-q");
-  git("add", "-A");
-  git("commit", "-q", "--no-gpg-sign", "-m", "test");
-  const commit = git("rev-parse", "HEAD");
+  git(repository, "init", "-q");
+  const commit = commitAll(repository);
   const pins = readFileSync(join(copy, "pins.toml"), "utf8");
   const pinned = new RegExp(`(\\[${language}\\]\\n.*\\ncommit = ")[0-9a-f]{40}`);
   assert.match(pins, pinned);
@@ -83,17 +101,22 @@ export async function harnessWith(t, language, build) {
   const cache = join(dir, "cache");
   const source = join(cache, "sources", language);
   await fetchSource(source, repository, commit);
-  const prepared = { server: signxlineImage(), runners: { [language]: runnerImage() } };
+  checkout(root);
+  const prepared = {
+    server: signxlineImage(),
+    checkout: await readCheckout(root),
+    runners: { [language]: runnerImage() },
+  };
   writeFileSync(join(cache, "prepared.json"), JSON.stringify(prepared));
 
   const temporary = join(dir, "tmp");
   mkdirSync(temporary);
-  return { dir, copy, cache, source, temporary, language };
+  return { dir, root, copy, cache, source, temporary, language };
 }
 
-// Starts a run. `ended` gives its status and output, `until` waits for a text in it.
-export function start({ copy, cache, temporary, language }, env = {}) {
-  const child = spawn(process.execPath, [join(copy, "run.mjs"), "run", "--lang", language], {
+// Starts a run, or another command. `ended` gives its status and output, `until` waits for a text in it.
+export function start({ copy, cache, temporary, language }, env = {}, command = "run") {
+  const child = spawn(process.execPath, [join(copy, "run.mjs"), command, "--lang", language], {
     env: { ...process.env, SIGNXLINE_IMAGE: "", CONFORMANCE_CACHE: cache, TMPDIR: temporary, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -138,4 +161,21 @@ export function leftovers(project, temporary) {
     }
   }
   return found;
+}
+
+// Removes what a test left behind on purpose.
+export function removeAll(project) {
+  const kinds = [
+    [["ps", "-a"], ["rm", "-f", "-v"]],
+    [["network", "ls"], ["network", "rm"]],
+    [["volume", "ls"], ["volume", "rm"]],
+  ];
+  for (const [list, remove] of kinds) {
+    for (const label of [`com.docker.compose.project=${project}`, `org.signxline.conformance=${project}`]) {
+      const ids = docker(...list, "-q", "--filter", `label=${label}`).split("\n").filter(Boolean);
+      if (ids.length > 0) {
+        docker(...remove, ...ids);
+      }
+    }
+  }
 }

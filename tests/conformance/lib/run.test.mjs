@@ -1,10 +1,13 @@
 // Runs the whole harness, with an example of the tests' own in the place of a language.
 
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { docker, dockerInFront, folder, harnessWith, leftovers, start } from "./fixture.mjs";
+import {
+  docker, dockerInFront, folder, harnessWith, leftovers, removeAll, runnerImage, signxlineImage, start,
+} from "./fixture.mjs";
 
 // What a language's program does first: it gets a token with the JWT grant, is
 // told the address of the REST API, and uses it as it is, without a port.
@@ -119,6 +122,123 @@ for (const [what, setting] of [
   });
 }
 
+test("a network joined while the examples run fails the run", async (t) => {
+  const harness = await harnessWith(t, "node", "until test -e /build/go; do sleep 0.1; done");
+  const run = start(harness);
+  await run.until("isolation: checked");
+  const [normal, node] = [`${run.project()}-test-normal`, `${run.project()}-node-1`];
+  docker("network", "create", normal);
+  t.after(() => docker("network", "rm", normal));
+  docker("network", "connect", normal, node);
+  docker("exec", node, "touch", "/build/go");
+  const { status, out } = await run.ended;
+  assert.match(out, new RegExp(`node: built\nFAILED  These containers have a network or a port .*: ${node}$`, "m"));
+  assert.doesNotMatch(out, /RESULT/);
+  assert.equal(status, 1);
+  assertGone(run, harness);
+});
+
+for (const [what, build, expected, status] of [
+  ["a signal", "sleep 300", /^Stopping/m, 130],
+  ["another failure", "echo broken >&2; exit 7", /bash: exit status 7: [^]*broken/, 1],
+  ["a run without a failure", "true", /NOT A RESULT/, 1],
+]) {
+  test(`a clean-up that fails after ${what} is told, and hides nothing`, async (t) => {
+    const harness = await harnessWith(t, "node", build);
+    const PATH = dockerInFront(
+      harness.dir, `if [ "$1" = rm ]; then echo "no way to remove it" >&2; exit 1; fi\nexec "$REAL" "$@"`,
+    );
+    const run = start(harness, { PATH });
+    await run.until("isolation: checked");
+    const project = run.project();
+    t.after(() => removeAll(project));
+    if (what === "a signal") {
+      run.child.kill("SIGINT");
+    }
+    const result = await run.ended;
+    assert.match(result.out, new RegExp(`CLEAN-UP FAILED  ${project} left behind: container \\w+`));
+    assert.match(result.out, /no way to remove it/);
+    assert.match(result.out, expected);
+    assert.equal(result.status, status);
+    // What it tells the person to do does remove everything.
+    const commands = result.out.split("Remove it with:\n\n")[1].match(/^  docker .*$/gm).join("\n");
+    assert.notDeepEqual(leftovers(project, harness.temporary), []);
+    execFileSync("sh", ["-ec", commands], { stdio: "pipe" });
+    assertGone(run, harness);
+  });
+}
+
+test("Podman's service without a socket is stopped, and the run with it", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  // Docker becomes Podman for this test. The run ends before that matters.
+  const PATH = dockerInFront(harness.dir, `case "$1" in
+    --version) echo "podman version 6" ;; *) exec "$REAL" "$@" ;;
+  esac`);
+  const pid = join(harness.dir, "pid");
+  writeFileSync(join(harness.dir, "bin/podman"), `#!/bin/sh
+    if [ "$1" = unshare ]; then exit; fi
+    echo $$ > '${pid}'
+    exec sleep 300\n`, { mode: 0o755 });
+  const run = start(harness, { PATH });
+  const { status, out } = await run.ended;
+  assert.match(out, /Podman's service .* no socket after 10 s/);
+  assert.equal(status, 2, out);
+  assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), /ESRCH/);
+  assertGone(run, harness);
+});
+
+test("Podman as root is refused", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const PATH = dockerInFront(
+    harness.dir, 'if [ "$1" = --version ]; then echo "podman version 6"; else exec "$REAL" "$@"; fi',
+  );
+  const script = "#!/bin/sh\necho 'Error: please use unshare with rootless' >&2\nexit 125\n";
+  writeFileSync(join(harness.dir, "bin/podman"), script, { mode: 0o755 });
+  const { status, out } = await start(harness, { PATH }).ended;
+  assert.match(out, /^Podman as root/);
+  assert.equal(status, 2, out);
+});
+
+test("an image of another program than the checkout is refused, unless it is named", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const id = (name) => docker("image", "inspect", "-f", "{{.Id}}", name);
+  const file = join(harness.root, "crates/one/lib.rs");
+  // `docker build` only names an image that is there.
+  const build = (more = "") => dockerInFront(folder(t), `if [ "$1" != build ]; then exec "$REAL" "$@"; fi
+    ${more}
+    case "$3" in *-server) id='${id(signxlineImage())}' ;; *) id='${id(runnerImage())}' ;; esac
+    while [ "$1" != --iidfile ]; do shift; done
+    echo "$id" > "$2"`);
+  const run = (env) => start(harness, env).ended;
+
+  writeFileSync(file, "changed");
+  const old = await run();
+  assert.match(old.out, /built from commit [0-9a-f]{40}, and this checkout .*:\n\n  make conformance-prepare LANG=node\n/);
+  assert.equal(old.status, 2, old.out);
+  assert.deepEqual(readdirSync(harness.temporary), []);
+
+  const prepared = await start(harness, { PATH: build() }, "prepare").ended;
+  assert.equal(prepared.status, 0, prepared.out);
+  const fresh = await run();
+  assert.equal(fresh.status, 3, fresh.out);
+  assert.match(fresh.out, /NOT A RESULT: .*built from commit [0-9a-f]{40} with uncommitted changes/);
+
+  writeFileSync(file, "changed again");
+  assert.equal((await run()).status, 2);
+  const named = await run({ SIGNXLINE_IMAGE: signxlineImage() });
+  assert.equal(named.status, 3, named.out);
+  assert.match(named.out, /NOT A RESULT: .*SIGNXLINE_IMAGE=\S+, which may be another program than this checkout/);
+
+  const during = await start(harness, { PATH: build(`echo more >> '${file}'`) }, "prepare").ended;
+  assert.match(during.out, /changed while the image was built/);
+  assert.equal(during.status, 1);
+
+  rmSync(join(harness.root, ".git"), { recursive: true });
+  const unknown = await run();
+  assert.match(unknown.out, /Can't tell which program this checkout holds/);
+  assert.equal(unknown.status, 2);
+});
+
 test("missing images: exit 2 within 10 s, with the command to run", async (t) => {
   const harness = await harnessWith(t, "node", "true");
   const attempt = async (env, message) => {
@@ -134,7 +254,9 @@ test("missing images: exit 2 within 10 s, with the command to run", async (t) =>
     new RegExp(`Missing: the image of signxline, the source for node, the image for node\\. .*${command}`));
   await attempt({ SIGNXLINE_IMAGE: "signxline-conformance-none" }, new RegExp(`Missing: the image of signxline\\. .*${command}`));
   // An engine that doesn't answer.
-  await attempt({ PATH: dockerInFront(harness.dir, "exec sleep 60") }, /Docker, or Podman .* is needed: .*no end after 5 s/);
+  const silent = /Docker, or Podman .* is needed: .*no end after 5 s/;
+  await attempt({ PATH: dockerInFront(folder(t), "exec sleep 60") }, silent);
+  await attempt({ PATH: dockerInFront(folder(t), 'if [ "$1" = image ]; then exec sleep 60; fi\nexec "$REAL" "$@"') }, silent);
 });
 
 // The names of the volumes of a run's containers, also of those without a label.

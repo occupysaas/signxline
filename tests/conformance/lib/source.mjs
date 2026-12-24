@@ -17,7 +17,7 @@ const FOLDER = "40000";
 const MODULE = "160000";
 
 // Git without the settings, hooks, credentials and questions of whoever runs this.
-function git(dir, args, options) {
+export function git(dir, args, options) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
   Object.assign(env, {
     GIT_CONFIG_GLOBAL: "/dev/null",

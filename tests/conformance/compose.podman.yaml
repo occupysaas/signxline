@@ -1,5 +1,7 @@
 # For Podman, which has no isolated gateway and refuses the option (as in
-# examples/compose.podman.yaml). The networks are internal there too.
+# examples/compose.podman.yaml). The networks are internal there too, but with a
+# Podman that runs as root a container may reach services on the host through
+# the gateway's address. So `run.mjs` takes only a Podman without root.
 networks:
   examples:
     driver_opts: !reset {}

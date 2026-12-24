@@ -123,7 +123,7 @@ If one of these commands failed the first time, and only while there is no data
 yet, run `docker compose down -v`, delete `secrets` and start again: on a real
 installation the same steps destroy the documents, the database and the key.
 
-The last command answers `{"blobs":"ok","store":"ok"}`. Add an account and a
+The `curl` command answers `{"blobs":"ok","store":"ok"}`. Add an account and a
 user, whose password is the one in `secrets/admin_password`:
 
 ```bash

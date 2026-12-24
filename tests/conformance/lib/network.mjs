@@ -46,7 +46,9 @@ async function closed(id, project) {
   const [network] = await inspect("network", [id]);
   const labels = network.Labels ?? network.labels ?? {};
   // An internal network still has an address of the host, unless Docker is told
-  // otherwise. Podman has no such setting.
+  // otherwise. Podman has no such setting. Without root that address belongs to
+  // a place of its own, where the host's services aren't. With root a container
+  // could reach them, so `run.mjs` refuses such a Podman.
   const isolated =
     (await isPodman()) || network.Options?.["com.docker.network.bridge.gateway_mode_ipv4"] === "isolated";
   return (
@@ -162,18 +164,19 @@ export async function probe(project, image) {
     }
     const [{ NetworkSettings }] = await inspect("container", [outside]);
     const address = NetworkSettings.Networks[outside].Gateway;
-    // The host side of the containers of a Podman without root is a place of its own.
-    const rootless = (await isPodman()) && process.getuid() !== 0;
-    const place = rootless ? ["podman", "unshare", "--rootless-netns"] : [];
+    // The host side of Podman's containers is a place of its own.
+    const place = (await isPodman()) ? ["podman", "unshare", "--rootless-netns"] : [];
     const script = fileURLToPath(new URL("listener.mjs", import.meta.url));
     const [program, ...args] = [...place, process.execPath, script, address];
     listener = await serve(program, args);
     return await probeAgainst(project, { address, port: listener.line }, control);
   } finally {
     listener?.stop();
+    // An error here must not hide the one before it. The clean-up of the run
+    // removes what is still there, and tells if it can't.
     for (const name of [outside, control]) {
-      await run("docker", ["rm", "-f", "-v", name], { check: false });
-      await run("docker", ["network", "rm", name], { check: false });
+      await run("docker", ["rm", "-f", "-v", name], { check: false }).catch(() => {});
+      await run("docker", ["network", "rm", name], { check: false }).catch(() => {});
     }
   }
 }

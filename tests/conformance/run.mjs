@@ -6,15 +6,16 @@
 //   node run.mjs run [--lang <language>] [--scenario <1 to 13>]
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
-// round. The Makefile has a target for each. Works with Docker and with Podman
-// as `docker`, on Linux.
+// round. The Makefile has a target for each. Works with Docker, and with Podman
+// without root as `docker`, on Linux.
 //
-// Environment: SIGNXLINE_IMAGE, an image to test instead of one built from this
-// checkout; CONFORMANCE_CACHE, the folder for what `prepare` fetches (.cache
-// here).
+// Environment: SIGNXLINE_IMAGE, an image to test instead of the one built from
+// this checkout, whatever program is in it; CONFORMANCE_CACHE, the folder for
+// what `prepare` fetches (.cache here).
 //
 // Exit status: 0 if every cell that was asked for passed, 1 if one failed or the
-// run was stopped by a check, 2 if it could not start, 3 if nothing was tested.
+// run was stopped by a check or couldn't remove what it made, 2 if it could not
+// start, 3 if nothing was tested.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -24,6 +25,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { readCheckout } from "./lib/checkout.mjs";
 import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
@@ -55,20 +57,36 @@ async function readPrepared() {
 // The ID of an image on this machine, or null. A name can get another image
 // at any time, by a second checkout for example; an ID can't.
 async function imageId(name) {
-  const { status, stdout } = await run("docker", ["image", "inspect", "-f", "{{.Id}}", name], {
-    check: false,
-    timeout: 5000,
-  });
+  const args = ["image", "inspect", "-f", "{{.Id}}", name];
+  const { status, stdout } = await engine(run("docker", args, { check: false, timeout: 5000 }));
   return status === 0 ? stdout.toString().trim() : null;
 }
 
-async function needDocker() {
+// What the engine answers, or the reason why nothing can start.
+async function engine(answer) {
   try {
-    await docker(["ps", "-q"], { timeout: 5000 });
+    return await answer;
   } catch (error) {
     throw new CannotStart(`Docker, or Podman as \`docker\`, is needed: ${error.message}`);
   }
 }
+
+async function needDocker() {
+  await engine(docker(["ps", "-q"], { timeout: 5000 }));
+  if (await engine(isPodman())) {
+    // Podman refuses this command as root, and on another machine. `podman
+    // info` says it too, but can take many seconds.
+    const { status } = await engine(run("podman", ["unshare", "true"], { check: false, timeout: 5000 }));
+    if (status !== 0) {
+      throw new CannotStart(
+        "Podman as root can't cut the examples off from this machine's own services. " +
+          "Use Podman without root, on this machine, or Docker.",
+      );
+    }
+  }
+}
+
+const programOf = ({ commit, changed }) => `commit ${commit}${changed ? " with uncommitted changes" : ""}`;
 
 // --- Prepare
 
@@ -97,7 +115,12 @@ async function prepare(languages) {
     console.log("server: SIGNXLINE_IMAGE is set, so no image is built");
   } else {
     console.log("server: building the image from this checkout, which can take a while");
-    prepared.server = await build("signxline-conformance-server", root);
+    const checkout = await readCheckout(root);
+    const server = await build("signxline-conformance-server", root);
+    if ((await readCheckout(root)).content !== checkout.content) {
+      throw new Error("The checkout was changed while the image was built, so nobody knows what is in it. Start again.");
+    }
+    Object.assign(prepared, { server, checkout });
   }
   if (!(await imageId(pins.images.gotenberg))) {
     console.log("gotenberg: fetching the image");
@@ -142,10 +165,29 @@ async function findImages(languages, pins) {
       images.runners[language] = await find(`for ${language}`, prepared.runners[language]);
     }
   }
+  const one = languages.length === 1 ? ` LANG=${languages[0]}` : "";
+  const first = `Run this first:\n\n  make conformance-prepare${one}\n`;
   if (missing.length > 0) {
-    const one = languages.length === 1 ? ` LANG=${languages[0]}` : "";
-    throw new CannotStart(`Missing: ${missing.join(", ")}. Run this first:\n\n  make conformance-prepare${one}\n`);
+    throw new CannotStart(`Missing: ${missing.join(", ")}. ${first}`);
   }
+  if (process.env.SIGNXLINE_IMAGE) {
+    images.program = `SIGNXLINE_IMAGE=${process.env.SIGNXLINE_IMAGE}, which may be another program than this checkout`;
+    return images;
+  }
+  // A result for an older image would say nothing about this checkout.
+  const checkout = await readCheckout(root).catch((error) => {
+    throw new CannotStart(`Can't tell which program this checkout holds: ${error.message}`);
+  });
+  if (prepared.checkout?.content !== checkout.content) {
+    const why = prepared.checkout
+      ? `The image of signxline was built from ${programOf(prepared.checkout)}, and this checkout holds another program.`
+      : "Nothing says which program the image of signxline holds.";
+    throw new CannotStart(
+      `${why} ${first}\n` +
+        `To test that image all the same, name it: SIGNXLINE_IMAGE=${images.server}`,
+    );
+  }
+  images.program = `built from ${programOf(prepared.checkout)}`;
   return images;
 }
 
@@ -232,6 +274,10 @@ async function podmanSocket(dir) {
   for (let i = 0; i < 100 && !existsSync(socket); i++) {
     await sleep(100);
   }
+  if (!existsSync(socket)) {
+    stop();
+    throw new CannotStart("Podman's service (`podman system service`) has no socket after 10 s");
+  }
   return { host: `unix://${socket}`, stop };
 }
 
@@ -244,38 +290,68 @@ function composeArgs(project, podman, profiles) {
   ];
 }
 
-// Removes everything that has the run's name, whoever made it. `docker compose
-// down` isn't enough: a run can be stopped while Compose is still creating
-// things.
-async function sweep(project) {
-  const kinds = [
-    ["container", ["ps", "-a", "-q"], ["rm", "-f", "-v"]],
-    ["network", ["network", "ls", "-q"], ["network", "rm"]],
-    ["volume", ["volume", "ls", "-q"], ["volume", "rm"]],
-  ];
-  const labels = [`com.docker.compose.project=${project}`, `${LABEL}=${project}`];
-  let left;
-  for (let round = 0; round < 10; round++) {
-    left = [];
-    for (const [kind, list, remove] of kinds) {
-      for (const label of labels) {
-        const ids = (await docker([...list, "--filter", `label=${label}`])).split("\n").filter(Boolean);
-        if (ids.length > 0) {
-          left.push(...ids.map((id) => `${kind} ${id}`));
-          if (kind === "container") {
-            // At once. Podman would first wait for each to end by itself.
-            await run("docker", ["kill", ...ids], { check: false });
-          }
-          await run("docker", [...remove, ...ids], { check: false });
-        }
-      }
+// What a run can leave on this machine, in the order in which it can be removed.
+const KINDS = [
+  { kind: "container", list: ["ps", "-a", "-q"], remove: ["rm", "-f", "-v"] },
+  { kind: "network", list: ["network", "ls", "-q"], remove: ["network", "rm"] },
+  { kind: "volume", list: ["volume", "ls", "-q"], remove: ["volume", "rm"] },
+];
+
+// Everything that has the run's name, whoever made it.
+async function findLeft(project) {
+  const left = [];
+  for (const { kind, list, remove } of KINDS) {
+    const ids = new Set();
+    for (const label of [`com.docker.compose.project=${project}`, `${LABEL}=${project}`]) {
+      const found = await docker([...list, "--filter", `label=${label}`]);
+      found.split("\n").filter(Boolean).forEach((id) => ids.add(id));
     }
+    if (ids.size > 0) {
+      left.push({ kind, remove, ids: [...ids] });
+    }
+  }
+  return left;
+}
+
+// Removes all of it. `docker compose down` isn't enough: a run can be stopped
+// while Compose is still creating things.
+async function sweep(project) {
+  let why;
+  for (let round = 0; round < 10; round++) {
+    why = "";
+    const left = await findLeft(project);
     if (left.length === 0) {
       return;
     }
+    for (const { kind, remove, ids } of left) {
+      if (kind === "container") {
+        // At once. Podman would first wait for each to end by itself.
+        await run("docker", ["kill", ...ids], { check: false });
+      }
+      const { status, stderr } = await run("docker", [...remove, ...ids], { check: false });
+      if (status !== 0) {
+        // What comes after the first is often only its consequence: a container
+        // that stays keeps its networks and volumes.
+        why ||= stderr.trim();
+      }
+    }
     await sleep(200);
   }
-  throw new Error(`could not remove ${left.join(", ")}`);
+  if ((await findLeft(project)).length > 0) {
+    throw new Error(why || "it is there again after each removal");
+  }
+}
+
+// Stops the run if a container has a way out by its settings. `services` are
+// those that must be running.
+async function needClosedNetworks(project, services) {
+  const networks = await checkNetworks(project);
+  if (!networks.ok) {
+    throw new Failed(`These containers have a network or a port that they must not have: ${networks.open.join(", ")}`);
+  }
+  if (networks.services.join() !== services.join()) {
+    throw new Failed(`Not every container was checked: running are ${networks.services.join(", ")}`);
+  }
 }
 
 async function runScenarios(languages, scenario) {
@@ -289,7 +365,7 @@ async function runScenarios(languages, scenario) {
   const dir = await mkdtemp(join(tmpdir(), `${project}-`));
   let service;
   try {
-    console.log(`run ${project}, signxline ${images.server}`);
+    console.log(`run ${project}, signxline ${images.server}, ${images.program}`);
     const sources = [];
     for (const language of languages) {
       sources.push(await checkedCopy(language, pins.sources[language], dir));
@@ -311,13 +387,7 @@ async function runScenarios(languages, scenario) {
     await run("docker", [...composeArgs(project, podman, runners), ...up], { env, timeout: 180_000 });
 
     // From here on foreign code could run. Nothing does before both checks pass.
-    const networks = await checkNetworks(project);
-    if (!networks.ok) {
-      throw new Failed(`These containers have a network or a port that they must not have: ${networks.open.join(", ")}`);
-    }
-    if (networks.services.join() !== services.join()) {
-      throw new Failed(`Not every container was checked: running are ${networks.services.join(", ")}`);
-    }
+    await needClosedNetworks(project, services);
     const reach = await probe(project, images.server);
     if (!reach.ok) {
       throw new Failed(`These containers have a way out, or a wrong address for signxline: ${reach.open.join(", ")}`);
@@ -333,8 +403,15 @@ async function runScenarios(languages, scenario) {
     }
 
     // The scenarios of the spec's section 4 start here, one after the other.
+
+    // Once more, before any result is told: a container could have been given
+    // another network in the meantime.
+    await needClosedNetworks(project, services);
     const asked = scenario ? `scenario ${scenario}` : "the scenarios";
-    console.error(`NOT A RESULT: ${asked} for ${languages.join(", ")} can't be run yet, so nothing was tested.`);
+    console.error(
+      `NOT A RESULT: ${asked} for ${languages.join(", ")} can't be run yet, so nothing was tested. ` +
+        `signxline: ${images.program}`,
+    );
     return 3;
   } finally {
     await cleanUp(project, dir, service);
@@ -345,18 +422,41 @@ async function runScenarios(languages, scenario) {
 
 let signalled = null;
 let cleaning = false;
+let uncleaned = false;
 
+// Never throws, as that would hide why the run ended. It tells what it couldn't
+// remove, and the run is then no success, whatever else it was.
 async function cleanUp(project, dir, service) {
   cleaning = true;
   resume();
+  const errors = [];
+  await sweep(project).catch(() => {});
+  // It may still have been busy with what it was asked before, so once more.
+  service?.stop();
+  await sweep(project).catch((error) => errors.push(error.message));
+  const commands = [];
+  let left = [];
+  if (errors.length > 0) {
+    try {
+      left = await findLeft(project);
+      commands.push(...left.map(({ remove, ids }) => ["docker", ...remove, ...ids].join(" ")));
+    } catch {
+      left = [{ kind: "perhaps containers, networks and volumes with the label", ids: [project] }];
+      commands.push(`docker ps -a --filter label=com.docker.compose.project=${project}`);
+    }
+  }
   try {
-    await sweep(project);
-    // It may still have been busy with what it was asked before.
-    service?.stop();
-    await sweep(project);
-  } finally {
-    service?.stop();
     await rm(dir, { recursive: true, force: true });
+  } catch (error) {
+    errors.push(error.message);
+    left.push({ kind: "the keys in", ids: [dir] });
+    commands.push(`rm -rf '${dir}'`);
+  }
+  if (left.length > 0) {
+    uncleaned = true;
+    const what = left.map(({ kind, ids }) => `${kind} ${ids.join(" ")}`).join(", ");
+    const how = commands.map((command) => `  ${command}\n`).join("");
+    console.error(`CLEAN-UP FAILED  ${project} left behind: ${what}\n${errors.join("\n")}\nRemove it with:\n\n${how}`);
   }
 }
 
@@ -428,4 +528,6 @@ try {
 }
 if (signalled) {
   process.exitCode = 128 + constants.signals[signalled];
+} else if (uncleaned) {
+  process.exitCode = 1;
 }
