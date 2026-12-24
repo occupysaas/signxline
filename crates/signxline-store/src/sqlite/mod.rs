@@ -97,7 +97,10 @@ impl SqliteStore {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let file = options.get_filename().display();
+                    return Err(StoreError::Db(format!("cannot open {file}: {e}")));
+                }
             }
         };
         Ok(SqliteStore { pool })

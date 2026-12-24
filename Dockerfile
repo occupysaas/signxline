@@ -1,0 +1,72 @@
+# The signxline server for linux/amd64 and linux/arm64 (D-0185):
+#
+#   docker build -t signxline .
+#
+# The programs are compiled on the platform of the machine that builds, for
+# the platform of the image, so nothing has to be emulated: the last stage
+# only copies files. Podman builds it too, with BUILDAH_FORMAT=docker, since
+# its own image format has no health check.
+
+# --- The signing app: no stage yet. It comes with Plan 1.8, Task 11.
+
+# --- The server
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.98.0-slim-trixie@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS server
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS=4
+# The version of this image, which is the one in rust-toolchain.toml.
+ENV RUSTUP_TOOLCHAIN=1.98.0
+WORKDIR /src
+RUN set -eu; \
+	case "$TARGETARCH" in \
+		amd64) target=x86_64-unknown-linux-gnu; gcc=x86_64-linux-gnu-gcc; package=gcc-x86-64-linux-gnu ;; \
+		arm64) target=aarch64-unknown-linux-gnu; gcc=aarch64-linux-gnu-gcc; package=gcc-aarch64-linux-gnu ;; \
+		*) echo "no signxline image for $TARGETARCH" >&2; exit 1 ;; \
+	esac; \
+	packages=ca-certificates; \
+	command -v "$gcc" || packages="$packages $package libc6-dev-$TARGETARCH-cross"; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends $packages; \
+	rm -rf /var/lib/apt/lists/*; \
+	rustup target add "$target"; \
+	printf '[build]\ntarget = "%s"\n[target.%s]\nlinker = "%s"\n' "$target" "$target" "$gcc" \
+		> /usr/local/cargo/config.toml; \
+	echo "$target" > /target
+COPY . .
+RUN --mount=type=cache,id=signxline-cargo,target=/usr/local/cargo/registry \
+	--mount=type=cache,id=signxline-target-$TARGETARCH,target=/src/target,sharing=locked \
+	set -eu; \
+	cargo build --release --locked -p signxline; \
+	mkdir -p /image/usr/local/bin /image/usr/share/doc/signxline /image/etc/ssl/certs /image/etc/signxline /image/data; \
+	cp "target/$(cat /target)/release/signxline" /image/usr/local/bin/; \
+	cp LICENSE NOTICE /image/usr/share/doc/signxline/; \
+	cp /etc/ssl/certs/ca-certificates.crt /image/etc/ssl/certs/; \
+	chmod 0700 /image/data; \
+	chown 10001:10001 /image/data
+# Where the image keeps things. A file mounted over it replaces it, and
+# SIGNXLINE_* variables win over both. There is no key, password, account or
+# certificate in it: the server refuses to start until it is given them.
+COPY <<EOF /image/etc/signxline/config.yaml
+server:
+  listen: 0.0.0.0:8443
+store:
+  url: sqlite:///data/signxline.db?mode=rwc
+blobs:
+  kind: disk
+  path: /data/blobs
+EOF
+
+# --- The image
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+LABEL org.opencontainers.image.title="signxline" \
+	org.opencontainers.image.source="https://github.com/occupysaas/signxline" \
+	org.opencontainers.image.licenses="Apache-2.0"
+# The fonts for sealed documents join these files with Plan 1.8, Task 12.
+COPY --from=server /image/ /
+USER 10001:10001
+WORKDIR /data
+VOLUME /data
+EXPOSE 8443
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
+	CMD ["signxline", "--config", "/etc/signxline/config.yaml", "healthcheck"]
+ENTRYPOINT ["signxline", "--config", "/etc/signxline/config.yaml"]
+CMD ["serve"]

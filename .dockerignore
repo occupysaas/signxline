@@ -1,0 +1,13 @@
+# Only what the Dockerfile copies. Whatever is not named here never reaches
+# a build: target folders, .git, caches, documents, and secrets that lie
+# around in a working copy.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!NOTICE
+!apps/signxline
+!crates
+crates/*/fuzz
+crates/*/corpus
+**/target

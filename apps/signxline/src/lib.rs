@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod devcerts;
+pub mod healthcheck;
 pub mod seed;
 pub mod server;
 pub mod telemetry;

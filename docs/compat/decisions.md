@@ -1354,3 +1354,29 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   program that looks a folder up by name finds it. None of the examples looks
   for the bin by name; they use `recyclebin`. Java's default, `Sent items`,
   differs in case from the page and still needs the name given.
+
+## D-0185: The Docker image
+
+- **Status:** signxline's own choice; built in Plan 1.8. No DocuSign behaviour
+  is involved.
+- **Context:** The conformance harness and the release use one image (Plan 1.8
+  spec §7.1). People start it from a published example, so its defaults decide
+  how safely it runs.
+- **Decision:**
+  - Base: Debian 13 (`trixie-slim`), pinned by digest like the image that
+    compiles. For `linux/amd64` and `linux/arm64`; both are compiled on the
+    machine's own platform, not emulated.
+  - User 10001, without a name. The root can be read-only and all capabilities
+    dropped. `/data` is the only place it writes to.
+  - The configuration is `/etc/signxline/config.yaml`. The one inside sets
+    `server.listen` to `0.0.0.0:8443`, and SQLite and documents in `/data`.
+    The mode stays `prod`. Without a master key and a certificate it refuses to
+    start: there is no default key, password, account or certificate.
+  - The health check is `signxline healthcheck`, which asks `/readyz` on the
+    address of the configuration. It doesn't check the certificate, which is
+    for the public name; it asks its own machine and sends nothing.
+  - `store.password_file` takes the database password from a file, so that the
+    example needs none in a configuration file or environment variable.
+- **Rationale:** The image has no `curl`, and a fixed address in the health
+  check would be wrong for whoever changes `server.listen` or runs in dev
+  mode.

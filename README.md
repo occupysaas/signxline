@@ -91,6 +91,66 @@ To try OAuth locally, seed an integration key and a consent with
 `examples/seed-oauth.yaml`; its comments show how to add a throwaway RSA
 key for the JWT grant.
 
+## Run with Docker
+
+[`examples/compose.yaml`](examples/compose.yaml) runs the server with
+PostgreSQL and Gotenberg on one machine. You need Docker 28 or later with
+Compose, and nothing else. No image is published yet, so build it first; this
+compiles the server and takes a while:
+
+```bash
+docker build -t signxline .
+```
+
+Then make the secrets, each a file of its own, and start everything:
+
+<!-- scripts/test-image.sh runs the blocks between these two comments as they are. -->
+```bash
+cd examples
+mkdir -m 700 secrets
+docker compose run --rm -T setup keys generate-master > secrets/master_key
+head -c 24 /dev/urandom | base64 > secrets/db_password
+head -c 24 /dev/urandom | base64 > secrets/admin_password
+docker compose run --rm -T certificate | tar -xf - -C secrets
+chmod 444 secrets/*
+docker compose up -d
+curl --cacert secrets/ca.crt --retry 30 --retry-all-errors --fail https://localhost:8443/readyz
+```
+
+The last command answers `{"blobs":"ok","store":"ok"}`. Add an account and a
+user, whose password is the one in `secrets/admin_password`:
+
+```bash
+account=$(docker compose run --rm -T server account create --name "Example Co")
+docker compose run --rm -T server user create --email admin@example.test --name "Example Admin" \
+  --account "$account" --role admin --password-stdin < secrets/admin_password
+```
+<!-- end of what scripts/test-image.sh runs -->
+
+- **Keep `secrets/master_key` safe, and apart from the backups.** Without it
+  nobody can read the stored documents. The folder is closed to other users;
+  the files in it are readable, as the programs in the containers run as users
+  of their own.
+- The certificate is for `localhost` and for trying things out. For a real
+  name put your certificate and key in `secrets/tls.crt` and `secrets/tls.key`,
+  the name in `hosts` in `examples/compose.config.yaml`, and change `ports` in
+  `examples/compose.yaml`: SDKs are told `https://` and the name, without a
+  port, so clients must reach the server on port 443.
+- `docker compose down` stops everything and keeps the data. With `-v` it
+  deletes the database and the documents too.
+- With Podman: `export BUILDAH_FORMAT=docker
+  COMPOSE_FILE=compose.yaml:compose.podman.yaml` before the commands. Its own
+  image format has no health check, and it has no isolated gateway. Compose
+  needs its socket: `systemctl --user start podman.socket`.
+
+The image runs as user 10001, also with a read-only root and without any
+capability; it writes to `/data` only. A folder of the host that you mount there
+must belong to that user. The configuration is `/etc/signxline/config.yaml`:
+mount your own over it. `docker run --rm signxline <command>` runs any other
+command. The health check is `signxline healthcheck`, which asks for `/readyz`;
+a server with the role `worker` listens on nothing, so switch the check off for
+it.
+
 ## Operations notes
 
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
@@ -123,6 +183,9 @@ key for the JWT grant.
   still hold connections for up to `server.request_timeout_secs`, so put
   a proxy with per-client limits in front of a listener exposed to the
   internet.
+- **Database password.** `store.password_file` names a file with the password
+  for a PostgreSQL `store.url` that has none. So it is in no configuration file
+  and no environment variable.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored

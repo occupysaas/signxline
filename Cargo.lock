@@ -3160,6 +3160,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "rcgen",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -3182,6 +3183,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "uuid",
 ]
 

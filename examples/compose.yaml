@@ -1,0 +1,100 @@
+# signxline with PostgreSQL and Gotenberg, on one machine. The README ("Run
+# with Docker") shows how to make the files in secrets/ and start it. Nothing
+# here has a default password. Needs Docker 28 or later.
+name: signxline
+
+x-signxline: &signxline
+  image: ${SIGNXLINE_IMAGE:-signxline}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  server:
+    <<: *signxline
+    restart: unless-stopped
+    # Requests in flight get 30 s when it stops.
+    stop_grace_period: 40s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      gotenberg: { condition: service_started }
+    ports: ["127.0.0.1:${SIGNXLINE_PORT:-8443}:8443"]
+    volumes:
+      - ./compose.config.yaml:/etc/signxline/config.yaml:ro
+      - data:/data
+    secrets: [master_key, db_password, tls_cert, tls_key]
+    networks: [front, database, convert]
+
+  # Brings the database up to date, then ends. The server waits for it.
+  migrate:
+    <<: *signxline
+    command: [migrate]
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes:
+      - ./compose.config.yaml:/etc/signxline/config.yaml:ro
+      - data:/data
+    secrets: [master_key, db_password]
+    networks: [database]
+
+  postgres:
+    image: docker.io/library/postgres:15@sha256:dc4093953f104054d485ef4829eb20b7e72d7aec8851de75408333d4002f9dcd
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: signxline
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    healthcheck:
+      # Over TCP: while the image sets itself up, it listens on a socket only.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, signxline]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    secrets: [db_password]
+    networks: [database]
+
+  # Converts documents to PDF. A document can link to addresses and Gotenberg
+  # would fetch them, so it must have no other network than `convert`.
+  gotenberg:
+    image: docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [convert]
+
+  # Only for the README's commands that make secrets; `up` doesn't start them.
+  setup:
+    <<: *signxline
+    profiles: [setup]
+    network_mode: none
+  certificate:
+    <<: *signxline
+    profiles: [setup]
+    network_mode: none
+    tmpfs: ["/tmp:mode=1777"]
+    # The files come out as a tar archive, so that they belong to whoever runs
+    # this. The authority's key stays behind and is gone with the container.
+    entrypoint: [sh, -c]
+    command:
+      - signxline dev certs --out /tmp/certs >&2 && tar -cf - -C /tmp/certs ca.crt tls.crt tls.key
+
+networks:
+  # The published port, and the way out for webhooks.
+  front:
+  database:
+    internal: true
+  # No way out, and with `isolated` none to the Docker host either.
+  convert:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+  data:
+  postgres:
+
+secrets:
+  master_key: { file: ./secrets/master_key }
+  db_password: { file: ./secrets/db_password }
+  tls_cert: { file: ./secrets/tls.crt }
+  tls_key: { file: ./secrets/tls.key }
