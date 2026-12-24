@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use signxline_core::access_code::CodeCheck;
+use signxline_core::audit::Actor;
 use signxline_core::mail::MailKind;
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret};
 use time::OffsetDateTime;
@@ -209,15 +210,15 @@ pub enum CodeAttempt {
 
 /// What became of an attempt at the access code.
 #[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
     /// The session has given the code.
     Right,
     Wrong {
         /// This was the last open one of the five that lock the recipient, and
-        /// none of them was right: when the lock began. Given once for each lock,
-        /// here or in [`LostCodes`]; whoever gets it tells of the lock.
-        locks: Option<OffsetDateTime>,
+        /// none of them was right. Given once for each lock, here or in
+        /// [`LostCodes`]; whoever gets it tells of the lock.
+        locks: Option<CodeLock>,
     },
     /// Right, but the session is over by now, so it was given nothing. The
     /// attempts up to this one don't count any more.
@@ -226,15 +227,25 @@ pub enum Settled {
     Refused,
 }
 
+/// A lock to tell of, as it was when it began.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeLock {
+    /// The recipient, with the name they had.
+    pub by: Actor,
+    /// The recipient's then. If they have another now, the lock ended with it.
+    pub auth_version: u32,
+    pub began_at: OffsetDateTime,
+}
+
 /// What [`SigningTx::settle_lost_codes`] settled. Whoever gets it records it.
 #[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LostCodes {
-    /// How many attempts now count as wrong.
-    pub attempts: u64,
-    /// When each lock began that is to be told now, the oldest first. It may
-    /// have ended.
-    pub locks: Vec<OffsetDateTime>,
+    /// The attempts that now count as wrong, in their order: the recipient,
+    /// with the name they had.
+    pub attempts: Vec<Actor>,
+    /// The locks to be told now, the oldest first. They may have ended.
+    pub locks: Vec<CodeLock>,
 }
 
 /// The result of opening a link.
@@ -449,8 +460,8 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
     /// Ends the open attempt `number` of the session, once, with what `check`
-    /// says of its code. One compared with another hash than the recipient's
-    /// is wrong, and so is any begun [`CODE_CHECK_MAX`] ago or longer.
+    /// says of its code. One compared with another hash than the attempt was
+    /// given is wrong, and so is any begun [`CODE_CHECK_MAX`] ago or longer.
     ///
     /// A right one lets the session in. It and those before it don't count any
     /// more, those begun later do, and the lock is lifted if fewer than 5 are
@@ -556,8 +567,10 @@ pub trait SigningTx: Send {
 
     /// Deletes links that have expired, sessions 24 hours after their end and
     /// views 30 days after they expired. One that nobody ended counts as ended
-    /// at its greatest age. A row another transaction holds is left for the
-    /// next call. Returns how many it deleted.
+    /// at its greatest age. A session with an open attempt at the access code
+    /// stays until that is settled, and so does its view. A row another
+    /// transaction holds is left for the next call. Returns how many it
+    /// deleted.
     async fn delete_expired_signing(&mut self, now: OffsetDateTime) -> Result<u64, StoreError>;
 }
 

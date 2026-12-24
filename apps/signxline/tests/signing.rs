@@ -1,5 +1,6 @@
-//! What the workers do for the signing beside the mails. The signing itself is tested in
-//! `signxline-signing`, and that `serve` sends the mails in `logs_signing.rs`.
+//! What the workers do for the signing beside the mails. The signing itself is
+//! tested in `signxline-signing`, and that `serve` sends the mails in
+//! `logs_signing.rs`.
 
 mod common;
 

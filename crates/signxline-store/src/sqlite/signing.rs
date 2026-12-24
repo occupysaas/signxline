@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use signxline_core::access_code::CodeCheck;
+use signxline_core::audit::Actor;
 use signxline_core::mail::MailKind;
 use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use sqlx::sqlite::SqliteRow;
@@ -25,8 +26,8 @@ use crate::signing::{
 };
 use crate::time_text::{id, json, to_json};
 use crate::{
-    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse,
-    LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow,
+    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
+    LinkUse, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow,
     SIGNING_SESSION_MAX, Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx,
     StoreError, ViewUse, Viewer,
 };
@@ -43,6 +44,17 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.auth_version AS at_auth_version";
 
 const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status";
+
+fn lock_row(r: &SqliteRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
+    Ok(CodeLock {
+        by: Actor::Recipient {
+            guid,
+            name: r.try_get("name")?,
+        },
+        auth_version: u32_from_db(r.try_get("auth_version")?)?,
+        began_at: from_millis(r.try_get("began_at")?)?,
+    })
+}
 
 fn at_row(r: &SqliteRow) -> Result<RecipientAt, StoreError> {
     Ok(RecipientAt {
@@ -583,8 +595,10 @@ impl SigningTx for SqliteTx {
         .fetch_one(&mut *self.tx)
         .await?;
         sqlx::query(
-            "INSERT INTO code_attempt (recipient_guid, number, session_id, started_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO code_attempt
+                (recipient_guid, number, session_id, code_hash, name, started_at)
+             SELECT recipient_id_guid, ?2, ?3, access_code_hash, name, ?4
+             FROM recipient WHERE recipient_id_guid = ?1",
         )
         .bind(grant.at.guid.to_string())
         .bind(number)
@@ -594,8 +608,10 @@ impl SigningTx for SqliteTx {
         .await?;
         if count >= CODES_BEFORE_LOCK.into() {
             sqlx::query(
-                "INSERT INTO code_lock (recipient_guid, first_number, last_number, began_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO code_lock
+                    (recipient_guid, first_number, last_number, auth_version, name, began_at)
+                 SELECT recipient_id_guid, ?2, ?3, auth_version, name, ?4
+                 FROM recipient WHERE recipient_id_guid = ?1",
             )
             .bind(grant.at.guid.to_string())
             .bind(number - count + 1)
@@ -638,12 +654,12 @@ impl SigningTx for SqliteTx {
         // Before anything else, for the locks. A wrong code counts whether the
         // session still holds or not.
         let holds = session_holds(self, grant, idle, now).await?;
-        let began: Option<i64> = sqlx::query_scalar(
+        let attempt = sqlx::query(
             "DELETE FROM code_attempt
              WHERE recipient_guid = ?1 AND number = ?2 AND session_id = ?3
                AND EXISTS (SELECT 1 FROM signing_session s
                            WHERE s.id = ?3 AND s.secret_hash = ?4)
-             RETURNING started_at",
+             RETURNING started_at, code_hash",
         )
         .bind(grant.at.guid.to_string())
         .bind(u64_to_db(number)?)
@@ -651,17 +667,11 @@ impl SigningTx for SqliteTx {
         .bind(grant.secret_hash.to_vec())
         .fetch_optional(&mut *self.tx)
         .await?;
-        let Some(began) = began else {
+        let Some(attempt) = attempt else {
             return Ok(Settled::Refused);
         };
-        let hash: Option<String> = sqlx::query_scalar(
-            "SELECT access_code_hash FROM recipient WHERE recipient_id_guid = ?1",
-        )
-        .bind(grant.at.guid.to_string())
-        .fetch_one(&mut *self.tx)
-        .await?;
-        // A session that is over gets nothing, so the hash may have changed.
-        let own = !holds || hash.is_some_and(|hash| check.is_against(&hash));
+        let began: i64 = attempt.try_get("started_at")?;
+        let own = check.is_against(&attempt.try_get::<String, _>("code_hash")?);
         let in_time = from_millis(began)? > now - CODE_CHECK_MAX;
         if check.is_right() && own && in_time {
             // Nobody hears of a lock that it lifts.
@@ -673,7 +683,8 @@ impl SigningTx for SqliteTx {
             .bind(u64_to_db(number)?)
             .execute(&mut *self.tx)
             .await?;
-            // A lock that has run out settles every attempt before it.
+            // A lock that has run out settles every attempt before it. The
+            // count is another one once the recipient is asked anew.
             sqlx::query(
                 "UPDATE recipient SET
                     code_settled = CASE WHEN locked_until <= ?2 THEN code_attempts
@@ -682,12 +693,15 @@ impl SigningTx for SqliteTx {
                                          AND code_attempts
                                              - MAX(code_settled, MIN(?3, code_attempts)) >= ?4
                                         THEN locked_until END
-                 WHERE recipient_id_guid = ?1",
+                 WHERE recipient_id_guid = ?1
+                   AND auth_version = (SELECT auth_version FROM signing_session
+                                       WHERE id = ?5)",
             )
             .bind(grant.at.guid.to_string())
             .bind(millis(now))
             .bind(u64_to_db(number)?)
             .bind(CODES_BEFORE_LOCK)
+            .bind(grant.session.to_string())
             .execute(&mut *self.tx)
             .await?;
             if !holds {
@@ -701,18 +715,18 @@ impl SigningTx for SqliteTx {
         }
         // Nothing can be begun while the lock stands, so the attempts that led
         // to it only get fewer, and one of them is the last.
-        let locks: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let lock = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM code_lock
              WHERE recipient_guid = ?1 AND ?2 BETWEEN first_number AND last_number
                AND {LOCK_IS_KNOWN}
-             RETURNING began_at"
+             RETURNING auth_version, name, began_at"
         )))
         .bind(grant.at.guid.to_string())
         .bind(u64_to_db(number)?)
         .fetch_optional(&mut *self.tx)
         .await?;
         Ok(Settled::Wrong {
-            locks: locks.map(from_millis).transpose()?,
+            locks: lock.map(|r| lock_row(&r, grant.at.guid)).transpose()?,
         })
     }
 
@@ -722,26 +736,37 @@ impl SigningTx for SqliteTx {
         now: OffsetDateTime,
     ) -> Result<LostCodes, StoreError> {
         // Every transaction holds the write lock from its start.
-        let lost =
-            sqlx::query("DELETE FROM code_attempt WHERE recipient_guid = ?1 AND started_at <= ?2")
-                .bind(at.guid.to_string())
-                .bind(millis(now - CODE_CHECK_MAX))
-                .execute(&mut *self.tx)
-                .await?;
-        let began: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let mut lost = sqlx::query(
+            "DELETE FROM code_attempt WHERE recipient_guid = ?1 AND started_at <= ?2
+             RETURNING number, name",
+        )
+        .bind(at.guid.to_string())
+        .bind(millis(now - CODE_CHECK_MAX))
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get::<i64, _>("number")?, r.try_get("name")?)))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+        lost.sort_unstable();
+        let mut locks = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM code_lock WHERE recipient_guid = ?1 AND {LOCK_IS_KNOWN}
-             RETURNING began_at"
+             RETURNING auth_version, name, began_at"
         )))
         .bind(at.guid.to_string())
         .fetch_all(&mut *self.tx)
-        .await?;
-        let mut locks = began
-            .into_iter()
-            .map(from_millis)
-            .collect::<Result<Vec<_>, _>>()?;
-        locks.sort_unstable();
+        .await?
+        .iter()
+        .map(|r| lock_row(r, at.guid))
+        .collect::<Result<Vec<_>, _>>()?;
+        locks.sort_unstable_by_key(|lock| lock.began_at);
         Ok(LostCodes {
-            attempts: lost.rows_affected(),
+            attempts: lost
+                .into_iter()
+                .map(|(_, name)| Actor::Recipient {
+                    guid: at.guid,
+                    name,
+                })
+                .collect(),
             locks,
         })
     }
@@ -1048,18 +1073,28 @@ impl SigningTx for SqliteTx {
             .await?
             .rows_affected();
         let ended = now - ENDED_SESSION_KEPT;
-        deleted +=
-            sqlx::query("DELETE FROM signing_session WHERE ended_at <= ?1 OR created_at <= ?2")
-                .bind(millis(ended))
-                .bind(millis(ended - SIGNING_SESSION_MAX))
-                .execute(&mut *self.tx)
-                .await?
-                .rows_affected();
-        deleted += sqlx::query("DELETE FROM recipient_view WHERE expires_at <= ?1")
-            .bind(millis(now - EXPIRED_VIEW_KEPT))
-            .execute(&mut *self.tx)
-            .await?
-            .rows_affected();
+        deleted += sqlx::query(
+            "DELETE FROM signing_session
+             WHERE (ended_at <= ?1 OR created_at <= ?2)
+               AND NOT EXISTS (SELECT 1 FROM code_attempt a
+                               WHERE a.session_id = signing_session.id)",
+        )
+        .bind(millis(ended))
+        .bind(millis(ended - SIGNING_SESSION_MAX))
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        deleted += sqlx::query(
+            "DELETE FROM recipient_view
+             WHERE expires_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM signing_session s
+                               JOIN code_attempt a ON a.session_id = s.id
+                               WHERE s.view_hash = recipient_view.token_hash)",
+        )
+        .bind(millis(now - EXPIRED_VIEW_KEPT))
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
         Ok(deleted)
     }
 }

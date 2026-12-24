@@ -235,9 +235,10 @@ async fn watch_lost_codes(app: Arc<App>, shutdown: CancellationToken) {
     }
 }
 
-/// Runs [`signxline_oauth::cleanup::run`], settles the lost access codes, deletes the links, views and sessions
-/// of the signing that have expired, and gives up the mails whose job has
-/// failed without saying so. A store error is retried.
+/// Runs [`signxline_oauth::cleanup::run`], settles the lost access codes,
+/// deletes the links, views and sessions of the signing that have expired, and
+/// gives up the mails whose job has failed without saying so. A store error is
+/// retried.
 pub struct CleanupHandler;
 
 #[async_trait]
@@ -249,7 +250,7 @@ impl JobHandler for CleanupHandler {
             .map_err(|e| JobError::Retry(e.to_string()))?;
         tracing::info!(deleted, "expired OAuth rows deleted");
         let state = signing_state(app).map_err(|e| JobError::Permanent(e.to_string()))?;
-        // Before their sessions are deleted, and their attempts with them.
+        // First, since a session stays as long as it has an open attempt.
         settle_lost_codes(&state)
             .await
             .map_err(|e| JobError::Retry(e.to_string()))?;

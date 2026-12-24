@@ -12,12 +12,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use signxline_core::access_code::check_code;
+use signxline_core::audit::Actor;
 use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
 use signxline_core::{Secret, UserId};
 use signxline_oauth::random;
 use signxline_store::{
-    Checked, CodeAttempt, LinkUse, LostCodes, RecipientAt, RecipientRow, RecipientViewRow,
-    SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
+    Checked, CodeAttempt, CodeLock, LinkUse, LostCodes, RecipientAt, RecipientRow,
+    RecipientViewRow, SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -238,8 +239,8 @@ async fn try_code(
     if let Some(action) = action {
         record(&mut *tx, &target, &grant.at, action, []).await?;
     }
-    if let Settled::Wrong { locks: Some(began) } = settled {
-        tell_lock(&mut *tx, &target, &grant.at, began).await?;
+    if let Settled::Wrong { locks: Some(lock) } = &settled {
+        tell_lock(&mut *tx, &target, &grant.at, lock.clone()).await?;
     }
     commit(tx).await?;
     match settled {
@@ -284,8 +285,9 @@ pub async fn settle_lost_codes(state: &ApiState) -> Result<u64, ApiError> {
 }
 
 /// Settles the lost attempts of `at` in `tx`, and records them and the locks
-/// that nobody has told of. False if there was nothing. Nobody knows any more
-/// who typed the codes, or from where, so the events are the system's.
+/// that nobody has told of. False if there was nothing. The events are the
+/// recipient's, as they were at the time; from where the codes were typed,
+/// nobody knows any more.
 async fn settle_lost(
     tx: &mut (dyn Tx + '_),
     state: &ApiState,
@@ -305,40 +307,51 @@ async fn settle_lost(
         now,
         client_ip: None,
     };
-    for _ in 0..lost.attempts {
+    for by in lost.attempts {
         let unfinished = [("unfinished", "true".to_owned())];
-        record(&mut *tx, &target, at, "access_code_failed", unfinished).await?;
+        record_as(&mut *tx, &target, at, by, "access_code_failed", unfinished).await?;
     }
-    for began in lost.locks {
-        tell_lock(&mut *tx, &target, at, began).await?;
+    for lock in lost.locks {
+        tell_lock(&mut *tx, &target, at, lock).await?;
     }
     Ok(true)
 }
 
-/// Records in `tx` the lock that began at `began`, and queues its Connect
-/// message. The store gives each lock once.
+/// Records `lock` in `tx`, by the recipient as they were when it began, and
+/// queues its Connect message if it is still theirs. The store gives each lock
+/// once.
 async fn tell_lock(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     at: &RecipientAt,
-    began: OffsetDateTime,
+    lock: CodeLock,
 ) -> Result<(), ApiError> {
-    let began = began
+    let began = lock
+        .began_at
         .format(&Rfc3339)
         .map_err(|e| ApiError::internal("entry", &e))?;
     let details = [("locked_at", began)];
-    record(&mut *tx, target, at, "recipient_locked", details).await?;
-    announce_lock(tx, target, at).await
+    record_as(&mut *tx, target, at, lock.by, "recipient_locked", details).await?;
+    announce_lock(tx, target, at, lock.auth_version).await
 }
 
-/// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock.
-/// The trail has its own events for the codes, so the core's isn't added.
+/// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock,
+/// and only if the recipient still has the `auth_version` that was locked. A
+/// sender who has changed the person or the code since then would take it for a
+/// lock of the new ones. The trail has its own events for the codes, so the
+/// core's isn't added.
 async fn announce_lock(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     at: &RecipientAt,
+    auth_version: u32,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read_held(&mut *tx, target).await?;
+    let same = |r: &&RecipientRow| r.recipient_id_guid == at.guid;
+    let now = fresh.recipients.iter().find(same);
+    if now.is_none_or(|r| r.auth_version != auth_version) {
+        return Ok(());
+    }
     let action = Action::AuthenticationFailed {
         recipient_id: at.recipient,
     };
@@ -436,6 +449,29 @@ async fn record<const N: usize>(
     details.extend(more.map(|(name, value)| (name.to_owned(), value)));
     let event = (audit_effect(action, details), status);
     append_audit(tx, target, vec![event]).await
+}
+
+/// [`record`], with an event by `by` instead of the target's writer.
+async fn record_as<const N: usize>(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    by: Actor,
+    action: &'static str,
+    more: [(&str, String); N],
+) -> Result<(), ApiError> {
+    let writer = Writer {
+        actor: by,
+        ..target.writer.clone()
+    };
+    let target = Target {
+        state: target.state,
+        writer: &writer,
+        envelope_id: target.envelope_id,
+        now: target.now,
+        client_ip: target.client_ip.clone(),
+    };
+    record(tx, &target, at, action, more).await
 }
 
 async fn commit(tx: Box<dyn Tx + '_>) -> Result<(), WriteError> {

@@ -68,11 +68,15 @@ CREATE INDEX signing_session_created ON signing_session (created_at);
 
 -- The codes being checked, by the number of the attempt. A row goes once its
 -- result is known, so each is settled once: by the session that began it, or
--- as wrong once `started_at` is too long ago.
+-- as wrong once `started_at` is too long ago. Until then its session goes
+-- only with the recipient. `code_hash` is what the code is compared with, and
+-- `name` the recipient's at that time, for the trail.
 CREATE TABLE code_attempt (
     recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
     number BIGINT NOT NULL,
-    session_id TEXT NOT NULL REFERENCES signing_session (id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES signing_session (id),
+    code_hash TEXT NOT NULL,
+    name TEXT NOT NULL,
     started_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (recipient_guid, number)
 );
@@ -81,11 +85,15 @@ CREATE INDEX code_attempt_started ON code_attempt (started_at);
 
 -- The locks nobody has told of yet, with the attempts that led to each. A row
 -- goes when the lock is told, once none of them is open, or when one of them
--- was right. It outlives the lock itself, which is `recipient.locked_until`.
+-- was right. It outlives the lock itself, which is `recipient.locked_until`,
+-- and any change of the recipient: `auth_version` and `name` are those of the
+-- time it began.
 CREATE TABLE code_lock (
     recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
     first_number BIGINT NOT NULL,
     last_number BIGINT NOT NULL,
+    auth_version INTEGER NOT NULL,
+    name TEXT NOT NULL,
     began_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (recipient_guid, last_number)
 );

@@ -269,19 +269,87 @@ async fn a_lost_attempt_hides_no_lock() {
         wrong(&s, &browser, 1).await;
         assert_eq!(told(&s, envelope).await, (5, 1, 0), "{what}");
 
-        // Nobody knows who typed it or from where.
+        // By whoever was asked for the code. Nobody knows from where.
+        let by = signer_1(&s, envelope).await;
         let trail = s.trail(envelope).await;
         let locked = trail.iter().find(|r| r.action == "recipient_locked");
         let locked = locked.unwrap();
-        assert_eq!((&locked.actor, &locked.client_ip), (&Actor::System, &None));
+        assert_eq!((&locked.actor, &locked.client_ip), (&by, &None));
         assert_eq!(locked.details["recipient_id"], "1");
         assert_eq!(locked.details["locked_at"], rfc3339(began));
         let unfinished = trail
             .iter()
             .filter(|r| r.action == "access_code_failed" && r.details.contains_key("unfinished"));
         let actors: Vec<_> = unfinished.map(|r| r.actor.clone()).collect();
-        assert_eq!(actors, [Actor::System], "{what}");
+        assert_eq!(actors, [by], "{what}");
         s.advance(Duration::minutes(1));
+    }
+}
+
+/// Recipient 1 as the trail names them.
+async fn signer_1(s: &Signing, envelope: EnvelopeId) -> Actor {
+    let row = s.recipients(envelope).await.remove(0);
+    Actor::Recipient {
+        guid: row.recipient_id_guid,
+        name: row.name,
+    }
+}
+
+/// The sender changes the recipient or the envelope before a lock is found: the
+/// trail has it, by the person of that time. A webhook hears only of a lock
+/// that is still theirs.
+#[tokio::test]
+async fn a_lock_of_before_is_only_recorded() {
+    let s = signing().await;
+    s.hook("recipient-authenticationfailed").await;
+    for (what, change, heard) in [
+        ("code", json!({"accessCode": "new"}), 0),
+        ("name", json!({"name": "Someone else"}), 0),
+        ("email", json!({"email": "else@example.test"}), 0),
+        ("void", json!(null), 0),
+        ("note", json!({"note": "Hurry"}), 1),
+    ] {
+        for lost in [true, false] {
+            let what = format!("{what}, lost: {lost}");
+            let (envelope, token) = with_code(&s, "right").await;
+            let browser = s.enter("link", &token).await;
+            wrong(&s, &browser, 4).await;
+            let by = signer_1(&s, envelope).await;
+            let began = s.env.clock.now();
+            let change = async {
+                match change.clone() {
+                    Value::Null => s.void(envelope).await,
+                    mut change => {
+                        change["recipientId"] = "1".into();
+                        s.change(envelope, change).await;
+                    }
+                }
+            };
+            if lost {
+                lose(&s, &browser).await;
+                change.await;
+                s.advance(Duration::minutes(1));
+                let settled = settle_lost_codes(&s.state.api).await.unwrap();
+                assert_eq!(settled, 1, "{what}");
+            } else {
+                // While the code is checked.
+                let request = s.code(&browser, "wrong");
+                s.after_commit(3, request, change).await;
+            }
+            assert_eq!(told(&s, envelope).await, (5, 1, heard), "{what}");
+            let trail = s.trail(envelope).await;
+            let locked = trail.iter().find(|r| r.action == "recipient_locked");
+            let locked = locked.unwrap();
+            assert_eq!(locked.actor, by, "{what}");
+            assert_eq!(locked.details["locked_at"], rfc3339(began), "{what}");
+            let failed = trail.iter().filter(|r| r.action == "access_code_failed");
+            for failed in failed {
+                assert_eq!(failed.actor, by, "{what}");
+            }
+            // The mails of the change.
+            s.advance(Duration::minutes(1));
+            s.mails().await;
+        }
     }
 }
 

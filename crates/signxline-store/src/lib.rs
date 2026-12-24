@@ -46,7 +46,7 @@ pub use oauth::{
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
 };
 pub use signing::{
-    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, DELIVER_MAIL_KIND,
+    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
     DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCodes, MailPlace, MailRow, MailStatus, MailTarget,
     RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
     SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
