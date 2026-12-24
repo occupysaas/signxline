@@ -10,7 +10,9 @@ None of them has a reserved font name.
 | `arabic-regular.ttf` | `NotoNaskhArabic/full/ttf/NotoNaskhArabic-Regular.ttf` in [NotoNaskhArabic-v2.021.zip](https://github.com/notofonts/arabic/releases/download/NotoNaskhArabic-v2.021/NotoNaskhArabic-v2.021.zip) | `6c050ab9bd087d69b733c505a7576e60c528c2f33cd7b91005a5bd7da4514032` (zip) |
 | `arabic-bold.ttf` | `NotoNaskhArabic/full/ttf/NotoNaskhArabic-Bold.ttf` in the same zip | as above |
 | `han.otf` | [NotoSansSC-Regular.otf](https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf) of noto-cjk, tag `Sans2.004` | `faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9` |
+| `nastaliq/a-nastaliq.ttf` | `NotoNastaliqUrdu/full/ttf/NotoNastaliqUrdu-Regular.ttf` in [NotoNastaliqUrdu-v4.000.zip](https://github.com/notofonts/nastaliq/releases/download/NotoNastaliqUrdu-v4.000/NotoNastaliqUrdu-v4.000.zip) | `0725a7a9dfd450961b18227445cc9a5d21624d68b1f88fa52e4c6a0fe7576728` (zip) |
 
+- Nastaliq: Copyright 2014, 2022 The Noto Project Authors (https://github.com/notofonts/nastaliq)
 - Arabic: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
 - Han: © 2014-2021 Adobe (http://www.adobe.com/).
 
@@ -23,3 +25,7 @@ U+063A and U+0640 to U+0652; `han.otf` has the space and "李小龙".
 stand for the Hebrew letters U+05D0 and U+05D1. `variable/arabic-variable.ttf` has
 the letters of "محمد سلام" from `NotoNaskhArabic/full/variable-ttf/NotoNaskhArabic[wght].ttf`
 in the same zip, with its weight axis.
+`nastaliq/a-nastaliq.ttf` has the letters of "محمد پاکستان" and U+0640; most of its
+characters are mapped to blank glyphs, as in the source. `composed/a-composed.ttf` has
+those of "قران", U+0622 and U+0653 from `NotoNaskhArabic-Regular.ttf`, with an empty
+outline for U+0622 and no rules that take it apart (`ccmp`).

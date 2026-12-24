@@ -4,8 +4,7 @@
 //! Lengths are in points. Positions are in the displayed page (D-0002): the
 //! origin is at the top left, and y grows downwards.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -64,11 +63,26 @@ pub struct Extent {
 
 /// Measures text as it will be drawn.
 pub trait Metrics {
-    /// One run, shaped in this direction. `None`: a character has no glyph in
-    /// this font, or a blank one although it should be seen; those that
-    /// [`needs_no_glyph`] names need none. An extent grows in proportion to the
-    /// size.
+    /// One run, shaped in this direction. `None`: the font wouldn't show one of
+    /// its characters ([`missing`](Self::missing)). An extent grows in proportion
+    /// to the size.
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
+
+    /// The parts of a run that the font wouldn't show, by their place in bytes:
+    /// `measure` gives `None` if there are any. White space and what
+    /// [`needs_no_glyph`] names is never missed for being blank. A character can be
+    /// missing in one run and not in another, since the letters around it change
+    /// its glyph. This default suits fonts in which they don't.
+    fn missing(&self, font: &FontId, run: &str, direction: Direction) -> Vec<Range<usize>> {
+        let shows = |run: &str| self.measure(font, MIN_SIZE, run, direction).is_some();
+        if shows(run) {
+            return Vec::new();
+        }
+        run.char_indices()
+            .map(|(at, c)| at..at + c.len_utf8())
+            .filter(|part| !shows(&run[part.clone()]))
+            .collect()
+    }
 }
 
 /// A tab as the sender placed it: its upper-left corner, and its size if set.
@@ -242,10 +256,12 @@ fn height(tab: &TabBox) -> f32 {
 /// takes no line break and isn't wrapped: its text gets smaller only if it is too
 /// wide, and is refused if the line then passes the end of the area.
 ///
-/// The first of `fonts` that has a letter with all its accents draws it; if none
-/// has, the first that has each character. A space or a sign between two letters
-/// or digits of one font takes that font if it can, so that no word is torn apart
-/// needlessly.
+/// The first of `fonts` that shows a word draws it. If none shows all of it, the
+/// first that shows a letter with its accents, as they look in that word, draws
+/// these, and if none does, the first that shows each character. A space or a sign
+/// between two letters or digits of one font takes that font if it can. The runs
+/// that this gives are checked again, since they can look different: what a font
+/// loses there goes to the next one, or is refused if there is none.
 ///
 /// Runs stand in the order of the Unicode Bidirectional Algorithm (UAX #9). The
 /// first letter with a direction sets that of its paragraph. Lines start at the
@@ -293,34 +309,33 @@ pub fn lay_out(
     }
     let mut chooser = Chooser {
         fonts,
-        size,
         m,
-        first: BTreeMap::new(),
-        has: BTreeMap::new(),
+        seen: BTreeMap::new(),
     };
-    let paragraphs = text
+    let mut paragraphs = text
         .split('\n')
-        .map(|text| Paragraph::new(text, &mut chooser))
+        .enumerate()
+        .map(|(at, text)| Paragraph::new(at, text, &mut chooser))
         .collect::<Result<Vec<Paragraph>, LayoutError>>()?;
-    let mut setter = Setter {
-        fonts,
-        size,
-        area,
-        m,
-    };
-    let lines = if area.one_line {
-        vec![setter.one_line(&paragraphs[0])?]
-    } else {
-        let least = setter.least_area(&paragraphs);
-        loop {
-            // Without setting the sizes that are clearly too large.
-            let share = setter.size / size;
-            if least * share * share <= area.width * area.height
-                && let Some(lines) = setter.lines(&paragraphs)?
-            {
-                break lines;
+    let mut tries = 0;
+    let (size, lines) = loop {
+        match set(&paragraphs, fonts, size, area, m) {
+            Ok(set) => break set,
+            Err(Stop::Error(e)) => return Err(e),
+            // A letter can look different where a line breaks.
+            Err(Stop::Lost {
+                paragraph,
+                part,
+                font,
+            }) => {
+                tries += 1;
+                let p = &mut paragraphs[paragraph];
+                let c = p.lose(part, font);
+                if tries > MAX_TRIES {
+                    return Err(LayoutError::NoGlyph(c));
+                }
+                p.choose(&mut chooser)?;
             }
-            setter.size = smaller(setter.size).ok_or(LayoutError::TooLong)?;
         }
     };
     let mut used = Vec::new();
@@ -331,9 +346,60 @@ pub fn lay_out(
     }
     Ok(Laid {
         fonts: used,
-        size: setter.size,
+        size,
         lines,
     })
+}
+
+/// How often lines are set anew because a font lost a letter in one of them.
+const MAX_TRIES: usize = 8;
+
+/// Why lines can't be set.
+enum Stop {
+    Error(LayoutError),
+    /// The font, by its place in the list, doesn't show this part of a paragraph.
+    Lost {
+        paragraph: usize,
+        part: Range<usize>,
+        font: usize,
+    },
+}
+
+impl From<LayoutError> for Stop {
+    fn from(e: LayoutError) -> Self {
+        Self::Error(e)
+    }
+}
+
+/// The lines, and the size in which they fit.
+fn set(
+    paragraphs: &[Paragraph],
+    fonts: &[FontId],
+    size: f32,
+    area: Area,
+    m: &dyn Metrics,
+) -> Result<(f32, Vec<Line>), Stop> {
+    let mut setter = Setter {
+        fonts,
+        size,
+        area,
+        m,
+    };
+    if area.one_line {
+        let line = setter.one_line(&paragraphs[0])?;
+        return Ok((setter.size, vec![line]));
+    }
+    let least = setter.least_area(paragraphs);
+    loop {
+        // Without setting the sizes that are clearly too large.
+        let share = setter.size / size;
+        if least * share * share <= area.width * area.height
+            && let Some(lines) = setter.lines(paragraphs)?
+        {
+            return Ok((setter.size, lines));
+        }
+        setter.size = smaller(setter.size).ok_or(LayoutError::TooLong)?;
+    }
 }
 
 /// The size to try next, or `None` after the smallest.
@@ -351,130 +417,52 @@ fn is_refused(c: char) -> bool {
         )
 }
 
-/// Invisible characters that text may have although its font lacks them: joiners
-/// (U+200C, U+200D, U+034F), marks for a direction (U+200E, U+200F, U+061C) and
-/// variation selectors.
+/// Characters that Unicode has renderers ignore (`Default_Ignorable_Code_Point`),
+/// such as joiners, marks for a direction, variation selectors and the soft hyphen.
+/// Text may have them although its font doesn't, and nothing is drawn for them.
 pub fn needs_no_glyph(c: char) -> bool {
-    matches!(
-        c,
-        '\u{34f}'
-            | '\u{61c}'
-            | '\u{180b}'..='\u{180d}'
-            | '\u{180f}'
-            | '\u{200c}'..='\u{200f}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{e0100}'..='\u{e01ef}'
-    )
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
-/// White space, and characters that Unicode has renderers ignore: a blank glyph is
-/// right for them.
+/// White space, and what [`needs_no_glyph`]: a blank glyph is right for them.
 pub fn is_blank(c: char) -> bool {
-    c.is_whitespace() || CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+    c.is_whitespace() || needs_no_glyph(c)
 }
 
-/// Finds a font for each character. A font is given by its place in `fonts`.
+/// Asks which parts of a text a font shows. A font is given by its place in `fonts`.
 struct Chooser<'a> {
     fonts: &'a [FontId],
-    size: f32,
     m: &'a dyn Metrics,
-    /// The first font that has a character.
-    first: BTreeMap<char, usize>,
-    has: BTreeMap<(usize, char), bool>,
+    /// What was asked before: the font, whether the text runs from right to left,
+    /// and the text.
+    seen: BTreeMap<(usize, bool, &'a str), Vec<Range<usize>>>,
 }
 
-impl Chooser<'_> {
-    fn has(&mut self, font: usize, c: char) -> Result<bool, LayoutError> {
-        if needs_no_glyph(c) {
-            return Ok(true);
-        }
-        Ok(match self.has.entry((font, c)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let (id, run) = (&self.fonts[font], c.to_string());
-                let extent = measure(self.m, id, self.size, &run, Direction::LeftToRight)?;
-                *entry.insert(extent.is_some())
-            }
-        })
+impl<'a> Chooser<'a> {
+    fn missing(&mut self, font: usize, text: &'a str, level: Level) -> &[Range<usize>] {
+        let of = |font: &FontId| self.m.missing(font, text, direction(level));
+        self.seen
+            .entry((font, level.is_rtl(), text))
+            .or_insert_with(|| of(&self.fonts[font]))
     }
+}
 
-    fn first(&mut self, c: char) -> Result<usize, LayoutError> {
-        if let Some(font) = self.first.get(&c) {
-            return Ok(*font);
-        }
-        for font in 0..self.fonts.len() {
-            if self.has(font, c)? {
-                self.first.insert(c, font);
-                return Ok(font);
-            }
-        }
-        Err(LayoutError::NoGlyph(c))
+fn direction(level: Level) -> Direction {
+    if level.is_rtl() {
+        Direction::RightToLeft
+    } else {
+        Direction::LeftToRight
     }
+}
 
-    /// The font at each byte of a paragraph. `classes` has the class of the
-    /// character there.
-    fn choose(&mut self, text: &str, classes: &[BidiClass]) -> Result<Vec<usize>, LayoutError> {
-        let mut chosen: Vec<usize> = Vec::with_capacity(text.len());
-        // The font of the last letter or digit, and where that ends.
-        let mut anchor: Option<(usize, usize)> = None;
-        for (start, letter) in text.grapheme_indices(true) {
-            let whole = self.whole(letter)?;
-            for (i, c) in letter.char_indices() {
-                let at = start + i;
-                let end = at + c.len_utf8();
-                let mut font = match whole {
-                    Some(font) => font,
-                    None => self.first(c)?,
-                };
-                let class = classes[at];
-                if needs_no_glyph(c) || matches!(class, BidiClass::NSM | BidiClass::BN) {
-                    if whole.is_none()
-                        && let Some(&before) = chosen.last()
-                        && self.has(before, c)?
-                    {
-                        font = before;
-                    }
-                } else if matches!(
-                    class,
-                    BidiClass::L | BidiClass::R | BidiClass::AL | BidiClass::EN | BidiClass::AN
-                ) {
-                    if let Some((same, from)) = anchor
-                        && same == font
-                    {
-                        for (i, sign) in text[from..at].grapheme_indices(true) {
-                            if self.has_all(font, sign)? {
-                                chosen[from + i..][..sign.len()].fill(font);
-                            }
-                        }
-                    }
-                    anchor = Some((font, end));
-                }
-                chosen.resize(end, font);
-            }
-        }
-        Ok(chosen)
-    }
-
-    /// The first font that has a letter and its accents, if it has any.
-    fn whole(&mut self, letter: &str) -> Result<Option<usize>, LayoutError> {
-        if letter.chars().nth(1).is_some() {
-            for font in 0..self.fonts.len() {
-                if self.has_all(font, letter)? {
-                    return Ok(Some(font));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn has_all(&mut self, font: usize, text: &str) -> Result<bool, LayoutError> {
-        for c in text.chars() {
-            if !self.has(font, c)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
+/// What a letter with its accents is to the choice of fonts.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A letter or a digit.
+    Letter,
+    /// A space or a sign.
+    Sign,
+    Invisible,
 }
 
 /// The script at each byte; `None` for signs, accents and others that belong to
@@ -515,19 +503,25 @@ fn measure(
 
 /// Text without line breaks, and the offsets at which a line of it may end.
 struct Paragraph<'a> {
+    /// Its place among the paragraphs.
+    at: usize,
     text: &'a str,
     /// Before each space, and at the end.
     words: Vec<usize>,
     /// After each letter with its accents.
     letters: Vec<usize>,
     bidi: ParagraphBidiInfo<'a>,
+    /// The level at each byte, if all is on one line.
+    levels: Vec<Level>,
+    scripts: Vec<Option<Script>>,
     /// The font at each byte, by its place in the list of fonts.
     fonts: Vec<usize>,
-    scripts: Vec<Option<Script>>,
+    /// Where a character starts, and a font that doesn't show it there.
+    lost: BTreeSet<(usize, usize)>,
 }
 
 impl<'a> Paragraph<'a> {
-    fn new(text: &'a str, chooser: &mut Chooser) -> Result<Self, LayoutError> {
+    fn new(at: usize, text: &'a str, chooser: &mut Chooser<'a>) -> Result<Self, LayoutError> {
         if let Some(c) = text.chars().find(|c| is_refused(*c)) {
             return Err(LayoutError::NoGlyph(c));
         }
@@ -541,25 +535,197 @@ impl<'a> Paragraph<'a> {
         }
         words.push(text.len());
         let bidi = ParagraphBidiInfo::new(text, None);
-        let fonts = chooser.choose(text, &bidi.original_classes)?;
-        Ok(Self {
+        let mut paragraph = Self {
+            at,
             text,
             words,
             letters,
+            levels: bidi.reordered_levels(0..text.len()),
             bidi,
-            fonts,
             scripts: scripts(text),
-        })
+            fonts: vec![0; text.len()],
+            lost: BTreeSet::new(),
+        };
+        paragraph.choose(chooser)?;
+        Ok(paragraph)
     }
 
-    /// The runs of a line, from left to right. `fonts` is the list they come from.
-    fn runs(&self, line: Range<usize>, fonts: &[FontId]) -> Vec<Run> {
-        // The spaces at the line's end get the paragraph's level (rule L1).
-        let levels = self.bidi.reordered_levels(line.clone());
+    /// Notes that a font doesn't show a part, and gives its first visible character.
+    fn lose(&mut self, part: Range<usize>, font: usize) -> char {
+        let text = &self.text[part.clone()];
+        let starts = text.char_indices().map(|(i, _)| (part.start + i, font));
+        self.lost.extend(starts);
+        let mut chars = text.chars();
+        let first = chars.clone().next().unwrap_or(' ');
+        chars.find(|c| !is_blank(*c)).unwrap_or(first)
+    }
+
+    /// Chooses the fonts, and does so again without those that turn out to lose a
+    /// character in its run.
+    fn choose(&mut self, chooser: &mut Chooser<'a>) -> Result<(), LayoutError> {
+        for _ in 0..chooser.fonts.len() + MAX_TRIES {
+            self.choose_once(chooser)?;
+            let mut lost = Vec::new();
+            for run in self.pieces(0..self.text.len(), &self.levels) {
+                let font = self.fonts[run.start];
+                let missing =
+                    chooser.missing(font, &self.text[run.clone()], self.levels[run.start]);
+                let parts = missing.iter();
+                lost.extend(parts.map(|m| (run.start + m.start..run.start + m.end, font)));
+            }
+            if lost.is_empty() {
+                return Ok(());
+            }
+            for (part, font) in lost {
+                self.lose(part, font);
+            }
+        }
+        // Not reached by a text that anyone writes: each time, some characters
+        // went to another font.
+        let first = self.lost.first().map_or(0, |(at, _)| *at);
+        Err(LayoutError::NoGlyph(self.char(first)))
+    }
+
+    fn choose_once(&mut self, chooser: &mut Chooser<'a>) -> Result<(), LayoutError> {
+        // The font of the last letter, and where that ends.
+        let mut anchor: Option<(usize, usize)> = None;
+        let mut next = 0;
+        while next < self.letters.len() {
+            let (first, letter) = (next, self.letter(next));
+            next += 1;
+            match self.kind(&letter) {
+                Kind::Sign => self.choose_letter(chooser, letter)?,
+                Kind::Invisible => {
+                    if chooser.fonts.is_empty() {
+                        return Err(LayoutError::NoGlyph(self.char(letter.start)));
+                    }
+                    let before = letter.start.checked_sub(1).map_or(0, |at| self.fonts[at]);
+                    self.fonts[letter].fill(before);
+                }
+                Kind::Letter => {
+                    let mut word = letter;
+                    let mut script = self.scripts[word.start];
+                    while next < self.letters.len() {
+                        let letter = self.letter(next);
+                        let own = self.scripts[letter.start];
+                        if self.kind(&letter) == Kind::Sign
+                            || self.levels[letter.start] != self.levels[word.start]
+                            || own.is_some() && script.is_some() && own != script
+                        {
+                            break;
+                        }
+                        script = script.or(own);
+                        word.end = letter.end;
+                        next += 1;
+                    }
+                    self.choose_word(chooser, word.clone(), first..next)?;
+                    let font = self.fonts[word.start];
+                    if let Some((same, from)) = anchor
+                        && same == font
+                    {
+                        for (i, sign) in self.text[from..word.start].grapheme_indices(true) {
+                            let sign = from + i..from + i + sign.len();
+                            if self.shows(chooser, font, &sign) {
+                                self.fonts[sign].fill(font);
+                            }
+                        }
+                    }
+                    anchor = Some((self.fonts[word.end - 1], word.end));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A word's fonts: the first that shows all of it, or else each letter's.
+    /// `letters` are those of the word.
+    fn choose_word(
+        &mut self,
+        chooser: &mut Chooser<'a>,
+        word: Range<usize>,
+        letters: Range<usize>,
+    ) -> Result<(), LayoutError> {
+        let all = 0..chooser.fonts.len();
+        if let Some(font) = all.clone().find(|f| self.shows(chooser, *f, &word)) {
+            self.fonts[word].fill(font);
+            return Ok(());
+        }
+        let (text, level) = (&self.text[word.clone()], self.levels[word.start]);
+        for letter in letters {
+            let letter = self.letter(letter);
+            let within = letter.start - word.start..letter.end - word.start;
+            let shows = |font: &usize| {
+                let missing = chooser.missing(*font, text, level);
+                let apart = |m: &Range<usize>| m.end <= within.start || within.end <= m.start;
+                missing.iter().all(apart) && !self.has_lost(*font, &letter)
+            };
+            match all.clone().find(shows) {
+                Some(font) => self.fonts[letter].fill(font),
+                None => self.choose_letter(chooser, letter)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The first font that shows a letter with its accents, or else each of its
+    /// characters.
+    fn choose_letter(
+        &mut self,
+        chooser: &mut Chooser<'a>,
+        letter: Range<usize>,
+    ) -> Result<(), LayoutError> {
+        let all = 0..chooser.fonts.len();
+        if let Some(font) = all.clone().find(|f| self.shows(chooser, *f, &letter)) {
+            self.fonts[letter].fill(font);
+            return Ok(());
+        }
+        for (i, c) in self.text[letter.clone()].char_indices() {
+            let part = letter.start + i..letter.start + i + c.len_utf8();
+            let font = all.clone().find(|f| self.shows(chooser, *f, &part));
+            self.fonts[part].fill(font.ok_or(LayoutError::NoGlyph(c))?);
+        }
+        Ok(())
+    }
+
+    /// Whether a font shows all of a part that is drawn on its own.
+    fn shows(&self, chooser: &mut Chooser<'a>, font: usize, part: &Range<usize>) -> bool {
+        let (text, level) = (&self.text[part.clone()], self.levels[part.start]);
+        !self.has_lost(font, part) && chooser.missing(font, text, level).is_empty()
+    }
+
+    fn has_lost(&self, font: usize, part: &Range<usize>) -> bool {
+        let mut lost = self.lost.range((part.start, 0)..(part.end, 0));
+        lost.any(|(_, f)| *f == font)
+    }
+
+    /// Where a letter with its accents stands.
+    fn letter(&self, i: usize) -> Range<usize> {
+        i.checked_sub(1).map_or(0, |i| self.letters[i])..self.letters[i]
+    }
+
+    fn kind(&self, letter: &Range<usize>) -> Kind {
+        if self.text[letter.clone()].chars().all(needs_no_glyph) {
+            return Kind::Invisible;
+        }
+        match self.bidi.original_classes[letter.start] {
+            BidiClass::L | BidiClass::R | BidiClass::AL | BidiClass::EN | BidiClass::AN => {
+                Kind::Letter
+            }
+            _ => Kind::Sign,
+        }
+    }
+
+    fn char(&self, at: usize) -> char {
+        self.text[at..].chars().next().unwrap_or(' ')
+    }
+
+    /// The parts of a line that have one font, level and script, in the order of
+    /// the text.
+    fn pieces(&self, line: Range<usize>, levels: &[Level]) -> Vec<Range<usize>> {
         let mut pieces: Vec<Range<usize>> = Vec::new();
         // The piece's script, once one of its characters has one.
         let mut script = None;
-        for at in line.clone() {
+        for at in line {
             let own = self.scripts[at];
             match pieces.last_mut() {
                 Some(last)
@@ -576,6 +742,14 @@ impl<'a> Paragraph<'a> {
                 }
             }
         }
+        pieces
+    }
+
+    /// The runs of a line, from left to right. `fonts` is the list they come from.
+    fn runs(&self, line: Range<usize>, fonts: &[FontId]) -> Vec<Run> {
+        // The spaces at the line's end get the paragraph's level (rule L1).
+        let levels = self.bidi.reordered_levels(line.clone());
+        let pieces = self.pieces(line.clone(), &levels);
         let of_pieces: Vec<Level> = pieces.iter().map(|p| levels[p.start]).collect();
         // Rule L2.
         ParagraphBidiInfo::reorder_visual(&of_pieces)
@@ -584,11 +758,7 @@ impl<'a> Paragraph<'a> {
                 let piece = pieces[i].clone();
                 Run {
                     font: fonts[self.fonts[piece.start]],
-                    direction: if of_pieces[i].is_rtl() {
-                        Direction::RightToLeft
-                    } else {
-                        Direction::LeftToRight
-                    },
+                    direction: direction(of_pieces[i]),
                     at: piece.start - line.start,
                     text: self.text[piece].to_owned(),
                 }
@@ -618,7 +788,7 @@ struct Setter<'a> {
 impl Setter<'_> {
     /// The text as one line, in the largest size in which it is no wider than
     /// the area.
-    fn one_line(&mut self, p: &Paragraph) -> Result<Line, LayoutError> {
+    fn one_line(&mut self, p: &Paragraph) -> Result<Line, Stop> {
         let set = loop {
             let set = self.measured(p, 0..p.text.len())?;
             if set.width <= self.area.width {
@@ -635,7 +805,7 @@ impl Setter<'_> {
             }
         };
         if set.ascent + set.descent > self.area.height {
-            return Err(LayoutError::TooLong);
+            return Err(LayoutError::TooLong.into());
         }
         Ok(self.line(set, 0.0))
     }
@@ -676,7 +846,7 @@ impl Setter<'_> {
     }
 
     /// All lines, or `None` if they don't fit.
-    fn lines(&self, paragraphs: &[Paragraph]) -> Result<Option<Vec<Line>>, LayoutError> {
+    fn lines(&self, paragraphs: &[Paragraph]) -> Result<Option<Vec<Line>>, Stop> {
         let mut lines = Vec::new();
         let mut used = 0.0;
         for p in paragraphs {
@@ -708,7 +878,7 @@ impl Setter<'_> {
     /// The letters come first. They bound the words to try, so that the rest of
     /// a long text isn't measured for every line. A word that ends a few letters
     /// further on is tried too ([`LETTERS_BEYOND`]).
-    fn next_line(&self, p: &Paragraph, start: usize) -> Result<Option<(usize, Set)>, LayoutError> {
+    fn next_line(&self, p: &Paragraph, start: usize) -> Result<Option<(usize, Set)>, Stop> {
         let letters = &p.letters[p.letters.partition_point(|end| *end <= start)..];
         let within = self.longest(p, start, letters)?;
         let limit = within.as_ref().map_or(start, |(end, _)| *end);
@@ -734,7 +904,7 @@ impl Setter<'_> {
         p: &Paragraph,
         start: usize,
         ends: &[usize],
-    ) -> Result<Option<(usize, Set)>, LayoutError> {
+    ) -> Result<Option<(usize, Set)>, Stop> {
         let mut found = None;
         // Those before `low` fit; `high` is the first known not to.
         let (mut low, mut high) = (0, ends.len());
@@ -754,18 +924,35 @@ impl Setter<'_> {
     }
 
     /// A part of the text as one line, or `None` if it is wider than the area.
-    fn set(&self, p: &Paragraph, part: Range<usize>) -> Result<Option<Set>, LayoutError> {
+    fn set(&self, p: &Paragraph, part: Range<usize>) -> Result<Option<Set>, Stop> {
         let set = self.measured(p, part)?;
         Ok((set.width <= self.area.width).then_some(set))
     }
 
-    fn measured(&self, p: &Paragraph, part: Range<usize>) -> Result<Set, LayoutError> {
+    /// Why a run of the line from `start` has no measure.
+    fn lost(&self, p: &Paragraph, start: usize, run: &Run) -> Stop {
+        let missing = self.m.missing(&run.font, &run.text, run.direction);
+        let at = start + run.at;
+        match missing.first() {
+            Some(part) => Stop::Lost {
+                paragraph: p.at,
+                part: at + part.start..at + part.end,
+                font: p.fonts[at],
+            },
+            None => LayoutError::NotDrawable.into(),
+        }
+    }
+
+    fn measured(&self, p: &Paragraph, part: Range<usize>) -> Result<Set, Stop> {
+        let start = part.start;
         let runs = p.runs(part, self.fonts);
         let (mut pen, mut left, mut right) = (0.0_f32, 0.0_f32, 0.0_f32);
         let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
         for run in &runs {
-            let extent = measure(self.m, &run.font, self.size, &run.text, run.direction)?
-                .ok_or(LayoutError::NotDrawable)?;
+            let extent = measure(self.m, &run.font, self.size, &run.text, run.direction)?;
+            let Some(extent) = extent else {
+                return Err(self.lost(p, start, run));
+            };
             left = left.min(pen + extent.ink_left);
             right = right.max(pen + extent.ink_right);
             pen += extent.advance;

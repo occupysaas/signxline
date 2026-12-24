@@ -5,7 +5,7 @@ mod common;
 use common::{PAGE, PEN, direction, draw, fixtures, fonts};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object};
-use signxline_core::layout::{Area, FontId, LayoutError, Metrics, lay_out};
+use signxline_core::layout::{Area, Direction, FontId, LayoutError, Metrics, lay_out};
 use signxline_fonts::Fonts;
 use signxline_pdf::RenderSize;
 
@@ -222,12 +222,7 @@ fn what_cannot_be_drawn_has_no_measure() {
     let fonts = fonts();
     let sans = fonts.chain("Arial", false)[0];
     let han = font_for(&fonts, "Arial", false, "李");
-    for (font, run) in [
-        (sans, "李"),
-        (sans, "ab李c"),
-        (han, "李a"),
-        (sans, "a\u{e0041}"),
-    ] {
+    for (font, run) in [(sans, "李"), (sans, "ab李c"), (han, "李a")] {
         assert_eq!(
             fonts.measure(&font, 10.0, run, direction(run)),
             None,
@@ -277,7 +272,66 @@ fn a_blank_glyph_is_a_missing_one() {
     let laid = laid(&both).unwrap();
     let runs = laid.lines[0].runs.iter();
     let runs: Vec<_> = runs.map(|r| (r.font, r.text.as_str())).collect();
-    assert_eq!(runs, [(chain[3], "李"), (chain[4], "小"), (chain[3], "龙")]);
+    // With the letters beside it.
+    assert_eq!(runs, [(chain[4], "李小龙")]);
+}
+
+/// The runs of a one-line text in these fonts of a folder, by their places in it.
+fn runs(folder: &str, text: &str, extra: bool) -> Result<Vec<(usize, String)>, LayoutError> {
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(fixtures().join(folder)).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, dir.path().join(path.file_name().unwrap())).unwrap();
+    }
+    if extra {
+        let naskh = fixtures().join("arabic-regular.ttf");
+        std::fs::copy(naskh, dir.path().join("b.ttf")).unwrap();
+    }
+    let fonts = Fonts::load(Some(dir.path())).unwrap();
+    let chain = &fonts.chain("Arial", false)[3..];
+    let area = Area {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 100.0,
+        one_line: true,
+    };
+    let laid = lay_out(text, chain, 20.0, area, &fonts)?;
+    let of = |font| chain.iter().position(|f| *f == font).unwrap();
+    let runs = laid.lines[0].runs.iter();
+    Ok(runs.map(|r| (of(r.font), r.text.clone())).collect())
+}
+
+/// Its letters are blank in the character map, and are drawn by shaping.
+#[test]
+fn a_font_that_builds_its_letters_is_used() {
+    for name in ["محمد", "پاکستان", "محمد پاکستان"] {
+        for extra in [false, true] {
+            let whole = vec![(0, name.to_owned())];
+            assert_eq!(runs("nastaliq", name, extra), Ok(whole), "{name}");
+        }
+    }
+}
+
+/// Blank only after shaping: the long stroke in one font, and in the other a letter
+/// that is typed as two characters.
+#[test]
+fn a_letter_that_shaping_loses_is_missing() {
+    for (folder, text, lost) in [
+        ("composed", "قرا\u{653}ن", '\u{627}'),
+        ("composed", "ا\u{653}", '\u{627}'),
+        ("composed", "آ", 'آ'),
+        ("nastaliq", "محـمد", 'ـ'),
+    ] {
+        let next = vec![(1, text.to_owned())];
+        assert_eq!(runs(folder, text, true), Ok(next), "{text}");
+        let refused = Err(LayoutError::NoGlyph(lost));
+        assert_eq!(runs(folder, text, false), refused, "{text}");
+    }
+    assert_eq!(
+        runs("composed", "قران", true),
+        Ok(vec![(0, "قران".to_owned())])
+    );
 }
 
 /// White space and invisible characters that no glyph is needed for.
@@ -304,6 +358,22 @@ fn blank_characters_need_no_glyph() {
     ];
     for c in allowed {
         assert_eq!(width(&format!("李{c}龙")), width("李龙"), "{c:?}");
+    }
+    // Also where the font has a glyph for them, such as the hyphen of U+00AD.
+    let sans = fonts.chain("Arial", false)[0];
+    for font in [han, sans] {
+        for c in [
+            '\u{ad}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{1bca0}',
+            '\u{e0041}',
+        ] {
+            let measure = |run: &str| fonts.measure(&font, 10.0, run, Direction::LeftToRight);
+            assert!(measure(" ").is_some());
+            assert_eq!(measure(&format!(" {c} ")), measure("  "), "{c:?}");
+        }
     }
     for space in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}'] {
         assert!(

@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::ops::Range;
 
 use signxline_core::layout::{
     Area, Direction, Extent, FontId, Laid, LayoutError, Line, Metrics, Run, TabBox, area, lay_out,
@@ -385,6 +386,71 @@ fn an_accent_stays_with_its_letter() {
     // No font has both.
     let apart = [run(LATIN, "a"), run(EMOJI, "\u{301}"), run(LATIN, "b")];
     assert_eq!(of("a\u{301}b", &[LATIN, EMOJI]), apart);
+}
+
+/// `LATIN` shows no `x` where `.0` says so for the text around it, and `CJK` always.
+struct Shaped<F>(F);
+
+impl<F: Fn(&str) -> bool> Metrics for Shaped<F> {
+    fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+        let shown = self.missing(font, run, to).is_empty().then_some(run)?;
+        Fake.measure(&LATIN, size, shown, to)
+    }
+
+    fn missing(&self, font: &FontId, run: &str, _: Direction) -> Vec<Range<usize>> {
+        let at = run.find('x').filter(|_| *font == LATIN && self.0(run));
+        at.map(|at| at..at + 1).into_iter().collect()
+    }
+}
+
+/// Whether a font shows a character is seen in the text as it is drawn.
+#[test]
+fn a_lost_character_takes_the_next_font() {
+    let lay = |m: &dyn Metrics, text: &str, fonts: &[FontId], width| {
+        let laid = lay_out(text, fonts, 10.0, room(width, 50.0), m)?;
+        let lines = laid.lines.iter();
+        Ok(lines
+            .map(|line| {
+                runs(line)
+                    .into_iter()
+                    .map(|(f, t)| (f, t.to_owned()))
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>())
+    };
+    let run = |font, text: &str| (font, text.to_owned());
+    let both = [LATIN, CJK];
+
+    // In its word, which stays in one font.
+    let word = Shaped(|run: &str| run.contains("axb"));
+    assert_eq!(
+        lay(&word, "x axb cd", &both, 300.0),
+        Ok(vec![vec![
+            run(LATIN, "x "),
+            run(CJK, "axb"),
+            run(LATIN, " cd")
+        ]])
+    );
+    // Only beside another word.
+    let beside = Shaped(|run: &str| run.contains("a x"));
+    assert_eq!(
+        lay(&beside, "a xb", &both, 300.0),
+        Ok(vec![vec![run(LATIN, "a "), run(CJK, "xb")]])
+    );
+    // Only where a line breaks.
+    let last = Shaped(|run: &str| run.ends_with('x'));
+    assert_eq!(
+        lay(&last, "aaxbb", &both, 15.0),
+        Ok(vec![vec![run(CJK, "aax")], vec![run(CJK, "bb")]])
+    );
+    for (m, text, width) in [
+        (&word as &dyn Metrics, "x axb cd", 300.0),
+        (&beside, "a xb", 300.0),
+        (&last, "aaxbb", 15.0),
+    ] {
+        let laid = lay(m, text, &[LATIN], width);
+        assert_eq!(laid, Err(LayoutError::NoGlyph('x')), "{text}");
+    }
 }
 
 /// A font that has every character.

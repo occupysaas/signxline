@@ -3381,6 +3381,7 @@ dependencies = [
  "skrifa 0.49.0",
  "tempfile",
  "thiserror",
+ "unicode-segmentation",
 ]
 
 [[package]]

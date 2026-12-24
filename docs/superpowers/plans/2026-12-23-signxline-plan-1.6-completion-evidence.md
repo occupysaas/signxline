@@ -162,11 +162,14 @@ beside them. Modify: `lib.rs`.
 pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeState>;
 
 pub enum Direction { LeftToRight, RightToLeft }
-/// One run, shaped in this direction, as `krilla` will draw it. None: a character
-/// has no glyph, or a blank one although it should be seen; those of
-/// `needs_no_glyph` (joiners, marks for a direction, variation selectors) need none. Extents are in proportion to the size.
+/// One run, shaped in this direction, as `krilla` will draw it. None: the font
+/// wouldn't show a character. Extents are in proportion to the size.
 pub trait Metrics {
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
+    /// The parts that the font wouldn't show, judged on the shaped run: without a glyph
+    /// or without ink. White space and what `needs_no_glyph` names (characters that
+    /// Unicode has renderers ignore) are never missing for being blank.
+    fn missing(&self, font: &FontId, run: &str, direction: Direction) -> Vec<Range<usize>>;
 }
 /// `advance` moves the pen; `ink_*` bound what is visible, from the pen's start.
 pub struct Extent { pub advance: f32, pub ink_left: f32, pub ink_right: f32,
@@ -212,7 +215,7 @@ invisible characters.
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
 - [ ] **Step 3:** Implement. Sizes fall in steps of 0.5. The first font in the
-  list that has a letter with its accents draws it. A line fits only if its advance, its
+  list that shows a word draws it, or else letter by letter. A line fits only if its advance, its
   ink from left to right, and its height from ascent to descent all do.
 - [ ] **Step 4:** Run again — PASS. **Step 5:** Commit:
   `feat(core): final state and layout of values`.
