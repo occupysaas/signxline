@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-corpus test-validators fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
 
@@ -59,6 +59,11 @@ test-s3:
 test-corpus:
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
+
+# Seal test files and judge them with pyHanko, EU DSS and veraPDF, in containers
+# without a network. Building the images needs the network once.
+test-validators:
+	tests/validators/run-table.sh
 
 # Fuzz each target of signxline-pdf for FUZZ_SECONDS. Needs this nightly toolchain
 # and `cargo install --locked cargo-fuzz --version 0.13.2`, and a C++ compiler.
