@@ -64,12 +64,13 @@ pub struct Extent {
 /// Measures text as it will be drawn.
 pub trait Metrics {
     /// One run, shaped in this direction. `None`: the font wouldn't show one of
-    /// its characters ([`missing`](Self::missing)). An extent grows in proportion
+    /// its characters, as far as that is plain ([`missing`](Self::missing)). An extent grows in proportion
     /// to the size.
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
 
-    /// The parts of a run that the font wouldn't show, by their place in bytes:
-    /// `measure` gives `None` if there are any. White space and what
+    /// The parts of a run that the font wouldn't show, by their place in bytes.
+    /// `measure` runs for every size, so it may leave out what takes long to find;
+    /// [`lay_out`] asks here about each run that it gives. White space and what
     /// [`needs_no_glyph`] names is never missed for being blank. A character can be
     /// missing in one run and not in another, since the letters around it change
     /// its glyph. This default suits fonts in which they don't.
@@ -319,24 +320,22 @@ pub fn lay_out(
         .collect::<Result<Vec<Paragraph>, LayoutError>>()?;
     let mut tries = 0;
     let (size, lines) = loop {
-        match set(&paragraphs, fonts, size, area, m) {
-            Ok(set) => break set,
+        // A letter can look different where a line breaks.
+        let lost = match set(&paragraphs, fonts, size, area, m) {
+            Ok((size, set)) => match lost_in(&set, &paragraphs, &mut chooser) {
+                Some(lost) => lost,
+                None => break (size, set.into_iter().map(|l| l.line).collect::<Vec<_>>()),
+            },
             Err(Stop::Error(e)) => return Err(e),
-            // A letter can look different where a line breaks.
-            Err(Stop::Lost {
-                paragraph,
-                part,
-                font,
-            }) => {
-                tries += 1;
-                let p = &mut paragraphs[paragraph];
-                let c = p.lose(part, font);
-                if tries > MAX_TRIES {
-                    return Err(LayoutError::NoGlyph(c));
-                }
-                p.choose(&mut chooser)?;
-            }
+            Err(Stop::Lost(lost)) => lost,
+        };
+        tries += 1;
+        let p = &mut paragraphs[lost.paragraph];
+        let c = p.lose(lost.part, lost.font);
+        if tries > MAX_TRIES {
+            return Err(LayoutError::NoGlyph(c));
         }
+        p.choose(&mut chooser)?;
     };
     let mut used = Vec::new();
     for run in lines.iter().flat_map(|l| &l.runs) {
@@ -357,12 +356,45 @@ const MAX_TRIES: usize = 8;
 /// Why lines can't be set.
 enum Stop {
     Error(LayoutError),
-    /// The font, by its place in the list, doesn't show this part of a paragraph.
-    Lost {
-        paragraph: usize,
-        part: Range<usize>,
-        font: usize,
-    },
+    Lost(Lost),
+}
+
+/// A font, by its place in the list, doesn't show this part of a paragraph.
+struct Lost {
+    paragraph: usize,
+    part: Range<usize>,
+    font: usize,
+}
+
+/// A line, and the place of its text.
+struct Placed {
+    paragraph: usize,
+    start: usize,
+    line: Line,
+}
+
+/// The first part of the lines that its font doesn't show.
+fn lost_in<'a>(
+    lines: &[Placed],
+    paragraphs: &[Paragraph<'a>],
+    chooser: &mut Chooser<'a>,
+) -> Option<Lost> {
+    for placed in lines {
+        let p = &paragraphs[placed.paragraph];
+        let text = p.text;
+        for run in &placed.line.runs {
+            let at = placed.start + run.at;
+            let (font, run_text) = (p.fonts[at], &text[at..at + run.text.len()]);
+            if let Some(part) = chooser.missing(font, run_text, run.direction).first() {
+                return Some(Lost {
+                    paragraph: placed.paragraph,
+                    part: at + part.start..at + part.end,
+                    font,
+                });
+            }
+        }
+    }
+    None
 }
 
 impl From<LayoutError> for Stop {
@@ -378,7 +410,7 @@ fn set(
     size: f32,
     area: Area,
     m: &dyn Metrics,
-) -> Result<(f32, Vec<Line>), Stop> {
+) -> Result<(f32, Vec<Placed>), Stop> {
     let mut setter = Setter {
         fonts,
         size,
@@ -387,7 +419,12 @@ fn set(
     };
     if area.one_line {
         let line = setter.one_line(&paragraphs[0])?;
-        return Ok((setter.size, vec![line]));
+        let placed = Placed {
+            paragraph: 0,
+            start: 0,
+            line,
+        };
+        return Ok((setter.size, vec![placed]));
     }
     let least = setter.least_area(paragraphs);
     loop {
@@ -439,10 +476,10 @@ struct Chooser<'a> {
 }
 
 impl<'a> Chooser<'a> {
-    fn missing(&mut self, font: usize, text: &'a str, level: Level) -> &[Range<usize>] {
-        let of = |font: &FontId| self.m.missing(font, text, direction(level));
+    fn missing(&mut self, font: usize, text: &'a str, to: Direction) -> &[Range<usize>] {
+        let of = |font: &FontId| self.m.missing(font, text, to);
         self.seen
-            .entry((font, level.is_rtl(), text))
+            .entry((font, to == Direction::RightToLeft, text))
             .or_insert_with(|| of(&self.fonts[font]))
     }
 }
@@ -568,8 +605,11 @@ impl<'a> Paragraph<'a> {
             let mut lost = Vec::new();
             for run in self.pieces(0..self.text.len(), &self.levels) {
                 let font = self.fonts[run.start];
-                let missing =
-                    chooser.missing(font, &self.text[run.clone()], self.levels[run.start]);
+                let missing = chooser.missing(
+                    font,
+                    &self.text[run.clone()],
+                    direction(self.levels[run.start]),
+                );
                 let parts = missing.iter();
                 lost.extend(parts.map(|m| (run.start + m.start..run.start + m.end, font)));
             }
@@ -650,12 +690,12 @@ impl<'a> Paragraph<'a> {
             self.fonts[word].fill(font);
             return Ok(());
         }
-        let (text, level) = (&self.text[word.clone()], self.levels[word.start]);
+        let (text, to) = (&self.text[word.clone()], direction(self.levels[word.start]));
         for letter in letters {
             let letter = self.letter(letter);
             let within = letter.start - word.start..letter.end - word.start;
             let shows = |font: &usize| {
-                let missing = chooser.missing(*font, text, level);
+                let missing = chooser.missing(*font, text, to);
                 let apart = |m: &Range<usize>| m.end <= within.start || within.end <= m.start;
                 missing.iter().all(apart) && !self.has_lost(*font, &letter)
             };
@@ -689,8 +729,8 @@ impl<'a> Paragraph<'a> {
 
     /// Whether a font shows all of a part that is drawn on its own.
     fn shows(&self, chooser: &mut Chooser<'a>, font: usize, part: &Range<usize>) -> bool {
-        let (text, level) = (&self.text[part.clone()], self.levels[part.start]);
-        !self.has_lost(font, part) && chooser.missing(font, text, level).is_empty()
+        let (text, to) = (&self.text[part.clone()], direction(self.levels[part.start]));
+        !self.has_lost(font, part) && chooser.missing(font, text, to).is_empty()
     }
 
     fn has_lost(&self, font: usize, part: &Range<usize>) -> bool {
@@ -846,7 +886,7 @@ impl Setter<'_> {
     }
 
     /// All lines, or `None` if they don't fit.
-    fn lines(&self, paragraphs: &[Paragraph]) -> Result<Option<Vec<Line>>, Stop> {
+    fn lines(&self, paragraphs: &[Paragraph]) -> Result<Option<Vec<Placed>>, Stop> {
         let mut lines = Vec::new();
         let mut used = 0.0;
         for p in paragraphs {
@@ -860,7 +900,11 @@ impl Setter<'_> {
                 if used > self.area.height {
                     return Ok(None);
                 }
-                lines.push(self.line(set, top));
+                lines.push(Placed {
+                    paragraph: p.at,
+                    start,
+                    line: self.line(set, top),
+                });
                 if end == p.text.len() {
                     break;
                 }
@@ -934,11 +978,11 @@ impl Setter<'_> {
         let missing = self.m.missing(&run.font, &run.text, run.direction);
         let at = start + run.at;
         match missing.first() {
-            Some(part) => Stop::Lost {
+            Some(part) => Stop::Lost(Lost {
                 paragraph: p.at,
                 part: at + part.start..at + part.end,
                 font: p.fonts[at],
-            },
+            }),
             None => LayoutError::NotDrawable.into(),
         }
     }

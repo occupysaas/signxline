@@ -167,7 +167,8 @@ pub enum Direction { LeftToRight, RightToLeft }
 pub trait Metrics {
     fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
     /// The parts that the font wouldn't show, judged on the shaped run: without a glyph
-    /// or without ink. White space and what `needs_no_glyph` names (characters that
+    /// or without ink, or leaving no trace beside others. `measure` finds only the plain
+    /// cases; `lay_out` asks here about each run that it gives. White space and what `needs_no_glyph` names (characters that
     /// Unicode has renderers ignore) are never missing for being blank.
     fn missing(&self, font: &FontId, run: &str, direction: Direction) -> Vec<Range<usize>>;
 }

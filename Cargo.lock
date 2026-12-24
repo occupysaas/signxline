@@ -3373,6 +3373,7 @@ name = "signxline-fonts"
 version = "0.1.0"
 dependencies = [
  "harfrust",
+ "icu_properties",
  "krilla",
  "lopdf",
  "sha2",

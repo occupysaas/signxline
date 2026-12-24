@@ -334,6 +334,52 @@ fn a_letter_that_shaping_loses_is_missing() {
     );
 }
 
+/// Another character's ink isn't its own: that of a mark in the same cluster, or that
+/// of the letter beside one that the font's rules delete.
+#[test]
+fn every_character_leaves_a_trace() {
+    for (folder, text, lost) in [
+        ("deleting", "محمد", 'ح'),
+        ("deleting", "رحمد", 'ح'),
+        ("deleting", "محمد رس محمد", 'ح'),
+        ("composed", "آ\u{64f}", 'آ'),
+        ("composed", "آ\u{651}", 'آ'),
+        ("composed", "آ\u{64f}ن", 'آ'),
+        // Neither the letter nor its sign is there, only the third.
+        ("composed", "ا\u{653}\u{64f}", 'ا'),
+    ] {
+        let refused = Err(LayoutError::NoGlyph(lost));
+        assert_eq!(runs(folder, text, false), refused, "{text}");
+        let drawn = runs(folder, text, true).unwrap();
+        for (font, part) in drawn {
+            assert!(font == 1 || !part.contains(lost), "{part}");
+        }
+    }
+    // Repeated, joined, taken apart or put together, all of it is there.
+    let whole = |text: &str| Ok(vec![(0, text.to_owned())]);
+    for text in ["ممد", "رسد"] {
+        assert_eq!(runs("deleting", text, true), whole(text), "{text}");
+    }
+    assert_eq!(
+        runs("composed", "قرا\u{64f}\u{651}ن", true),
+        whole("قرا\u{64f}\u{651}ن")
+    );
+    let fonts = fonts();
+    for text in [
+        "aa",
+        "office",
+        "e\u{301}e\u{301}",
+        "\u{1ed7}",
+        "o\u{302}\u{303}",
+        "لالا",
+        "ش\u{651}\u{64f}",
+    ] {
+        let font = font_for(&fonts, "Arial", false, text);
+        let missing = fonts.missing(&font, text, direction(text));
+        assert!(missing.is_empty(), "{text}: {missing:?}");
+    }
+}
+
 /// White space and invisible characters that no glyph is needed for.
 #[test]
 fn blank_characters_need_no_glyph() {

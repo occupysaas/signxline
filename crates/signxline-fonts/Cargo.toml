@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 harfrust.workspace = true
+icu_properties.workspace = true
 krilla.workspace = true
 sha2.workspace = true
 signxline-core.workspace = true

@@ -27,5 +27,7 @@ the letters of "محمد سلام" from `NotoNaskhArabic/full/variable-ttf/NotoN
 in the same zip, with its weight axis.
 `nastaliq/a-nastaliq.ttf` has the letters of "محمد پاکستان" and U+0640; most of its
 characters are mapped to blank glyphs, as in the source. `composed/a-composed.ttf` has
-those of "قران", U+0622 and U+0653 from `NotoNaskhArabic-Regular.ttf`, with an empty
+those of "قران", U+0622, U+064F, U+0651 and U+0653 from `NotoNaskhArabic-Regular.ttf`, with an empty
 outline for U+0622 and no rules that take it apart (`ccmp`).
+`deleting/a-deleting.ttf` has the letters of "محمد رس" from the same font, and a rule that
+deletes "ح".

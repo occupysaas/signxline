@@ -453,6 +453,28 @@ fn a_lost_character_takes_the_next_font() {
     }
 }
 
+/// `measure` may leave a loss unnoticed that `missing` finds.
+#[test]
+fn the_drawn_runs_are_checked() {
+    /// `LATIN` loses an `x` at a run's end.
+    struct Unnoticed;
+    impl Metrics for Unnoticed {
+        fn measure(&self, _: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            Fake.measure(&LATIN, size, run, to)
+        }
+
+        fn missing(&self, font: &FontId, run: &str, _: Direction) -> Vec<Range<usize>> {
+            let end = (*font == LATIN && run.ends_with('x')).then(|| run.len() - 1..run.len());
+            end.into_iter().collect()
+        }
+    }
+    let of = |fonts: &[FontId]| lay_out("aaxbb", fonts, 10.0, room(15.0, 50.0), &Unnoticed);
+    let laid = of(&[LATIN, CJK]).unwrap();
+    assert_eq!(runs(&laid.lines[0]), [(CJK, "aax")]);
+    assert_eq!(runs(&laid.lines[1]), [(CJK, "bb")]);
+    assert_eq!(of(&[LATIN]), Err(LayoutError::NoGlyph('x')));
+}
+
 /// A font that has every character.
 struct Any;
 
