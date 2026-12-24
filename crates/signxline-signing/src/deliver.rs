@@ -46,6 +46,9 @@ use crate::state::SigningState;
 /// How long it may take to record an answer of the mail server.
 const RECORD_MAX: StdDuration = StdDuration::from_secs(5 * 60);
 
+/// In place of a panic's own text.
+const PANICKED: &str = "the recording task panicked";
+
 /// Sends the mail of `job`. One that is gone or has ended is done; one that no
 /// longer applies is dropped. A mail that isn't sent stays queued: the caller
 /// may have lost the job to another worker, who sends it. So the caller records
@@ -376,7 +379,7 @@ async fn record<T: Send + 'static>(
         done
     };
     let done = tokio::spawn(work.in_current_span()).await;
-    done.unwrap_or_else(|e| Err(StoreError::Db(format!("the recording task: {e}"))))
+    done.unwrap_or_else(|_| Err(StoreError::Db(PANICKED.to_owned())))
 }
 
 /// Makes a link of the recipient `to` and stores its hash.
@@ -438,4 +441,25 @@ async fn end(
 
 fn retry(e: StoreError) -> JobFailure {
     JobFailure::Retry(format!("store: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of a panic can quote what the task worked on.
+    #[tokio::test]
+    async fn a_panic_is_not_quoted() {
+        let name = "Marigold Fenwick".to_owned();
+        let work = async move {
+            assert!(name.is_empty(), "no mail for {name}");
+            Ok::<_, StoreError>(())
+        };
+        let error = record(Uuid::new_v4(), work).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            StoreError::Db(PANICKED.to_owned()).to_string()
+        );
+        assert!(!error.to_string().contains("Marigold"));
+    }
 }

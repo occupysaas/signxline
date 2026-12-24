@@ -7,6 +7,7 @@
 
 use std::error::Error as _;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,10 +18,14 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParam
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailParameter};
 use lettre::transport::smtp::response::{Response, Severity};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::message::message_id;
 use crate::{EmailConfig, MailError, Mailer, Message, Tls};
+
+/// How many connections may wait at once for the answer to `QUIT`.
+const MAX_GOODBYES: usize = 8;
 
 /// What isn't in the configuration.
 #[derive(Clone, Debug)]
@@ -58,6 +63,8 @@ pub struct SmtpMailer {
     /// The name given in `EHLO`: the domain of `email.from`.
     hello: ClientId,
     options: SmtpOptions,
+    /// [`MAX_GOODBYES`].
+    goodbyes: Arc<Semaphore>,
 }
 
 enum Encryption {
@@ -131,6 +138,7 @@ impl SmtpMailer {
             host,
             tls,
             options,
+            goodbyes: Arc::new(Semaphore::new(MAX_GOODBYES)),
         })
     }
 
@@ -223,11 +231,15 @@ impl Mailer for SmtpMailer {
         let mut connection = self.connect().await?;
         self.deliver(&mut connection, &mail).await?;
         // The server has the mail, so nothing that happens now is an error. Nor
-        // may it keep the caller from recording that.
-        tokio::spawn(async move {
-            let goodbye = connection.quit();
-            let _ = tokio::time::timeout(Duration::from_secs(5), goodbye).await;
-        });
+        // may it keep the caller from recording that. Where too many wait already,
+        // the connection is closed without a goodbye.
+        if let Ok(permit) = self.goodbyes.clone().try_acquire_owned() {
+            tokio::spawn(async move {
+                let goodbye = connection.quit();
+                let _ = tokio::time::timeout(Duration::from_secs(5), goodbye).await;
+                drop(permit);
+            });
+        }
         Ok(())
     }
 }

@@ -310,6 +310,30 @@ async fn the_goodbye_does_not_matter() {
     }
 }
 
+/// A server that never answers `QUIT` can't make the goodbyes pile up.
+#[tokio::test]
+async fn goodbyes_have_a_limit() {
+    let server = Server::start(Script::new(Tls::None).reply("QUIT", "")).await;
+    let mailer = server.mailer(Tls::None);
+    for _ in 0..12 {
+        mailer.send(&message()).await.unwrap();
+    }
+    let goodbyes = || {
+        let lines = server.seen().lines;
+        lines.iter().filter(|(_, line)| line == "QUIT").count()
+    };
+    for _ in 0..100 {
+        if goodbyes() >= 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Time for one too many to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(goodbyes(), 8);
+    assert_eq!(server.seen().mails.len(), 12);
+}
+
 #[tokio::test]
 async fn no_server_is_a_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
