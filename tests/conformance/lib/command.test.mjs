@@ -23,3 +23,24 @@ test("a secret of the run doesn't show in an error, whatever it looks like", asy
   await assert.rejects(run("sh", ["-c", "echo no hunter2-hunter2 >&2; exit 1"]), /no \[removed\]$/);
   assert.throws(() => keep("4711a"), /at least 6/);
 });
+
+// Only a mistake in the harness can throw there. The mock makes one for these programs alone.
+test("an exception in a handler is the error of the program that was started", async (t) => {
+  const { trim } = String.prototype;
+  t.mock.method(String.prototype, "trim", function () {
+    if (this.includes("unreadable")) {
+      throw new Error("can't be read");
+    }
+    return trim.call(this);
+  });
+  const late = (promise) =>
+    Promise.race([promise, new Promise((_, reject) => setTimeout(reject, 2000, new Error("no end")).unref())]);
+  const lost = [];
+  const note = (error) => lost.push(error.message);
+  process.on("uncaughtException", note);
+  t.after(() => process.off("uncaughtException", note));
+  for (const start of [run, serve]) {
+    await assert.rejects(late(start("sh", ["-c", "echo unreadable >&2; exit 1"])), /^Error: can't be read$/, start.name);
+  }
+  assert.deepEqual(lost, []);
+});

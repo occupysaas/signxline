@@ -49,6 +49,17 @@ function start(program, args, { env = process.env } = {}) {
   return child;
 }
 
+// For the handlers of a program, which `failed` hears of if one of them throws.
+// Nothing else would settle the promise then, and whoever waits for it would
+// never clean up.
+const guard = (failed) => (handler) => (...args) => {
+  try {
+    handler(...args);
+  } catch (error) {
+    failed(error);
+  }
+};
+
 // Runs a program to its end and gives `{status, stdout, stderr}`. An exit status
 // other than 0 is an error, unless `check` is false; a program that can't be
 // started or takes longer than `timeout` always is one. The error for the time
@@ -59,19 +70,26 @@ export function run(program, args, { input = "", timeout = 60_000, check = true,
     const name = hide([program, ...args.slice(0, 3)].join(" "));
     const out = { stdout: [], stderr: [] };
     let late = false;
-    const timer = setTimeout(() => {
+    const guarded = guard((error) => {
+      clearTimeout(timer);
+      if (running.has(child)) {
+        terminate(child);
+      }
+      reject(error);
+    });
+    const timer = setTimeout(guarded(() => {
       late = true;
       terminate(child);
-    }, timeout);
+    }), timeout);
     for (const stream of ["stdout", "stderr"]) {
-      child[stream].on("data", (data) => out[stream].push(data));
+      child[stream].on("data", guarded((data) => out[stream].push(data)));
     }
-    child.on("error", (error) => {
+    child.on("error", guarded((error) => {
       clearTimeout(timer);
       running.delete(child);
       reject(new Error(`${name}: ${error.message}`));
-    });
-    child.on("close", (status, signal) => {
+    }));
+    child.on("close", guarded((status, signal) => {
       clearTimeout(timer);
       const stdout = Buffer.concat(out.stdout);
       const stderr = Buffer.concat(out.stderr).toString();
@@ -85,7 +103,7 @@ export function run(program, args, { input = "", timeout = 60_000, check = true,
       } else {
         resolve({ status, stdout, stderr });
       }
-    });
+    }));
     child.stdin.end(input);
   });
 }
@@ -101,20 +119,25 @@ export function serve(program, args, options = {}) {
       end(child, "SIGKILL");
       reject(new Error(`${program}: ${why}: ${lastWords(err)}`));
     };
-    const timer = setTimeout(() => fail("no answer after 10 s"), 10_000);
-    child.stderr.on("data", (data) => (err += data));
-    child.stdout.on("data", (data) => {
+    const guarded = guard((error) => {
+      clearTimeout(timer);
+      end(child, "SIGKILL");
+      reject(error);
+    });
+    const timer = setTimeout(guarded(() => fail("no answer after 10 s")), 10_000);
+    child.stderr.on("data", guarded((data) => (err += data)));
+    child.stdout.on("data", guarded((data) => {
       out += data;
       if (out.includes("\n")) {
         clearTimeout(timer);
         resolve({ line: out.split("\n", 1)[0], stop: () => end(child, "SIGKILL") });
       }
-    });
-    child.on("error", (error) => {
+    }));
+    child.on("error", guarded((error) => {
       running.delete(child);
       fail(error.message);
-    });
-    child.on("close", (status) => fail(`it ended with status ${status}`));
+    }));
+    child.on("close", guarded((status) => fail(`it ended with status ${status}`)));
   });
 }
 

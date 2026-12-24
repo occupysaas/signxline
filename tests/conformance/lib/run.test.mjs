@@ -352,10 +352,13 @@ test("an image of another program than the checkout is refused, unless it is nam
 });
 
 // Throws in the harness itself as soon as it makes the run's keys. No container
-// is needed: the `docker` in front only waits there.
-for (const [what, crash] of [
-  ["a rejection that nobody handles", "Promise.reject(error)"],
-  ["an exception that nobody catches", "setTimeout(() => { throw error; })"],
+// is needed: the `docker` in front only waits there, or ends if the exception is
+// to come from the handler of its end.
+for (const [what, crash, then] of [
+  ["a rejection that nobody handles", "Promise.reject(error)", "exec sleep 60"],
+  ["an exception that nobody catches", "setTimeout(() => { throw error; })", "exec sleep 60"],
+  ["an exception in the handler of a program's end", 
+    "const { concat } = Buffer; Buffer.concat = () => { Buffer.concat = concat; throw error; }", "sleep 1; exit 0"],
 ]) {
   test(`${what} ends the run in order`, async (t) => {
     const harness = await harnessWith(t, "node", "true");
@@ -372,7 +375,7 @@ for (const [what, crash] of [
         }, 50);
         timer.unref();
       }`);
-    const PATH = dockerInFront(harness.dir, `case "$*" in "run --rm"*) touch '${marker}'; exec sleep 60 ;; esac\nexec "$REAL" "$@"`);
+    const PATH = dockerInFront(harness.dir, `case "$*" in "run --rm"*) touch '${marker}'; ${then} ;; esac\nexec "$REAL" "$@"`);
     const run = start(harness, { PATH, NODE_OPTIONS: `--import=${crasher}` });
     const { status, out } = await run.ended;
     assert.equal(status, 1, out);
