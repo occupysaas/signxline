@@ -8,8 +8,8 @@ use signxline_core::mail::MailKind;
 use super::*;
 use crate::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
-    LinkUse, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow,
-    Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, ViewUse,
+    LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt,
+    RecipientViewRow, Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, ViewUse,
 };
 
 const IDLE: Duration = Duration::from_secs(20 * 60);
@@ -1008,8 +1008,14 @@ pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
     let limit = CODE_CHECK_MAX;
     let nothing = LostCodes::default();
     let ann = s.read(1).await;
-    let lost = |attempts, locks: &[OffsetDateTime]| LostCodes {
-        attempts: vec![named(&ann); attempts],
+    let lost = |attempts: &[OffsetDateTime], locks: &[OffsetDateTime]| LostCodes {
+        attempts: attempts
+            .iter()
+            .map(|started_at| LostCode {
+                by: named(&ann),
+                started_at: *started_at,
+            })
+            .collect(),
         locks: locks
             .iter()
             .map(|began_at| CodeLock {
@@ -1029,7 +1035,10 @@ pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
     );
     assert_eq!(s.with_lost(at(0) + limit).await, [here.at]);
     assert_eq!(s.settle_lost(&s.at(2).await, at(0) + limit).await, nothing);
-    assert_eq!(s.settle_lost(&here.at, at(0) + limit).await, lost(1, &[]));
+    assert_eq!(
+        s.settle_lost(&here.at, at(0) + limit).await,
+        lost(&[at(0)], &[])
+    );
     assert_eq!(s.settle_lost(&here.at, at(0) + limit).await, nothing);
     assert!(s.with_lost(at(0) + limit).await.is_empty());
     // Its check was only slow: too late, and it still counts.
@@ -1049,7 +1058,7 @@ pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
     assert!(s.with_lost(start + limit - ms(1)).await.is_empty());
     assert_eq!(s.with_lost(start + limit).await, [here.at]);
     let told = s.settle_lost(&here.at, start + limit).await;
-    assert_eq!(told, lost(2, &[start]));
+    assert_eq!(told, lost(&[start; 2], &[start]));
     assert_eq!(s.settle_lost(&here.at, start + limit).await, nothing);
     assert!(s.with_lost(start + limit).await.is_empty());
     assert!(s.locked_until(&here.at, start + limit).await.is_some());
@@ -1061,7 +1070,10 @@ pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
     let five = s.five(&here, start).await;
     let later = start + time::Duration::minutes(15);
     let new = s.begin(&here, later, 1).await;
-    assert_eq!(s.settle_lost(&here.at, later).await, lost(5, &[start]));
+    assert_eq!(
+        s.settle_lost(&here.at, later).await,
+        lost(&[start; 5], &[start])
+    );
     assert_eq!(
         s.settle(&here, later, five[4], true).await,
         Settled::Refused
@@ -1076,7 +1088,7 @@ pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
     .await;
     assert_eq!(s.with_lost(later + limit).await, [s.at(1).await]);
     let told = s.settle_lost(&s.at(1).await, later + limit).await;
-    assert_eq!(told, lost(5, &[later]));
+    assert_eq!(told, lost(&[later; 5], &[later]));
 
     // Nobody tells of a lock that a right code has lifted.
     let start = at(60 * MINUTE);
@@ -1112,6 +1124,41 @@ pub(super) async fn open_attempts_are_kept(store: Arc<dyn Store>) {
     s.remove(1).await;
     assert!(s.with_lost(year).await.is_empty());
     assert_eq!(clean().await, 0);
+}
+
+/// Before a recipient goes, so do their attempts, each with its time, and the
+/// locks. The check that is still going on has nothing left to settle.
+pub(super) async fn open_attempts_are_settled(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    s.set_code(2, "h").await;
+    let (here, other) = (s.come_in(1).await, s.come_in(2).await);
+    let settle = async || tx!(s, tx => tx.settle_open_codes(&here.at));
+    assert_eq!(settle().await, LostCodes::default());
+    let kept = s.begin(&other, at(0), 1).await;
+    let mut numbers = Vec::new();
+    for nth in 1..=5 {
+        numbers.push(s.begin(&here, at(nth.into()), nth).await);
+    }
+    let settled = s.settle(&here, at(5), numbers[1], false).await;
+    assert_eq!(settled, Settled::Wrong { locks: None });
+    let by = named(&s.read(1).await);
+    let attempts = [1, 3, 4, 5].map(|n| LostCode {
+        by: by.clone(),
+        started_at: at(n),
+    });
+    let locks = vec![s.lock_of_1(at(5)).await];
+    let wanted = LostCodes {
+        attempts: attempts.to_vec(),
+        locks,
+    };
+    assert_eq!(settle().await, wanted);
+    assert_eq!(settle().await, LostCodes::default());
+    for number in numbers {
+        let late = s.settle(&here, at(5), number, true).await;
+        assert_eq!(late, Settled::Refused);
+    }
+    assert_eq!(s.settle(&other, at(5), kept, true).await, Settled::Right);
 }
 
 /// Two at once find the same lost lock: one of them gets it.

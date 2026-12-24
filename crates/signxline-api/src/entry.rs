@@ -17,7 +17,7 @@ use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
 use signxline_core::{Secret, UserId};
 use signxline_oauth::random;
 use signxline_store::{
-    Checked, CodeAttempt, CodeLock, LinkUse, LostCodes, RecipientAt, RecipientRow,
+    Checked, CodeAttempt, CodeLock, LinkUse, LostCode, LostCodes, RecipientAt, RecipientRow,
     RecipientViewRow, SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
 };
 use time::OffsetDateTime;
@@ -231,13 +231,17 @@ async fn try_code(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let settled = tx.settle_code_attempt(&grant, idle, target.now, number, &check);
     let settled = settled.await.map_err(store_error)?;
-    let action = match settled {
-        Settled::Right => Some("access_code_accepted"),
-        Settled::Wrong { .. } => Some("access_code_failed"),
-        Settled::Over | Settled::Refused => None,
-    };
-    if let Some(action) = action {
-        record(&mut *tx, &target, &grant.at, action, []).await?;
+    let at = &grant.at;
+    match settled {
+        Settled::Right => record(&mut *tx, &target, at, "access_code_accepted", []).await?,
+        // It let nobody in, but it was given.
+        Settled::Over => {
+            let ended = [("session_ended", "true".to_owned())];
+            record(&mut *tx, &target, at, "access_code_accepted", ended).await?;
+        }
+        Settled::Wrong { .. } => record(&mut *tx, &target, at, "access_code_failed", []).await?,
+        // Recorded by whoever settled it: `settle_lost`, or `settle_removed`.
+        Settled::Refused => {}
     }
     if let Settled::Wrong { locks: Some(lock) } = &settled {
         tell_lock(&mut *tx, &target, &grant.at, lock.clone()).await?;
@@ -307,14 +311,53 @@ async fn settle_lost(
         now,
         client_ip: None,
     };
-    for by in lost.attempts {
-        let unfinished = [("unfinished", "true".to_owned())];
-        record_as(&mut *tx, &target, at, by, "access_code_failed", unfinished).await?;
-    }
+    record_lost(&mut *tx, &target, at, lost.attempts).await?;
     for lock in lost.locks {
         tell_lock(&mut *tx, &target, at, lock).await?;
     }
     Ok(true)
+}
+
+/// Records in `tx` the attempts of `at` that are still open, and their locks,
+/// before the recipient is deleted and these with them. Connect doesn't hear of
+/// such a lock: nobody waits for that recipient any more.
+pub(crate) async fn settle_removed(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+) -> Result<(), ApiError> {
+    let open = tx.settle_open_codes(at).await.map_err(store_error)?;
+    // The address is of whoever removes them.
+    let target = Target {
+        client_ip: None,
+        ..*target
+    };
+    record_lost(&mut *tx, &target, at, open.attempts).await?;
+    for lock in open.locks {
+        record_lock(&mut *tx, &target, at, &lock).await?;
+    }
+    Ok(())
+}
+
+async fn record_lost(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    attempts: Vec<LostCode>,
+) -> Result<(), ApiError> {
+    for LostCode { by, started_at } in attempts {
+        let details = [
+            ("unfinished", "true".to_owned()),
+            ("started_at", rfc3339(started_at)?),
+        ];
+        record_as(&mut *tx, target, at, by, "access_code_failed", details).await?;
+    }
+    Ok(())
+}
+
+fn rfc3339(at: OffsetDateTime) -> Result<String, ApiError> {
+    at.format(&Rfc3339)
+        .map_err(|e| ApiError::internal("entry", &e))
 }
 
 /// Records `lock` in `tx`, by the recipient as they were when it began, and
@@ -326,13 +369,19 @@ async fn tell_lock(
     at: &RecipientAt,
     lock: CodeLock,
 ) -> Result<(), ApiError> {
-    let began = lock
-        .began_at
-        .format(&Rfc3339)
-        .map_err(|e| ApiError::internal("entry", &e))?;
-    let details = [("locked_at", began)];
-    record_as(&mut *tx, target, at, lock.by, "recipient_locked", details).await?;
+    record_lock(&mut *tx, target, at, &lock).await?;
     announce_lock(tx, target, at, lock.auth_version).await
+}
+
+async fn record_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    lock: &CodeLock,
+) -> Result<(), ApiError> {
+    let details = [("locked_at", rfc3339(lock.began_at)?)];
+    let by = lock.by.clone();
+    record_as(tx, target, at, by, "recipient_locked", details).await
 }
 
 /// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock,

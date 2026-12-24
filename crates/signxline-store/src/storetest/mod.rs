@@ -169,6 +169,7 @@ const CASES: &[(&str, Case)] = cases![
     a_late_check_is_wrong,
     a_check_of_another_hash_is_wrong,
     open_attempts_are_kept,
+    open_attempts_are_settled,
     lost_attempts_are_settled,
     a_lost_lock_is_found_once,
     a_code_only_when_asked_for,

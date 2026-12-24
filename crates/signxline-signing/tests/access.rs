@@ -11,7 +11,7 @@ use signxline_core::envelope::RecipientStatus;
 use signxline_core::{EnvelopeId, Secret};
 use signxline_oauth::Clock as _;
 use signxline_oauth::password::hash_password;
-use signxline_store::CodeAttempt;
+use signxline_store::{Checked, CodeAttempt};
 use time::Duration;
 
 const BACK: &str = "https://app.example/back?s=1&event=";
@@ -280,9 +280,119 @@ async fn a_lost_attempt_hides_no_lock() {
         let unfinished = trail
             .iter()
             .filter(|r| r.action == "access_code_failed" && r.details.contains_key("unfinished"));
+        let unfinished = unfinished.inspect(|r| {
+            assert_eq!(r.details["started_at"], rfc3339(began), "{what}");
+        });
         let actors: Vec<_> = unfinished.map(|r| r.actor.clone()).collect();
         assert_eq!(actors, [by], "{what}");
         s.advance(Duration::minutes(1));
+    }
+}
+
+/// The session ends while the code is checked: a right one is told all the same,
+/// as the entry of whoever they were, and opens nothing.
+#[tokio::test]
+async fn a_right_code_is_told_though_its_session_is_over() {
+    let s = signing().await;
+    for how in ["end", "code", "name"] {
+        let (envelope, token) = with_code(&s, "right").await;
+        let browser = s.enter("link", &token).await;
+        let by = signer_1(&s, envelope).await;
+        let request = s.code(&browser, "right");
+        let answer = s.after_commit(3, request, async {
+            match how {
+                "end" => {
+                    let grant = s.grant(&browser).await;
+                    let mut tx = s.env.store.begin().await.unwrap();
+                    let (idle, now) = (s.state.api.session_idle, s.env.clock.now());
+                    let ended = tx.end_signing_session(&grant, idle, now).await;
+                    assert_eq!(ended.unwrap(), Checked::Done);
+                    tx.commit().await.unwrap();
+                }
+                "code" => {
+                    let change = json!({"recipientId": "1", "accessCode": "new"});
+                    s.change(envelope, change).await;
+                }
+                _ => {
+                    let change = json!({"recipientId": "1", "name": "Someone else"});
+                    s.change(envelope, change).await;
+                }
+            }
+        });
+        let answer = answer.await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{how}");
+        assert_eq!(answer.error(), "session_over");
+        assert_eq!(s.look(&browser).await.status, StatusCode::UNAUTHORIZED);
+        let trail = s.trail(envelope).await;
+        let codes: Vec<_> = trail
+            .iter()
+            .filter(|r| r.action.starts_with("access_code"))
+            .collect();
+        assert_eq!(codes.len(), 1, "{how}");
+        assert_eq!(codes[0].action, "access_code_accepted", "{how}");
+        assert_eq!(codes[0].actor, by, "{how}");
+        assert_eq!(codes[0].details["session_ended"], "true", "{how}");
+    }
+    // Nothing of the kind when it holds.
+    let (envelope, token) = with_code(&s, "right").await;
+    let browser = s.enter("link", &token).await;
+    s.code(&browser, "right").await;
+    let trail = s.trail(envelope).await;
+    let accepted = trail.iter().find(|r| r.action == "access_code_accepted");
+    assert!(!accepted.unwrap().details.contains_key("session_ended"));
+}
+
+/// The sender removes the recipient while a code is checked, or after a check
+/// was lost: the removal records the attempts and the lock, once. No webhook
+/// hears of a lock of somebody who is gone.
+#[tokio::test]
+async fn a_removal_tells_of_the_codes_before_it() {
+    let s = signing().await;
+    s.hook("recipient-authenticationfailed").await;
+    for (code, before, locked) in [
+        ("right", 0, 0),
+        ("wrong", 0, 0),
+        ("wrong", 4, 1),
+        ("", 4, 1),
+    ] {
+        let what = format!("{code} after {before}");
+        let mut ann = signer(1, 1);
+        ann["accessCode"] = "right".into();
+        let envelope = s.sent(vec![ann, signer(2, 2)]).await;
+        let browser = s.enter("link", &s.invitation().await).await;
+        let by = signer_1(&s, envelope).await;
+        wrong(&s, &browser, before).await;
+        let began = s.env.clock.now();
+        let remove = async {
+            let path = format!("/envelopes/{envelope}/recipients/1");
+            s.rest(Method::DELETE, &path, &Value::Null).await;
+        };
+        if code.is_empty() {
+            lose(&s, &browser).await;
+            remove.await;
+        } else {
+            let request = s.code(&browser, code);
+            let answer = s.after_commit(3, request, remove).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{what}");
+        }
+        assert_eq!(told(&s, envelope).await, (before + 1, locked, 0), "{what}");
+        assert_eq!(s.count(envelope, "access_code_accepted").await, 0);
+        let trail = s.trail(envelope).await;
+        let of_codes = trail
+            .iter()
+            .filter(|r| r.action == "access_code_failed" || r.action == "recipient_locked");
+        for event in of_codes.clone() {
+            assert_eq!(event.actor, by, "{what}");
+        }
+        let unfinished: Vec<_> = of_codes
+            .filter(|r| r.details.contains_key("unfinished"))
+            .collect();
+        assert_eq!(unfinished.len(), 1, "{what}");
+        assert_eq!(unfinished[0].details["started_at"], rfc3339(began));
+        // Nothing is left to find.
+        s.advance(Duration::minutes(1));
+        assert_eq!(settle_lost_codes(&s.state.api).await.unwrap(), 0);
+        s.mails().await;
     }
 }
 

@@ -1103,6 +1103,7 @@ fault_signing_tx! {
     begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
     settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, check: &CodeCheck) -> Result<Settled, StoreError>;
     settle_lost_codes(at: &RecipientAt, now: OffsetDateTime) -> Result<LostCodes, StoreError>;
+    settle_open_codes(at: &RecipientAt) -> Result<LostCodes, StoreError>;
     recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
     refuse_mail(id: Uuid) -> Result<bool, StoreError>;

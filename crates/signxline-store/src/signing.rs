@@ -237,13 +237,20 @@ pub struct CodeLock {
     pub began_at: OffsetDateTime,
 }
 
+/// An attempt at the access code whose result nobody will know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostCode {
+    /// The recipient, with the name they had.
+    pub by: Actor,
+    pub started_at: OffsetDateTime,
+}
+
 /// What [`SigningTx::settle_lost_codes`] settled. Whoever gets it records it.
 #[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LostCodes {
-    /// The attempts that now count as wrong, in their order: the recipient,
-    /// with the name they had.
-    pub attempts: Vec<Actor>,
+    /// The attempts that now count as wrong, in their order.
+    pub attempts: Vec<LostCode>,
     /// The locks to be told now, the oldest first. They may have ended.
     pub locks: Vec<CodeLock>,
 }
@@ -488,6 +495,10 @@ pub trait SigningTx: Send {
         at: &RecipientAt,
         now: OffsetDateTime,
     ) -> Result<LostCodes, StoreError>;
+    /// The same for all open attempts, however recent, and so for all locks:
+    /// for a recipient who is about to be removed, and their attempts with them.
+    /// The check that is still going on finds its attempt settled.
+    async fn settle_open_codes(&mut self, at: &RecipientAt) -> Result<LostCodes, StoreError>;
     /// Up to `max` recipients for whom
     /// [`settle_lost_codes`](Self::settle_lost_codes) has something to do.
     async fn recipients_with_lost_codes(

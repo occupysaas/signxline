@@ -53,12 +53,13 @@ use signxline_core::{EnvelopeId, UserId};
 use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, Checked, CustomFieldRow,
     DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow, MailRow, MailStatus,
-    MailTarget, NewJob, RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
+    MailTarget, NewJob, RecipientAt, RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::connect;
+use crate::entry;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::intake;
@@ -751,6 +752,18 @@ where
         .map_err(store_error)?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    for row in &fresh.recipients {
+        if change.recipients_removed.contains(&row.recipient_id) {
+            let at = RecipientAt {
+                account,
+                envelope: envelope_id,
+                recipient: row.recipient_id,
+                guid: row.recipient_id_guid,
+                auth_version: row.auth_version,
+            };
+            entry::settle_removed(&mut *tx, target, &at).await?;
+        }
     }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;

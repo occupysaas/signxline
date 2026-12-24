@@ -27,9 +27,9 @@ use crate::signing::{
 use crate::time_text::{id, json, to_json};
 use crate::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
-    LinkUse, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow,
-    SIGNING_SESSION_MAX, Save, SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx,
-    StoreError, ViewUse, Viewer,
+    LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt,
+    RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled, SigningLinkRow,
+    SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
 };
 
 const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url,
@@ -312,6 +312,53 @@ impl SqliteTx {
         .await?;
         Ok(may.is_some())
     }
+}
+
+/// Settles as wrong the recipient's attempts begun by `begun_until`, or all
+/// open ones, and gives the locks that are known by then.
+async fn settle_codes(
+    tx: &mut SqliteTx,
+    at: &RecipientAt,
+    begun_until: Option<OffsetDateTime>,
+) -> Result<LostCodes, StoreError> {
+    // Every transaction holds the write lock from its start.
+    let mut attempts = sqlx::query(
+        "DELETE FROM code_attempt
+         WHERE recipient_guid = ?1 AND (?2 IS NULL OR started_at <= ?2)
+         RETURNING number, name, started_at",
+    )
+    .bind(at.guid.to_string())
+    .bind(begun_until.map(millis))
+    .fetch_all(&mut *tx.tx)
+    .await?
+    .iter()
+    .map(|r| {
+        let code = LostCode {
+            by: Actor::Recipient {
+                guid: at.guid,
+                name: r.try_get("name")?,
+            },
+            started_at: from_millis(r.try_get("started_at")?)?,
+        };
+        Ok((r.try_get::<i64, _>("number")?, code))
+    })
+    .collect::<Result<Vec<_>, StoreError>>()?;
+    attempts.sort_unstable_by_key(|(number, _)| *number);
+    let mut locks = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM code_lock WHERE recipient_guid = ?1 AND {LOCK_IS_KNOWN}
+         RETURNING auth_version, name, began_at"
+    )))
+    .bind(at.guid.to_string())
+    .fetch_all(&mut *tx.tx)
+    .await?
+    .iter()
+    .map(|r| lock_row(r, at.guid))
+    .collect::<Result<Vec<_>, _>>()?;
+    locks.sort_unstable_by_key(|lock| lock.began_at);
+    Ok(LostCodes {
+        attempts: attempts.into_iter().map(|(_, code)| code).collect(),
+        locks,
+    })
 }
 
 #[async_trait]
@@ -735,40 +782,11 @@ impl SigningTx for SqliteTx {
         at: &RecipientAt,
         now: OffsetDateTime,
     ) -> Result<LostCodes, StoreError> {
-        // Every transaction holds the write lock from its start.
-        let mut lost = sqlx::query(
-            "DELETE FROM code_attempt WHERE recipient_guid = ?1 AND started_at <= ?2
-             RETURNING number, name",
-        )
-        .bind(at.guid.to_string())
-        .bind(millis(now - CODE_CHECK_MAX))
-        .fetch_all(&mut *self.tx)
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get::<i64, _>("number")?, r.try_get("name")?)))
-        .collect::<Result<Vec<_>, StoreError>>()?;
-        lost.sort_unstable();
-        let mut locks = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM code_lock WHERE recipient_guid = ?1 AND {LOCK_IS_KNOWN}
-             RETURNING auth_version, name, began_at"
-        )))
-        .bind(at.guid.to_string())
-        .fetch_all(&mut *self.tx)
-        .await?
-        .iter()
-        .map(|r| lock_row(r, at.guid))
-        .collect::<Result<Vec<_>, _>>()?;
-        locks.sort_unstable_by_key(|lock| lock.began_at);
-        Ok(LostCodes {
-            attempts: lost
-                .into_iter()
-                .map(|(_, name)| Actor::Recipient {
-                    guid: at.guid,
-                    name,
-                })
-                .collect(),
-            locks,
-        })
+        settle_codes(self, at, Some(now - CODE_CHECK_MAX)).await
+    }
+
+    async fn settle_open_codes(&mut self, at: &RecipientAt) -> Result<LostCodes, StoreError> {
+        settle_codes(self, at, None).await
     }
 
     async fn recipients_with_lost_codes(
