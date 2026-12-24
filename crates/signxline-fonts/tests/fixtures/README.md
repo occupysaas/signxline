@@ -11,7 +11,10 @@ None of them has a reserved font name.
 | `arabic-bold.ttf` | `NotoNaskhArabic/full/ttf/NotoNaskhArabic-Bold.ttf` in the same zip | as above |
 | `han.otf` | [NotoSansSC-Regular.otf](https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf) of noto-cjk, tag `Sans2.004` | `faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9` |
 | `nastaliq/a-nastaliq.ttf` | `NotoNastaliqUrdu/full/ttf/NotoNastaliqUrdu-Regular.ttf` in [NotoNastaliqUrdu-v4.000.zip](https://github.com/notofonts/nastaliq/releases/download/NotoNastaliqUrdu-v4.000/NotoNastaliqUrdu-v4.000.zip) | `0725a7a9dfd450961b18227445cc9a5d21624d68b1f88fa52e4c6a0fe7576728` (zip) |
+| `devanagari/a-sans.ttf` | `NotoSansDevanagari/full/ttf/NotoSansDevanagari-Regular.ttf` in [NotoSansDevanagari-v2.007.zip](https://github.com/notofonts/devanagari/releases/download/NotoSansDevanagari-v2.007/NotoSansDevanagari-v2.007.zip) | `820c7da45b1e63562cb41c0a8cac5d9a4202312043a3a040ed1325857ef469b1` (zip) |
+| `devanagari/b-serif.ttf` | `NotoSerifDevanagari/full/ttf/NotoSerifDevanagari-Regular.ttf` in [NotoSerifDevanagari-v2.006.zip](https://github.com/notofonts/devanagari/releases/download/NotoSerifDevanagari-v2.006/NotoSerifDevanagari-v2.006.zip) | `b823456dfaf6ef8b438eeb906da42effe01927add1e3416ecc86c99c5f1cf098` (zip) |
 
+- Devanagari: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)
 - Nastaliq: Copyright 2014, 2022 The Noto Project Authors (https://github.com/notofonts/nastaliq)
 - Arabic: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
 - Han: © 2014-2021 Adobe (http://www.adobe.com/).
@@ -30,4 +33,7 @@ characters are mapped to blank glyphs, as in the source. `composed/a-composed.tt
 those of "قران", U+0622, U+064F, U+0651 and U+0653 from `NotoNaskhArabic-Regular.ttf`, with an empty
 outline for U+0622 and no rules that take it apart (`ccmp`).
 `deleting/a-deleting.ttf` has the letters of "محمد رس" from the same font, and a rule that
-deletes "ح".
+deletes "ح". `devanagari/a-sans.ttf` has the letters of
+"सिंह अङ्कको" and U+25CC, and `devanagari/b-serif.ttf` those of "सिंह", without a dotted
+circle. `blank-letter/a-blank-letter.ttf` has the letters of "सिंह" from
+`NotoSansDevanagari-Regular.ttf`, with an empty outline for "स".

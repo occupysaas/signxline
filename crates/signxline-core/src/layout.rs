@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
-use icu_properties::props::{DefaultIgnorableCodePoint, Script};
+use icu_properties::props::{
+    DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup, Script,
+};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
@@ -318,24 +320,28 @@ pub fn lay_out(
         .enumerate()
         .map(|(at, text)| Paragraph::new(at, text, &mut chooser))
         .collect::<Result<Vec<Paragraph>, LayoutError>>()?;
-    let mut tries = 0;
+    // Ends, since each time another character is noted as lost in one of the fonts.
     let (size, lines) = loop {
         // A letter can look different where a line breaks.
         let lost = match set(&paragraphs, fonts, size, area, m) {
-            Ok((size, set)) => match lost_in(&set, &paragraphs, &mut chooser) {
-                Some(lost) => lost,
-                None => break (size, set.into_iter().map(|l| l.line).collect::<Vec<_>>()),
-            },
+            Ok((size, set)) => {
+                let lost = lost_in(&set, &paragraphs, &mut chooser);
+                if lost.is_empty() {
+                    break (size, set.into_iter().map(|l| l.line).collect::<Vec<_>>());
+                }
+                lost
+            }
             Err(Stop::Error(e)) => return Err(e),
-            Err(Stop::Lost(lost)) => lost,
+            Err(Stop::Lost(lost)) => vec![lost],
         };
-        tries += 1;
-        let p = &mut paragraphs[lost.paragraph];
-        let c = p.lose(lost.part, lost.font);
-        if tries > MAX_TRIES {
-            return Err(LayoutError::NoGlyph(c));
+        let mut changed = BTreeSet::new();
+        for lost in lost {
+            changed.insert(lost.paragraph);
+            paragraphs[lost.paragraph].lose(lost.part, lost.font)?;
         }
-        p.choose(&mut chooser)?;
+        for paragraph in changed {
+            paragraphs[paragraph].choose(&mut chooser)?;
+        }
     };
     let mut used = Vec::new();
     for run in lines.iter().flat_map(|l| &l.runs) {
@@ -349,9 +355,6 @@ pub fn lay_out(
         lines,
     })
 }
-
-/// How often lines are set anew because a font lost a letter in one of them.
-const MAX_TRIES: usize = 8;
 
 /// Why lines can't be set.
 enum Stop {
@@ -373,28 +376,28 @@ struct Placed {
     line: Line,
 }
 
-/// The first part of the lines that its font doesn't show.
+/// The parts of the lines that their fonts don't show.
 fn lost_in<'a>(
     lines: &[Placed],
     paragraphs: &[Paragraph<'a>],
     chooser: &mut Chooser<'a>,
-) -> Option<Lost> {
+) -> Vec<Lost> {
+    let mut lost = Vec::new();
     for placed in lines {
         let p = &paragraphs[placed.paragraph];
         let text = p.text;
         for run in &placed.line.runs {
             let at = placed.start + run.at;
             let (font, run_text) = (p.fonts[at], &text[at..at + run.text.len()]);
-            if let Some(part) = chooser.missing(font, run_text, run.direction).first() {
-                return Some(Lost {
-                    paragraph: placed.paragraph,
-                    part: at + part.start..at + part.end,
-                    font,
-                });
-            }
+            let missing = chooser.missing(font, run_text, run.direction).iter();
+            lost.extend(missing.map(|part| Lost {
+                paragraph: placed.paragraph,
+                part: at + part.start..at + part.end,
+                font,
+            }));
         }
     }
-    None
+    lost
 }
 
 impl From<LayoutError> for Stop {
@@ -464,6 +467,12 @@ pub fn needs_no_glyph(c: char) -> bool {
 /// White space, and what [`needs_no_glyph`]: a blank glyph is right for them.
 pub fn is_blank(c: char) -> bool {
     c.is_whitespace() || needs_no_glyph(c)
+}
+
+/// An accent, a vowel sign or the like, which belongs to the letter before it.
+fn is_sign(c: char) -> bool {
+    let of = CodePointMapData::<GeneralCategory>::new();
+    GeneralCategoryGroup::Mark.contains(of.get(c))
 }
 
 /// Asks which parts of a text a font shows. A font is given by its place in `fonts`.
@@ -568,6 +577,11 @@ impl<'a> Paragraph<'a> {
             if letter == " " {
                 words.push(at);
             }
+            // Unicode counts some vowel signs, as those of Burmese, as letters of their
+            // own.
+            if letter.starts_with(is_sign) && !text[..at].ends_with(char::is_whitespace) {
+                letters.pop();
+            }
             letters.push(at + letter.len());
         }
         words.push(text.len());
@@ -587,20 +601,24 @@ impl<'a> Paragraph<'a> {
         Ok(paragraph)
     }
 
-    /// Notes that a font doesn't show a part, and gives its first visible character.
-    fn lose(&mut self, part: Range<usize>, font: usize) -> char {
-        let text = &self.text[part.clone()];
-        let starts = text.char_indices().map(|(i, _)| (part.start + i, font));
-        self.lost.extend(starts);
-        let mut chars = text.chars();
-        let first = chars.clone().next().unwrap_or(' ');
-        chars.find(|c| !is_blank(*c)).unwrap_or(first)
+    /// Notes that a font doesn't show a part. An error if that was known, since the
+    /// choice would then stay the same for ever.
+    fn lose(&mut self, part: Range<usize>, font: usize) -> Result<(), LayoutError> {
+        let known = self.lost.len();
+        let starts = self.text[part.clone()].char_indices();
+        self.lost
+            .extend(starts.map(|(i, _)| (part.start + i, font)));
+        if self.lost.len() > known {
+            Ok(())
+        } else {
+            Err(LayoutError::NoGlyph(self.char(part.start)))
+        }
     }
 
     /// Chooses the fonts, and does so again without those that turn out to lose a
-    /// character in its run.
+    /// character in its run. Ends, since each time more characters are noted as lost.
     fn choose(&mut self, chooser: &mut Chooser<'a>) -> Result<(), LayoutError> {
-        for _ in 0..chooser.fonts.len() + MAX_TRIES {
+        loop {
             self.choose_once(chooser)?;
             let mut lost = Vec::new();
             for run in self.pieces(0..self.text.len(), &self.levels) {
@@ -617,13 +635,9 @@ impl<'a> Paragraph<'a> {
                 return Ok(());
             }
             for (part, font) in lost {
-                self.lose(part, font);
+                self.lose(part, font)?;
             }
         }
-        // Not reached by a text that anyone writes: each time, some characters
-        // went to another font.
-        let first = self.lost.first().map_or(0, |(at, _)| *at);
-        Err(LayoutError::NoGlyph(self.char(first)))
     }
 
     fn choose_once(&mut self, chooser: &mut Chooser<'a>) -> Result<(), LayoutError> {

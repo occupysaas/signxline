@@ -117,6 +117,8 @@ struct Face {
     plans: Mutex<Vec<Arc<ShapePlan>>>,
     /// Of the glyphs used so far.
     ink: Mutex<HashMap<u32, Ink>>,
+    /// Whether a character on its own has a visible glyph, of those asked for so far.
+    alone: Mutex<HashMap<char, bool>>,
 }
 
 impl File {
@@ -167,21 +169,17 @@ impl Face {
             bold: font.attributes().weight >= Weight::SEMI_BOLD,
             plans: Mutex::default(),
             ink: Mutex::default(),
+            alone: Mutex::default(),
         })
     }
 
     /// A run as it is drawn.
     ///
     /// What of it is missing is judged by its glyphs, after shaping: characters that
-    /// have none, only blank ones, or one with colours or as a picture would vanish
-    /// from what someone signs. The glyph that the font's character map gives says
-    /// little: some fonts build their letters from blank ones, and others lose a
-    /// letter only beside certain others. With `thorough`, also characters that
-    /// share their glyphs with others are looked at ([`lost`](Self::lost)).
-    ///
-    /// Some fonts for programmers draw signs such as "<~" as one wide glyph with a
-    /// blank one before it. That looks just like a loss, so the blank one's
-    /// character counts as missing there too.
+    /// have none, or one with colours or as a picture. The glyph that the font's
+    /// character map gives says little: some fonts build their letters from blank
+    /// ones, and others lose a letter only beside certain others. With `thorough`,
+    /// also what [`unseen`](Self::unseen) finds is missing.
     fn shape(
         &self,
         font: &FontRef,
@@ -196,12 +194,10 @@ impl Face {
             let text = &run[cluster.clone()];
             if text.chars().all(needs_no_glyph) {
                 ignored.push(cluster.start);
-            } else if inside.iter().any(|g| g.ink.is_none())
-                || !text.chars().all(is_blank) && !inside.iter().any(|g| g.is_seen())
-            {
+            } else if inside.iter().any(|g| g.ink.is_none()) {
                 missing.push(cluster);
-            } else if thorough && text.chars().filter(|c| !is_blank(*c)).nth(1).is_some() {
-                missing.extend(self.lost(font, run, direction, &cluster, seen(inside)));
+            } else if thorough {
+                missing.extend(self.unseen(font, run, direction, cluster, &inside));
             }
         }
         glyphs.retain(|g| ignored.binary_search(&g.cluster).is_err());
@@ -223,31 +219,41 @@ impl Face {
         let shaper = ShaperFont::new(&self.shaped);
         harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().plan(Some(&plan))).ok()?;
 
-        // Shapers put a dotted circle under an accent without a letter.
-        let circle = match run.contains(CIRCLE) {
-            true => None,
-            false => font.charmap().map(CIRCLE).map(|glyph| glyph.to_u32()),
-        };
         let mut known = self.ink.lock().unwrap_or_else(PoisonError::into_inner);
         let mut outlines = None;
         let glyphs = buffer.glyph_infos().iter().zip(buffer.glyph_positions());
-        let glyphs = glyphs.map(|(glyph, at)| Glyph {
-            id: glyph.glyph_id,
-            cluster: glyph.cluster as usize,
-            advance: at.x_advance,
-            offset: (at.x_offset, at.y_offset),
-            rise: at.y_advance,
-            ink: *known
-                .entry(glyph.glyph_id)
-                .or_insert_with(|| match glyph.glyph_id.into() {
-                    GlyphId::NOTDEF => None,
-                    id => outlines
-                        .get_or_insert_with(|| Outlines::new(font))
-                        .bounds(id),
-                }),
-            inserted: Some(glyph.glyph_id) == circle,
-        });
-        Some(glyphs.collect())
+        let mut glyphs: Vec<Glyph> = glyphs
+            .map(|(glyph, at)| Glyph {
+                id: glyph.glyph_id,
+                cluster: glyph.cluster as usize,
+                advance: at.x_advance,
+                offset: (at.x_offset, at.y_offset),
+                rise: at.y_advance,
+                ink: *known
+                    .entry(glyph.glyph_id)
+                    .or_insert_with(|| match glyph.glyph_id.into() {
+                        GlyphId::NOTDEF => None,
+                        id => outlines
+                            .get_or_insert_with(|| Outlines::new(font))
+                            .bounds(id),
+                    }),
+                inserted: false,
+            })
+            .collect();
+        mark_inserted(font, run, &mut glyphs);
+        Some(glyphs)
+    }
+
+    /// Whether a character on its own has a visible glyph.
+    fn shows_alone(&self, font: &FontRef, c: char, direction: Direction) -> bool {
+        let alone = || self.alone.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shows) = alone().get(&c) {
+            return *shows;
+        }
+        let glyphs = self.glyphs(font, c.encode_utf8(&mut [0; 4]), direction);
+        let shows = glyphs.is_some_and(|glyphs| glyphs.iter().any(Glyph::is_seen));
+        alone().insert(c, shows);
+        shows
     }
 
     /// The font's rules for the buffer's script and direction. To collect them takes
@@ -267,14 +273,59 @@ impl Face {
         plan
     }
 
-    /// The characters of a cluster that leave no trace: without them, the same
-    /// visible glyphs remain. That is so if the font has an empty glyph for a letter
-    /// that shaping puts together with an accent, or rules that delete a letter.
-    /// `whole` are the visible glyphs of the cluster.
+    /// What of a cluster would vanish from what someone signs, or look other than it
+    /// was typed. `inside` are the glyphs of the cluster.
     ///
-    /// The places of the glyphs aren't compared, since a blank letter still moves the
-    /// others; their number is, so a repeated letter counts. Letters beside a missing
-    /// one must keep their form, so a joiner takes its place too.
+    /// A blank glyph alone is no loss. Fonts draw a vowel sign and the dot after it, or
+    /// "->" for programmers, as one glyph and leave a blank one in the place of the
+    /// other character. But this is a loss:
+    /// - a character that is blank on its own too, so that no rule of the font has moved
+    ///   it into another glyph;
+    /// - several characters with only blank glyphs;
+    /// - a character that leaves no trace ([`lost`](Self::lost)).
+    ///
+    /// A sign without its letter is missing if the shaper puts it on a dotted circle,
+    /// which nobody typed. That holds for a value that is only a sign too: a font without
+    /// such a circle draws it alone, and if there is none, the value is refused.
+    fn unseen(
+        &self,
+        font: &FontRef,
+        run: &str,
+        direction: Direction,
+        cluster: Range<usize>,
+        inside: &[&Glyph],
+    ) -> Vec<Range<usize>> {
+        if inside.iter().any(|g| g.inserted) {
+            return vec![cluster];
+        }
+        let text = &run[cluster.clone()];
+        let visible = text.char_indices().filter(|(_, c)| !is_blank(*c));
+        let blank: Vec<Range<usize>> = visible
+            .clone()
+            .filter(|(_, c)| !self.shows_alone(font, *c, direction))
+            .map(|(at, c)| cluster.start + at..cluster.start + at + c.len_utf8())
+            .collect();
+        if !blank.is_empty() {
+            return blank;
+        }
+        match (visible.count(), inside.iter().any(|g| g.is_seen())) {
+            (0, _) | (1, true) => Vec::new(),
+            (1, false) | (_, true) => {
+                self.lost(font, run, direction, &cluster, seen(inside.iter().copied()))
+            }
+            (_, false) => vec![cluster],
+        }
+    }
+
+    /// The characters of a cluster that leave no trace: without them, the run has the
+    /// same visible glyphs. That is so if the font has an empty glyph for a letter that
+    /// shaping puts together with an accent, or rules that delete a letter. `whole` are
+    /// the visible glyphs of the cluster.
+    ///
+    /// Those of the cluster alone don't tell: of two equal letters, the second takes the
+    /// place of the first. The places of the glyphs aren't compared, since a blank letter
+    /// still moves the others; their number is, so a repeated letter counts. Letters
+    /// beside a missing one must keep their form, so a joiner takes its place too.
     ///
     /// A loss goes unnoticed if a letter's absence changes the form of the others in
     /// another way.
@@ -305,9 +356,7 @@ impl Face {
         }
         let (part, glyphs) = around;
         let (before, after) = (&run[part.start..cluster.start], &run[cluster.end..part.end]);
-        let start = before.len();
-        let here = seen_in(&glyphs, &(start..start + cluster.len()));
-        let all = seen_in(&glyphs, &(0..part.len()));
+        let all = seen(&glyphs);
 
         let text = &run[cluster.clone()];
         let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -326,12 +375,11 @@ impl Face {
                         rest.push(*c);
                     }
                 }
-                let end = rest.len();
                 rest.push_str(after);
                 let Some(glyphs) = self.glyphs(font, &rest, direction) else {
                     continue;
                 };
-                if seen_in(&glyphs, &(start..end)) == here || seen(&glyphs) == all {
+                if seen(&glyphs) == all {
                     let lost = without.iter().map(|i| {
                         let (at, c) = chars[*i];
                         let at = cluster.start + at;
@@ -350,6 +398,34 @@ impl Face {
 const AROUND: [usize; 3] = [8, 32, 128];
 
 const CIRCLE: char = '\u{25cc}';
+
+/// Finds the dotted circles that aren't in the text: shapers put one under a sign
+/// without its letter.
+fn mark_inserted(font: &FontRef, run: &str, glyphs: &mut [Glyph]) {
+    let map = font.charmap();
+    let Some(circle) = map.map(CIRCLE).map(|glyph| glyph.to_u32()) else {
+        return;
+    };
+    if !glyphs.iter().any(|g| g.id == circle) {
+        return;
+    }
+    let mut starts: Vec<usize> = glyphs.iter().map(|g| g.cluster).collect();
+    starts.sort_unstable();
+    // How many are typed, by cluster.
+    let mut typed: HashMap<usize, usize> = HashMap::new();
+    for (at, c) in run.char_indices() {
+        if map.map(c).is_some_and(|glyph| glyph.to_u32() == circle) {
+            let next = starts.partition_point(|start| *start <= at);
+            *typed.entry(starts[next.max(1) - 1]).or_default() += 1;
+        }
+    }
+    for glyph in glyphs.iter_mut().filter(|g| g.id == circle) {
+        match typed.get_mut(&glyph.cluster) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => glyph.inserted = true,
+        }
+    }
+}
 
 /// The clusters of a run in the order of the text. A cluster is the text of one glyph
 /// or of several together. It ends where the next one starts.
@@ -385,9 +461,13 @@ fn seen_in(glyphs: &[Glyph], part: &Range<usize>) -> Vec<u32> {
     seen(glyphs.iter().filter(|g| part.contains(&g.cluster)))
 }
 
-/// Characters that may be lost together: each, then several. Of many, only the first
-/// ones up to each, since a letter comes before its accents.
+/// Characters that may be lost together: each, then several, but not all if there are
+/// several. Of many, only the first ones up to each, since a letter comes before its
+/// accents.
 fn some_of(visible: &[usize]) -> Vec<Vec<usize>> {
+    if let [one] = visible {
+        return vec![vec![*one]];
+    }
     let several = 1..visible.len();
     let mut some: Vec<Vec<usize>> = if visible.len() <= 4 {
         let sets = 1..(1_u32 << visible.len()) - 1;
@@ -696,8 +776,9 @@ fn read(path: &Path) -> Result<Vec<u8>, FontError> {
 }
 
 impl Metrics for Fonts {
-    /// `None` for a character without a glyph or without ink, for an unknown font, and
-    /// if a number would not be finite.
+    /// `None` for a character without a glyph or with one that has no outline, for an
+    /// unknown font, and if a number would not be finite. A character that is lost in
+    /// another way is found by [`missing`](Metrics::missing) only.
     fn measure(&self, id: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent> {
         let (face, font) = self.face(id)?;
         let shaped = face.shape(&font, run, direction, false)?;

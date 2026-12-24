@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::path::PathBuf;
+use std::slice::from_ref;
+
 use common::{PAGE, PEN, direction, draw, fixtures, fonts};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object};
@@ -248,10 +251,18 @@ fn what_cannot_be_drawn_has_no_measure() {
 fn a_blank_glyph_is_a_missing_one() {
     let blank = Fonts::load(Some(&fixtures().join("blank"))).unwrap();
     let font = blank.chain("Arial", false)[3];
-    let measure = |run| blank.measure(&font, 10.0, run, direction(run));
-    assert!(measure("李龙").is_some());
-    assert_eq!(measure("小"), None);
-    assert_eq!(measure("李小龙"), None);
+    let missing = |run: &'static str| -> Vec<&str> {
+        let parts = blank.missing(&font, run, direction(run)).into_iter();
+        parts.map(|part| &run[part]).collect()
+    };
+    assert!(missing("李龙").is_empty());
+    assert_eq!(missing("小"), ["小"]);
+    assert_eq!(missing("李小龙"), ["小"]);
+    assert!(
+        blank
+            .shape(&font, "李小龙", Direction::LeftToRight)
+            .is_none()
+    );
     let area = Area {
         x: 0.0,
         y: 0.0,
@@ -276,16 +287,20 @@ fn a_blank_glyph_is_a_missing_one() {
     assert_eq!(runs, [(chain[4], "李小龙")]);
 }
 
-/// The runs of a one-line text in these fonts of a folder, by their places in it.
+/// The runs of a one-line text in the font of a folder, and in Naskh after it if
+/// `extra`: see [`runs_in`].
 fn runs(folder: &str, text: &str, extra: bool) -> Result<Vec<(usize, String)>, LayoutError> {
+    let mut files = std::fs::read_dir(fixtures().join(folder)).unwrap();
+    let font = files.next().unwrap().unwrap().path();
+    let fonts = [font, fixtures().join("arabic-regular.ttf")];
+    runs_in(&fonts[..1 + usize::from(extra)], text)
+}
+
+/// The runs of a one-line text in these fonts, by their places in the list.
+fn runs_in(files: &[PathBuf], text: &str) -> Result<Vec<(usize, String)>, LayoutError> {
     let dir = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(fixtures().join(folder)).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::copy(&path, dir.path().join(path.file_name().unwrap())).unwrap();
-    }
-    if extra {
-        let naskh = fixtures().join("arabic-regular.ttf");
-        std::fs::copy(naskh, dir.path().join("b.ttf")).unwrap();
+    for (i, file) in files.iter().enumerate() {
+        std::fs::copy(file, dir.path().join(format!("{i}.ttf"))).unwrap();
     }
     let fonts = Fonts::load(Some(dir.path())).unwrap();
     let chain = &fonts.chain("Arial", false)[3..];
@@ -378,6 +393,79 @@ fn every_character_leaves_a_trace() {
         let missing = fonts.missing(&font, text, direction(text));
         assert!(missing.is_empty(), "{text}: {missing:?}");
     }
+}
+
+/// The font draws a vowel sign and the dot after it as one glyph, and leaves a blank
+/// one for the dot. Of two equal letters after a joined one, either seems to stay as it
+/// was when the other is left out.
+#[test]
+fn a_blank_placeholder_or_a_doubled_letter_is_no_loss() {
+    let [sans, serif] = devanagari();
+    let whole = |text: &str| Ok(vec![(0, text.to_owned())]);
+    for text in ["सिंह", "अङ्कको", "सिंह अङ्कको"] {
+        assert_eq!(runs_in(from_ref(&sans), text), whole(text), "{text}");
+        let both = [sans.clone(), serif.clone()];
+        assert_eq!(runs_in(&both, text), whole(text), "{text}");
+    }
+    let both = [serif, sans];
+    assert_eq!(runs_in(&both, "सिंह"), whole("सिंह"));
+    // The same dot twice in a letter.
+    let fonts = fonts();
+    let hebrew = "ב\u{5bc}\u{5bc}";
+    for font in &fonts.chain("Arial", false)[..3] {
+        let missing = fonts.missing(font, hebrew, Direction::RightToLeft);
+        assert_eq!(missing, []);
+    }
+}
+
+/// The vowel sign has another form beside it than alone, but its ink isn't the letter's.
+#[test]
+fn a_blank_letter_is_missing_beside_a_sign() {
+    let [_, serif] = devanagari();
+    let blank = fixtures().join("blank-letter/a-blank-letter.ttf");
+    for text in ["सि", "सिंह", "हिस"] {
+        let refused = Err(LayoutError::NoGlyph('स'));
+        assert_eq!(runs_in(from_ref(&blank), text), refused, "{text}");
+        let next = Ok(vec![(1, text.to_owned())]);
+        assert_eq!(
+            runs_in(&[blank.clone(), serif.clone()], text),
+            next,
+            "{text}"
+        );
+    }
+    assert_eq!(runs_in(&[blank], "हिं"), Ok(vec![(0, "हिं".to_owned())]));
+}
+
+/// A shaper puts a dotted circle under a sign without its letter. Nobody typed it, so
+/// that font doesn't draw the sign, not even if it is the whole value.
+#[test]
+fn a_circle_that_nobody_typed_is_refused() {
+    let [sans, serif] = devanagari();
+    for (text, sign) in [
+        ("\u{902}", '\u{902}'),
+        ("\u{93f}स", '\u{93f}'),
+        ("स \u{902}", '\u{902}'),
+        // Only one of the two is typed.
+        ("\u{902}स\u{25cc}", '\u{902}'),
+    ] {
+        let refused = Err(LayoutError::NoGlyph(sign));
+        assert_eq!(runs_in(from_ref(&sans), text), refused, "{text}");
+    }
+    // This font has no such circle, and draws the sign alone.
+    let laid = runs_in(&[sans.clone(), serif], "\u{902}");
+    assert_eq!(laid, Ok(vec![(1, "\u{902}".to_owned())]));
+    for text in [
+        "\u{25cc}",
+        "\u{25cc}\u{902}",
+        "\u{25cc}\u{902}\u{25cc}\u{902}",
+    ] {
+        let whole = Ok(vec![(0, text.to_owned())]);
+        assert_eq!(runs_in(from_ref(&sans), text), whole, "{text}");
+    }
+}
+
+fn devanagari() -> [PathBuf; 2] {
+    ["a-sans.ttf", "b-serif.ttf"].map(|name| fixtures().join("devanagari").join(name))
 }
 
 /// White space and invisible characters that no glyph is needed for.

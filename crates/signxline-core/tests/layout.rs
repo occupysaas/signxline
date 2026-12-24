@@ -475,6 +475,79 @@ fn the_drawn_runs_are_checked() {
     assert_eq!(of(&[LATIN]), Err(LayoutError::NoGlyph('x')));
 }
 
+/// Text is refused only if no font shows a character, however often the fonts have to be
+/// chosen anew.
+#[test]
+fn each_loss_takes_the_next_font() {
+    /// `LATIN` loses the last `x` of a run, and the first `y`.
+    struct Edges;
+    impl Metrics for Edges {
+        fn measure(&self, _: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            Fake.measure(&LATIN, size, run, to)
+        }
+
+        fn missing(&self, font: &FontId, run: &str, _: Direction) -> Vec<Range<usize>> {
+            let first = run.starts_with('y').then_some(0..1);
+            let last = run.ends_with('x').then(|| run.len() - 1..run.len());
+            let lost = first.into_iter().chain(last);
+            lost.filter(|_| *font == LATIN).collect()
+        }
+    }
+    // In each line, and in each paragraph.
+    let area = room(15.0, 1000.0);
+    for text in ["aax".repeat(40), "aaxaa\n".repeat(40)] {
+        let laid = lay_out(&text, &[LATIN, CJK], 10.0, area, &Edges).unwrap();
+        for run in laid.lines.iter().flat_map(|l| &l.runs) {
+            assert!(
+                Edges
+                    .missing(&run.font, &run.text, run.direction)
+                    .is_empty()
+            );
+        }
+        assert_eq!(texts(&laid).concat(), text.replace('\n', ""));
+    }
+    // One letter after the other.
+    let text = "y".repeat(40);
+    let laid = lay_out(&text, &[LATIN, CJK], 10.0, room(300.0, 50.0), &Edges).unwrap();
+    assert_eq!(runs(&laid.lines[0]), [(CJK, text.as_str())]);
+}
+
+/// A font may not call a joiner missing. If one does, the choice still ends.
+#[test]
+fn a_choice_that_changes_nothing_ends() {
+    struct NoJoiner;
+    impl Metrics for NoJoiner {
+        fn measure(&self, font: &FontId, size: f32, run: &str, to: Direction) -> Option<Extent> {
+            Fake.measure(font, size, run, to)
+        }
+
+        fn missing(&self, _: &FontId, run: &str, _: Direction) -> Vec<Range<usize>> {
+            let at = run.find('\u{200d}');
+            at.map(|at| at..at + 3).into_iter().collect()
+        }
+    }
+    let laid = lay_out("\u{200d}a", &[LATIN], 10.0, room(50.0, 50.0), &NoJoiner);
+    assert_eq!(laid, Err(LayoutError::NoGlyph('\u{200d}')));
+}
+
+/// Unicode counts some vowel signs as letters of their own. Alone at the start of a
+/// line, a sign would stand on a dotted circle.
+#[test]
+fn a_line_does_not_start_with_a_sign() {
+    let text = "မာမာ မား";
+    for width in 5..40 {
+        let laid = lay_out(text, &[LATIN], 10.0, room(width as f32, 200.0), &Any);
+        for line in laid.iter().flat_map(texts) {
+            assert!(
+                !line.starts_with(['\u{102c}', '\u{1038}']),
+                "{width}: {line}"
+            );
+        }
+    }
+    let laid = lay_out(text, &[LATIN], 10.0, room(10.0, 200.0), &Any).unwrap();
+    assert_eq!(texts(&laid)[..2], ["မာ", "မာ"]);
+}
+
 /// A font that has every character.
 struct Any;
 
