@@ -33,6 +33,18 @@ test("a pin that is none is refused", () => {
   assert.throws(change("[java]", "[jav]"), /\[java\]/);
 });
 
+test("the pinned tests of the suites are read by scenario", () => {
+  const add = (line) => parsePins(pins.replace("[node]\n", `[node]\n${line}\n`)).sources.node.tests;
+  assert.deepEqual(add('tests = ["1 one test", "1 another", "10 values"]'), {
+    1: ["one test", "another"],
+    10: ["values"],
+  });
+  assert.deepEqual(parsePins(pins).sources.java.tests, {});
+  for (const value of ['"1 one"', '["3 a driver only"]', '["1"]', '["1 "]', '["one"]', '["2 a", "2 a"]', "[1]"]) {
+    assert.throws(() => add(`tests = ${value}`), /\[node\] tests/, value);
+  }
+});
+
 test("what this reader doesn't know is refused, not skipped", () => {
   for (const line of ["key", "a = 1", "a = 'x'", "a = [\"x\"", "[[node]]", "a.b = \"x\""]) {
     assert.throws(() => parsePins(`${pins}\n${line}\n`), /pins.toml, line \d+/, line);

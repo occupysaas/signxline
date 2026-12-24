@@ -35,7 +35,19 @@ function tables(text) {
   return all;
 }
 
-// `{sources: {node: {repository, commit, sdk, added}, …}, images: {gotenberg}}`
+// The tests of DocuSign's suite that must run, per scenario. Each is written as
+// "<scenario> <name>"; only scenarios 1, 2 and 10 have a suite.
+function pinnedTests(entries, need) {
+  const tests = {};
+  for (const entry of entries) {
+    const [, scenario, name] = (typeof entry === "string" && entry.match(/^(1|2|10) (\S.*)$/)) || [];
+    need(name && !tests[scenario]?.includes(name));
+    (tests[scenario] ??= []).push(name);
+  }
+  return tests;
+}
+
+// `{sources: {node: {repository, commit, sdk, added, tests}, …}, images: {gotenberg}}`
 export function parsePins(text) {
   const { images = {}, ...languages } = tables(text);
   const need = (ok, table, name) => {
@@ -47,14 +59,16 @@ export function parsePins(text) {
   const sources = {};
   for (const language of LANGUAGES) {
     need(languages[language], language, "itself");
-    const { repository, commit, sdk, added } = languages[language];
+    const { repository, commit, sdk, added, tests = [] } = languages[language];
     // The examples are fetched from there and from nowhere else.
     need(matches(repository, /^https:\/\/github\.com\/docusign\/[a-z-]+$/), language, "repository");
     need(matches(commit, /^[0-9a-f]{40}$/), language, "commit");
     need(matches(sdk, /^\S+ \S+$/), language, "sdk");
     const relative = (path) => matches(path, /^[^/]/) && !path.split("/").includes("..");
     need(Array.isArray(added) && added.every(relative), language, "added");
-    sources[language] = { repository, commit, sdk, added };
+    need(Array.isArray(tests), language, "tests");
+    const pinned = pinnedTests(tests, (ok) => need(ok, language, "tests"));
+    sources[language] = { repository, commit, sdk, added, tests: pinned };
   }
   need(matches(images.gotenberg, /@sha256:[0-9a-f]{64}$/), "images", "gotenberg");
   return { sources, images };

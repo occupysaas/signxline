@@ -2,6 +2,9 @@
 # files that the harness puts beside an example's source. Any other file that
 # isn't in the commit stops the run (Plan 1.8 spec, section 3.2).
 #
+# `tests` names the tests of DocuSign's suite that must run and pass, each as
+# "<scenario> <name>". A suite without them can't pass.
+#
 # lib/pins.mjs reads tables, strings and lists of strings on one line, and
 # refuses everything else.
 

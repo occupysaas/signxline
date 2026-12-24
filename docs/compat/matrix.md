@@ -41,3 +41,14 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | Error `UNSUPPORTED_FILE_TYPE` | signxline's own | D-0006. A document that is neither a PDF nor of a format the configured converter takes (D-0177). |
 | Error `REQUEST_TOO_LARGE` | signxline's own | D-0006. A document, envelope or request body over its limit (`413`). |
 | Error `NOT_IMPLEMENTED_IN_THIS_RELEASE` | signxline's own | D-0006. A refused field (D-0005), or a download that comes with Plan 1.6. |
+
+## DocuSign's example programs
+
+The 13 scenarios in Node, Python, Java and C#, with DocuSign's example code
+unchanged (`tests/conformance`). Only `make conformance-matrix` writes the block
+below, and only from a full run of the pinned examples. A cell that is not
+`pass` has its reason under the table.
+
+<!-- conformance:begin -->
+No full run has been made yet, so nothing is said about any scenario.
+<!-- conformance:end -->

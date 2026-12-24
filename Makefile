@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz conformance conformance-prepare conformance-test \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz conformance conformance-prepare conformance-test conformance-matrix \
 	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
@@ -137,6 +137,11 @@ conformance-prepare:
 
 conformance:
 	$(CONFORMANCE) run $(CONFORMANCE_ARGS)
+
+# Writes the table of docs/compat/matrix.md from the report of a full run.
+REPORT = tests/conformance/.cache/report/report.json
+conformance-matrix:
+	node tests/conformance/lib/results.mjs matrix $(REPORT)
 
 conformance-test:
 	node --test tests/conformance/lib/*.test.mjs
