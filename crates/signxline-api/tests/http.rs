@@ -329,6 +329,7 @@ fn listed(e: &ApiError) {
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
+        | ApiError::RecipientUpdateFailed
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
         | ApiError::PdfValidationFailed { .. }
@@ -407,6 +408,11 @@ async fn error_codes_listed() {
                 recipient_id: "3".to_owned(),
             },
             "UNKNOWN_ENVELOPE_RECIPIENT",
+            bad,
+        ),
+        (
+            ApiError::RecipientUpdateFailed,
+            "RECIPIENT_UPDATE_FAILED",
             bad,
         ),
         (
@@ -494,8 +500,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 25);
-    assert_eq!(distinct.len(), 25);
+    assert_eq!(ALL_CODES.len(), 26);
+    assert_eq!(distinct.len(), 26);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

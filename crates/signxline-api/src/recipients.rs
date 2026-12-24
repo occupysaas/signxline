@@ -18,7 +18,8 @@
 //! names it on that item, and the others are committed.
 //! An update of a draft adds a recipient the envelope does not have, with the
 //! checks and the errors of an add; once the envelope is sent, such a
-//! recipient is `UNKNOWN_ENVELOPE_RECIPIENT`, whatever its fields are.
+//! recipient is `UNKNOWN_ENVELOPE_RECIPIENT`, whatever its fields are. A change
+//! of one who has opened, signed or declined is `RECIPIENT_UPDATE_FAILED`.
 //! Each item is decided by the core state machine on the state the items
 //! before it left, inside the write's transaction (`write.rs`), so a write
 //! that runs again decides again. An ID a request names twice is refused the
@@ -914,6 +915,11 @@ fn update(
                             change.recipients_changed.push(after);
                         }
                         None
+                    }
+                    // One who has acted (Plan 1.5 spec §4.3); any other refusal keeps
+                    // its code.
+                    Err(ApiError::EnvelopeInvalidStatus) if !row.status.is_unacted() => {
+                        Some(ApiError::RecipientUpdateFailed)
                     }
                     Err(e) => Some(e),
                 }

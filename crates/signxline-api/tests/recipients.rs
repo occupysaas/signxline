@@ -792,18 +792,17 @@ async fn after_send_only_unacted_change() {
     first.delivered_at = Some(t0());
     set_recipient(&e, id, &first).await;
 
-    let refused = "ENVELOPE_INVALID_STATUS";
     let body = json!({"signers": [
         {"recipientId": "1", "name": "New"},
         {"recipientId": "2", "name": "New"},
     ]});
     let (status, got) = put(&e, &token, id, body).await;
     assert_eq!(status, StatusCode::OK, "{got}");
-    assert_eq!(result_codes(&got), vec![refused, ""]);
+    assert_eq!(result_codes(&got), vec!["RECIPIENT_UPDATE_FAILED", ""]);
     // Also when nothing would differ.
     let same = json!({"signers": [{"recipientId": "1", "name": "Person 1"}]});
     let (_, got) = put(&e, &token, id, same).await;
-    assert_eq!(result_codes(&got), vec![refused]);
+    assert_eq!(result_codes(&got), vec!["RECIPIENT_UPDATE_FAILED"]);
     assert_eq!(recipient(&e, id, 1).await, first);
     assert_eq!(recipient(&e, id, 2).await.name, "New");
 
@@ -816,12 +815,50 @@ async fn after_send_only_unacted_change() {
     assert_eq!(got["currentRoutingOrder"], "1");
     assert_eq!(recipient(&e, id, 3).await.status, RecipientStatus::Sent);
 
+    let refused = "ENVELOPE_INVALID_STATUS";
     let gone = json!({"signers": [{"recipientId": "1"}, {"recipientId": "2"}]});
     let (_, got) = delete(&e, &token, id, gone).await;
     assert_eq!(item_code(&got["signers"][0]), refused);
     assert_eq!(item_code(&got["signers"][1]), "");
     assert_code(&delete_one(&e, &token, id, "1").await, refused);
     assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 4]);
+}
+
+/// Opened, signed or declined: the error is that recipient's, and the others
+/// are saved. One who has not acted, but may not go below a recipient who has
+/// opened, keeps `ENVELOPE_INVALID_STATUS` (D-0133).
+#[tokio::test]
+async fn changing_a_recipient_who_has_opened() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    for acted in [
+        RecipientStatus::Delivered,
+        RecipientStatus::Completed,
+        RecipientStatus::Declined,
+    ] {
+        let id = create_two(&e, &token, "sent").await;
+        let mut first = recipient(&e, id, 1).await;
+        first.status = acted;
+        set_recipient(&e, id, &first).await;
+        let body = json!({"signers": [
+            {"recipientId": "1", "name": "New", "email": "new@example.test"},
+            {"recipientId": "2", "name": "New"},
+        ]});
+        let (status, got) = put(&e, &token, id, body).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(result_codes(&got), vec!["RECIPIENT_UPDATE_FAILED", ""]);
+        assert_eq!(recipient(&e, id, 1).await, first);
+        assert_eq!(recipient(&e, id, 2).await.name, "New");
+    }
+
+    let two = json!({"signers": [person(1, 2), person(2, 3)]});
+    let id = create(&e, &token, "sent", two).await;
+    let mut first = recipient(&e, id, 1).await;
+    first.status = RecipientStatus::Delivered;
+    set_recipient(&e, id, &first).await;
+    let below = json!({"signers": [{"recipientId": "2", "routingOrder": "1"}]});
+    let (_, got) = put(&e, &token, id, below).await;
+    assert_eq!(result_codes(&got), vec!["ENVELOPE_INVALID_STATUS"]);
 }
 
 /// The whole call fails, also for the recipients it could have removed.

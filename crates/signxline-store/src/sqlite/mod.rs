@@ -2133,7 +2133,7 @@ impl Tx for SqliteTx {
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
-        let (actor_user_id, actor_name) = actor_to_db(&r.actor);
+        let (actor_user_id, actor_name) = actor_to_db(&r.actor)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                       actor_name, action, details, client_ip, envelope_status,

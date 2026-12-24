@@ -233,11 +233,15 @@ pub(crate) fn u64_from_db(n: i64) -> Result<u64, StoreError> {
 }
 
 /// The actor's `actor_user_id` and `actor_name` columns: both NULL for the
-/// system.
-pub(crate) fn actor_to_db(actor: &Actor) -> (Option<String>, Option<String>) {
+/// system. They cannot tell a recipient from a user yet: stored as one, the
+/// event would read back with another hash, so it is refused.
+pub(crate) fn actor_to_db(actor: &Actor) -> Result<(Option<String>, Option<String>), StoreError> {
     match actor {
-        Actor::User { id, name } => (Some(id.to_string()), Some(name.clone())),
-        Actor::System => (None, None),
+        Actor::User { id, name } => Ok((Some(id.to_string()), Some(name.clone()))),
+        Actor::Recipient { .. } => Err(StoreError::Db(
+            "an audit event of a recipient cannot be stored yet".into(),
+        )),
+        Actor::System => Ok((None, None)),
     }
 }
 
@@ -346,6 +350,16 @@ mod tests {
             purge_cutoff(now, Duration::MAX),
             Err(StoreError::Db(_))
         ));
+    }
+
+    /// Never stored as a user: that would break the envelope's hash chain.
+    #[test]
+    fn recipient_actor_is_refused() {
+        let actor = Actor::Recipient {
+            guid: RecipientIdGuid(Uuid::nil()),
+            name: "A".to_owned(),
+        };
+        assert!(matches!(actor_to_db(&actor), Err(StoreError::Db(_))));
     }
 
     #[test]
