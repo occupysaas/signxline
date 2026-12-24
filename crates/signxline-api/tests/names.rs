@@ -10,8 +10,8 @@ use common::{Env, account_path, assert_code, env, inline_doc, pdf, person};
 use serde_json::{Value, json};
 use signxline_api::ApiError;
 use signxline_api::fields::{
-    ASKED_ON_DOCUMENT, ASKED_ON_RECIPIENT, ASKED_TOP, IGNORED_FIELDS, REFUSED_FIELDS,
-    REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE, REFUSED_RECIPIENT_TYPES, REFUSED_TOP,
+    ASKED_ON_DOCUMENT, ASKED_ON_RECIPIENT, ASKED_TOP, IGNORED_FIELDS, IGNORED_ON_CREATE,
+    REFUSED_FIELDS, REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE, REFUSED_RECIPIENT_TYPES, REFUSED_TOP,
     check_documents_fields, check_fields, check_recipients_fields, check_update_fields,
 };
 use signxline_core::envelope::EnvelopeStatus;
@@ -212,7 +212,12 @@ fn refused_fields_in_any_case() {
     }
     for field in IGNORED_FIELDS {
         let body = in_capitals(&json!({ field: "x" })).to_string();
-        assert_eq!(check_fields(body.as_bytes()), Ok(vec![field]));
+        // A create reads `eventNotification` (D-0171).
+        let on_create = IGNORED_ON_CREATE.contains(&field).then_some(field);
+        assert_eq!(
+            check_fields(body.as_bytes()),
+            Ok(on_create.into_iter().collect())
+        );
         assert_eq!(check_documents_fields(body.as_bytes()), Ok(vec![field]));
         // The contract's `envelope`, the body of an update, has no
         // `eventNotification`: there this is a name it doesn't know.
@@ -220,6 +225,109 @@ fn refused_fields_in_any_case() {
         let found = known.then_some(field).into_iter().collect();
         assert_eq!(check_update_fields(body.as_bytes()), Ok(found));
     }
+}
+
+/// An envelope's own webhook is stored alike however its names are spelled,
+/// and a refused field of it is found.
+#[tokio::test]
+async fn event_notification_in_any_case() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut usual = definition("sent");
+    usual["eventNotification"] = json!({
+        "url": "https://hooks.example.test/",
+        "events": ["envelope-sent", "recipient-sent"],
+        "eventData": {"version": "restv2.1", "includeData": ["recipients"]},
+        "includeDocuments": "true",
+        "includeHMAC": "true",
+        "requireAcknowledgment": "false",
+    });
+    let mut stored = Vec::new();
+    for body in [usual.clone(), in_capitals(&usual)] {
+        let (status, summary) = create(&e, &token, &body.to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{summary}");
+        let id = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+        let mut tx = e.store.begin().await.unwrap();
+        let settings = tx.get_event_notification(e.a.id, id).await.unwrap();
+        tx.rollback().await.unwrap();
+        stored.push(settings.expect("the notification is stored"));
+    }
+    assert_eq!(stored[0]["include_hmac"], true, "{}", stored[0]);
+    assert_eq!(stored[0], stored[1]);
+
+    usual["eventNotification"]["useSoapInterface"] = json!("true");
+    let got = create(&e, &token, &in_capitals(&usual).to_string()).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": useSoapInterface"), "{message}");
+}
+
+/// The same for a Connect configuration, in a create and in an update.
+#[tokio::test]
+async fn connect_configuration_in_any_case() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let path = account_path(e.a.id, "/connect");
+    let call = async |op, method, body: &Value| {
+        let (status, _, answer) = e.call(op, method, &path, Some(&token), Some(body)).await;
+        (status, answer)
+    };
+    let (post, put) = (
+        "Connect_PostConnectConfiguration",
+        "Connect_PutConnectConfiguration",
+    );
+    let new = json!({
+        "configurationType": "custom",
+        "name": "Orders",
+        "urlToPublishTo": "https://hooks.example.test/",
+        "allowEnvelopePublish": "true",
+        "allUsers": "false",
+        "allUsersExcept": "true",
+        "userIds": [e.sender_a.id.to_string()],
+        "eventData": {"version": "restv2.1", "includeData": ["recipients"]},
+        "events": ["envelope-sent"],
+        "includeHMAC": "true",
+        "requiresAcknowledgement": "false",
+    });
+    let change = json!({"name": "New", "events": [], "includeDocuments": "true"});
+    // Both configurations as they are stored, without their IDs.
+    let both = async || {
+        let list = "Connect_GetConnectConfigs";
+        let (_, _, mut answer) = e.call(list, Method::GET, &path, Some(&token), None).await;
+        let mut both = answer["configurations"].take();
+        for (i, one) in both.as_array_mut().unwrap().iter_mut().enumerate() {
+            let id = one.as_object_mut().unwrap().remove("connectId");
+            assert_eq!(id, Some(json!((i + 1).to_string())));
+        }
+        assert_eq!(both.as_array().unwrap().len(), 2);
+        both
+    };
+    for body in [new.clone(), in_capitals(&new)] {
+        let (status, answer) = call(post, Method::POST, &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+    let created = both().await;
+    assert_eq!(created[0]["includeHMAC"], "true");
+    assert_eq!(created[0], created[1]);
+
+    for id in ["1", "2"] {
+        let mut body = change.clone();
+        body["connectId"] = json!(id);
+        if id == "2" {
+            body = in_capitals(&body);
+        }
+        let (status, answer) = call(put, Method::PUT, &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let changed = both().await;
+    assert_eq!(changed[0]["name"], "New");
+    assert_eq!(changed[0], changed[1]);
+
+    let refused = json!({"CONNECTID": "1", "PASSWORD": "x"});
+    let got = call(put, Method::PUT, &refused).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": password"), "{message}");
 }
 
 #[tokio::test]

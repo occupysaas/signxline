@@ -393,6 +393,7 @@ mod tests {
     use std::path::Path;
 
     use super::{ContractType, Double, RequestBody, canonical, walk};
+    use crate::connect::ConfigInput;
     use crate::custom_fields::{CustomFieldRef, CustomFieldsInput};
     use crate::disclosure::DisclosureInput;
     use crate::folders::FoldersRequest;
@@ -417,6 +418,8 @@ mod tests {
         }
         let mut unknown = BTreeSet::new();
         let mut ours = vec![
+            of::<ConfigInput>("Connect_PostConnectConfiguration", &mut unknown),
+            of::<ConfigInput>("Connect_PutConnectConfiguration", &mut unknown),
             of::<DisclosureInput>("ConsumerDisclosure_PutConsumerDisclosure", &mut unknown),
             of::<CustomFieldsInput<CustomFieldRef>>(
                 "CustomFields_DeleteCustomFields",

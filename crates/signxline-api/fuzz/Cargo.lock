@@ -1924,12 +1924,15 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "signxline-connect",
+ "signxline-convert",
  "signxline-core",
  "signxline-oauth",
  "signxline-store",
  "time",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1938,6 +1941,40 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "signxline-api",
+]
+
+[[package]]
+name = "signxline-connect"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "signxline-core",
+ "signxline-store",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "signxline-convert"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "reqwest",
+ "serde",
+ "thiserror",
+ "url",
+ "uuid",
 ]
 
 [[package]]
