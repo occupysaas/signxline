@@ -64,21 +64,44 @@ fn prepare(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The name is the time, for the order, and a random ID. The file gets it once
-/// it is complete.
+/// The name is the time, for the order, and a random ID.
 fn write(dir: &Path, mail: &[u8]) -> io::Result<()> {
     prepare(dir)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let name = format!(
-        "{:013}-{}",
-        now.unwrap_or_default().as_millis(),
-        Uuid::new_v4()
-    );
+    let millis = now.unwrap_or_default().as_millis();
+    write_as(dir, &format!("{millis:013}-{}", Uuid::new_v4()), mail)
+}
+
+/// The file gets its name once it is complete. If that fails, nothing is left.
+fn write_as(dir: &Path, name: &str, mail: &[u8]) -> io::Result<()> {
     let part = dir.join(format!("{name}.part"));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&part)?.write_all(mail)?;
-    fs::rename(&part, dir.join(format!("{name}.eml")))
+    let mut file = options.open(&part)?;
+    let written = file.write_all(mail);
+    drop(file);
+    let done = written.and_then(|()| fs::rename(&part, dir.join(format!("{name}.eml"))));
+    if done.is_err() {
+        // The first error is the one to report.
+        let _ = fs::remove_file(&part);
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder has the name already, so the file can't get it.
+        fs::create_dir(dir.path().join("a.eml")).unwrap();
+        write_as(dir.path(), "a", b"mail").unwrap_err();
+        assert!(!dir.path().join("a.part").exists());
+        write_as(dir.path(), "b", b"mail").unwrap();
+        assert_eq!(fs::read(dir.path().join("b.eml")).unwrap(), b"mail");
+    }
 }

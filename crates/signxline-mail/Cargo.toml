@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+idna.workspace = true
 lettre.workspace = true
 serde.workspace = true
 signxline-core.workspace = true

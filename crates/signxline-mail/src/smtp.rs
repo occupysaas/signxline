@@ -3,8 +3,9 @@
 //! It takes the steps itself instead of using lettre's transport. That has a
 //! timeout for the TCP connection only, and doesn't say which step an error
 //! comes from. lettre's errors also quote the server, which may repeat an
-//! address or a line of the mail, so of a reply only the code is kept.
+//! address or a line of the mail, so of a reply only the codes are kept.
 
+use std::error::Error as _;
 use std::fmt;
 use std::time::Duration;
 
@@ -143,6 +144,15 @@ impl SmtpMailer {
         }
         if let Some(credentials) = &self.credentials {
             let mechanisms = [Mechanism::Plain, Mechanism::Login];
+            if connection
+                .server_info()
+                .get_auth_mechanism(&mechanisms)
+                .is_none()
+            {
+                return Err(MailError::Retry(
+                    "the mail server offers neither PLAIN nor LOGIN to sign in".to_owned(),
+                ));
+            }
             let signing_in = connection.auth(&mechanisms, credentials);
             step(Step::SignIn, self.options.command_timeout, signing_in).await?;
         }
@@ -213,13 +223,27 @@ async fn step<T>(
 }
 
 /// A refusal is final only when it is about this mail: its recipient or its
-/// content. Before that, `5xx` means the server or the settings (a wrong
-/// password, a sender it doesn't know), which someone can put right.
+/// content. Before those steps, `5xx` is about the server or the settings (a
+/// wrong password, a sender it doesn't know), which someone can put right.
+///
+/// It can be about the settings at those steps too, since many servers hold
+/// such a refusal back until then. `530`, `535` and the enhanced codes `5.7.x`
+/// (RFC 3463: security or policy) say so. Some of them do mean the mail, and
+/// then the job's limit of attempts ends it.
 fn failure(step: Step, error: &Error) -> MailError {
     if let Some(code) = error.status() {
-        let text = format!("{step}: refused with {code}");
+        let code = code.to_string();
+        let enhanced = enhanced_code(error);
+        let settings =
+            matches!(code.as_str(), "530" | "535") || matches!(enhanced, Some([5, 7, _]));
+        let mut text = format!("{step}: refused with {code}");
+        if let Some([class, subject, detail]) = enhanced {
+            text += &format!(" {class}.{subject}.{detail}");
+        }
         return match step {
-            Step::Recipient | Step::Content if error.is_permanent() => MailError::Permanent(text),
+            Step::Recipient | Step::Content if error.is_permanent() && !settings => {
+                MailError::Permanent(text)
+            }
             _ => MailError::Retry(text),
         };
     }
@@ -227,10 +251,23 @@ fn failure(step: Step, error: &Error) -> MailError {
         // From the network or TLS, before anything about a mail was said: for
         // example that the certificate isn't trusted.
         Step::Connect | Step::StartTls if !error.is_response() => format!("{step}: {error}"),
-        _ if error.is_response() => format!("{step}: an answer that makes no sense"),
-        Step::SignIn if error.is_client() => format!("{step}: it offers neither PLAIN nor LOGIN"),
+        // Also when the connection ends in place of an answer.
+        _ if error.is_response() => format!("{step}: no usable answer"),
+        Step::SignIn if error.is_client() => format!("{step}: it asks for something unknown"),
         _ => format!("{step}: the connection broke"),
     })
+}
+
+/// The enhanced code (RFC 3463) at the start of a refusal's text, as numbers, so
+/// that nothing else of the text gets any further.
+fn enhanced_code(error: &Error) -> Option<[u16; 3]> {
+    let text = error.source()?.to_string();
+    let mut numbers = text.split_whitespace().next()?.split('.').map(|number| {
+        let digits = number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| number.parse().ok()).flatten()
+    });
+    let code = [numbers.next()??, numbers.next()??, numbers.next()??];
+    numbers.next().is_none().then_some(code)
 }
 
 /// A positive reply of the wrong class belongs to another command.

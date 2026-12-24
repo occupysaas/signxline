@@ -20,7 +20,9 @@ pub struct Vars<'a> {
     pub subject: &'a str,
     /// The sender's message; an invitation shows it, if it isn't blank.
     pub body: &'a str,
-    /// Where to sign; only an invitation shows it.
+    /// Where to sign; only an invitation shows it. It becomes the target of a
+    /// link as it is: **the caller guarantees its scheme**, `https`, or `http`
+    /// on a loopback address.
     pub link: Option<&'a str>,
     /// Why someone declined; only `Declined` shows it. **For the sender's mail
     /// only:** pass `None` for everyone else.
@@ -66,9 +68,12 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
         subject,
         ..
     } = vars;
+    let blank = subject.trim().is_empty();
     match kind {
-        MailKind::Invitation if subject.trim().is_empty() => format!("Documents from {sender}"),
+        MailKind::Invitation if blank => format!("Documents from {sender}"),
         MailKind::Invitation => (*subject).to_owned(),
+        MailKind::Declined if blank => format!("{recipient} declined to sign"),
+        MailKind::Voided if blank => format!("Cancelled by {sender}"),
         MailKind::Declined => format!("{recipient} declined to sign: {subject}"),
         MailKind::Voided => format!("Cancelled by {sender}: {subject}"),
     }
@@ -92,12 +97,17 @@ fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> 
         let space = if name.is_empty() { "" } else { " " };
         Paragraph(format!("Hello{space}{name},"))
     };
+    let what = if subject.trim().is_empty() {
+        "a set of documents".to_owned()
+    } else {
+        format!("“{subject}”")
+    };
     let mut out = Vec::new();
     match kind {
         MailKind::Invitation => {
             out.push(greeting(recipient));
             out.push(Paragraph(format!(
-                "{sender} ({account}) has sent you “{subject}” and is waiting for you to go \
+                "{sender} ({account}) has sent you {what} and is waiting for you to go \
                  through it."
             )));
             out.extend(quote(format!("Message from {sender}:"), Some(vars.body)));
@@ -121,7 +131,7 @@ fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> 
         MailKind::Declined => {
             out.push(greeting(to_name));
             out.push(Paragraph(format!(
-                "{recipient} declined to sign “{subject}”, sent by {sender} ({account})."
+                "{recipient} declined to sign {what}, sent by {sender} ({account})."
             )));
             out.extend(quote(format!("Reason given by {recipient}:"), vars.reason));
             out.push(Paragraph(format!(
@@ -132,7 +142,7 @@ fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> 
         MailKind::Voided => {
             out.push(greeting(recipient));
             out.push(Paragraph(format!(
-                "{sender} ({account}) has cancelled “{subject}”."
+                "{sender} ({account}) has cancelled {what}."
             )));
             out.push(Paragraph(
                 "You don't need to do anything. Links from earlier mails about it no longer \

@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+const HANG_UP: &str = "hang up";
+
 /// How the server behaves.
 #[derive(Clone)]
 struct Script {
@@ -26,7 +28,8 @@ struct Script {
     /// The name in the certificate.
     name: &'static str,
     /// Answers in place of the usual ones, by command; `.` is the end of the
-    /// mail and `greeting` the first line. An empty answer is none at all.
+    /// mail and `greeting` the first line. An empty answer is none at all, and
+    /// [`HANG_UP`] ends the connection.
     replies: HashMap<&'static str, &'static str>,
 }
 
@@ -190,6 +193,9 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
         if let Some(reply) = reply {
+            if reply.starts_with(HANG_UP) {
+                return None;
+            }
             stream.write_all(reply.as_bytes()).await.ok()?;
         }
     }
@@ -328,6 +334,34 @@ async fn replies_decide_about_a_retry() {
         ("DATA", ECHO_5, true),
         (".", ECHO_4, false),
         (".", ECHO_5, true),
+        // About the settings after all: many servers hold a refusal of the
+        // client or the sender back until here.
+        (
+            "RCPT",
+            "554 5.7.1 <ben@example.test>: Relay access denied",
+            false,
+        ),
+        (
+            "RCPT",
+            "553 5.7.1 <ben@example.test>: not owned by user",
+            false,
+        ),
+        ("RCPT", "530 Ben, sign in first", false),
+        ("RCPT", "535 Ben, sign in first", false),
+        ("DATA", "530 5.7.0 Ben, sign in first", false),
+        (
+            ".",
+            "550-5.7.26 Lease isn't\r\n550 5.7.26 authenticated",
+            false,
+        ),
+        (".", "554 5.7.1", false),
+        // Without a code that says so, and with others, it is this mail.
+        ("RCPT", "553 ben@example.test", true),
+        ("RCPT", "553 5.1.3 ben@example.test", true),
+        ("RCPT", "550 ben@example.test 5.7.1", true),
+        ("RCPT", "550 5.7.1.8 ben@example.test", true),
+        ("RCPT", "550 5.70.1 ben@example.test", true),
+        (".", "552 5.3.4 Lease is too big", true),
         // Answers that don't fit the command.
         ("RCPT", "354 ben@example.test", false),
         ("DATA", "250 ben@example.test", false),
@@ -355,6 +389,48 @@ async fn replies_decide_about_a_retry() {
         }
         assert_says_nothing(&error);
     }
+
+    // The digits of the enhanced code help whoever has to put it right.
+    let script = Script::new(Tls::None).reply("RCPT", "554 5.7.1 Relay access denied");
+    let server = Server::start(script).await;
+    let error = server.mailer(Tls::None).send(&message()).await.unwrap_err();
+    assert!(error.to_string().ends_with("554 5.7.1"), "{error}");
+}
+
+#[tokio::test]
+async fn a_failed_sign_in_says_why() {
+    let ehlo = "250-test\r\n250 AUTH";
+    for (ehlo, auth, no_mechanism) in [
+        ("250 test", "235 ok", true),
+        ("250-test\r\n250 AUTH CRAM-MD5", "235 ok", true),
+        // PLAIN and LOGIN are there, but the server asks something else.
+        (&format!("{ehlo} PLAIN"), "334 aGVsbG8=", false),
+        (&format!("{ehlo} LOGIN"), "334 aGVsbG8=", false),
+    ] {
+        let ehlo: &'static str = ehlo.to_owned().leak();
+        let script = Script::new(Tls::None).reply("EHLO", ehlo);
+        let server = Server::start(script.reply("AUTH", auth)).await;
+        let config = EmailConfig {
+            user: Some("app".to_owned()),
+            password: Some(Secret("hunter2".to_owned())),
+            ..server.config(Tls::None)
+        };
+        let mailer = SmtpMailer::new(&config, server.options()).unwrap();
+        let error = mailer.send(&message()).await.unwrap_err();
+        assert!(matches!(error, MailError::Retry(_)), "{error:?}");
+        let says_so = error.to_string().contains("neither PLAIN nor LOGIN");
+        assert_eq!(says_so, no_mechanism, "{ehlo}: {error}");
+        assert!(!server.got("MAIL"));
+    }
+}
+
+/// Nobody knows then whether the server kept the mail, so it goes again.
+#[tokio::test]
+async fn a_connection_lost_after_the_content_is_a_retry() {
+    let server = Server::start(Script::new(Tls::None).reply(".", HANG_UP)).await;
+    let error = server.mailer(Tls::None).send(&message()).await.unwrap_err();
+    assert!(matches!(error, MailError::Retry(_)), "{error:?}");
+    assert_eq!(server.seen().mails.len(), 1);
 }
 
 #[tokio::test]
@@ -418,4 +494,17 @@ async fn an_address_the_server_cannot_take_is_permanent() {
     let error = server.mailer(Tls::None).send(&message).await.unwrap_err();
     assert!(matches!(error, MailError::Permanent(_)), "{error:?}");
     assert!(!server.got("MAIL"));
+}
+
+/// Every server takes a domain in its ASCII form.
+#[tokio::test]
+async fn a_domain_outside_ascii_is_converted() {
+    let server = Server::start(Script::new(Tls::None)).await;
+    let mut message = message();
+    message.to = "ben@münchen.example".to_owned();
+    server.mailer(Tls::None).send(&message).await.unwrap();
+    assert!(server.got("RCPT TO:<ben@xn--mnchen-3ya.example>"));
+    assert!(!server.got("MAIL FROM:<sign@example.test> SMTPUTF8"));
+    let eml = Eml::parse(&server.seen().mails[0]);
+    assert!(eml.header("to").contains("<ben@xn--mnchen-3ya.example>"));
 }

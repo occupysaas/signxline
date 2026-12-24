@@ -220,6 +220,15 @@ fn each_kind_says_what_it_is_about() {
     };
     let m = message(MailKind::Invitation, &blank);
     assert!(m.subject.contains("Ana Reyes"), "{}", m.subject);
+    for kind in KINDS {
+        for subject in ["", " ", "\r\n"] {
+            let m = message(kind, &Vars { subject, ..blank });
+            assert!(!m.subject.trim_end().ends_with(':'), "{:?}", m.subject);
+            for part in [&m.text, &m.html] {
+                assert!(!part.contains('“') && !part.contains('”'), "{part}");
+            }
+        }
+    }
     assert!(!m.text.contains("Message from"), "{}", m.text);
     let to = ("ben@example.test", "");
     let m = render(MailKind::Declined, to, &vars(), String::new());

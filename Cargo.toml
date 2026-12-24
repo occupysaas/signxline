@@ -39,6 +39,8 @@ object_store = { version = "0.14", features = ["aws"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
 # SMTP and MIME. Not `tracing`: it logs whole mails, with their links.
 lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+# As lettre and url have it.
+idna = "1"
 aes-gcm = "0.11"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 argon2 = "0.6"

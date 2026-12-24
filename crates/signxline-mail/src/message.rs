@@ -39,8 +39,8 @@ impl Message {
         if headers.iter().any(|value| value.contains(breaks_line)) {
             return Err(permanent("a header of the mail has a control character"));
         }
-        let unusable = |_| permanent("the recipient's address can't be used for a mail");
-        let to: Address = self.to.parse().map_err(unusable)?;
+        let to = address(&self.to)
+            .ok_or_else(|| permanent("the recipient's address can't be used for a mail"))?;
         let envelope = Envelope::new(Some(from.email.clone()), vec![to.clone()])
             .map_err(|_| permanent("the mail has no recipient"))?;
         let name = Some(self.to_name.trim()).filter(|name| !name.is_empty());
@@ -56,6 +56,17 @@ impl Message {
             ))
             .map_err(|_| permanent("the mail can't be put together"))
     }
+}
+
+/// The address with its domain in ASCII (punycode), which every server takes.
+/// The part before the `@` has no such form.
+fn address(text: &str) -> Option<Address> {
+    let given: Address = text.parse().ok()?;
+    if given.domain().is_ascii() {
+        return Some(given);
+    }
+    let domain = idna::domain_to_ascii(given.domain()).ok()?;
+    Address::new(given.user(), domain).ok()
 }
 
 /// Characters that end a line somewhere, or have no place in one.
