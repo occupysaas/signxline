@@ -76,13 +76,22 @@ async function needDocker() {
   if (await engine(isPodman())) {
     // Podman refuses this command as root, and on another machine. `podman
     // info` says it too, but can take many seconds.
-    const { status } = await engine(run("podman", ["unshare", "true"], { check: false, timeout: 5000 }));
+    const { status, stderr } = await engine(run("podman", ["unshare", "true"], { check: false, timeout: 5000 }));
     if (status !== 0) {
       throw new CannotStart(
-        "Podman as root can't cut the examples off from this machine's own services. " +
-          "Use Podman without root, on this machine, or Docker.",
+        "Podman without root is needed, on this machine, or Docker. " +
+          "Podman as root can't cut the examples off from this machine's own services.\n" +
+          `\`podman unshare\` says: ${stderr.trim()}`,
       );
     }
+    return;
+  }
+  // An older one takes the setting that cuts a network off from this machine,
+  // shows it, and ignores it.
+  const version = await run("docker", ["version", "-f", "{{.Server.Version}}"], { check: false, timeout: 5000 })
+    .then(({ stdout }) => stdout.toString().trim(), () => "");
+  if (!(Number(version.match(/^(\d+)\.\d/)?.[1]) >= 28)) {
+    throw new CannotStart(`Docker 28 or later is needed. This one says: ${version || "nothing"}`);
   }
 }
 

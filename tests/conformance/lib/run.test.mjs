@@ -195,8 +195,22 @@ test("Podman as root is refused", async (t) => {
   const script = "#!/bin/sh\necho 'Error: please use unshare with rootless' >&2\nexit 125\n";
   writeFileSync(join(harness.dir, "bin/podman"), script, { mode: 0o755 });
   const { status, out } = await start(harness, { PATH }).ended;
-  assert.match(out, /^Podman as root/);
+  assert.match(out, /Podman as root .*\n.*please use unshare with rootless/);
   assert.equal(status, 2, out);
+});
+
+test("a Docker that would ignore the isolation is refused", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  for (const answer of ["echo 26.1.4", "echo 27.5.1", "echo dev", "true", "exit 1"]) {
+    const PATH = dockerInFront(folder(t), `case "$1" in
+      --version) echo "Docker version 29.0.0" ;; version) ${answer} ;; build) exit 1 ;; *) exec "$REAL" "$@" ;;
+    esac`);
+    for (const command of ["prepare", "run"]) {
+      const { status, out } = await start(harness, { PATH }, command).ended;
+      assert.match(out, /^Docker 28 or later is needed/, answer);
+      assert.equal(status, 2, out);
+    }
+  }
 });
 
 test("an image of another program than the checkout is refused, unless it is named", async (t) => {

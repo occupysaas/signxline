@@ -2,27 +2,62 @@
 // whether its image is of that program.
 
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, readFile, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { git } from "./source.mjs";
 
+// Engines take these before .dockerignore or Dockerfile. Only those two are read here.
+const OTHERS = [".containerignore", "Dockerfile.dockerignore", "Dockerfile.containerignore", "Containerfile"];
+
+// The files that go into the image, as arguments for Git. It is told by
+// .dockerignore, whose rules aren't quite Git's. So only a plain form of it is
+// taken, which means the same to both: `*`, then what goes in, by name, then what
+// of that stays out. A file that is missed here would let an old image pass.
+async function filesOfImage(root) {
+  for (const name of OTHERS) {
+    if (existsSync(join(root, name))) {
+      throw new Error(`${name} would be used in place of .dockerignore or Dockerfile, and isn't understood here`);
+    }
+  }
+  const files = [":(literal)Dockerfile", ":(literal).dockerignore"];
+  const text = await readFile(join(root, ".dockerignore"), "utf8");
+  const lines = text.split("\n").filter((line) => !line.startsWith("#")).map((line) => line.trim()).filter(Boolean);
+  const refuse = (line, why) => {
+    throw new Error(`.dockerignore: "${line}" ${why}, which isn't understood here`);
+  };
+  if (lines[0] !== "*") {
+    refuse(lines[0] ?? "", "is the first rule and not `*`");
+  }
+  let excluded = false;
+  for (const line of lines.slice(1)) {
+    const path = line.replace(/^!/, "");
+    if (!/^[\w.*-]+(\/[\w.*-]+)*$/.test(path) || path.split("/").some((part) => part === "." || part === "..")) {
+      refuse(line, "is not a plain path");
+    }
+    if (line === path) {
+      excluded = true;
+      files.push(`:(exclude,glob)${path}`, `:(exclude,glob)${path}/**`);
+    } else if (path.includes("*")) {
+      refuse(line, "takes files in by a pattern");
+    } else if (excluded) {
+      refuse(line, "takes files in after others were left out");
+    } else {
+      files.push(`:(literal)${path}`);
+    }
+  }
+  return files;
+}
+
 // `{commit, changed, content}`: the commit, whether files that go into the image
 // differ from it, and a hash of all these files. Only `content` decides what is
 // the same program: two changed trees can differ, and a commit may change
-// nothing but texts. .dockerignore says what goes into the image. Files that Git
-// ignores count, as Docker takes them too.
+// nothing but texts. Files that Git ignores count, as Docker takes them too.
 export async function readCheckout(root) {
-  const files = [":(literal)Dockerfile", ":(literal).dockerignore"];
-  for (const line of (await readFile(join(root, ".dockerignore"), "utf8")).split("\n")) {
-    if (line.startsWith("!")) {
-      files.push(`:(literal)${line.slice(1)}`);
-    } else if (line !== "" && line !== "*" && !line.startsWith("#")) {
-      files.push(`:(exclude,glob)${line}`, `:(exclude,glob)${line}/**`);
-    }
-  }
+  const files = await filesOfImage(root);
   const ask = async (...args) => (await git(root, ["--no-optional-locks", ...args])).stdout.toString();
   const commit = (await ask("rev-parse", "--verify", "HEAD")).trim();
-  const changed = (await ask("status", "--porcelain", "--ignored", "--", ...files)) !== "";
+  const changed = (await ask("status", "--porcelain", "--untracked-files=all", "--ignored", "--", ...files)) !== "";
   const paths = (await ask("ls-files", "-z", "--cached", "--others", "--", ...files)).split("\0").filter(Boolean);
   if (paths.length === 0) {
     throw new Error(`${root} has no file for the image`);

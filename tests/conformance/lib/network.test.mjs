@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { serve } from "./command.mjs";
 import { docker, dockerInFront, folder, runnerImage, signxlineImage } from "./fixture.mjs";
 import { checkNetworks, probe, probeAgainst } from "./network.mjs";
 
@@ -9,7 +11,7 @@ const ISOLATED = podman ? [] : ["-o", "com.docker.network.bridge.gateway_mode_ip
 
 // A run made by hand: networks `<project>_examples` (closed) and
 // `<project>_normal`, and a way to add containers.
-function project(t) {
+function project(t, options = ISOLATED) {
   const name = `signxline-conformance-test-${randomBytes(4).toString("hex")}`;
   const label = ["--label", `com.docker.compose.project=${name}`];
   const made = { containers: [], networks: [] };
@@ -25,7 +27,7 @@ function project(t) {
     docker("network", "create", ...label, ...args, `${name}_${short}`);
     made.networks.push(`${name}_${short}`);
   };
-  network("examples", "--internal", ...ISOLATED);
+  network("examples", "--internal", ...options);
   network("normal");
   const container = (service, ...args) => {
     const full = `${name}-${service}-1`;
@@ -139,6 +141,30 @@ test("the probe finds a container that has a way out", async (t) => {
   }
 });
 
+// What Docker before 28 does with every internal network: it takes the option
+// `isolated`, shows it, and ignores it. The gateway is then an address of the host.
+test("the probe finds a gateway that leads to the host", async (t) => {
+  const control = `signxline-conformance-test-control-${randomBytes(4).toString("hex")}`;
+  t.after(() => docker("rm", "-f", control));
+  const normal = `${project(t).name}_normal`;
+  const run = project(t, []);
+  const all = [run.server(), run.idle("node", "--network", `${run.name}_examples`)].sort();
+  if (!podman) {
+    assert.deepEqual(await probe(run.name, signxlineImage()), { ok: false, open: all });
+  }
+  // The same with the parts, as Podman keeps such a gateway apart from the host.
+  // There, its place takes the part of the host.
+  docker("run", "-d", "--name", control, "--network", normal, "--stop-signal", "KILL", runnerImage(), "sleep", "300");
+  const place = podman ? ["podman", "unshare", "--rootless-netns"] : [];
+  const script = fileURLToPath(new URL("listener.mjs", import.meta.url));
+  const [program, ...args] = [...place, process.execPath, script];
+  const listener = await serve(program, args);
+  t.after(() => listener.stop());
+  const { port, addresses } = JSON.parse(listener.line);
+  const host = addresses.map((address) => ({ address, port }));
+  assert.deepEqual(await probeAgainst(run.name, [host], control), { ok: false, open: all });
+});
+
 test("the probe finds a wrong address of DocuSign's names", async (t) => {
   const run = project(t);
   run.server();
@@ -154,9 +180,9 @@ test("the probe is an error if it can't show anything", async (t) => {
   await assert.rejects(probe(run.name, signxlineImage()), /signxline doesn't run/);
   run.server();
   // Nobody listens there, so the server outside can't be reached by anybody.
-  const outside = { address: "192.0.2.1", port: "9" };
+  const nobody = [{ address: "192.0.2.1", port: 9 }];
   const free = project(t).idle("control", "--network", "none");
-  await assert.rejects(probeAgainst(run.name, outside, free), /can't be reached by a container that has a way out/);
+  await assert.rejects(probeAgainst(run.name, [nobody], free), /can't be reached by a container that has a way out/);
   // A container in which the question itself fails.
   docker("exec", node, "rm", "/usr/bin/timeout");
   await assert.rejects(probe(run.name, signxlineImage()), /can't reach signxline on port 443/);
