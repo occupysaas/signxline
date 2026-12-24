@@ -5,7 +5,7 @@ mod common;
 use common::{PAGE, PEN, draw, fixtures, fonts};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object};
-use signxline_core::layout::{FontId, Metrics};
+use signxline_core::layout::{Area, FontId, Metrics, lay_out};
 use signxline_fonts::Fonts;
 use signxline_pdf::RenderSize;
 
@@ -246,6 +246,31 @@ fn coloured_glyphs_have_no_measure() {
     assert!(fonts.measure(&font, 10.0, "李").is_some());
     assert_eq!(fonts.measure(&font, 10.0, "龙"), None);
     assert_eq!(fonts.measure(&font, 10.0, "李龙"), None);
+}
+
+/// Alone, lam is wider than when alef joins it.
+#[test]
+fn a_joined_word_is_not_split() {
+    let fonts = fonts();
+    let font = font_for(&fonts, "Arial", false, "لا");
+    let width = |run| {
+        let extent = fonts.measure(&font, 40.0, run).unwrap();
+        extent
+            .advance
+            .max(extent.ink_right - extent.ink_left.min(0.0))
+    };
+    assert!(width("ل") > width("لا") + 1.0);
+    let area = Area {
+        x: 0.0,
+        y: 0.0,
+        width: width("لا"),
+        height: 200.0,
+        one_line: false,
+    };
+    let laid = lay_out("لا لا", &[font], 40.0, area, &fonts).unwrap();
+    let runs: Vec<_> = laid.lines.iter().map(|line| &line.runs[..]).collect();
+    let word = [(font, "لا".to_owned())];
+    assert_eq!((laid.size, runs), (40.0, vec![&word[..], &word[..]]));
 }
 
 /// So that the text can be searched for and copied.

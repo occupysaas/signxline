@@ -20,7 +20,8 @@ const EMOJI: FontId = FontId {
 
 /// Every letter of `LATIN` is half a font size wide and a line of it one font
 /// size high; `CJK` and `EMOJI` are twice as wide and higher. In `LATIN`, `j` reaches half a
-/// font size back over the pen's start, and `f` as far over its end.
+/// font size back over the pen's start, and `f` as far over its end. `q` reaches three
+/// times as far if it is the last letter, as a letter does that joins the next.
 struct Fake;
 
 impl Metrics for Fake {
@@ -44,7 +45,11 @@ impl Metrics for Fake {
         } else {
             0.0
         };
-        let over = if run.ends_with('f') { size / 2.0 } else { 0.0 };
+        let over = match run.chars().last() {
+            Some('f') => size / 2.0,
+            Some('q') => size * 1.5,
+            _ => 0.0,
+        };
         let (ascent, descent) = if latin { (0.75, 0.25) } else { (1.0, 0.5) };
         Some(Extent {
             advance,
@@ -422,6 +427,20 @@ fn ink_stays_in_the_area() {
     // `f` reaches 5 points over its end.
     assert_eq!(latin("abf", 10.0, room(20.0, 10.0)).unwrap().size, 10.0);
     assert!(latin("abf", 10.0, room(19.0, 10.0)).unwrap().size < 10.0);
+}
+
+/// The start of a word can be wider than the word.
+#[test]
+fn a_word_that_fits_is_not_split() {
+    let lines = |text, width| texts(&latin(text, 10.0, room(width, 200.0)).unwrap());
+    // `abq` needs 30 points, and `abqc` 20.
+    assert_eq!(lines("abqc", 20.0), ["abqc"]);
+    assert_eq!(lines("qc", 10.0), ["qc"]);
+    assert_eq!(lines("abqcd", 25.0), ["abqcd"]);
+    assert_eq!(lines("abqc abqc", 20.0), ["abqc", "abqc"]);
+    assert_eq!(lines("ab qc de", 25.0), ["ab qc", "de"]);
+    // One that doesn't fit is still split.
+    assert_eq!(lines("abqcd", 20.0), ["ab", "qcd"]);
 }
 
 #[test]

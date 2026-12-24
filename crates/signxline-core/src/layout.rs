@@ -26,6 +26,12 @@ const LINE_HEIGHT: f32 = 1.2;
 /// about 1.5 font sizes, so any of them fits at `MIN_SIZE`.
 const MIN_LINE_HEIGHT: f32 = 1.5 * MIN_SIZE;
 
+/// How many letters past the last one that fits a word is still tried. In a
+/// script that joins its letters, the start of a word can be wider than the
+/// word: a letter is often widest at an end. In random words of an Arabic font
+/// this went on for two letters at most.
+const LETTERS_BEYOND: usize = 3;
+
 /// A font: the SHA-256 of its file's bytes, and its place in a collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FontId {
@@ -387,13 +393,17 @@ impl Setter<'_> {
     /// that fits, or else within the first word.
     ///
     /// The letters come first. They bound the words to try, so that the rest of
-    /// a long text isn't measured for every line.
+    /// a long text isn't measured for every line. A word that ends a few letters
+    /// further on is tried too ([`LETTERS_BEYOND`]).
     fn next_line(&self, p: &Paragraph, start: usize) -> Result<Option<(usize, Set)>, LayoutError> {
         let letters = &p.letters[p.letters.partition_point(|end| *end <= start)..];
         let within = self.longest(p.text, start, letters)?;
         let limit = within.as_ref().map_or(start, |(end, _)| *end);
         let first = p.words.partition_point(|end| *end < start);
-        let last = p.words.partition_point(|end| *end <= limit);
+        let next = letters.partition_point(|end| *end <= limit);
+        let beyond = letters[next..].iter().take(LETTERS_BEYOND).next_back();
+        let reach = *beyond.unwrap_or(&limit);
+        let last = p.words.partition_point(|end| *end <= reach);
         for &end in p.words[first..last].iter().rev() {
             // Its last letter may reach further than the one that follows it.
             if let Some(set) = self.set(&p.text[start..end])? {
