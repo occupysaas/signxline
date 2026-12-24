@@ -427,6 +427,8 @@ async fn every_valid_address_can_be_mailed() {
         let (local, label) = ("a".repeat(local), "b".repeat(label));
         format!("{local}@{label}.example.com")
     };
+    // Each `ü` is `xn--tda` in the form that is sent.
+    let wide = |labels: usize, end: &str| format!("a@{}{end}", "ü.".repeat(labels));
     // Whether core takes it, and whether the mailer does.
     for (address, valid, mailed) in [
         ("a@example.com", true, true),
@@ -439,6 +441,11 @@ async fn every_valid_address_can_be_mailed() {
         (&long(64, 63), true, true),
         (&long(65, 63), false, false),
         (&long(64, 64), false, false),
+        // 253 bytes in that form, 254 (which the mailer lets pass), and far more.
+        (&wide(31, "comab"), true, true),
+        (&wide(31, "comabc"), false, true),
+        (&wide(60, "com"), false, false),
+        (&wide(80, "com"), false, false),
         ("a..b@example.com", false, false),
         (".a@example.com", false, false),
         ("a.@example.com", false, false),

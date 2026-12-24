@@ -36,8 +36,9 @@ pub struct MailRecipient {
     pub email: String,
     /// Has a `clientUserId`: signs in the sender's app and gets no mail.
     pub embedded: bool,
-    /// An invitation was queued earlier for this GUID at this address, so it
-    /// is false once the address has changed. The store fills it from the mail
+    /// An invitation may have gone to this GUID at this address, so it is
+    /// false while the first one is still queued, and once the address has
+    /// changed. The store fills it from the mail
     /// rows: the state forgets it when the recipient goes back to waiting.
     pub invited_before: bool,
 }

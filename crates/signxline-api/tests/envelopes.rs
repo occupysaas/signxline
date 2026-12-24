@@ -2772,10 +2772,10 @@ async fn a_lost_write_queues_nothing() {
 
 /// Recipient 1 is invited, then waits again behind a new one. They still hold
 /// their invitation when the envelope is voided, unless their address has
-/// changed: the new one never got any.
+/// changed: the new one never got any. Nor did they if it was still queued.
 #[tokio::test]
 async fn void_reaches_those_invited_before() {
-    for new_address in [false, true] {
+    for (tried, new_address) in [(true, false), (true, true), (false, false)] {
         let e = env().await;
         let token = e.token_a(&e.sender_a).await;
         let mut first = signer(1);
@@ -2784,6 +2784,12 @@ async fn void_reaches_those_invited_before() {
         body["recipients"] = json!({"signers": [first]});
         let (_, summary) = create(&e, &token, &body).await;
         let id = envelope_id(&summary);
+        if tried {
+            let mail = e.faults.mails().remove(0);
+            let mut tx = e.store.begin().await.unwrap();
+            assert!(tx.begin_mail(mail.id).await.unwrap());
+            tx.commit().await.unwrap();
+        }
 
         let mut lower = signer(2);
         lower["routingOrder"] = json!("1");
@@ -2809,10 +2815,10 @@ async fn void_reaches_those_invited_before() {
         let void = json!({"status": "voided", "voidedReason": "R"});
         assert_updated(&update(&e, &token, id, "", &void).await, id);
         let mut told = vec![(MailKind::Voided, Some(2))];
-        if !new_address {
+        if tried && !new_address {
             told.push((MailKind::Voided, Some(1)));
         }
-        assert_eq!(mails_after(&e, id, 2).await, told, "{new_address}");
+        assert_eq!(mails_after(&e, id, 2).await, told, "{tried} {new_address}");
     }
 }
 
@@ -3251,8 +3257,10 @@ async fn a_signer_reads_with_their_session() {
     }
 
     // With a code, first the code.
+    let code = signxline_core::Secret("right".to_owned());
+    let hash = hash_password(&code).unwrap();
     set_first(&e, id, |r| {
-        r.access_code_hash = Some(signxline_core::Secret("h".to_owned()));
+        r.access_code_hash = Some(hash.clone());
     })
     .await;
     let got = read(&writer, id).await;
@@ -3281,7 +3289,8 @@ async fn a_signer_reads_with_their_session() {
         Ok(SignerView::AccessCode { locked_until: Some(at) }) if at == until
     ));
     let mut tx = e.store.begin().await.unwrap();
-    let done = tx.settle_code_attempt(&grant, SESSION_IDLE, t0(), last, true);
+    let check = signxline_core::access_code::check_code(&hash, &code);
+    let done = tx.settle_code_attempt(&grant, SESSION_IDLE, t0(), last, &check);
     assert_eq!(done.await.unwrap(), Settled::Right);
     tx.commit().await.unwrap();
     let got = read(&writer, id).await;

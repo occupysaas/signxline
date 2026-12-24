@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_api::ApiConfig;
+use signxline_api::entry;
 use signxline_api::jobs::{self, JobFailure};
+use signxline_api::{ApiConfig, ApiError};
 use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease};
 use signxline_core::JobId;
 use signxline_mail::Mailer;
@@ -30,6 +31,10 @@ use tracing::Instrument;
 use crate::App;
 use crate::config::email_config;
 use crate::server::signing_state;
+
+/// How often the workers look for access codes whose check never came back. It
+/// is one read by index, so it needs no job.
+const LOST_CODES_PERIOD: Duration = Duration::from_secs(60);
 
 const POLL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(60);
@@ -135,6 +140,9 @@ impl WorkerPool {
                 periodic.spawn(schedule_periodic(store, kind, period, shutdown.clone()));
             }
         }
+        if self.handlers.contains_key(CLEANUP_KIND) {
+            periodic.spawn(watch_lost_codes(self.app.clone(), shutdown.clone()));
+        }
         let mut running = JoinSet::new();
         loop {
             while running.try_join_next().is_some() {}
@@ -193,7 +201,41 @@ impl WorkerPool {
     }
 }
 
-/// Runs [`signxline_oauth::cleanup::run`], deletes the links, views and sessions
+async fn settle_lost_codes(state: &SigningState) -> Result<(), ApiError> {
+    let settled = entry::settle_lost_codes(&state.api).await?;
+    if settled > 0 {
+        tracing::warn!(settled, "recipients whose access code was never checked");
+    }
+    Ok(())
+}
+
+/// Runs [`entry::settle_lost_codes`] at once and then each
+/// [`LOST_CODES_PERIOD`], until `shutdown` is cancelled: the sender should hear
+/// of a locked recipient while the lock lasts. An error is logged and never
+/// stops the pool.
+async fn watch_lost_codes(app: Arc<App>, shutdown: CancellationToken) {
+    let state = match signing_state(&app) {
+        Ok(state) => state,
+        // `serve` has refused to start on it already.
+        Err(e) => {
+            tracing::error!(error = %e, "nobody looks for lost access codes");
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            // Its errors are logged where they are made.
+            _ = settle_lost_codes(&state) => {}
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(LOST_CODES_PERIOD) => {}
+        }
+    }
+}
+
+/// Runs [`signxline_oauth::cleanup::run`], settles the lost access codes, deletes the links, views and sessions
 /// of the signing that have expired, and gives up the mails whose job has
 /// failed without saying so. A store error is retried.
 pub struct CleanupHandler;
@@ -206,11 +248,15 @@ impl JobHandler for CleanupHandler {
             .await
             .map_err(|e| JobError::Retry(e.to_string()))?;
         tracing::info!(deleted, "expired OAuth rows deleted");
+        let state = signing_state(app).map_err(|e| JobError::Permanent(e.to_string()))?;
+        // Before their sessions are deleted, and their attempts with them.
+        settle_lost_codes(&state)
+            .await
+            .map_err(|e| JobError::Retry(e.to_string()))?;
         let mut tx = app.store.begin().await.map_err(store_error)?;
         let deleted = tx.delete_expired_signing(now).await.map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
         tracing::info!(deleted, "expired signing rows deleted");
-        let state = signing_state(app).map_err(|e| JobError::Permanent(e.to_string()))?;
         let settled = deliver::settle_failed(&state, now).await;
         let settled = settled.map_err(job_error)?;
         if settled > 0 {

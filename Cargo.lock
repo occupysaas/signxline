@@ -3327,6 +3327,7 @@ name = "signxline-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "argon2",
  "aws-lc-rs",
  "base64 0.23.1",
  "idna",
@@ -3427,6 +3428,7 @@ dependencies = [
 name = "signxline-store"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "async-trait",
  "object_store",
  "serde",

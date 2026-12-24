@@ -1,18 +1,37 @@
 //! Links, views, sessions, access codes, values, adoptions and mails (Plan
 //! 1.5 spec §4.6, §5, §6.6, §7.3, §7.4).
 
+use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
+use signxline_core::access_code::{CodeCheck, check_code};
 use signxline_core::mail::MailKind;
 
 use super::*;
 use crate::{
-    AdoptedSignatureRow, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse, MailPlace, MailRow,
-    MailStatus, MailTarget, RecipientAt, RecipientViewRow, Save, SessionGrant, Settled,
-    SigningLinkRow, SigningSessionRow, ViewUse,
+    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, DELIVER_MAIL_KIND, LinkUse,
+    LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt, RecipientViewRow, Save,
+    SessionGrant, Settled, SigningLinkRow, SigningSessionRow, ViewUse,
 };
 
 const IDLE: Duration = Duration::from_secs(20 * 60);
 const MINUTE: i64 = 60;
 const HOUR: i64 = 3600;
+
+/// A hash of the code `right`, with the least work; another `salt`, another
+/// hash.
+fn code_hash(salt: &str) -> Secret {
+    let params = Params::new(8, 1, 1, None).unwrap();
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let hash = hasher.hash_password_with_salt(b"right", format!("{salt:-<16}").as_bytes());
+    Secret(hash.unwrap().to_string())
+}
+
+/// The check of the right code against `hash`, or of a wrong one.
+fn check(hash: &Secret, right: bool) -> CodeCheck {
+    let code = if right { "right" } else { "wrong" };
+    let check = check_code(hash, &Secret(code.to_owned()));
+    assert_eq!(check.is_right(), right);
+    check
+}
 
 /// `n` seconds from a fixed time.
 fn at(n: i64) -> OffsetDateTime {
@@ -268,12 +287,35 @@ impl Signing {
         number: u64,
         right: bool,
     ) -> Settled {
-        tx!(self, tx => tx.settle_code_attempt(grant, IDLE, now, number, right))
+        let hash = self.read(grant.at.recipient).await.access_code_hash;
+        let check = check(&hash.unwrap_or_else(|| code_hash("none")), right);
+        tx!(self, tx => tx.settle_code_attempt(grant, IDLE, now, number, &check))
+    }
+
+    /// Begins five attempts, the only ones in a row.
+    async fn five(&self, grant: &SessionGrant, now: OffsetDateTime) -> Vec<u64> {
+        let mut numbers = Vec::new();
+        for nth in 1..=5 {
+            numbers.push(self.begin(grant, now, nth).await);
+        }
+        numbers
+    }
+
+    async fn settle_lost(&self, at: &RecipientAt, now: OffsetDateTime) -> LostCodes {
+        tx!(self, tx => tx.settle_lost_codes(at, now))
+    }
+
+    async fn with_lost(&self, now: OffsetDateTime) -> Vec<RecipientAt> {
+        tx!(self, tx => tx.recipients_with_lost_codes(now, 10))
     }
 
     /// Gives the right code, as the first attempt in a row.
     async fn give_code(&self, grant: &SessionGrant, now: OffsetDateTime) {
-        let number = self.begin(grant, now, 1).await;
+        self.give_code_as(grant, now, 1).await;
+    }
+
+    async fn give_code_as(&self, grant: &SessionGrant, now: OffsetDateTime, nth: u32) {
+        let number = self.begin(grant, now, nth).await;
         assert_eq!(self.settle(grant, now, number, true).await, Settled::Right);
     }
 
@@ -281,9 +323,10 @@ impl Signing {
         tx!(self, tx => tx.code_locked_until(at, now))
     }
 
-    /// Sets an access code, whose hash the store never looks into.
-    async fn set_code(&self, recipient_id: u32, code: &str) {
-        let hash = Some(Secret(code.to_owned()));
+    /// Sets an access code: the right one is always `right`, its hash another
+    /// with each `salt`.
+    async fn set_code(&self, recipient_id: u32, salt: &str) {
+        let hash = Some(code_hash(salt));
         self.change(recipient_id, |r| r.access_code_hash = hash)
             .await;
     }
@@ -348,6 +391,7 @@ impl Signing {
     async fn refused(&self, grant: &SessionGrant, now: OffsetDateTime) -> Vec<&'static str> {
         let adopted = self.adoption(grant.at.guid).await;
         let value = json!("x");
+        let check = check(&code_hash("h"), true);
         let mut out = Vec::new();
         for what in SIGNER_WRITES {
             let mut tx = self.store.begin().await.unwrap();
@@ -358,7 +402,7 @@ impl Signing {
                     tried == CodeAttempt::Refused
                 }
                 "settle" => {
-                    let settled = tx.settle_code_attempt(grant, IDLE, now, 1, true).await;
+                    let settled = tx.settle_code_attempt(grant, IDLE, now, 1, &check).await;
                     settled.unwrap() == Settled::Refused
                 }
                 "read only" => {
@@ -501,7 +545,7 @@ pub(super) async fn link_follows_the_address(store: Arc<dyn Store>) {
     }
     assert_eq!(s.follows(&one, one.expires_at).await, None);
     // A new access code doesn't end a link.
-    s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
+    s.change(1, |r| r.access_code_hash = Some(code_hash("h")))
         .await;
     assert_eq!(
         s.follows(&one, at(1)).await.map(|at| at.auth_version),
@@ -665,14 +709,14 @@ pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
         ("client cleared", |r| r.client_user_id = None, true, true),
         (
             "code changed",
-            |r| r.access_code_hash = Some(Secret("2".to_owned())),
+            |r| r.access_code_hash = Some(code_hash("2")),
             true,
             false,
         ),
         ("code cleared", |r| r.access_code_hash = None, true, false),
         (
             "code set",
-            |r| r.access_code_hash = Some(Secret("1".to_owned())),
+            |r| r.access_code_hash = Some(code_hash("1")),
             true,
             false,
         ),
@@ -850,47 +894,176 @@ pub(super) async fn right_codes_at_once_leave_the_wrong_ones(store: Arc<dyn Stor
     }
 }
 
-/// A right code that is found right only after its lock has run out changes
-/// nothing about the count that started anew.
-pub(super) async fn a_late_right_code_leaves_a_later_lock(store: Arc<dyn Store>) {
+/// A check that comes back too late: its code counts as wrong, right or not,
+/// and changes nothing about a count that started anew.
+pub(super) async fn a_late_check_is_wrong(store: Arc<dyn Store>) {
     let s = signing(store).await;
     s.set_code(1, "h").await;
-    let old = s.come_in(1).await;
-    let mut numbers = Vec::new();
-    for nth in 1..=5 {
-        numbers.push(s.begin(&old, at(0), nth).await);
+    let here = s.come_in(1).await;
+    let given = async || {
+        let row = tx!(s, tx => tx.session_for_redirect(here.session, here.secret_hash));
+        row.unwrap().0.access_ok
+    };
+    let limit = CODE_CHECK_MAX;
+    // Just in time, and just not. Nobody has settled either.
+    let number = s.begin(&here, at(0), 1).await;
+    let settled = s.settle(&here, at(0) + limit, number, true).await;
+    assert_eq!(settled, Settled::Wrong { locks: None });
+    assert!(!given().await);
+    // The fifth: its lock is told with the time it began.
+    for nth in 2..=4 {
+        let number = s.begin(&here, at(0), nth).await;
+        let settled = s.settle(&here, at(1), number, false).await;
+        assert_eq!(settled, Settled::Wrong { locks: None });
     }
-    let until = 15 * MINUTE;
-    let locked = s.locked_until(&old.at, at(until) - ms(1)).await;
-    assert_eq!(locked, Some(at(until)));
-    assert_eq!(s.locked_until(&old.at, at(until)).await, None);
-    let late = async |n: usize, now| {
-        let settled = s.settle(&old, now, numbers[n], true).await;
-        assert_eq!(settled, Settled::Right);
+    let last = s.begin(&here, at(2), 5).await;
+    let settled = s.settle(&here, at(2) + limit, last, true).await;
+    assert_eq!(settled, Settled::Wrong { locks: Some(at(2)) });
+    assert!(!given().await);
+    let until = at(2 + 15 * MINUTE);
+    assert_eq!(s.locked_until(&here.at, until - ms(1)).await, Some(until));
+
+    // After the lock has run out, with new attempts begun. The next lock is
+    // theirs.
+    let number = s.begin(&here, until, 1).await;
+    s.begin(&here, until, 2).await;
+    let settled = s.settle(&here, until + limit, number, true).await;
+    assert_eq!(settled, Settled::Wrong { locks: None });
+    let number = s.begin(&here, until + limit, 3).await;
+    let settled = s
+        .settle(&here, until + limit * 2 - ms(1), number, true)
+        .await;
+    assert_eq!(settled, Settled::Right);
+    assert!(given().await);
+}
+
+/// A right answer is of the recipient's own hash.
+pub(super) async fn a_check_of_another_hash_is_wrong(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    let here = s.come_in(1).await;
+    let number = s.begin(&here, at(0), 1).await;
+    let other = check(&code_hash("other"), true);
+    let settled = tx!(s, tx => tx.settle_code_attempt(&here, IDLE, at(0), number, &other));
+    assert_eq!(settled, Settled::Wrong { locks: None });
+    s.give_code_as(&here, at(0), 2).await;
+}
+
+/// An attempt whose check never came back counts as wrong after a minute, and
+/// the lock it is part of is told once, whoever finds it.
+pub(super) async fn lost_attempts_are_settled(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    s.set_code(2, "h").await;
+    let here = s.come_in(1).await;
+    let limit = CODE_CHECK_MAX;
+    let nothing = LostCodes::default();
+    let lost = |attempts, locks: &[OffsetDateTime]| LostCodes {
+        attempts,
+        locks: locks.to_vec(),
     };
 
-    // Before a new attempt: still a new count, not the two that were left.
-    late(2, at(until)).await;
-    // After some.
-    let here = s.come_in(1).await;
-    s.begin(&here, at(until), 1).await;
-    s.begin(&here, at(until), 2).await;
-    late(1, at(until)).await;
-    for nth in 3..=5 {
-        s.begin(&here, at(until), nth).await;
-    }
-    // After the next lock.
-    let next = at(until + 15 * MINUTE);
-    assert_eq!(s.locked_until(&here.at, at(until)).await, Some(next));
-    late(0, at(until + 1)).await;
-    assert_eq!(s.locked_until(&here.at, at(until + 1)).await, Some(next));
+    // One lost, no lock.
+    let number = s.begin(&here, at(0), 1).await;
+    assert!(s.with_lost(at(0) + limit - ms(1)).await.is_empty());
     assert_eq!(
-        s.try_code(&here, at(until + 1)).await,
-        CodeAttempt::Locked { until: next }
+        s.settle_lost(&here.at, at(0) + limit - ms(1)).await,
+        nothing
     );
-    // A wrong one from before the first lock says nothing about this one.
-    let wrong = s.settle(&old, at(until + 1), numbers[3], false).await;
-    assert_eq!(wrong, Settled::Wrong { locks: false });
+    assert_eq!(s.with_lost(at(0) + limit).await, [here.at]);
+    assert_eq!(s.settle_lost(&s.at(2).await, at(0) + limit).await, nothing);
+    assert_eq!(s.settle_lost(&here.at, at(0) + limit).await, lost(1, &[]));
+    assert_eq!(s.settle_lost(&here.at, at(0) + limit).await, nothing);
+    assert!(s.with_lost(at(0) + limit).await.is_empty());
+    // Its check was only slow: too late, and it still counts.
+    let settled = s.settle(&here, at(0) + limit, number, true).await;
+    assert_eq!(settled, Settled::Refused);
+
+    // The second and the fifth of five are lost.
+    let start = at(2 * MINUTE);
+    let mut open = Vec::new();
+    for nth in 2..=5 {
+        open.push(s.begin(&here, start, nth).await);
+    }
+    for number in [open[1], open[2]] {
+        let settled = s.settle(&here, start, number, false).await;
+        assert_eq!(settled, Settled::Wrong { locks: None });
+    }
+    assert!(s.with_lost(start + limit - ms(1)).await.is_empty());
+    assert_eq!(s.with_lost(start + limit).await, [here.at]);
+    let told = s.settle_lost(&here.at, start + limit).await;
+    assert_eq!(told, lost(2, &[start]));
+    assert_eq!(s.settle_lost(&here.at, start + limit).await, nothing);
+    assert!(s.with_lost(start + limit).await.is_empty());
+    assert!(s.locked_until(&here.at, start + limit).await.is_some());
+
+    // A lock that is over, by time and then by a new code, is told all the
+    // same, also when more attempts have begun.
+    let start = at(20 * MINUTE);
+    let here = s.come_in_at(1, start).await;
+    let five = s.five(&here, start).await;
+    let later = start + time::Duration::minutes(15);
+    let new = s.begin(&here, later, 1).await;
+    assert_eq!(s.settle_lost(&here.at, later).await, lost(5, &[start]));
+    assert_eq!(
+        s.settle(&here, later, five[4], true).await,
+        Settled::Refused
+    );
+    assert_eq!(s.settle(&here, later, new, true).await, Settled::Right);
+    let here = s.come_in_at(1, later).await;
+    s.five(&here, later).await;
+    s.set_code(1, "i").await;
+    assert_eq!(s.with_lost(later + limit).await, [s.at(1).await]);
+    let told = s.settle_lost(&s.at(1).await, later + limit).await;
+    assert_eq!(told, lost(5, &[later]));
+
+    // Nobody tells of a lock that a right code has lifted.
+    let start = at(60 * MINUTE);
+    let here = s.come_in_at(1, start).await;
+    let five = s.five(&here, start).await;
+    let settled = s.settle(&here, start, five[4], true).await;
+    assert_eq!(settled, Settled::Right);
+    assert_eq!(s.settle_lost(&here.at, start + limit).await, lost(4, &[]));
+
+    // The attempts went with their session: the lock is still told.
+    let start = at(90 * MINUTE);
+    let here = s.come_in_at(1, start).await;
+    s.five(&here, start).await;
+    let day = start + time::Duration::hours(40);
+    let _ = tx!(s, tx => tx.delete_expired_signing(day));
+    assert_eq!(s.with_lost(day).await, [here.at]);
+    assert_eq!(s.settle_lost(&here.at, day).await, lost(0, &[start]));
+}
+
+/// Two at once find the same lost lock: one of them gets it.
+pub(super) async fn a_lost_lock_is_found_once(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    let here = s.come_in(1).await;
+    s.five(&here, at(0)).await;
+    let gate = overlap_gate(&s.store);
+    let tasks: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, gate) = (s.store.clone(), gate.clone());
+            tokio::spawn(async move {
+                let mut tx = store.begin().await.unwrap();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                let lost = tx.settle_lost_codes(&here.at, at(0) + CODE_CHECK_MAX);
+                let lost = lost.await.unwrap();
+                tx.commit().await.unwrap();
+                lost
+            })
+        })
+        .collect();
+    let mut found = Vec::new();
+    for task in tasks {
+        found.push(timeout(RACE_WAIT, task).await.expect("deadlock").unwrap());
+    }
+    found.sort_by_key(|lost| lost.attempts);
+    assert_eq!(found[0], LostCodes::default());
+    assert_eq!((found[1].attempts, &*found[1].locks), (5, &[at(0)][..]));
 }
 
 /// An attempt is settled once, by the session that began it.
@@ -932,7 +1105,7 @@ pub(super) async fn an_attempt_is_settled_once(store: Arc<dyn Store>) {
     }
     // Wrong is wrong for good.
     let wrong = s.settle(&here, at(1), number, false).await;
-    assert_eq!(wrong, Settled::Wrong { locks: false });
+    assert_eq!(wrong, Settled::Wrong { locks: None });
     for right in [true, false] {
         let again = s.settle(&here, at(1), number, right).await;
         assert_eq!(again, Settled::Refused);
@@ -948,7 +1121,7 @@ pub(super) async fn an_attempt_is_settled_once(store: Arc<dyn Store>) {
     let last = s.begin(&other, at(2), 2).await;
     s.end(&other, at(2)).await;
     let wrong = s.settle(&other, at(2), number, false).await;
-    assert_eq!(wrong, Settled::Wrong { locks: false });
+    assert_eq!(wrong, Settled::Wrong { locks: None });
     assert_eq!(s.settle(&other, at(2), last, true).await, Settled::Over);
     assert!(!given(&other).await);
     s.begin(&s.come_in(1).await, at(2), 1).await;
@@ -970,7 +1143,8 @@ pub(super) async fn wrong_codes_lock_once(store: Arc<dyn Store>) {
             if let Some(gate) = gate {
                 gate.wait().await;
             }
-            let settled = tx.settle_code_attempt(&here, IDLE, at(1), number, false);
+            let check = check(&code_hash("h"), false);
+            let settled = tx.settle_code_attempt(&here, IDLE, at(1), number, &check);
             let settled = settled.await.unwrap();
             tx.commit().await.unwrap();
             settled
@@ -979,8 +1153,11 @@ pub(super) async fn wrong_codes_lock_once(store: Arc<dyn Store>) {
     let mut locks = 0;
     for task in tasks {
         match timeout(RACE_WAIT, task).await.expect("deadlock").unwrap() {
-            Settled::Wrong { locks: true } => locks += 1,
-            Settled::Wrong { locks: false } => {}
+            Settled::Wrong { locks: Some(began) } => {
+                assert_eq!(began, at(0));
+                locks += 1;
+            }
+            Settled::Wrong { locks: None } => {}
             other => panic!("{other:?}"),
         }
     }
@@ -994,7 +1171,12 @@ pub(super) async fn wrong_codes_lock_once(store: Arc<dyn Store>) {
     }
     for (left, number) in numbers.iter().enumerate().rev() {
         let settled = s.settle(&here, later, *number, false).await;
-        assert_eq!(settled, Settled::Wrong { locks: left == 0 });
+        assert_eq!(
+            settled,
+            Settled::Wrong {
+                locks: (left == 0).then_some(later)
+            }
+        );
     }
 
     // One of the five was right: there is no lock to tell of.
@@ -1010,7 +1192,7 @@ pub(super) async fn wrong_codes_lock_once(store: Arc<dyn Store>) {
         let wanted = if n == 2 {
             Settled::Right
         } else {
-            Settled::Wrong { locks: false }
+            Settled::Wrong { locks: None }
         };
         assert_eq!(settled, wanted, "{n}");
     }
@@ -1286,7 +1468,7 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
     assert_eq!(s.refused(&reader, at(1)).await, NO_CODE_FILLS_IN);
 
     // With a code, only a session that gave it.
-    s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
+    s.change(1, |r| r.access_code_hash = Some(code_hash("h")))
         .await;
     let grant = s.come_in(1).await;
     assert_eq!(s.refused(&grant, at(1)).await, ASKED);
@@ -1693,7 +1875,7 @@ pub(super) async fn a_new_person_finds_nothing(store: Arc<dyn Store>) {
     let same = s.come_in(1).await;
     let blob = fill_in(&same).await;
     let changes: [Change; 5] = [
-        |r| r.access_code_hash = Some(Secret("h".to_owned())),
+        |r| r.access_code_hash = Some(code_hash("h")),
         |r| r.access_code_hash = None,
         |r| r.note = Some("n".to_owned()),
         |r| r.routing_order = 5,
@@ -1857,24 +2039,31 @@ pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
     let to_sender = MailTarget::Sender(s.envelope.id);
     let old = s.queue(to_first, MailKind::Invitation).await;
     let sender = s.queue(to_sender, MailKind::Declined).await;
-    let place = |mail: &MailRow, same_address| MailPlace {
+    let place = |mail: &MailRow, same_address, attempted| MailPlace {
         mail: mail.clone(),
         account: s.envelope.account_id,
         envelope: s.envelope.id,
         same_address,
+        attempted,
     };
     for mail in [&old, &sender] {
         let found = tx!(s, tx => tx.mail_place(mail.id));
-        assert_eq!(found, Some(place(mail, true)));
+        assert_eq!(found, Some(place(mail, true, false)));
     }
     s.change(1, |r| r.email = "new@example.test".to_owned())
         .await;
     let new = s.queue(to_first, MailKind::Invitation).await;
+    assert!(tx!(s, tx => tx.begin_mail(old.id)));
     for (mail, same) in [(&old, false), (&sender, true), (&new, true)] {
         let found = tx!(s, tx => tx.mail_place(mail.id));
-        assert_eq!(found, Some(place(mail, same)));
+        assert_eq!(found, Some(place(mail, same, mail.id == old.id)));
     }
     assert_eq!(tx!(s, tx => tx.mail_place(Uuid::new_v4())), None);
+    // One that has ended isn't begun.
+    assert!(tx!(s, tx => tx.finish_mail(new.id, MailStatus::Dropped)));
+    for id in [new.id, Uuid::new_v4()] {
+        assert!(!tx!(s, tx => tx.begin_mail(id)));
+    }
 }
 
 pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
@@ -1886,27 +2075,31 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
     s.queue(MailTarget::Sender(s.envelope.id), MailKind::Declined)
         .await;
     assert!(s.invited().await.is_empty());
-    // One that was dropped never went out. One that failed may have: the
-    // server can take a mail and the answer get lost.
-    for (status, counts) in [
-        (MailStatus::Dropped, false),
-        (MailStatus::Failed, true),
-        (MailStatus::Sent, true),
-    ] {
+    // One that is queued has told them nothing. From the first attempt on it
+    // may have arrived: the server can take a mail and the answer get lost.
+    let mail = s
+        .queue(MailTarget::Recipient(second), MailKind::Invitation)
+        .await;
+    assert!(s.invited().await.is_empty());
+    assert!(tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Dropped)));
+    assert!(s.invited().await.is_empty());
+    for status in [MailStatus::Dropped, MailStatus::Failed, MailStatus::Sent] {
+        // Without the rows of the round before.
+        s.remove(2).await;
+        s.insert(&s.second).await;
         let mail = s
             .queue(MailTarget::Recipient(second), MailKind::Invitation)
             .await;
-        assert_eq!(s.invited().await, HashSet::from([second]), "queued");
+        assert!(tx!(s, tx => tx.begin_mail(mail.id)));
+        assert_eq!(s.invited().await, HashSet::from([second]));
         assert!(tx!(s, tx => tx.finish_mail(mail.id, status)));
-        assert_eq!(s.invited().await.contains(&second), counts, "{status:?}");
-        if counts {
-            // Without the row of this round.
-            s.remove(2).await;
-            s.insert(&s.second).await;
-        }
+        assert_eq!(s.invited().await, HashSet::from([second]), "{status:?}");
     }
-    s.queue(MailTarget::Recipient(first), MailKind::Invitation)
+    s.remove(2).await;
+    let mail = s
+        .queue(MailTarget::Recipient(first), MailKind::Invitation)
         .await;
+    assert!(tx!(s, tx => tx.begin_mail(mail.id)));
     assert_eq!(s.invited().await, HashSet::from([first]));
     let foreign = tx!(s, tx => tx.invited_recipients(AccountId::new(), s.envelope.id));
     assert!(foreign.is_empty());

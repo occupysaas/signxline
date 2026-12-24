@@ -4,11 +4,13 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use common::{HOST, Signing, URL, attributes, signer, signing, signing_at};
+use common::{HOST, Jar, Signing, URL, attributes, signer, signing, signing_at};
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
+use signxline_oauth::Clock as _;
 use signxline_signing::Signer;
+use signxline_store::Checked;
 use time::Duration;
 
 const COOKIE: &str = "__Secure-signxline_signing";
@@ -25,9 +27,12 @@ async fn get_changes_nothing() {
     let s = signing().await;
     let (envelope, token) = invited(&s).await;
     let before = s.trail(envelope).await;
+    let view = s.view(envelope, &[]).await;
     for _ in 0..10 {
-        for path in [format!("/s/{token}"), format!("/signing/view/{token}")] {
+        for path in [format!("/s/{token}"), format!("/signing/view/{view}")] {
             let page = s.page(Method::GET, &path, None, None).await;
+            // Until the signing app is there (Plan 1.5 Task 9).
+            assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(!page.headers.contains_key(header::SET_COOKIE));
             assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
             assert_eq!(page.headers[header::REFERRER_POLICY], "no-referrer");
@@ -38,6 +43,8 @@ async fn get_changes_nothing() {
     assert_eq!(opened.body["state"]["step"], "overview");
     assert_eq!(s.count(envelope, "link_opened").await, 1);
     assert_eq!(s.trail(envelope).await.len(), before.len() + 1);
+    // The view is still unused.
+    s.enter("view", &view).await;
 }
 
 #[tokio::test]
@@ -115,9 +122,18 @@ async fn two_envelopes_side_by_side() {
     let first = s.enter("link", &first).await;
     let second = s.enter("link", &second).await;
     assert_ne!(first.id, second.id);
+    let mut jar = Jar::default();
+    jar.take(&first.opened);
+    jar.take(&second.opened);
+    assert_eq!(jar.len(), 2);
     for browser in [&first, &second, &first] {
-        assert_eq!(s.look(browser).await.status, StatusCode::OK);
+        let path = format!("/signing/api/sessions/{}", browser.id);
+        let cookies = jar.header(&path);
+        assert_eq!(cookies, browser.cookie);
+        let state = s.page(Method::GET, &path, Some(&cookies), None).await;
+        assert_eq!(state.status, StatusCode::OK);
     }
+    assert_eq!(jar.header("/signing/api/sessions"), "");
     // The cookie of one is none of the other.
     let path = format!("/signing/api/sessions/{}", first.id);
     let swapped = s.page(Method::GET, &path, Some(&second.cookie), None).await;
@@ -354,6 +370,44 @@ async fn an_ended_session_knows_its_way() {
     ann["name"] = "Someone else".into();
     s.change(envelope, ann).await;
     let answer = s.look(&by_view).await;
+    assert_eq!(answer.body["redirect"], format!("{BACK}exception"));
+}
+
+/// The session ends while a request is under way, after it was let in: the
+/// answer has the way back all the same.
+#[tokio::test]
+async fn an_end_meanwhile_knows_its_way() {
+    let s = signing().await;
+    // While the session is let in, before the attempt is counted, and while the
+    // code is checked.
+    for (nth, code) in [(1, "right"), (2, "right"), (3, "right"), (3, "wrong")] {
+        let mut ann = signer(1, 1);
+        ann["accessCode"] = "right".into();
+        let envelope = s.sent(vec![ann]).await;
+        let view = s.view(envelope, &[]).await;
+        let browser = s.enter("view", &view).await;
+        let grant = s.grant(&browser).await;
+        let answer = s.after_commit(nth, s.code(&browser, code), async {
+            let mut tx = s.env.store.begin().await.unwrap();
+            let idle = s.state.api.session_idle;
+            let ended = tx.end_signing_session(&grant, idle, s.env.clock.now());
+            assert_eq!(ended.await.unwrap(), Checked::Done);
+            tx.commit().await.unwrap();
+        });
+        let answer = answer.await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{nth} {code}");
+        let over = json!({"error": "session_over", "redirect": format!("{BACK}cancel")});
+        assert_eq!(answer.body, over, "{nth} {code}");
+    }
+    // At the reload of the state.
+    let envelope = s.sent(vec![signer(1, 1)]).await;
+    let view = s.view(envelope, &[]).await;
+    let browser = s.enter("view", &view).await;
+    let mut ann = signer(1, 1);
+    ann["name"] = "Someone else".into();
+    let answer = s.after_commit(1, s.look(&browser), s.change(envelope, ann));
+    let answer = answer.await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
     assert_eq!(answer.body["redirect"], format!("{BACK}exception"));
 }
 

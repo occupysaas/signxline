@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use signxline_api::{ApiConfig, ApiState, Preparer, router};
 use signxline_apitool::Contract;
 use signxline_connect::ConnectConfig;
+use signxline_core::access_code::CodeCheck;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
@@ -49,8 +50,8 @@ use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
     Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow,
     DeliveryRow, DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow,
-    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, MailPlace,
-    MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt,
+    HmacKeyRow, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, LostCodes,
+    MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, Purge, RecipientAt,
     RecipientRow, RecipientViewRow, RefreshToken, RefreshUse, Role, RsaPublicKey, Save,
     SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx,
     Store, StoreError, Tx, User, UserStatus, ViewUse, Viewer,
@@ -777,6 +778,8 @@ pub struct Faults {
     /// Every mail inserted, in order, also in a transaction that did not
     /// commit.
     mails: Mutex<Vec<MailRow>>,
+    /// `finish_mail` fails for this mail.
+    pub fail_finish_mail: Mutex<Option<Uuid>>,
 }
 
 impl Faults {
@@ -795,6 +798,7 @@ impl Faults {
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
+            fail_finish_mail: Mutex::new(None),
         }
     }
 
@@ -1066,6 +1070,15 @@ macro_rules! fault_signing_tx {
                 self.inner.insert_mail(m).await
             }
 
+            async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError> {
+                let fails = self.faults.fail_finish_mail.lock();
+                let fails = *fails.unwrap_or_else(PoisonError::into_inner);
+                if fails == Some(id) {
+                    return Err(StoreError::Db("refused by the test".to_owned()));
+                }
+                self.inner.finish_mail(id, status).await
+            }
+
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.inner.$name($($arg),*).await
@@ -1088,7 +1101,10 @@ fault_signing_tx! {
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
     end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
-    settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, right: bool) -> Result<Settled, StoreError>;
+    settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, check: &CodeCheck) -> Result<Settled, StoreError>;
+    settle_lost_codes(at: &RecipientAt, now: OffsetDateTime) -> Result<LostCodes, StoreError>;
+    recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
+    begin_mail(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
@@ -1098,7 +1114,6 @@ fault_signing_tx! {
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
-    finish_mail(id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
     delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;

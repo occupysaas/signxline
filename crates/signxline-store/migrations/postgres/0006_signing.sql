@@ -67,14 +67,28 @@ CREATE INDEX signing_session_view ON signing_session (view_hash);
 CREATE INDEX signing_session_created ON signing_session (created_at);
 
 -- The codes being checked, by the number of the attempt. A row goes once its
--- result is known, so each is settled once, by the session that began it.
+-- result is known, so each is settled once: by the session that began it, or
+-- as wrong once `started_at` is too long ago.
 CREATE TABLE code_attempt (
     recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
     number BIGINT NOT NULL,
     session_id TEXT NOT NULL REFERENCES signing_session (id) ON DELETE CASCADE,
+    started_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (recipient_guid, number)
 );
 CREATE INDEX code_attempt_session ON code_attempt (session_id);
+CREATE INDEX code_attempt_started ON code_attempt (started_at);
+
+-- The locks nobody has told of yet, with the attempts that led to each. A row
+-- goes when the lock is told, once none of them is open, or when one of them
+-- was right. It outlives the lock itself, which is `recipient.locked_until`.
+CREATE TABLE code_lock (
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    first_number BIGINT NOT NULL,
+    last_number BIGINT NOT NULL,
+    began_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (recipient_guid, last_number)
+);
 
 -- What a signer has filled in so far, by the ID of the field. That ID has no
 -- foreign key, as there is no table of fields (tabs) before Plan 1.4b; whoever
@@ -103,7 +117,8 @@ CREATE INDEX adopted_signature_recipient ON adopted_signature (recipient_guid);
 
 -- The mails: to a recipient, or to the envelope's sender. No link and no text:
 -- both are made when a mail is sent. `address_hash` tells whether a recipient
--- still has the address the mail was queued for.
+-- still has the address the mail was queued for. `attempted` is set before a
+-- mail is handed over: from then on it may have arrived.
 CREATE TABLE email_outbox (
     id TEXT PRIMARY KEY,
     recipient_guid TEXT REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
@@ -111,6 +126,7 @@ CREATE TABLE email_outbox (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     address_hash BYTEA,
+    attempted BOOLEAN NOT NULL DEFAULT FALSE,
     CHECK ((recipient_guid IS NULL) <> (envelope_id IS NULL)),
     CHECK ((recipient_guid IS NULL) = (address_hash IS NULL))
 );

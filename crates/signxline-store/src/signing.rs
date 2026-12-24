@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use signxline_core::access_code::CodeCheck;
 use signxline_core::mail::MailKind;
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret};
 use time::OffsetDateTime;
@@ -42,6 +43,15 @@ pub(crate) const CODES_BEFORE_LOCK: i32 = 5;
 
 /// How long that lock lasts.
 pub(crate) const CODE_LOCK: time::Duration = time::Duration::minutes(15);
+
+/// How long the check of an access code may take. It takes well under a second;
+/// an attempt still open after this has lost whoever checked it.
+pub const CODE_CHECK_MAX: time::Duration = time::Duration::minutes(1);
+
+/// SQL: none of the attempts that led to the `code_lock` is open any more.
+pub(crate) const LOCK_IS_KNOWN: &str = "NOT EXISTS (SELECT 1 FROM code_attempt a
+     WHERE a.recipient_guid = code_lock.recipient_guid
+       AND a.number BETWEEN code_lock.first_number AND code_lock.last_number)";
 
 /// How long an ended session is kept, so that its page learns where to go.
 pub(crate) const ENDED_SESSION_KEPT: time::Duration = time::Duration::hours(24);
@@ -205,14 +215,26 @@ pub enum Settled {
     Right,
     Wrong {
         /// This was the last open one of the five that lock the recipient, and
-        /// none of them was right. True once for each lock.
-        locks: bool,
+        /// none of them was right: when the lock began. Given once for each lock,
+        /// here or in [`LostCodes`]; whoever gets it tells of the lock.
+        locks: Option<OffsetDateTime>,
     },
     /// Right, but the session is over by now, so it was given nothing. The
     /// attempts up to this one don't count any more.
     Over,
     /// The session has no such attempt open. Nothing was settled.
     Refused,
+}
+
+/// What [`SigningTx::settle_lost_codes`] settled. Whoever gets it records it.
+#[must_use]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LostCodes {
+    /// How many attempts now count as wrong.
+    pub attempts: u64,
+    /// When each lock began that is to be told now, the oldest first. It may
+    /// have ended.
+    pub locks: Vec<OffsetDateTime>,
 }
 
 /// The result of opening a link.
@@ -284,6 +306,8 @@ pub struct MailPlace {
     /// The recipient still has the address they had when the mail was stored.
     /// True for a mail to the sender.
     pub same_address: bool,
+    /// [`SigningTx::begin_mail`] was called for it.
+    pub attempted: bool,
 }
 
 /// Never updated. The newest one is offered for further fields.
@@ -424,8 +448,9 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
-    /// Ends the open attempt `number` of the session, once: whether its code
-    /// was `right`. The caller has checked it against the attempt's `hash`.
+    /// Ends the open attempt `number` of the session, once, with what `check`
+    /// says of its code. One compared with another hash than the recipient's
+    /// is wrong, and so is any begun [`CODE_CHECK_MAX`] ago or longer.
     ///
     /// A right one lets the session in. It and those before it don't count any
     /// more, those begun later do, and the lock is lifted if fewer than 5 are
@@ -439,8 +464,25 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
         number: u64,
-        right: bool,
+        check: &CodeCheck,
     ) -> Result<Settled, StoreError>;
+    /// Settles as wrong the recipient's attempts begun [`CODE_CHECK_MAX`] ago
+    /// or longer: whoever checked them has died. Also gives the locks that
+    /// nobody has told of though none of their attempts is open any more. Each
+    /// attempt and each lock is given once. Locks the rows of the envelope and
+    /// the recipient, in this order.
+    async fn settle_lost_codes(
+        &mut self,
+        at: &RecipientAt,
+        now: OffsetDateTime,
+    ) -> Result<LostCodes, StoreError>;
+    /// Up to `max` recipients for whom
+    /// [`settle_lost_codes`](Self::settle_lost_codes) has something to do.
+    async fn recipients_with_lost_codes(
+        &mut self,
+        now: OffsetDateTime,
+        max: u32,
+    ) -> Result<Vec<RecipientAt>, StoreError>;
     /// Until when no code can be tried, if the recipient is locked at `now`.
     async fn code_locked_until(
         &mut self,
@@ -496,13 +538,16 @@ pub trait SigningTx: Send {
     /// The mail, and where it belongs. For the server's own work: it checks
     /// nobody's right to see the envelope.
     async fn mail_place(&mut self, id: Uuid) -> Result<Option<MailPlace>, StoreError>;
+    /// Notes that the queued mail is about to be handed over. From then on it
+    /// may arrive, whatever is known of it. False if it isn't queued.
+    async fn begin_mail(&mut self, id: Uuid) -> Result<bool, StoreError>;
     /// Ends a queued mail. False, and nothing changes, if it isn't queued.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;
-    /// The envelope's recipients for whom an invitation was stored at the
-    /// address they have now. One that was dropped doesn't count, as they never
-    /// got it. One that failed does: a mail server may have delivered it.
+    /// The envelope's recipients to whom an invitation may have gone at the
+    /// address they have now: one for which [`begin_mail`](Self::begin_mail)
+    /// was called, whatever came of it. One that is only queued doesn't count.
     async fn invited_recipients(
         &mut self,
         account: AccountId,

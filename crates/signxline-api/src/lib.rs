@@ -30,6 +30,7 @@ pub mod intake;
 pub mod jobs;
 pub mod json;
 pub mod list;
+pub mod mails;
 pub mod model;
 pub mod prepare;
 pub mod recipients;

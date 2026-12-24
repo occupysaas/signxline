@@ -11,14 +11,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use signxline_core::access_code::check_code;
 use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
 use signxline_core::{Secret, UserId};
-use signxline_oauth::password::verify_password;
 use signxline_oauth::random;
 use signxline_store::{
-    Checked, CodeAttempt, LinkUse, RecipientAt, RecipientRow, RecipientViewRow, SessionGrant,
-    Settled, SigningSessionRow, Tx, ViewUse, Viewer,
+    Checked, CodeAttempt, LinkUse, LostCodes, RecipientAt, RecipientRow, RecipientViewRow,
+    SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
 };
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -113,7 +115,7 @@ pub async fn open(
         now,
         client_ip,
     };
-    record(&mut *tx, &target, &at, &[action]).await?;
+    record(&mut *tx, &target, &at, action, []).await?;
     commit(tx).await?;
     Ok(Opening::Opened(Box::new(Opened {
         session,
@@ -212,44 +214,121 @@ async fn try_code(
     let idle = state.session_idle;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     check_session(&mut *tx, &target, &grant).await?;
+    settle_lost(&mut *tx, state, &grant.at, target.now).await?;
     let attempt = tx.begin_code_attempt(&grant, idle, target.now).await;
-    let CodeAttempt::Allowed { number, hash, .. } = attempt.map_err(store_error)? else {
+    let attempt = attempt.map_err(store_error)?;
+    commit(tx).await?;
+    let CodeAttempt::Allowed { number, hash, .. } = attempt else {
         return Ok(CodeEntry::NotTried);
     };
-    commit(tx).await?;
 
-    // Codes are not case-sensitive (D-0152). One from before that was so is
-    // stored as it was typed.
-    let check = move || {
-        let lower = code.expose().to_lowercase();
-        verify_password(&hash, code.expose())
-            || lower != code.expose() && verify_password(&hash, &lower)
-    };
-    let right = tokio::task::spawn_blocking(check)
+    let check = tokio::task::spawn_blocking(move || check_code(&hash, &code))
         .await
         .map_err(|e| ApiError::internal("access code check", &e))?;
 
     target.stamp();
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let settled = tx.settle_code_attempt(&grant, idle, target.now, number, right);
+    let settled = tx.settle_code_attempt(&grant, idle, target.now, number, &check);
     let settled = settled.await.map_err(store_error)?;
-    let (entry, actions): (_, &[&'static str]) = match settled {
-        Settled::Right => (Ok(CodeEntry::Right), &["access_code_accepted"]),
-        Settled::Wrong { locks: false } => (Ok(CodeEntry::Wrong), &["access_code_failed"]),
-        Settled::Wrong { locks: true } => (
-            Ok(CodeEntry::Wrong),
-            &["access_code_failed", "recipient_locked"],
-        ),
-        Settled::Over => (Err(WriteError::SessionOver), &[]),
-        // The recipient went meanwhile, and the attempt with them.
-        Settled::Refused => return Err(WriteError::SessionOver),
+    let action = match settled {
+        Settled::Right => Some("access_code_accepted"),
+        Settled::Wrong { .. } => Some("access_code_failed"),
+        Settled::Over | Settled::Refused => None,
     };
-    record(&mut *tx, &target, &grant.at, actions).await?;
-    if settled == (Settled::Wrong { locks: true }) {
-        announce_lock(&mut *tx, &target, &grant.at).await?;
+    if let Some(action) = action {
+        record(&mut *tx, &target, &grant.at, action, []).await?;
+    }
+    if let Settled::Wrong { locks: Some(began) } = settled {
+        tell_lock(&mut *tx, &target, &grant.at, began).await?;
     }
     commit(tx).await?;
-    entry
+    match settled {
+        Settled::Right => Ok(CodeEntry::Right),
+        // Refused: the check took so long that the attempt has counted as
+        // wrong already, or the recipient went meanwhile, as the caller sees
+        // when it goes on.
+        Settled::Wrong { .. } | Settled::Refused => Ok(CodeEntry::Wrong),
+        Settled::Over => Err(WriteError::SessionOver),
+    }
+}
+
+/// How many recipients [`settle_lost_codes`] takes care of in one call.
+const LOST_AT_ONCE: u32 = 1000;
+
+/// Settles as wrong the attempts at an access code whose check never came
+/// back, because the server stopped or the database failed, and tells of the
+/// locks they led to. The workers call it; the recipient's next attempt does
+/// the same. Returns for how many recipients there was something to do. One
+/// that fails is left for the next call.
+pub async fn settle_lost_codes(state: &ApiState) -> Result<u64, ApiError> {
+    let now = now_millis(&*state.oauth.clock);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let found = tx.recipients_with_lost_codes(now, LOST_AT_ONCE).await;
+    let found = found.map_err(store_error)?;
+    tx.rollback().await.map_err(store_error)?;
+    let mut settled = 0;
+    for at in found {
+        let one = async {
+            let mut tx = state.store.begin().await.map_err(store_error)?;
+            let any = settle_lost(&mut *tx, state, &at, now).await?;
+            tx.commit().await.map_err(store_error)?;
+            Ok::<_, ApiError>(any)
+        };
+        match one.await {
+            Ok(any) => settled += u64::from(any),
+            // Logged where it was made.
+            Err(_) => tracing::warn!(envelope = %at.envelope, "lost access codes stay unsettled"),
+        }
+    }
+    Ok(settled)
+}
+
+/// Settles the lost attempts of `at` in `tx`, and records them and the locks
+/// that nobody has told of. False if there was nothing. Nobody knows any more
+/// who typed the codes, or from where, so the events are the system's.
+async fn settle_lost(
+    tx: &mut (dyn Tx + '_),
+    state: &ApiState,
+    at: &RecipientAt,
+    now: OffsetDateTime,
+) -> Result<bool, ApiError> {
+    let lost = tx.settle_lost_codes(at, now).await.map_err(store_error)?;
+    if lost == LostCodes::default() {
+        return Ok(false);
+    }
+    let account = tx.get_account(at.account).await.map_err(store_error)?;
+    let writer = Writer::system(account.ok_or_else(gone)?);
+    let target = Target {
+        state,
+        writer: &writer,
+        envelope_id: at.envelope,
+        now,
+        client_ip: None,
+    };
+    for _ in 0..lost.attempts {
+        let unfinished = [("unfinished", "true".to_owned())];
+        record(&mut *tx, &target, at, "access_code_failed", unfinished).await?;
+    }
+    for began in lost.locks {
+        tell_lock(&mut *tx, &target, at, began).await?;
+    }
+    Ok(true)
+}
+
+/// Records in `tx` the lock that began at `began`, and queues its Connect
+/// message. The store gives each lock once.
+async fn tell_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    began: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let began = began
+        .format(&Rfc3339)
+        .map_err(|e| ApiError::internal("entry", &e))?;
+    let details = [("locked_at", began)];
+    record(&mut *tx, target, at, "recipient_locked", details).await?;
+    announce_lock(tx, target, at).await
 }
 
 /// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock.
@@ -338,13 +417,14 @@ async fn signer(tx: &mut (dyn Tx + '_), grant: SessionGrant) -> Result<Writer, A
     ))
 }
 
-/// Adds `actions` of the recipient `at` to the envelope's trail in `tx`, which
-/// holds the lock of the envelope's row.
-async fn record(
+/// Adds `action` about the recipient `at` to the envelope's trail in `tx`,
+/// which holds the lock of the envelope's row.
+async fn record<const N: usize>(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     at: &RecipientAt,
-    actions: &[&'static str],
+    action: &'static str,
+    more: [(&str, String); N],
 ) -> Result<(), ApiError> {
     let status = tx
         .get_envelope(at.account, at.envelope, &target.writer.viewer)
@@ -352,11 +432,10 @@ async fn record(
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?
         .status;
-    let details = BTreeMap::from([("recipient_id".to_owned(), at.recipient.to_string())]);
-    let events = actions
-        .iter()
-        .map(|action| (audit_effect(action, details.clone()), status));
-    append_audit(tx, target, events.collect()).await
+    let mut details = BTreeMap::from([("recipient_id".to_owned(), at.recipient.to_string())]);
+    details.extend(more.map(|(name, value)| (name.to_owned(), value)));
+    let event = (audit_effect(action, details), status);
+    append_audit(tx, target, vec![event]).await
 }
 
 async fn commit(tx: Box<dyn Tx + '_>) -> Result<(), WriteError> {

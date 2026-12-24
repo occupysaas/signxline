@@ -3,14 +3,17 @@
 
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, Path};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{FromRequestParts, Path, Request, State as Shared};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use signxline_api::ApiError;
 use signxline_api::disclosure;
 use signxline_api::entry;
-use signxline_api::write::{Fresh, SignerView, Target, WriteError, Writer};
+use signxline_api::write::{Fresh, SignerView, Target, Writer};
 use signxline_core::Secret;
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_oauth::random;
@@ -18,7 +21,7 @@ use signxline_store::{RecipientRow, SigningSessionRow};
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use crate::error::SigningError;
+use crate::error::{Over, SigningError, over_with};
 use crate::state::{Document, Envelope, Sender, SigningConfig, SigningState, State, Step};
 
 /// The cookie's name over HTTPS. `__Secure-` keeps plain HTTP from setting it;
@@ -81,15 +84,8 @@ impl Visit {
         id: Uuid,
     ) -> Result<Visit, SigningError> {
         let secret = secret_hash(&state.config, headers).ok_or(SigningError::NoCookie)?;
-        let visit = match entry::resume(&state.api, id, secret).await {
-            Ok(writer) => Visit::of(state, writer).await,
-            Err(e) => Err(e.into()),
-        };
-        if let Err(SigningError::SessionOver { .. }) = visit {
-            let redirect = entry::way_back(&state.api, id, secret, None).await?;
-            return Err(SigningError::SessionOver { redirect });
-        }
-        visit
+        let writer = entry::resume(&state.api, id, secret).await?;
+        Visit::of(state, writer).await
     }
 
     /// The visit of `writer`, read anew.
@@ -235,16 +231,11 @@ impl FromRequestParts<Arc<SigningState>> for Signer {
         state: &Arc<SigningState>,
     ) -> Result<Signer, SigningError> {
         let visit = Visit::from_request_parts(parts, state).await?;
-        let SignerView::Envelope(mut fresh) = visit.view else {
+        let SignerView::Envelope(fresh) = visit.view else {
             return Err(SigningError::WrongStep);
         };
         let recipient = signer(&visit.writer, &fresh)?.clone();
-        let session = fresh
-            .session
-            .take()
-            .ok_or(WriteError::SessionOver)
-            .map_err(SigningError::from)?;
-        fresh.session = Some(session.clone());
+        let session = fresh.session.clone().ok_or(SigningError::SessionOver)?;
         Ok(Signer {
             session,
             writer: visit.writer,
@@ -256,8 +247,30 @@ impl FromRequestParts<Arc<SigningState>> for Signer {
 
 /// By name: the router around this one has a parameter of its own.
 #[derive(Deserialize)]
-struct At {
+pub(crate) struct At {
     id: Uuid,
+}
+
+/// Around every route of a session: an answer `session_over` gets the way back,
+/// wherever the end was noticed. Whoever hasn't the session's secret gets none.
+pub(crate) async fn with_way_back(
+    Shared(state): Shared<Arc<SigningState>>,
+    at: Result<Path<At>, PathRejection>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let secret = secret_hash(&state.config, req.headers());
+    let answer = next.run(req).await;
+    let (Some(_), Ok(Path(At { id })), Some(secret)) =
+        (answer.extensions().get::<Over>(), at, secret)
+    else {
+        return answer;
+    };
+    match entry::way_back(&state.api, id, secret, None).await {
+        Ok(Some(to)) => over_with(to),
+        Ok(None) => answer,
+        Err(e) => SigningError::from(e).into_response(),
+    }
 }
 
 impl FromRequestParts<Arc<SigningState>> for Visit {
@@ -269,7 +282,7 @@ impl FromRequestParts<Arc<SigningState>> for Visit {
     ) -> Result<Visit, SigningError> {
         // An ID that is none has no session.
         let Ok(Path(At { id })) = Path::<At>::from_request_parts(parts, state).await else {
-            return Err(SigningError::SessionOver { redirect: None });
+            return Err(SigningError::SessionOver);
         };
         Visit::enter(state, &parts.headers, id).await
     }

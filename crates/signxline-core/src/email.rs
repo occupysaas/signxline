@@ -12,6 +12,10 @@ const MAX_LOCAL_LEN: usize = 64;
 /// The longest label of a domain, in bytes (RFC 1034 §3.5).
 const MAX_LABEL_LEN: usize = 63;
 
+/// The longest domain name, in bytes (RFC 1035 §2.3.4, less the length bytes at
+/// both ends).
+const MAX_DOMAIN_LEN: usize = 253;
+
 /// Whether a mail can be sent there, as far as the text tells: a local part
 /// without quotes (RFC 5322's dot-atom), one `@`, and a domain name with a
 /// dot. The mail crate must take every address this does: a recipient who can't
@@ -43,7 +47,9 @@ fn domain_is_valid(domain: &str) -> bool {
             && end(label.chars().last())
             && label.chars().all(is_atom_char)
     };
-    let name = |name: &str| name.contains('.') && name.split('.').all(label);
+    let name = |name: &str| {
+        name.len() <= MAX_DOMAIN_LEN && name.contains('.') && name.split('.').all(label)
+    };
     if domain.is_ascii() {
         return name(domain);
     }

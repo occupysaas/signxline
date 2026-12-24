@@ -19,7 +19,7 @@ use signxline_oauth::host::request_host;
 use crate::access::access_code;
 use crate::error::SigningError;
 use crate::open::{open, page};
-use crate::session::Visit;
+use crate::session::{Visit, with_way_back};
 use crate::state::{SigningState, State};
 
 /// It is `1`. A page of another site can't send a header of its own without
@@ -31,10 +31,14 @@ const MAX_BODY: usize = 16 * 1024;
 
 /// The routes, for the app to merge.
 pub fn router(state: Arc<SigningState>) -> Router {
-    let api = Router::new()
-        .route("/signing/api/sessions", post(open))
+    // Every route of one session belongs here.
+    let session = Router::new()
         .route("/signing/api/sessions/{id}", get(look))
         .route("/signing/api/sessions/{id}/access-code", post(access_code))
+        .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));
+    let api = Router::new()
+        .route("/signing/api/sessions", post(open))
+        .merge(session)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), own_page));
     let inner = Router::new()

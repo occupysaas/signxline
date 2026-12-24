@@ -18,7 +18,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rest::{Env, account_path, env_built, t0};
+use rest::{CommitMode, Env, account_path, env_built, t0};
 use serde_json::{Value, json};
 use signxline_api::ApiConfig;
 use signxline_api::jobs::JobFailure;
@@ -27,7 +27,9 @@ use signxline_core::audit::AuditRecord;
 use signxline_mail::{MailError, Mailer, Message};
 use signxline_oauth::{Clock, random};
 use signxline_signing::{SigningConfig, SigningState, deliver, router};
-use signxline_store::{DELIVER_MAIL_KIND, Job, RecipientRow, RecipientViewRow};
+use signxline_store::{
+    CONNECT_DELIVER_KIND, DELIVER_MAIL_KIND, Job, RecipientRow, RecipientViewRow, SessionGrant,
+};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 use url::Url;
@@ -354,6 +356,67 @@ impl Signing {
             .await
     }
 
+    /// Runs `request`, and `meanwhile` right after its `nth` commit.
+    pub async fn after_commit(
+        &self,
+        nth: usize,
+        request: impl Future<Output = Answer>,
+        meanwhile: impl Future<Output = ()>,
+    ) -> Answer {
+        let faults = &self.env.faults;
+        tokio::pin!(request);
+        faults.set_commit(CommitMode::CommitThenHold);
+        for n in 1..=nth {
+            tokio::select! {
+                answer = &mut request => panic!("only {n} commits: {answer:?}"),
+                () = faults.committed.notified() => {}
+            }
+            if n < nth {
+                faults.release.notify_one();
+            }
+        }
+        faults.set_commit(CommitMode::Pass);
+        meanwhile.await;
+        faults.release.notify_one();
+        request.await
+    }
+
+    /// The grant of the browser's session, for the store.
+    pub async fn grant(&self, browser: &Browser) -> SessionGrant {
+        let (_, secret) = browser.cookie.split_once('=').unwrap();
+        let (session, secret_hash) = (browser.id.parse().unwrap(), random::hash(secret));
+        let mut tx = self.env.store.begin().await.unwrap();
+        let found = tx.session_for_redirect(session, secret_hash).await;
+        tx.rollback().await.unwrap();
+        SessionGrant {
+            session,
+            secret_hash,
+            at: found.unwrap().unwrap().1,
+        }
+    }
+
+    /// Adds a webhook that takes `event`.
+    pub async fn hook(&self, event: &str) {
+        let hook = json!({
+            "configurationType": "custom",
+            "name": "x",
+            "urlToPublishTo": "https://hook.example/in",
+            "allowEnvelopePublish": "true",
+            "allUsers": "true",
+            "events": [event],
+            "eventData": {"version": "restv2.1"},
+        });
+        self.rest(Method::POST, "/connect", &hook).await;
+    }
+
+    /// Takes the webhook messages that are due, and says how many.
+    pub async fn messages(&self) -> usize {
+        let lease = StdDuration::from_secs(60);
+        let store = &self.env.store;
+        let claimed = store.claim_jobs("w", &[CONNECT_DELIVER_KIND], 20, lease);
+        claimed.await.unwrap().len()
+    }
+
     pub fn advance(&self, by: Duration) {
         let now: OffsetDateTime = self.env.clock.now();
         self.env.clock.set(now + by);
@@ -363,6 +426,38 @@ impl Signing {
 /// `t0()`, for tests that need the start.
 pub fn start() -> OffsetDateTime {
     t0()
+}
+
+/// A browser's cookies, as RFC 6265 §5.3 and §5.4 keep and send them, for one
+/// host.
+#[derive(Default)]
+pub struct Jar(Vec<(String, String, String)>);
+
+impl Jar {
+    /// Takes the answer's cookie. One of the same name and path is replaced.
+    pub fn take(&mut self, answer: &Answer) {
+        let pair = answer.cookie();
+        let (name, value) = pair.split_once('=').unwrap();
+        let path = attributes(answer)["Path"].clone();
+        self.0.retain(|(n, _, p)| (n.as_str(), p) != (name, &path));
+        self.0.push((name.to_owned(), value.to_owned(), path));
+    }
+
+    /// The `Cookie` header of a request to `path`.
+    pub fn header(&self, path: &str) -> String {
+        let matches = |own: &str| {
+            path.strip_prefix(own)
+                .is_some_and(|rest| rest.is_empty() || own.ends_with('/') || rest.starts_with('/'))
+        };
+        let mut sent: Vec<_> = self.0.iter().filter(|c| matches(&c.2)).collect();
+        sent.sort_by_key(|c| std::cmp::Reverse(c.2.len()));
+        let pairs: Vec<_> = sent.iter().map(|c| format!("{}={}", c.0, c.1)).collect();
+        pairs.join("; ")
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// The parts of a `Set-Cookie` after its value.

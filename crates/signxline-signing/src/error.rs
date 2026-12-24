@@ -12,10 +12,9 @@ use signxline_oauth::RetryAfter;
 pub enum SigningError {
     UnknownLink,
     /// The session has ended, or the cookie isn't its own.
-    SessionOver {
-        /// Where a page opened by a view goes.
-        redirect: Option<String>,
-    },
+    /// Where a page opened by a view goes is added around the routes of a
+    /// session ([`with_way_back`](crate::session::with_way_back)).
+    SessionOver,
     NoCookie,
     WrongCode,
     /// The step isn't reached, or is over. The page asks for the state.
@@ -30,11 +29,22 @@ pub enum SigningError {
     Fault(StatusCode),
 }
 
+/// Marks an answer that says `session_over`.
+#[derive(Clone, Copy)]
+pub(crate) struct Over;
+
+/// The answer `session_over`, with the way back.
+pub(crate) fn over_with(redirect: String) -> Response {
+    let (status, code) = SigningError::SessionOver.parts();
+    let body = json!({ "error": code, "redirect": redirect });
+    (status, Json(body)).into_response()
+}
+
 impl SigningError {
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
             SigningError::UnknownLink => (StatusCode::NOT_FOUND, "unknown_link"),
-            SigningError::SessionOver { .. } => (StatusCode::UNAUTHORIZED, "session_over"),
+            SigningError::SessionOver => (StatusCode::UNAUTHORIZED, "session_over"),
             SigningError::NoCookie => (StatusCode::UNAUTHORIZED, "no_cookie"),
             SigningError::WrongCode => (StatusCode::FORBIDDEN, "wrong_code"),
             SigningError::WrongStep => (StatusCode::CONFLICT, "wrong_step"),
@@ -60,7 +70,7 @@ impl From<WriteError> for SigningError {
     fn from(e: WriteError) -> SigningError {
         match e {
             WriteError::Lost => SigningError::Conflict,
-            WriteError::SessionOver => SigningError::SessionOver { redirect: None },
+            WriteError::SessionOver => SigningError::SessionOver,
             WriteError::Barred(_) => SigningError::WrongStep,
             WriteError::Refused(e) | WriteError::AtCommit(e) => e.into(),
         }
@@ -73,17 +83,14 @@ impl IntoResponse for SigningError {
         if let SigningError::Fault(_) = self {
             return status.into_response();
         }
-        let mut body = json!({ "error": code });
-        let mut wait = None;
+        let mut answer = (status, Json(json!({ "error": code }))).into_response();
         match self {
-            SigningError::SessionOver { redirect: Some(to) } => body["redirect"] = to.into(),
-            SigningError::TooManyRequests(RetryAfter(secs)) => wait = Some(secs),
+            SigningError::SessionOver => drop(answer.extensions_mut().insert(Over)),
+            SigningError::TooManyRequests(RetryAfter(secs)) => {
+                let headers = answer.headers_mut();
+                headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            }
             _ => {}
-        }
-        let mut answer = (status, Json(body)).into_response();
-        if let Some(secs) = wait {
-            let headers = answer.headers_mut();
-            headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         answer
     }

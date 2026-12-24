@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration as StdDuration;
+
 use axum::http::{Method, StatusCode};
 use common::{Signing, signer, signing, token_in};
 use serde_json::json;
@@ -12,7 +14,7 @@ use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_mail::MailError;
 use signxline_oauth::{Clock, random};
 use signxline_signing::deliver::settle_failed;
-use signxline_store::{Job, LinkUse, MailStatus};
+use signxline_store::{DELIVER_MAIL_KIND, Job, LinkUse, MailStatus};
 use uuid::Uuid;
 
 fn mail_id(job: &Job) -> Uuid {
@@ -351,7 +353,9 @@ async fn a_stopped_worker_loses_no_mail() {
     let s = signing().await;
     for takes in [false, true] {
         let envelope = s.sent(vec![signer(1, 1)]).await;
-        let job = s.jobs().await.remove(0);
+        let lease = StdDuration::from_secs(1);
+        let claimed = s.env.store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, lease);
+        let job = claimed.await.unwrap().remove(0);
         let hangs = Hangs {
             takes,
             taken: Mutex::default(),
@@ -367,10 +371,11 @@ async fn a_stopped_worker_loses_no_mail() {
         }
         assert_eq!(status(&s, &job).await, MailStatus::Queued);
         assert!(events(&s, envelope).await.is_empty());
-        let next = Job {
-            attempts: 2,
-            ..job.clone()
-        };
+        // The worker is gone, and its lease runs out.
+        assert!(s.jobs().await.is_empty());
+        tokio::time::sleep(lease + StdDuration::from_millis(100)).await;
+        let next = s.jobs().await.remove(0);
+        assert_eq!((next.id, next.attempts), (job.id, 2));
         s.deliver(&next).await.unwrap();
         let sent = s.mailer.take();
         assert_eq!(sent.len(), 1);
@@ -387,6 +392,103 @@ async fn a_stopped_worker_loses_no_mail() {
         assert_eq!(status(&s, &job).await, MailStatus::Sent);
         assert_eq!(events(&s, envelope).await.len(), 1);
     }
+}
+
+/// The void is worked on before the invitation: whoever was never invited isn't
+/// told that it is over. From the first attempt on they may have been.
+#[tokio::test]
+async fn no_end_for_whoever_was_not_invited() {
+    let s = signing().await;
+    for how in ["void", "decline"] {
+        for tried in [false, true] {
+            let envelope = s.sent(vec![signer(1, 1), signer(2, 1)]).await;
+            let invitations = s.jobs().await;
+            assert_eq!(invitations.len(), 2);
+            if tried {
+                for job in &invitations {
+                    s.mailer.answer(temporary());
+                    assert!(s.deliver(job).await.is_err());
+                }
+                assert_eq!(s.mailer.take().len(), 2);
+            }
+            let wanted: &[&str] = match (how, tried) {
+                ("void", false) => &[],
+                ("void", true) => &["signer1@example.test", "signer2@example.test"],
+                (_, false) => &["admin-a@example.test"],
+                (_, true) => &["admin-a@example.test", "signer2@example.test"],
+            };
+            match how {
+                "void" => s.void(envelope).await,
+                _ => decline(&s, envelope, "No").await,
+            }
+            let mut told: Vec<_> = s.mails().await.into_iter().map(|m| m.to).collect();
+            told.sort_unstable();
+            assert_eq!(told, wanted, "{how} {tried}");
+            for job in &invitations {
+                s.deliver(job).await.unwrap();
+                assert_eq!(status(&s, job).await, MailStatus::Dropped);
+            }
+            assert!(s.mailer.take().is_empty());
+        }
+    }
+}
+
+fn refuse(s: &Signing, mail: Option<Uuid>) {
+    *s.env.faults.fail_finish_mail.lock().unwrap() = mail;
+}
+
+/// The server took it at the last attempt and that could not be recorded: the
+/// trail never says that it failed.
+#[tokio::test]
+async fn a_mail_that_was_taken_has_not_failed() {
+    let s = signing().await;
+    let envelope = s.sent(vec![signer(1, 1)]).await;
+    let mut job = s.jobs().await.remove(0);
+    job.attempts = job.max_attempts;
+    refuse(&s, Some(mail_id(&job)));
+    let ended = s.deliver(&job).await;
+    assert!(matches!(ended, Err(JobFailure::Retry(_))));
+    assert_eq!(s.mailer.take().len(), 1);
+    refuse(&s, None);
+    assert_eq!(status(&s, &job).await, MailStatus::Queued);
+    assert!(events(&s, envelope).await.is_empty());
+
+    let lease = job.lease.clone().unwrap();
+    let store = &s.env.store;
+    store.fail_job(job.id, &lease, "x", true).await.unwrap();
+    let now = s.env.clock.now();
+    assert_eq!(settle_failed(&s.state, now).await, Ok(1));
+    assert_eq!(settle_failed(&s.state, now).await, Ok(0));
+    assert_eq!(status(&s, &job).await, MailStatus::Failed);
+    let unknown = [event("mail_unconfirmed", "invitation", Some("1"))];
+    assert_eq!(events(&s, envelope).await, unknown);
+}
+
+/// One mail that can't be settled doesn't keep the others.
+#[tokio::test]
+async fn one_bad_mail_keeps_no_other() {
+    let s = signing().await;
+    s.sent(vec![signer(1, 1), signer(2, 1)]).await;
+    let jobs = s.jobs().await;
+    for job in &jobs {
+        let lease = job.lease.clone().unwrap();
+        let store = &s.env.store;
+        store.fail_job(job.id, &lease, "x", true).await.unwrap();
+    }
+    let now = s.env.clock.now();
+    // The one that is worked on first.
+    let bad = jobs.iter().map(mail_id).min().unwrap();
+    refuse(&s, Some(bad));
+    assert_eq!(settle_failed(&s.state, now).await, Ok(1));
+    for job in &jobs {
+        let wanted = match mail_id(job) == bad {
+            true => MailStatus::Queued,
+            false => MailStatus::Failed,
+        };
+        assert_eq!(status(&s, job).await, wanted);
+    }
+    refuse(&s, None);
+    assert_eq!(settle_failed(&s.state, now).await, Ok(1));
 }
 
 #[tokio::test]

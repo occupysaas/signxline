@@ -156,7 +156,7 @@ impl Writer {
     }
 
     /// The server itself, which sees every envelope of the account.
-    pub fn system(account: Account) -> Writer {
+    pub(crate) fn system(account: Account) -> Writer {
         Writer {
             account,
             viewer: Viewer {
@@ -814,7 +814,7 @@ pub(crate) async fn check_session(
 
 /// Appends `events` to the envelope's audit chain in `tx`, which holds the lock
 /// of the envelope's row.
-pub async fn append_audit(
+pub(crate) async fn append_audit(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     events: Vec<(Effect, EnvelopeStatus)>,
@@ -1071,7 +1071,7 @@ async fn write_custom_fields(
 }
 
 /// An audit effect with these details.
-pub fn audit_effect(action: &'static str, details: BTreeMap<String, String>) -> Effect {
+pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, String>) -> Effect {
     Effect::Audit { action, details }
 }
 

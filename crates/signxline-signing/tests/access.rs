@@ -5,10 +5,13 @@ mod common;
 use axum::http::{Method, StatusCode, header};
 use common::{Browser, Signing, signer, signing};
 use serde_json::{Value, json};
+use signxline_api::entry::settle_lost_codes;
+use signxline_core::audit::Actor;
 use signxline_core::envelope::RecipientStatus;
 use signxline_core::{EnvelopeId, Secret};
+use signxline_oauth::Clock as _;
 use signxline_oauth::password::hash_password;
-use signxline_store::CONNECT_DELIVER_KIND;
+use signxline_store::CodeAttempt;
 use time::Duration;
 
 const BACK: &str = "https://app.example/back?s=1&event=";
@@ -86,32 +89,15 @@ async fn fifth_wrong_code_locks() {
 #[tokio::test]
 async fn the_lock_is_announced_once() {
     let s = signing().await;
-    let hook = json!({
-        "configurationType": "custom",
-        "name": "x",
-        "urlToPublishTo": "https://hook.example/in",
-        "allowEnvelopePublish": "true",
-        "allUsers": "true",
-        "events": ["recipient-authenticationfailed"],
-        "eventData": {"version": "restv2.1"},
-    });
-    s.rest(Method::POST, "/connect", &hook).await;
-    let messages = async || {
-        let lease = std::time::Duration::from_secs(60);
-        let claimed = s
-            .env
-            .store
-            .claim_jobs("w", &[CONNECT_DELIVER_KIND], 20, lease);
-        claimed.await.unwrap().len()
-    };
+    s.hook("recipient-authenticationfailed").await;
     let (_, token) = with_code(&s, "right").await;
     let browser = s.enter("link", &token).await;
     wrong_four_times(&s, &browser).await;
-    assert_eq!(messages().await, 0);
+    assert_eq!(s.messages().await, 0);
     assert_eq!(s.code(&browser, "wrong").await.body["step"], "locked");
-    assert_eq!(messages().await, 1);
+    assert_eq!(s.messages().await, 1);
     s.code(&browser, "wrong").await;
-    assert_eq!(messages().await, 0);
+    assert_eq!(s.messages().await, 0);
 
     // Once the envelope is over nobody waits for them; the lock holds.
     s.advance(Duration::minutes(1));
@@ -120,7 +106,7 @@ async fn the_lock_is_announced_once() {
     s.void(envelope).await;
     wrong_four_times(&s, &browser).await;
     assert_eq!(s.code(&browser, "wrong").await.body["step"], "locked");
-    assert_eq!(messages().await, 0);
+    assert_eq!(s.messages().await, 0);
     assert_eq!(s.count(envelope, "recipient_locked").await, 1);
 }
 
@@ -208,4 +194,162 @@ async fn a_code_that_is_none_is_refused() {
         assert_eq!(answer.body, json!({"error": "invalid_value"}));
     }
     assert_eq!(s.count(envelope, "access_code_failed").await, 0);
+}
+
+/// An attempt that is counted and never settled: the server stopped while it
+/// checked the code.
+async fn lose(s: &Signing, browser: &Browser) {
+    let grant = s.grant(browser).await;
+    let idle = s.state.api.session_idle;
+    let mut tx = s.env.store.begin().await.unwrap();
+    let tried = tx.begin_code_attempt(&grant, idle, s.env.clock.now()).await;
+    assert!(matches!(tried.unwrap(), CodeAttempt::Allowed { .. }));
+    tx.commit().await.unwrap();
+}
+
+async fn wrong(s: &Signing, browser: &Browser, times: usize) {
+    for _ in 0..times {
+        s.code(browser, "wrong").await;
+    }
+}
+
+/// `(access_code_failed, recipient_locked, Connect messages since)`.
+async fn told(s: &Signing, envelope: EnvelopeId) -> (usize, usize, usize) {
+    (
+        s.count(envelope, "access_code_failed").await,
+        s.count(envelope, "recipient_locked").await,
+        s.messages().await,
+    )
+}
+
+/// `lost` codes come before the one that is lost. The lock is told a minute
+/// later, once: by the next attempt, by the clean-up, or by either if they come
+/// at once.
+#[tokio::test]
+async fn a_lost_attempt_hides_no_lock() {
+    let s = signing().await;
+    s.hook("recipient-authenticationfailed").await;
+    for (lost, by) in [
+        (0, "attempt"),
+        (2, "clean-up"),
+        (3, "both"),
+        (4, "attempt"),
+        (4, "clean-up"),
+        (4, "both"),
+    ] {
+        let what = format!("{lost} by the {by}");
+        let (envelope, token) = with_code(&s, "right").await;
+        let browser = s.enter("link", &token).await;
+        let began = s.env.clock.now();
+        wrong(&s, &browser, lost).await;
+        lose(&s, &browser).await;
+        wrong(&s, &browser, 4 - lost).await;
+        assert_eq!(s.look(&browser).await.body["step"], "locked", "{what}");
+        assert_eq!(told(&s, envelope).await, (4, 0, 0), "{what}");
+        // It may still be looked at.
+        s.advance(Duration::seconds(59));
+        assert_eq!(settle_lost_codes(&s.state.api).await.unwrap(), 0);
+        wrong(&s, &browser, 1).await;
+        assert_eq!(told(&s, envelope).await, (4, 0, 0), "{what}");
+
+        s.advance(Duration::seconds(1));
+        let attempt = async {
+            let answer = s.code(&browser, "right").await;
+            assert_eq!(answer.body["step"], "locked", "{what}");
+        };
+        let clean_up = async { settle_lost_codes(&s.state.api).await.unwrap() };
+        match by {
+            "attempt" => attempt.await,
+            "clean-up" => assert_eq!(clean_up.await, 1, "{what}"),
+            _ => drop(tokio::join!(attempt, clean_up)),
+        }
+        assert_eq!(told(&s, envelope).await, (5, 1, 1), "{what}");
+        // Nobody finds it again.
+        assert_eq!(settle_lost_codes(&s.state.api).await.unwrap(), 0);
+        wrong(&s, &browser, 1).await;
+        assert_eq!(told(&s, envelope).await, (5, 1, 0), "{what}");
+
+        // Nobody knows who typed it or from where.
+        let trail = s.trail(envelope).await;
+        let locked = trail.iter().find(|r| r.action == "recipient_locked");
+        let locked = locked.unwrap();
+        assert_eq!((&locked.actor, &locked.client_ip), (&Actor::System, &None));
+        assert_eq!(locked.details["recipient_id"], "1");
+        assert_eq!(locked.details["locked_at"], rfc3339(began));
+        let unfinished = trail
+            .iter()
+            .filter(|r| r.action == "access_code_failed" && r.details.contains_key("unfinished"));
+        let actors: Vec<_> = unfinished.map(|r| r.actor.clone()).collect();
+        assert_eq!(actors, [Actor::System], "{what}");
+        s.advance(Duration::minutes(1));
+    }
+}
+
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// Found only after the lock has ended: told all the same, with its time.
+#[tokio::test]
+async fn a_lock_that_has_ended_is_told() {
+    let s = signing().await;
+    s.hook("recipient-authenticationfailed").await;
+    let (envelope, token) = with_code(&s, "right").await;
+    let browser = s.enter("link", &token).await;
+    wrong(&s, &browser, 4).await;
+    let began = s.env.clock.now();
+    lose(&s, &browser).await;
+    s.advance(Duration::minutes(16));
+    let state = s.code(&browser, "right").await.body;
+    assert_eq!(state["step"], "overview");
+    assert_eq!(told(&s, envelope).await, (5, 1, 1));
+    let trail = s.trail(envelope).await;
+    let locked = trail.iter().find(|r| r.action == "recipient_locked");
+    assert_eq!(locked.unwrap().details["locked_at"], rfc3339(began));
+}
+
+/// A check that takes over a minute and then finds the code right: it has
+/// counted as wrong by then, and opens nothing.
+#[tokio::test]
+async fn a_right_code_can_come_too_late() {
+    let s = signing().await;
+    for found in [false, true] {
+        let (envelope, token) = with_code(&s, "right").await;
+        let browser = s.enter("link", &token).await;
+        // The first two commits are of letting the session in, the third is the
+        // attempt's.
+        let request = s.code(&browser, "right");
+        let answer = s.after_commit(3, request, async {
+            s.advance(Duration::minutes(1));
+            if found {
+                assert_eq!(settle_lost_codes(&s.state.api).await.unwrap(), 1);
+            }
+        });
+        let answer = answer.await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{found}: {answer:?}");
+        assert_eq!(answer.error(), "wrong_code");
+        assert_eq!(s.look(&browser).await.body["step"], "access_code");
+        assert_eq!(s.count(envelope, "access_code_failed").await, 1);
+        assert_eq!(s.count(envelope, "access_code_accepted").await, 0);
+        assert_eq!(s.code(&browser, "right").await.body["step"], "overview");
+    }
+}
+
+/// An earlier signer is added over the REST API while the session is open.
+#[tokio::test]
+async fn a_signer_put_before_makes_an_open_session_wait() {
+    let s = signing().await;
+    let envelope = s.sent(vec![signer(1, 2)]).await;
+    let token = s.invitation().await;
+    let browser = s.enter("link", &token).await;
+    assert_eq!(browser.opened.body["state"]["step"], "overview");
+    let path = format!("/envelopes/{envelope}/recipients");
+    let body = json!({ "signers": [signer(2, 1)] });
+    s.rest(Method::POST, &path, &body).await;
+    let state = s.look(&browser).await;
+    assert_eq!(state.status, StatusCode::OK);
+    let waiting = json!({"step": "waiting", "idleSeconds": 1200});
+    assert_eq!(state.body, waiting);
+    assert_eq!(s.code(&browser, "any").await.body, waiting);
 }
