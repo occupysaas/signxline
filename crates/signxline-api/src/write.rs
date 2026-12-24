@@ -13,9 +13,11 @@
 //! Users and signing recipients share it ([`Writer`]). A recipient reads as the
 //! envelope's sender, and has a narrower right: each run first checks that
 //! their session still holds, and stops with [`WriteError::SessionOver`] if
-//! it doesn't. The function then works out from the same rows which step they
-//! are at. A [`Fresh`] holds more than a recipient may see, and never leaves
-//! the server.
+//! it doesn't, and with [`WriteError::Barred`] before their turn or before the
+//! access code. The function then works out from the same rows which of the
+//! further steps they are at. A [`Fresh`] holds more than a recipient may see,
+//! and never leaves the server. The few things a recipient does before the code
+//! go through [`record_entry`], which gives none out.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
 //! locks the envelope's row ahead of its children's, the order the purge
@@ -49,9 +51,10 @@ use signxline_core::envelope::{
 use signxline_core::mail::{MailRecipient, MailSide, MailTo, mails};
 use signxline_core::{EnvelopeId, UserId};
 use signxline_store::{
-    Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, Checked, CustomFieldRow,
-    DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow, MailRow, MailStatus,
-    MailTarget, NewJob, RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
+    Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, CODES_BEFORE_LOCK, Checked,
+    CustomFieldRow, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow,
+    MailRow, MailStatus, MailTarget, NewJob, RecipientRow, SessionGrant, SigningSessionRow, Tx,
+    Viewer,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -87,10 +90,22 @@ pub enum WriteError {
     Lost,
     /// The recipient's session doesn't hold any more.
     SessionOver,
+    /// The recipient's session holds, but the recipient isn't there yet.
+    Barred(Barred),
     /// The change was refused, or a fault before `commit` was called.
     Refused(ApiError),
     /// `commit` was called and failed: the change may have been applied.
     AtCommit(ApiError),
+}
+
+/// What keeps a signer whose session holds from the envelope (Plan 1.5 spec
+/// §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barred {
+    /// It isn't their turn: someone was put before them.
+    Waiting,
+    /// There is an access code, and the session has not given it.
+    AccessCode,
 }
 
 impl From<ApiError> for WriteError {
@@ -103,7 +118,9 @@ impl From<WriteError> for ApiError {
     fn from(e: WriteError) -> Self {
         match e {
             // No operation of this API writes with a session.
-            WriteError::Lost | WriteError::SessionOver => ApiError::EnvelopeInvalidStatus,
+            WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) => {
+                ApiError::EnvelopeInvalidStatus
+            }
             WriteError::Refused(e) | WriteError::AtCommit(e) => e,
         }
     }
@@ -227,26 +244,45 @@ impl Fresh {
             return Err(ApiError::internal("read", &"a signer without a session").into());
         };
         let mut tx = target.state.store.begin().await.map_err(store_error)?;
-        let session = check_session(&mut *tx, target, grant).await?;
-        let mut fresh = Fresh::read_held(&mut *tx, target).await?;
-        let locked_until = tx
-            .code_locked_until(&grant.at, target.now)
-            .await
-            .map_err(store_error)?;
+        let view = match Fresh::read_for_signer(&mut *tx, target, grant).await {
+            Ok(fresh) => SignerView::Envelope(Box::new(fresh)),
+            Err(WriteError::Barred(Barred::Waiting)) => SignerView::Waiting,
+            Err(WriteError::Barred(Barred::AccessCode)) => SignerView::AccessCode {
+                locked_until: tx
+                    .code_locked_until(&grant.at, target.now)
+                    .await
+                    .map_err(store_error)?,
+            },
+            Err(e) => return Err(e),
+        };
         tx.commit().await.map_err(store_error)?;
+        Ok(view)
+    }
+
+    /// Reads the target in `tx` for the signer of `grant`. The one way to a
+    /// signer's [`Fresh`], for reads and writes: their session holds, it is
+    /// their turn, and the session has given the access code, if there is one.
+    /// The rows stay locked as [`check_session`] says.
+    async fn read_for_signer(
+        tx: &mut (dyn Tx + '_),
+        target: &Target<'_>,
+        grant: &SessionGrant,
+    ) -> Result<Fresh, WriteError> {
+        let session = check_session(&mut *tx, target, grant).await?;
+        let mut fresh = Fresh::read_held(tx, target).await?;
         let signer = fresh
             .recipients
             .iter()
             .find(|r| r.recipient_id_guid == grant.at.guid)
             .ok_or_else(|| ApiError::internal("read", &"a session without its recipient"))?;
         if signer.status == RecipientStatus::Created {
-            return Ok(SignerView::Waiting);
+            return Err(WriteError::Barred(Barred::Waiting));
         }
         if signer.access_code_hash.is_some() && !session.access_ok {
-            return Ok(SignerView::AccessCode { locked_until });
+            return Err(WriteError::Barred(Barred::AccessCode));
         }
         fresh.session = Some(session);
-        Ok(SignerView::Envelope(Box::new(fresh)))
+        Ok(fresh)
     }
 
     /// Reads the target in `tx` for a user. One the caller may not see is
@@ -263,7 +299,8 @@ impl Fresh {
     }
 
     /// [`Fresh::read`] for a signer too, without checking anything: only for a
-    /// transaction that has checked their session and holds its locks.
+    /// transaction that has checked their session and holds its locks, and
+    /// never to answer the signer from.
     pub(crate) async fn read_held(
         tx: &mut (dyn Tx + '_),
         target: &Target<'_>,
@@ -672,12 +709,10 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
-    let session = match &target.writer.signer {
-        Some(grant) => Some(check_session(&mut *tx, target, grant).await?),
-        None => None,
+    let fresh = match &target.writer.signer {
+        Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
+        None => Fresh::read(&mut *tx, target).await?,
     };
-    let mut fresh = Fresh::read_held(&mut *tx, target).await?;
-    fresh.session = session;
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
@@ -734,18 +769,7 @@ where
     if change.several {
         connect_events = net_events(&fresh.state(), &change.state);
     }
-    let last = tx
-        .last_audit_event(account, &viewer, envelope_id)
-        .await
-        .map_err(store_error)?
-        .map(|row| (row.record, row.hash));
-    for event in audit_rows(target, last, events)? {
-        let written = tx
-            .append_audit_event(account, &viewer, &event)
-            .await
-            .map_err(store_error)?;
-        done(written, "an audit event was not written")?;
-    }
+    append_audit(&mut *tx, target, events).await?;
     queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
     connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     tx.commit()
@@ -765,22 +789,111 @@ async fn check_session(
 ) -> Result<SigningSessionRow, WriteError> {
     let writer = target.writer;
     let account = writer.account.id;
+    if grant.at.account != account || grant.at.envelope != target.envelope_id {
+        return Err(WriteError::SessionOver);
+    }
     tx.lock_envelope(account, &writer.viewer, target.envelope_id)
         .await
         .map_err(store_error)?;
     let idle = target.state.session_idle;
-    let held = tx
-        .signing_session(grant.session, grant.secret_hash, idle, target.now)
+    tx.granted_session(grant, idle, target.now)
         .await
-        .map_err(store_error)?;
-    match held {
-        Some((session, at))
-            if at == grant.at && at.account == account && at.envelope == target.envelope_id =>
-        {
-            Ok(session)
+        .map_err(store_error)?
+        .ok_or(WriteError::SessionOver)
+}
+
+/// What a signer does without being told anything of the envelope, so it is
+/// possible before their turn and before the access code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// The session was opened by a link.
+    LinkOpened,
+    /// The session was opened by a recipient view.
+    ViewOpened,
+    /// The code of the attempt with this number was right
+    /// (`CodeAttempt::Allowed`). The session has then given it.
+    CodeRight { number: u64 },
+    /// The code was wrong, as the `attempt`th in a row. The fifth has locked
+    /// the recipient.
+    CodeWrong { attempt: u32 },
+    /// The signer leaves, which ends the session.
+    Left,
+}
+
+/// Records `entry` of the writer, a signer, and does to their session what it
+/// says. It needs a session that holds, and nothing else; it tells nothing of
+/// the envelope and changes none of its rows, so the envelope keeps its
+/// version. The audit chain can't fork, since the envelope's row is locked as
+/// for a write.
+pub async fn record_entry(target: &Target<'_>, entry: Entry) -> Result<(), WriteError> {
+    let writer = target.writer;
+    let Some(grant) = &writer.signer else {
+        return Err(ApiError::internal("write", &"an entry without a session").into());
+    };
+    let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    check_session(&mut *tx, target, grant).await?;
+    let (idle, now) = (target.state.session_idle, target.now);
+    let mut done = Vec::new();
+    let actions: &[&'static str] = match entry {
+        Entry::LinkOpened => &["link_opened"],
+        Entry::ViewOpened => &["view_opened"],
+        Entry::CodeRight { number } => {
+            done.push(tx.accept_code(grant, idle, now, number).await);
+            done.push(tx.allow_signing_session(grant, idle, now).await);
+            &["access_code_accepted"]
         }
-        _ => Err(WriteError::SessionOver),
+        Entry::CodeWrong { attempt } if attempt >= CODES_BEFORE_LOCK.unsigned_abs() => {
+            &["access_code_failed", "recipient_locked"]
+        }
+        Entry::CodeWrong { .. } => &["access_code_failed"],
+        Entry::Left => {
+            done.push(tx.end_signing_session(grant, idle, now).await);
+            &[]
+        }
+    };
+    for done in done {
+        if done.map_err(store_error)? == Checked::Refused {
+            return Err(WriteError::SessionOver);
+        }
     }
+    let status = tx
+        .get_envelope(writer.account.id, target.envelope_id, &writer.viewer)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?
+        .status;
+    let recipient = [("recipient_id".to_owned(), grant.at.recipient.to_string())];
+    let events = actions.iter().map(|action| {
+        let details = BTreeMap::from(recipient.clone());
+        (Effect::Audit { action, details }, status)
+    });
+    append_audit(&mut *tx, target, events.collect()).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))
+}
+
+/// Appends `events` to the envelope's audit chain in `tx`, which holds the lock
+/// of the envelope's row.
+async fn append_audit(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    events: Vec<(Effect, EnvelopeStatus)>,
+) -> Result<(), ApiError> {
+    let (account, viewer) = (target.writer.account.id, target.writer.viewer);
+    let last = tx
+        .last_audit_event(account, &viewer, target.envelope_id)
+        .await
+        .map_err(store_error)?
+        .map(|row| (row.record, row.hash));
+    for event in audit_rows(target, last, events)? {
+        let written = tx
+            .append_audit_event(account, &viewer, &event)
+            .await
+            .map_err(store_error)?;
+        done(written, "an audit event was not written")?;
+    }
+    Ok(())
 }
 
 /// Writes the signing rows of a signer's change in `tx`. Their recipient's row

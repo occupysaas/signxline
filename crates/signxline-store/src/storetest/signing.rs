@@ -1090,6 +1090,135 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
     assert_eq!(s.refused(&grant, at(1)).await, NO_CODE_FILLS_IN);
 }
 
+/// The session's own secret with a recipient it isn't of: refused, and the
+/// session is as idle as before.
+pub(super) async fn a_refused_grant_is_no_activity(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.set_code(1, "h").await;
+    let good = s.come_in(1).await;
+    let wrong = [
+        s.at(2).await,
+        RecipientAt {
+            auth_version: good.at.auth_version + 1,
+            ..good.at
+        },
+        RecipientAt {
+            envelope: EnvelopeId::new(),
+            ..good.at
+        },
+    ];
+    let last_seen = async || {
+        let row = tx!(s, tx => tx.session_for_redirect(good.session, good.secret_hash));
+        row.unwrap().last_seen_at
+    };
+    for at_wrong in wrong {
+        let grant = SessionGrant {
+            at: at_wrong,
+            ..good
+        };
+        let now = at(MINUTE);
+        let held = tx!(s, tx => tx.granted_session(&grant, IDLE, now));
+        assert_eq!(held, None);
+        assert_eq!(s.try_code(&grant, now).await, CodeAttempt::Refused);
+        let ended = tx!(s, tx => tx.end_signing_session(&grant, IDLE, now));
+        assert_eq!(ended, Checked::Refused);
+        let saved = tx!(s, tx =>
+            tx.put_signing_value(&grant, IDLE, now, Uuid::new_v4(), 1, None));
+        assert_eq!(saved, Save::Refused);
+        assert_eq!(last_seen().await, at(0), "{at_wrong:?}");
+    }
+    let held = tx!(s, tx => tx.granted_session(&good, IDLE, at(MINUTE)));
+    assert_eq!(held.unwrap().last_seen_at, at(MINUTE));
+    assert_eq!(last_seen().await, at(MINUTE));
+}
+
+/// The signer's two ways to fill in the envelope, in `tx`: whether each is
+/// refused.
+async fn fill_in(
+    s: &Signing,
+    tx: &mut dyn crate::Tx,
+    grant: &SessionGrant,
+    adoption: bool,
+) -> bool {
+    if adoption {
+        let adopted = s.adoption(grant.at.guid).await;
+        let stored = tx.insert_adopted_signature(grant, IDLE, at(1), &adopted);
+        stored.await.unwrap() == Checked::Refused
+    } else {
+        let value = json!("x");
+        let saved = tx.put_signing_value(grant, IDLE, at(1), Uuid::new_v4(), 1, Some(&value));
+        saved.await.unwrap() == Save::Refused
+    }
+}
+
+/// A void that comes while a value or an adoption is saved waits for it.
+pub(super) async fn a_void_waits_for_a_save(store: Arc<dyn Store>) {
+    if store.driver() == Driver::Sqlite {
+        // One writer at a time: nothing overlaps.
+        return;
+    }
+    let s = signing(store).await;
+    let (a, v) = (s.account(), s.team.sender());
+    let grant = s.come_in(1).await;
+    let voided = EnvelopeRow {
+        status: EnvelopeStatus::Voided,
+        ..s.envelope.clone()
+    };
+    for adoption in [false, true] {
+        let mut saving = s.store.begin().await.unwrap();
+        assert!(!fill_in(&s, &mut *saving, &grant, adoption).await);
+        let voiding = async {
+            let mut tx = s.store.begin().await.unwrap();
+            let won = tx.update_envelope_if_version(a, &v, &voided, 1).await;
+            tx.rollback().await.unwrap();
+            won.unwrap()
+        };
+        tokio::pin!(voiding);
+        // Long enough for a statement that doesn't wait.
+        let early = timeout(Duration::from_millis(300), &mut voiding).await;
+        assert!(early.is_err(), "no wait: {adoption}");
+        saving.commit().await.unwrap();
+        assert!(timeout(RACE_WAIT, voiding).await.expect("deadlock"));
+    }
+}
+
+/// A value or an adoption that comes while the envelope is voided waits for
+/// it, and is then refused.
+pub(super) async fn a_save_waits_for_a_void(store: Arc<dyn Store>) {
+    if store.driver() == Driver::Sqlite {
+        // One writer at a time: nothing overlaps.
+        return;
+    }
+    let s = signing(store).await;
+    let (a, v) = (s.account(), s.team.sender());
+    let grant = s.come_in(1).await;
+    let voided = EnvelopeRow {
+        status: EnvelopeStatus::Voided,
+        ..s.envelope.clone()
+    };
+    let mut voiding = s.store.begin().await.unwrap();
+    let won = voiding.update_envelope_if_version(a, &v, &voided, 1).await;
+    assert!(won.unwrap());
+    let save = async |adoption| {
+        let mut tx = s.store.begin().await.unwrap();
+        let refused = fill_in(&s, &mut *tx, &grant, adoption).await;
+        tx.commit().await.unwrap();
+        refused
+    };
+    let saving = async { tokio::join!(save(false), save(true)) };
+    tokio::pin!(saving);
+    // Long enough for statements that don't wait.
+    let early = timeout(Duration::from_millis(300), &mut saving).await;
+    let left = (
+        s.values(&grant.at).await.len(),
+        tx!(s, tx => tx.adopted_signatures(&grant.at)).len(),
+    );
+    voiding.commit().await.unwrap();
+    assert_eq!((early.is_err(), left), (true, (0, 0)), "no wait");
+    let refused = timeout(RACE_WAIT, saving).await.expect("deadlock");
+    assert_eq!(refused, (true, true));
+}
+
 /// Whichever of a new address and a save commits second sees the first.
 pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     if store.driver() == Driver::Sqlite {

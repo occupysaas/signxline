@@ -1154,7 +1154,10 @@ async fn send_once(
         Ok(change)
     })
     .await;
-    if let Err(WriteError::Lost | WriteError::SessionOver | WriteError::Refused(_)) = &written {
+    if let Err(
+        WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) | WriteError::Refused(_),
+    ) = &written
+    {
         discard_pdfs(state, pdfs).await;
     }
     written

@@ -202,6 +202,63 @@ pub(super) async fn delete_unused_blobs(
 }
 
 impl SqliteTx {
+    /// [`SigningTx::signing_session`], or with the recipient expected
+    /// [`SigningTx::granted_session`].
+    async fn hold_session(
+        &mut self,
+        session: Uuid,
+        secret_hash: [u8; 32],
+        expected: Option<&RecipientAt>,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
+        if let Some(expected) = expected {
+            // Before the update, which would count as activity.
+            let at = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {AT_COLUMNS}
+                 FROM signing_session s
+                 JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+                 JOIN envelope e ON e.id = r.envelope_id
+                 WHERE s.id = ?1 AND s.secret_hash = ?2"
+            )))
+            .bind(session.to_string())
+            .bind(secret_hash.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+            if at.as_ref().map(at_row).transpose()?.as_ref() != Some(expected) {
+                return Ok(None);
+            }
+        }
+        let held = sqlx::query(
+            "UPDATE signing_session SET last_seen_at = MAX(last_seen_at, ?3)
+             WHERE id = ?1 AND secret_hash = ?2 AND ended_at IS NULL
+               AND last_seen_at > ?4 AND created_at > ?5
+               AND auth_version = (SELECT r.auth_version FROM recipient r
+                                   WHERE r.recipient_id_guid = recipient_guid)",
+        )
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .bind(millis(now))
+        .bind(millis(idle_cutoff(now, idle)?))
+        .bind(millis(now - SIGNING_SESSION_MAX))
+        .execute(&mut *self.tx)
+        .await?;
+        if held.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE s.id = ?1"
+        )))
+        .bind(session.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(Some((session_row(&row)?, at_row(&row)?)))
+    }
+
     /// Whether the signer may fill in the envelope: their session holds, has
     /// given the access code, if there is one, and is not read-only, and they
     /// have opened the envelope, which is still open.
@@ -399,6 +456,18 @@ impl SigningTx for SqliteTx {
         Ok(())
     }
 
+    async fn granted_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError> {
+        let held = self
+            .hold_session(grant.session, grant.secret_hash, Some(&grant.at), idle, now)
+            .await?;
+        Ok(held.map(|(session, _)| session))
+    }
+
     async fn signing_session(
         &mut self,
         session: Uuid,
@@ -406,34 +475,8 @@ impl SigningTx for SqliteTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
-        let held = sqlx::query(
-            "UPDATE signing_session SET last_seen_at = MAX(last_seen_at, ?3)
-             WHERE id = ?1 AND secret_hash = ?2 AND ended_at IS NULL
-               AND last_seen_at > ?4 AND created_at > ?5
-               AND auth_version = (SELECT r.auth_version FROM recipient r
-                                   WHERE r.recipient_id_guid = recipient_guid)",
-        )
-        .bind(session.to_string())
-        .bind(secret_hash.to_vec())
-        .bind(millis(now))
-        .bind(millis(idle_cutoff(now, idle)?))
-        .bind(millis(now - SIGNING_SESSION_MAX))
-        .execute(&mut *self.tx)
-        .await?;
-        if held.rows_affected() == 0 {
-            return Ok(None);
-        }
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
-             FROM signing_session s
-             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
-             WHERE s.id = ?1"
-        )))
-        .bind(session.to_string())
-        .fetch_one(&mut *self.tx)
-        .await?;
-        Ok(Some((session_row(&row)?, at_row(&row)?)))
+        self.hold_session(session, secret_hash, None, idle, now)
+            .await
     }
 
     async fn session_for_redirect(

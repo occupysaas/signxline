@@ -1084,6 +1084,7 @@ fault_signing_tx! {
     use_recipient_view(token_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     insert_signing_session(session: &SigningSessionRow) -> Result<(), StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;

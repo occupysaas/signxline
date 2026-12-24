@@ -37,7 +37,7 @@ pub const DELIVER_MAIL_MAX_ATTEMPTS: u32 = 12;
 pub const SIGNING_SESSION_MAX: time::Duration = time::Duration::hours(12);
 
 /// The wrong access codes in a row that lock a recipient.
-pub(crate) const CODES_BEFORE_LOCK: i32 = 5;
+pub const CODES_BEFORE_LOCK: i32 = 5;
 
 /// How long that lock lasts.
 pub(crate) const CODE_LOCK: time::Duration = time::Duration::minutes(15);
@@ -327,7 +327,18 @@ pub trait SigningTx: Send {
         &mut self,
         session: &SigningSessionRow,
     ) -> Result<(), StoreError>;
-    /// The session, if it holds at `now`: not ended, seen less than `idle`
+    /// The session of `grant`, if it holds at `now` as
+    /// [`signing_session`](Self::signing_session) says, and is the one of the
+    /// whole `grant.at`. One that isn't stays as it was: a refused call is no
+    /// activity.
+    async fn granted_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError>;
+    /// The session, for whoever knows only its ID and secret, if it holds at
+    /// `now`: not ended, seen less than `idle`
     /// ago, no older than [`SIGNING_SESSION_MAX`], and at its recipient's
     /// `auth_version`. Moves its `last_seen_at`. Takes the recipient's row
     /// lock first, so what it says stays true until the end of the
@@ -496,10 +507,7 @@ pub(crate) async fn session_holds(
     idle: Duration,
     now: OffsetDateTime,
 ) -> Result<bool, StoreError> {
-    let held = tx
-        .signing_session(grant.session, grant.secret_hash, idle, now)
-        .await?;
-    Ok(held.is_some_and(|(_, at)| at == grant.at))
+    Ok(tx.granted_session(grant, idle, now).await?.is_some())
 }
 
 /// `now` minus `idle`: a session last seen at or before it is over.

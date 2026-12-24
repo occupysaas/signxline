@@ -115,6 +115,16 @@ fn mail_row(r: &PgRow) -> Result<MailRow, StoreError> {
     )
 }
 
+/// Locks the envelope's row until the end of the transaction, whoever may see
+/// it. Goes before [`lock_recipient`].
+async fn lock_envelope_row(conn: &mut PgConnection, envelope: &str) -> Result<(), StoreError> {
+    sqlx::query("SELECT 1 FROM envelope WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(envelope)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Locks the recipient's row until the end of the transaction. The next
 /// statement then sees what whoever held it before has committed. The lock is
 /// the one an `UPDATE` takes, which lets rows that refer to the recipient be
@@ -215,6 +225,74 @@ pub(super) async fn delete_unused_blobs(
 }
 
 impl PgTx {
+    /// [`SigningTx::signing_session`], or with the recipient expected
+    /// [`SigningTx::granted_session`].
+    async fn hold_session(
+        &mut self,
+        session: Uuid,
+        secret_hash: [u8; 32],
+        expected: Option<&RecipientAt>,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
+        let guid: Option<String> = sqlx::query_scalar(
+            "SELECT recipient_guid FROM signing_session WHERE id = $1 AND secret_hash = $2",
+        )
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(guid) = guid else {
+            return Ok(None);
+        };
+        lock_recipient(&mut self.tx, &guid).await?;
+        if let Some(expected) = expected {
+            // Before the update, which would count as activity.
+            let at = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {AT_COLUMNS}
+                 FROM signing_session s
+                 JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+                 JOIN envelope e ON e.id = r.envelope_id
+                 WHERE s.id = $1 AND s.secret_hash = $2"
+            )))
+            .bind(session.to_string())
+            .bind(secret_hash.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+            if at.as_ref().map(at_row).transpose()?.as_ref() != Some(expected) {
+                return Ok(None);
+            }
+        }
+        let held = sqlx::query(
+            "UPDATE signing_session SET last_seen_at = GREATEST(last_seen_at, $3)
+             WHERE id = $1 AND secret_hash = $2 AND ended_at IS NULL
+               AND last_seen_at > $4 AND created_at > $5
+               AND auth_version = (SELECT r.auth_version FROM recipient r
+                                   WHERE r.recipient_id_guid = recipient_guid)",
+        )
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .bind(now)
+        .bind(idle_cutoff(now, idle)?)
+        .bind(now - SIGNING_SESSION_MAX)
+        .execute(&mut *self.tx)
+        .await?;
+        if held.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE s.id = $1"
+        )))
+        .bind(session.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(Some((session_row(&row)?, at_row(&row)?)))
+    }
+
     /// Whether the signer may fill in the envelope: their session holds, has
     /// given the access code, if there is one, and is not read-only, and they
     /// have opened the envelope, which is still open.
@@ -224,6 +302,9 @@ impl PgTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
+        // Before the recipient's lock, which the session takes. A void then
+        // comes before the check or after this transaction.
+        lock_envelope_row(&mut self.tx, &grant.at.envelope.to_string()).await?;
         if !session_holds(self, grant, idle, now).await? {
             return Ok(false);
         }
@@ -321,10 +402,7 @@ impl SigningTx for PgTx {
         let Some((envelope, guid)) = place else {
             return Ok(None);
         };
-        sqlx::query("SELECT 1 FROM envelope WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(envelope)
-            .execute(&mut *self.tx)
-            .await?;
+        lock_envelope_row(&mut self.tx, &envelope).await?;
         lock_recipient(&mut self.tx, &guid).await?;
         // A new statement: it sees what the locks have waited for.
         let Some((_, at)) = self.signing_link(token_hash, now).await? else {
@@ -431,6 +509,18 @@ impl SigningTx for PgTx {
         Ok(())
     }
 
+    async fn granted_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError> {
+        let held = self
+            .hold_session(grant.session, grant.secret_hash, Some(&grant.at), idle, now)
+            .await?;
+        Ok(held.map(|(session, _)| session))
+    }
+
     async fn signing_session(
         &mut self,
         session: Uuid,
@@ -438,45 +528,8 @@ impl SigningTx for PgTx {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
-        let guid: Option<String> = sqlx::query_scalar(
-            "SELECT recipient_guid FROM signing_session WHERE id = $1 AND secret_hash = $2",
-        )
-        .bind(session.to_string())
-        .bind(secret_hash.to_vec())
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        let Some(guid) = guid else {
-            return Ok(None);
-        };
-        lock_recipient(&mut self.tx, &guid).await?;
-        let held = sqlx::query(
-            "UPDATE signing_session SET last_seen_at = GREATEST(last_seen_at, $3)
-             WHERE id = $1 AND secret_hash = $2 AND ended_at IS NULL
-               AND last_seen_at > $4 AND created_at > $5
-               AND auth_version = (SELECT r.auth_version FROM recipient r
-                                   WHERE r.recipient_id_guid = recipient_guid)",
-        )
-        .bind(session.to_string())
-        .bind(secret_hash.to_vec())
-        .bind(now)
-        .bind(idle_cutoff(now, idle)?)
-        .bind(now - SIGNING_SESSION_MAX)
-        .execute(&mut *self.tx)
-        .await?;
-        if held.rows_affected() == 0 {
-            return Ok(None);
-        }
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
-             FROM signing_session s
-             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
-             WHERE s.id = $1"
-        )))
-        .bind(session.to_string())
-        .fetch_one(&mut *self.tx)
-        .await?;
-        Ok(Some((session_row(&row)?, at_row(&row)?)))
+        self.hold_session(session, secret_hash, None, idle, now)
+            .await
     }
 
     async fn session_for_redirect(
