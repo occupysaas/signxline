@@ -283,14 +283,35 @@ certificate says so.
   that it is still valid and not revoked.
 - **Revocation.** A strict validator asks whether the seal certificate was
   revoked, and without an answer it may not give a full pass. So each authority
-  signs a revocation list: made with the authority, again at once when a key is
-  revoked, and else weekly, valid for 30 days. If renewal fails, a warning and
-  a metric say so. All authorities' lists are served at
+  signs a revocation list: made with the authority, **again whenever it issues a
+  seal certificate**, at once when a key is revoked, and else weekly, valid for
+  30 days. If renewal fails, a warning and a metric say so. All authorities' lists are served at
   `<seal.public_url>/seal/<authority>.crl`, and the certificates name that
   address. It must stay reachable for as long as files are checked.
+- **The list and the certificate go together.** DSS refuses a list whose
+  `thisUpdate` is before the certificate's `notBefore`, so without a new list a
+  new account's seals would fail for up to a week. The certificate and the new
+  list are written in one transaction that locks the authority. A list's
+  `thisUpdate` is never before the `notBefore` of a certificate the authority
+  has issued, nor before that of the list it replaces, even if servers' clocks
+  differ.
+- **What the certificates and the list hold.** Authority: basic constraints (CA,
+  path length 0) and key usage `keyCertSign` and `cRLSign`, both critical, and a
+  subject key identifier. Seal certificate: basic constraints (not a CA), key
+  usage `digitalSignature` and `nonRepudiation`, critical, an authority key
+  identifier, and the addresses of the list and of the authority's certificate.
+  List: version 2, `thisUpdate`, `nextUpdate`, an authority key identifier and a
+  number that only grows.
+- **The authority's certificate** is served like the list, at
+  `<seal.public_url>/seal/<authority>.cer`. The seal certificate names that
+  address as its issuer's (authority information access).
+- **After a revocation** a B-B file no longer passes in either validator, since
+  nothing shows when it was sealed. A B-T file that was stamped before the
+  revocation still passes in DSS, but not in pyHanko as our tests run it. The
+  README and `keys rotate seal --revoke` say so.
 - A server without a public address leaves `seal.public_url` empty. Its
-  certificates name no list, and `keys export-crl` gives it to whoever checks a
-  file.
+  certificates name neither address, and `keys export-crl` and `keys export-ca`
+  give list and certificate to whoever checks a file.
 - An operator can use their own certificate and key instead
   (`seal.certificate_file`, `seal.key_file` as PEM, or `seal.pkcs12_file`):
   ECDSA P-256 or P-384, for all accounts. Key and certificate must match, the
@@ -312,6 +333,11 @@ certificate says so.
   certificate that chains to that file and whose only extended use, marked
   critical, is timestamping. Its time may differ from the server's by at most
   5 minutes. The request ends after 15 seconds or 64 KB.
+- These checks are the server's own: neither validator noticed a timestamping
+  use that isn't marked critical.
+- A full pass as B-T also needs the revocation list of the timestamp authority,
+  or another answer about its certificate. That authority provides it, not
+  signxline.
 - **If the authority fails, the job fails and is retried.** A file is never
   quietly sealed at the lower level.
 - Without `seal.tsa_url` the seal is B-B and rests on the server's clock. The
@@ -466,7 +492,9 @@ when it is moved to the recycle bin; its evidence doesn't.
 - **Validators in CI:** pyHanko and DSS, pinned, in containers without a
   network. Each gets the trusted certificates **and the current revocation
   lists** of the seal and the timestamp authority as files. DSS runs with a
-  pinned policy. Checked apart: the verdict, the level, the timestamp. B-B and
+  pinned policy. Checked apart: the verdict, the level, the timestamp. The
+  timestamp's own result must be read, because DSS reports `TOTAL_PASSED` for
+  the signature even if the timestamp is for another hash. B-B and
   B-T; each kind of file; and files that must fail: one byte changed, a foreign authority, a
   revoked certificate, a timestamp for another hash.
 - **Values:** golden renders per tab type; long text, every script of the

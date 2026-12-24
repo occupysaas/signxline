@@ -39,8 +39,9 @@ Reviewed by codex3 on 2026-12-23; its findings are worked in.
 - Limits, exact: 2000 pages and 10,000 tabs per envelope; text shrinks to 6
   points; signature space = certificates + 16 KB, doubled up to 128 KB; TSA 15 s,
   64 KB, 5 minutes of clock difference; authority 20 years, seal certificate 5,
-  renewed 1 year before its end, authority renewed below 5 years; CRL weekly,
-  valid 30 days; 10 attempts, then an hourly rescue; download link 90 days;
+  renewed 1 year before its end, authority renewed below 5 years; CRL with each
+  seal certificate, at a revocation and weekly, valid 30 days; 10 attempts,
+  then an hourly rescue; download link 90 days;
   download session 20 minutes; recorded client text 256 characters.
 - One migration, `NNNN_completion.sql`, the same number in both folders of
   `crates/signxline-store/migrations`, taken at merge time. Every storage
@@ -122,12 +123,13 @@ This can stop the design, so it comes first. It uses the spike, not product code
 validators in containers with `--network none`; prints one JSON line per
 validator, `{"validator","verdict","level","timestamp","detail"}`; exit 0 only
 if both give a full pass at exactly that level. `make test-validators` runs the
-table below; Tasks 8, 10 and 15 add their files to it. A veraPDF image is pinned
+table below; Tasks 8, 9, 10 and 15 add their files to it. A veraPDF image is pinned
 here too.
 
 - [ ] **Step 1:** Images: pyHanko 0.38.2, DSS 6.5.2, pinned with digests and
   lock files. The DSS main loads trust anchors and CRLs from the folders,
-  switches off all online sources, and uses a policy file in the repository.
+  switches off all online sources, and uses DSS's own default policy from the
+  pinned library; the repository holds only the policy's SHA-256.
 - [ ] **Step 2:** Extend the spike: an authority, a leaf with a CRL
   distribution point, an empty CRL, and a timestamp from a local test authority
   with a CRL of its own.
@@ -394,9 +396,11 @@ pub struct Tsa { pub url: Url, pub roots: Vec<Certificate>, pub client: reqwest:
 hourly and daily jobs, `README.md`.
 
 **Interfaces — Produces:** `Keys::current(&self, AccountId) -> Result<SealIdentity>`
-(makes authority and key when missing or due), `Keys::still_good(&mut dyn Tx,
+(makes authority and key when missing or due; a new seal certificate and a new
+list are written in one transaction that locks the authority), `Keys::still_good(&mut dyn Tx,
 &SealIdentity) -> Result<bool>`; `GET /seal/{authority}.crl` with
-`application/pkix-crl`; commands `keys rotate seal --account <id> [--revoke]`,
+`application/pkix-crl` and `GET /seal/{authority}.cer` with
+`application/pkix-cert` (DER); commands `keys rotate seal --account <id> [--revoke]`,
 `keys export-ca`, `keys export-crl`; config `seal.{public_url, tsa_url,
 tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
 
@@ -405,7 +409,12 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   left, none with 366; an authority with less than 5 years left is replaced, and
   the old one's list is still served and renewed; `--revoke` puts the serial on
   the list at once; a job that began with the revoked key fails `still_good`;
-  empty `public_url`: no distribution point; with a moved clock: the list is
+  issuing a seal certificate signs a new list in the same transaction, with a
+  higher number and a `thisUpdate` not before the certificate's `notBefore`, also
+  when two accounts get theirs at once from servers whose clocks differ; the
+  extensions and list fields of spec §6.2, each checked; both addresses in the
+  certificate answer with the list and the authority's certificate; empty
+  `public_url`: neither address in the certificate; with a moved clock: the list is
   renewed after 7 days, and a failed renewal logs a warning and raises
   `signxline_crl_renewal_failed`; an operator certificate that expires while the
   server runs fails the next job, and warns from 60 days before; stored keys
@@ -413,7 +422,13 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   operator files: wrong key, RSA,
   expired, no signing usage each stop `serve` with a clear message; no key in any
   log or `Debug`.
-- [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, `make test-pg`.
+  In `make test-validators`: with an authority and a list from the day before, a
+  new account's first file passes both validators at once, B-B, with the list
+  served at that moment and without a warning from DSS; after `--revoke` the same
+  file fails in both as revoked.
+- [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, `make test-pg`,
+  `make test-validators`. `--revoke` prints what happens to files sealed with the
+  old key (spec §6.2).
 - [ ] **Step 5:** Commit: `feat(seal): seal certificates and revocation list`.
 
 ### Task 10: The certificate of completion
@@ -584,7 +599,8 @@ done screen, `templates.rs`, `strings.ts`, e2e tests.
 - [ ] **Step 3:** M1 by one test: an SDK-shaped call creates and sends, the
   browser signs, `combined` passes both validators.
 - [ ] **Step 4:** Write D-0160 to D-0168, the matrix, the amended SP1 design §10
-  and the README: trusting the authority, the address of the revocation list, a
+  and the README: trusting the authority, the addresses of the revocation list and
+  the authority's certificate, what a revocation does to sealed files, a
   timestamp authority, and what the seal doesn't protect against (spec §6.1).
 - [ ] **Step 5:** Run every suite once. Open a sealed file in Adobe Reader and
   another reader, by hand, and note what each says.
