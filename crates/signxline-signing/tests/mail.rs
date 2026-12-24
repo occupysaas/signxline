@@ -356,9 +356,7 @@ async fn a_stopped_worker_loses_no_mail() {
     let s = signing().await;
     for takes in [false, true] {
         let envelope = s.sent(vec![signer(1, 1)]).await;
-        let lease = StdDuration::from_secs(1);
-        let claimed = s.env.store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, lease);
-        let job = claimed.await.unwrap().remove(0);
+        let job = s.jobs().await.remove(0);
         let hangs = Hangs {
             takes,
             taken: Mutex::default(),
@@ -376,7 +374,10 @@ async fn a_stopped_worker_loses_no_mail() {
         assert!(events(&s, envelope).await.is_empty());
         // The worker is gone, and its lease runs out.
         assert!(s.jobs().await.is_empty());
-        tokio::time::sleep(lease + StdDuration::from_millis(100)).await;
+        let (short, token) = (StdDuration::from_millis(100), job.lease.clone().unwrap());
+        let store = &s.env.store;
+        store.heartbeat(job.id, &token, short).await.unwrap();
+        tokio::time::sleep(short * 2).await;
         let next = s.jobs().await.remove(0);
         assert_eq!((next.id, next.attempts), (job.id, 2));
         s.deliver(&next).await.unwrap();

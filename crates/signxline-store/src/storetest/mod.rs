@@ -670,15 +670,18 @@ async fn lanes_share_the_workers(store: Arc<dyn Store>) {
     let (names, first) = claim(2, 2, LEASE).await;
     assert_eq!(names, ["a1", "b1"]);
     let b1 = &first[1..];
-    // Longer than the calls until the sleep take on a busy machine.
-    let held = Duration::from_secs(3);
-    assert_eq!(claim(9, 2, held).await.0, ["a2", "b2"]);
+    let (names, second) = claim(9, 2, LEASE).await;
+    assert_eq!(names, ["a2", "b2"]);
     assert!(claim(9, 2, LEASE).await.0.is_empty());
     // One that ended, or whose lease did, makes room.
     let token = lease(b1[0].clone());
     store.complete_job(b1[0].id, &token).await.unwrap();
     assert!(claim(9, 2, LEASE).await.0.is_empty());
-    tokio::time::sleep(held + SHORT).await;
+    for job in second {
+        let token = lease(job.clone());
+        store.heartbeat(job.id, &token, SHORT).await.unwrap();
+    }
+    tokio::time::sleep(SHORT * 3).await;
     assert_eq!(claim(9, 2, LEASE).await.0, ["a2", "b2"]);
     assert_eq!(claim(9, u32::MAX, LEASE).await.0, ["a3", "a4"]);
 }
@@ -723,15 +726,22 @@ async fn a_backlog_does_not_go_first(store: Arc<dyn Store>) {
 
 async fn expired_lease_reclaimed(store: Arc<dyn Store>) {
     migrated(&store).await;
-    let id = enqueue(&store, job("k")).await;
-    claim_one(&store, "w1", SHORT).await.unwrap();
+    let held = enqueue(&store, job("k")).await;
+    let j = claim_one(&store, "w1", LEASE).await.unwrap();
+    assert_eq!(j.id, held);
     assert!(
         claim_one(&store, "w2", LEASE).await.is_none(),
         "lease still held"
     );
+    // Another with a short lease, so that nothing has to happen before a lease
+    // ends.
+    let id = enqueue(&store, job("k")).await;
+    claim_one(&store, "w1", SHORT).await.unwrap();
     tokio::time::sleep(SHORT * 3).await;
     let j = claim_one(&store, "w2", LEASE).await.expect("reclaimed");
     assert_eq!((j.id, j.attempts), (id, 2));
+    assert!(claim_one(&store, "w2", LEASE).await.is_none());
+    assert_eq!(get(&store, held).await.attempts, 1);
 }
 
 async fn heartbeat_after_reclaim_is_lease_lost(store: Arc<dyn Store>) {
