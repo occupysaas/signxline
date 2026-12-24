@@ -32,6 +32,15 @@ fn temporary() -> Result<(), MailError> {
     Err(MailError::Retry("busy".to_owned()))
 }
 
+fn refused() -> Result<(), MailError> {
+    Err(MailError::Permanent("refused".to_owned()))
+}
+
+/// The connection broke after the content.
+fn unknown() -> Result<(), MailError> {
+    Err(MailError::Unknown("no answer".to_owned()))
+}
+
 /// The mail events of the trail, all by the system: action, mail, recipient.
 async fn events(s: &Signing, envelope: EnvelopeId) -> Vec<(String, String, Option<String>)> {
     let trail = s.trail(envelope).await.into_iter();
@@ -279,11 +288,10 @@ async fn the_recipients_own_words_come_first() {
 #[tokio::test]
 async fn giving_up_is_recorded() {
     let s = signing().await;
-    let gone = || Err(MailError::Permanent("refused".to_owned()));
     let envelope = s.sent(vec![signer(1, 1)]).await;
     let job = s.jobs().await.remove(0);
     assert_eq!((job.attempts, job.max_attempts), (1, 12));
-    s.mailer.answer(gone());
+    s.mailer.answer(refused());
     let failed = s.deliver(&job).await;
     assert_eq!(failed, Err(JobFailure::Permanent("refused".to_owned())));
     assert_eq!(status(&s, &job).await, MailStatus::Failed);
@@ -395,23 +403,30 @@ async fn a_stopped_worker_loses_no_mail() {
 }
 
 /// The void is worked on before the invitation: whoever was never invited isn't
-/// told that it is over. From the first attempt on they may have been.
+/// told that it is over. Nor is anyone whose invitation was refused, but who may
+/// have got it is.
 #[tokio::test]
 async fn no_end_for_whoever_was_not_invited() {
     let s = signing().await;
     for how in ["void", "decline"] {
-        for tried in [false, true] {
+        for (what, answer, invited) in [
+            ("queued", None, false),
+            ("busy", Some(temporary()), false),
+            ("refused", Some(refused()), false),
+            ("unknown", Some(unknown()), true),
+        ] {
+            let what = format!("{how} {what}");
             let envelope = s.sent(vec![signer(1, 1), signer(2, 1)]).await;
             let invitations = s.jobs().await;
             assert_eq!(invitations.len(), 2);
-            if tried {
+            if let Some(answer) = &answer {
                 for job in &invitations {
-                    s.mailer.answer(temporary());
+                    s.mailer.answer(answer.clone());
                     assert!(s.deliver(job).await.is_err());
                 }
                 assert_eq!(s.mailer.take().len(), 2);
             }
-            let wanted: &[&str] = match (how, tried) {
+            let wanted: &[&str] = match (how, invited) {
                 ("void", false) => &[],
                 ("void", true) => &["signer1@example.test", "signer2@example.test"],
                 (_, false) => &["admin-a@example.test"],
@@ -423,10 +438,14 @@ async fn no_end_for_whoever_was_not_invited() {
             }
             let mut told: Vec<_> = s.mails().await.into_iter().map(|m| m.to).collect();
             told.sort_unstable();
-            assert_eq!(told, wanted, "{how} {tried}");
+            assert_eq!(told, wanted, "{what}");
+            let ended = match answer {
+                Some(Err(MailError::Permanent(_))) => MailStatus::Failed,
+                _ => MailStatus::Dropped,
+            };
             for job in &invitations {
                 s.deliver(job).await.unwrap();
-                assert_eq!(status(&s, job).await, MailStatus::Dropped);
+                assert_eq!(status(&s, job).await, ended, "{what}");
             }
             assert!(s.mailer.take().is_empty());
         }
@@ -462,6 +481,141 @@ async fn a_mail_that_was_taken_has_not_failed() {
     assert_eq!(status(&s, &job).await, MailStatus::Failed);
     let unknown = [event("mail_unconfirmed", "invitation", Some("1"))];
     assert_eq!(events(&s, envelope).await, unknown);
+}
+
+/// What is known of one attempt at a mail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Attempt {
+    /// Taken, and recorded.
+    Taken,
+    /// Taken, which could not be recorded.
+    Unrecorded,
+    /// The worker died between the start and the result.
+    Died,
+    Unknown,
+    Busy,
+    Refused,
+}
+
+async fn attempt(s: &Signing, job: &Job, how: Attempt) {
+    if how == Attempt::Died {
+        let mut tx = s.env.store.begin().await.unwrap();
+        assert!(tx.begin_mail(mail_id(job)).await.unwrap());
+        return tx.commit().await.unwrap();
+    }
+    s.mailer.answer(match how {
+        Attempt::Unknown => unknown(),
+        Attempt::Busy => temporary(),
+        Attempt::Refused => refused(),
+        _ => Ok(()),
+    });
+    if how == Attempt::Unrecorded {
+        refuse(s, Some(mail_id(job)));
+    }
+    let done = s.deliver(job).await;
+    assert_eq!(done.is_ok(), how == Attempt::Taken, "{how:?}: {done:?}");
+    refuse(s, None);
+    assert_eq!(s.mailer.take().len(), 1);
+}
+
+/// A refusal says nothing of the attempts before it: if one of them may have
+/// been taken, the mail may have arrived.
+#[tokio::test]
+async fn a_doubt_outlives_a_refusal() {
+    use Attempt::{Busy, Died, Refused, Taken, Unknown, Unrecorded};
+    let s = signing().await;
+    // The last of each is the job's last attempt, or refused for good.
+    let cases: [(&[Attempt], &str); 13] = [
+        (&[Unrecorded, Refused], "mail_unconfirmed"),
+        (&[Unrecorded, Busy], "mail_unconfirmed"),
+        (&[Busy, Unrecorded, Busy, Refused], "mail_unconfirmed"),
+        (&[Unknown, Refused], "mail_unconfirmed"),
+        (&[Unknown, Busy], "mail_unconfirmed"),
+        (&[Busy, Unknown], "mail_unconfirmed"),
+        (&[Died, Refused], "mail_unconfirmed"),
+        (&[Died, Busy], "mail_unconfirmed"),
+        (&[Unknown], "mail_unconfirmed"),
+        (&[Unrecorded, Unknown, Taken], "mail_sent"),
+        (&[Busy, Busy], "mail_failed"),
+        (&[Busy, Refused], "mail_failed"),
+        (&[Refused], "mail_failed"),
+    ];
+    for (attempts, wanted) in cases {
+        let envelope = s.sent(vec![signer(1, 1)]).await;
+        let mut job = s.jobs().await.remove(0);
+        for (n, how) in attempts.iter().enumerate() {
+            assert!(events(&s, envelope).await.is_empty(), "{attempts:?}");
+            assert_eq!(status(&s, &job).await, MailStatus::Queued);
+            // One that is refused for good is a middle one.
+            if n + 1 == attempts.len() && *how != Refused {
+                job.attempts = job.max_attempts;
+            }
+            attempt(&s, &job, *how).await;
+        }
+        let wanted = [event(wanted, "invitation", Some("1"))];
+        assert_eq!(events(&s, envelope).await, wanted, "{attempts:?}");
+        // Nobody works on it again.
+        s.deliver(&job).await.unwrap();
+        assert!(s.mailer.take().is_empty());
+        assert_eq!(events(&s, envelope).await, wanted, "{attempts:?}");
+    }
+}
+
+/// The envelope is voided before the next attempt. The mail goes, but what may
+/// have arrived isn't kept from the trail.
+#[tokio::test]
+async fn a_doubtful_mail_is_not_dropped_silently() {
+    use Attempt::{Busy, Died, Unknown, Unrecorded};
+    let s = signing().await;
+    for (how, told) in [
+        (Unrecorded, true),
+        (Died, true),
+        (Unknown, true),
+        (Busy, false),
+    ] {
+        let envelope = s.sent(vec![signer(1, 1)]).await;
+        let job = s.jobs().await.remove(0);
+        attempt(&s, &job, how).await;
+        s.void(envelope).await;
+        if told {
+            // Both or neither.
+            refuse(&s, Some(mail_id(&job)));
+            assert!(s.deliver(&job).await.is_err(), "{how:?}");
+            refuse(&s, None);
+            assert_eq!(status(&s, &job).await, MailStatus::Queued);
+            assert!(events(&s, envelope).await.is_empty(), "{how:?}");
+        }
+        for _ in 0..2 {
+            s.deliver(&job).await.unwrap();
+            assert_eq!(status(&s, &job).await, MailStatus::Dropped);
+            let event = event("mail_unconfirmed", "invitation", Some("1"));
+            let wanted: &[_] = if told { &[event] } else { &[] };
+            assert_eq!(events(&s, envelope).await, wanted, "{how:?}");
+        }
+        assert!(s.mailer.take().is_empty());
+        let void: Vec<_> = s.mails().await.into_iter().map(|m| m.to).collect();
+        assert_eq!(void.len(), usize::from(told), "{how:?}");
+    }
+}
+
+/// The refusal is recorded though the end of the mail can't be.
+#[tokio::test]
+async fn a_refusal_is_known_before_the_end() {
+    let s = signing().await;
+    let envelope = s.sent(vec![signer(1, 1)]).await;
+    let job = s.jobs().await.remove(0);
+    s.mailer.answer(refused());
+    refuse(&s, Some(mail_id(&job)));
+    assert!(s.deliver(&job).await.is_err());
+    refuse(&s, None);
+    assert!(events(&s, envelope).await.is_empty());
+    let lease = job.lease.clone().unwrap();
+    let store = &s.env.store;
+    store.fail_job(job.id, &lease, "x", true).await.unwrap();
+    let now = s.env.clock.now();
+    assert_eq!(settle_failed(&s.state, now).await, Ok(1));
+    let failure = [event("mail_failed", "invitation", Some("1"))];
+    assert_eq!(events(&s, envelope).await, failure);
 }
 
 /// One mail that can't be settled doesn't keep the others.

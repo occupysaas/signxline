@@ -295,7 +295,7 @@ pub enum MailStatus {
     Sent,
     /// It no longer applied when it was to be sent.
     Dropped,
-    /// Given up.
+    /// Given up. It may have arrived all the same, see [`MailPlace::in_doubt`].
     Failed,
 }
 
@@ -317,8 +317,9 @@ pub struct MailPlace {
     /// The recipient still has the address they had when the mail was stored.
     /// True for a mail to the sender.
     pub same_address: bool,
-    /// [`SigningTx::begin_mail`] was called for it.
-    pub attempted: bool,
+    /// The result of an attempt isn't known: the mail may have arrived. So it
+    /// is from [`SigningTx::begin_mail`] on, until [`SigningTx::refuse_mail`].
+    pub in_doubt: bool,
 }
 
 /// Never updated. The newest one is offered for further fields.
@@ -549,16 +550,20 @@ pub trait SigningTx: Send {
     /// The mail, and where it belongs. For the server's own work: it checks
     /// nobody's right to see the envelope.
     async fn mail_place(&mut self, id: Uuid) -> Result<Option<MailPlace>, StoreError>;
-    /// Notes that the queued mail is about to be handed over. From then on it
-    /// may arrive, whatever is known of it. False if it isn't queued.
+    /// Notes that an attempt to hand over the queued mail starts, which from
+    /// then on may have been taken. False if the mail isn't queued.
     async fn begin_mail(&mut self, id: Uuid) -> Result<bool, StoreError>;
+    /// Notes that an attempt was not taken, for certain. It takes back that one
+    /// only: another whose result isn't known stays in doubt. False if none was.
+    async fn refuse_mail(&mut self, id: Uuid) -> Result<bool, StoreError>;
     /// Ends a queued mail. False, and nothing changes, if it isn't queued.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;
     /// The envelope's recipients to whom an invitation may have gone at the
-    /// address they have now: one for which [`begin_mail`](Self::begin_mail)
-    /// was called, whatever came of it. One that is only queued doesn't count.
+    /// address they have now: one that was sent, or is
+    /// [in doubt](MailPlace::in_doubt). One that is only queued doesn't count,
+    /// nor one that was refused.
     async fn invited_recipients(
         &mut self,
         account: AccountId,

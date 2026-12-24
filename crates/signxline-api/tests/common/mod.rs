@@ -1105,6 +1105,7 @@ fault_signing_tx! {
     settle_lost_codes(at: &RecipientAt, now: OffsetDateTime) -> Result<LostCodes, StoreError>;
     recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
+    refuse_mail(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;

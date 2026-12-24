@@ -26,12 +26,16 @@ pub use templates::{Vars, render};
 /// code if there is one, and holds nothing of the mail.
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum MailError {
-    /// A later attempt can work.
+    /// The receiver doesn't have it. A later attempt can work.
     #[error("{0}")]
     Retry(String),
-    /// This mail will never be accepted.
+    /// Nor will they get it: this mail will never be accepted.
     #[error("{0}")]
     Permanent(String),
+    /// The receiver may have it: the content was on its way, and no answer to
+    /// it came back. A later attempt can work.
+    #[error("{0}")]
+    Unknown(String),
 }
 
 #[async_trait]
@@ -41,8 +45,8 @@ pub trait Mailer: Send + Sync {
     /// that comes twice.
     fn message_id(&self, mail: Uuid) -> String;
 
-    /// `Ok` once the mail is handed over. After an error the receiver may have
-    /// it all the same, for example when the server's last answer is lost.
+    /// `Ok` once the mail is handed over. Of the errors only
+    /// [`MailError::Unknown`] leaves open whether it is.
     async fn send(&self, message: &Message) -> Result<(), MailError>;
 }
 

@@ -970,7 +970,7 @@ impl SigningTx for SqliteTx {
 
     async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {MAIL_COLUMNS}, m.address_hash, m.attempted, r.email, e.account_id AS at_account,
+            "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt, r.email, e.account_id AS at_account,
                     e.id AS at_envelope
              FROM email_outbox m
              LEFT JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
@@ -997,17 +997,28 @@ impl SigningTx for SqliteTx {
             account: id(&row.try_get::<String, _>("at_account")?)?,
             envelope: id(&row.try_get::<String, _>("at_envelope")?)?,
             same_address,
-            attempted: row.try_get("attempted")?,
+            in_doubt: row.try_get::<i64, _>("in_doubt")? > 0,
         }))
     }
 
     async fn begin_mail(&mut self, mail: Uuid) -> Result<bool, StoreError> {
-        let done =
-            sqlx::query("UPDATE email_outbox SET attempted = TRUE WHERE id = ?1 AND status = ?2")
-                .bind(mail.to_string())
-                .bind(MailStatus::Queued.as_str())
-                .execute(&mut *self.tx)
-                .await?;
+        let done = sqlx::query(
+            "UPDATE email_outbox SET in_doubt = in_doubt + 1 WHERE id = ?1 AND status = ?2",
+        )
+        .bind(mail.to_string())
+        .bind(MailStatus::Queued.as_str())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn refuse_mail(&mut self, mail: Uuid) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE email_outbox SET in_doubt = in_doubt - 1 WHERE id = ?1 AND in_doubt > 0",
+        )
+        .bind(mail.to_string())
+        .execute(&mut *self.tx)
+        .await?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -1047,11 +1058,13 @@ impl SigningTx for SqliteTx {
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
              JOIN envelope e ON e.id = r.envelope_id
-             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3 AND m.attempted",
+             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3
+               AND (m.status = ?4 OR m.in_doubt > 0)",
         )
         .bind(account.to_string())
         .bind(envelope.to_string())
         .bind(mail_kind(MailKind::Invitation))
+        .bind(MailStatus::Sent.as_str())
         .fetch_all(&mut *self.tx)
         .await?;
         let mut invited = HashSet::new();

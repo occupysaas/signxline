@@ -38,8 +38,9 @@ use crate::session::own_or;
 use crate::state::SigningState;
 
 /// Sends the mail of `job`. One that is gone or has ended is done; one that no
-/// longer applies is dropped. After the last attempt the mail is given up, once,
-/// which its envelope's trail says.
+/// longer applies is dropped. After the last attempt the mail is given up, once.
+/// The envelope's trail says so, and whether the mail may have arrived: by this
+/// attempt or an earlier one.
 pub async fn run(
     state: &SigningState,
     mailer: &dyn Mailer,
@@ -54,6 +55,13 @@ pub async fn run(
     let failure = match send(state, mailer, id, now).await {
         Ok(()) => return Ok(()),
         Err(Failure::NotSent(failure)) => failure,
+        Err(Failure::Refused(failure)) => {
+            // By itself: it is true whatever becomes of the mail.
+            if let Err(e) = refused(state, id).await {
+                tracing::warn!(mail = %id, error = %e, "a refused mail stays in doubt");
+            }
+            failure
+        }
         // It hasn't failed. After the last attempt `settle_failed` ends it.
         Err(Failure::NotRecorded(e)) => {
             tracing::warn!(mail = %id, error = %e, "a mail that was sent could not be recorded");
@@ -72,8 +80,10 @@ pub async fn run(
 
 /// Why a mail isn't recorded as sent.
 enum Failure {
-    /// The mail server hasn't taken it, as far as one can tell.
+    /// It wasn't handed over, or nobody knows whether the mail server has it.
     NotSent(JobFailure),
+    /// The mail server hasn't taken it from this attempt, for certain.
+    Refused(JobFailure),
     /// It has.
     NotRecorded(StoreError),
 }
@@ -93,11 +103,7 @@ pub async fn settle_failed(state: &SigningState, now: OffsetDateTime) -> Result<
     tx.rollback().await.map_err(retry)?;
     let mut settled = 0;
     for mail in mails {
-        let how = |held: &Held| match held.attempted {
-            true => MailEnd::Unconfirmed,
-            false => MailEnd::Failed,
-        };
-        match end(state, mail.id, how, now).await {
+        match give_up(state, mail.id, now).await {
             Ok(ended) => settled += u64::from(ended),
             Err(e) => tracing::warn!(mail = %mail.id, error = %e, "a mail stays unsettled"),
         }
@@ -114,8 +120,8 @@ struct Held {
     /// The mail is to the sender, or to an address that is still the
     /// recipient's.
     same_address: bool,
-    /// It was handed over before, or may have been.
-    attempted: bool,
+    /// An earlier attempt may have been taken.
+    in_doubt: bool,
     /// Whoever may have got an invitation at the address they have now.
     invited: HashSet<RecipientIdGuid>,
 }
@@ -155,7 +161,7 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
         mail: place.mail,
         same_address: place.same_address,
         invited: tx.invited_recipients(account.id, place.envelope).await?,
-        attempted: place.attempted,
+        in_doubt: place.in_doubt,
         account,
         envelope,
     }))
@@ -197,18 +203,23 @@ impl Held {
         }
     }
 
-    /// Ends the mail and records how. False if it had ended.
+    /// How the mail ends if it isn't sent any more.
+    fn given_up(&self) -> MailEnd {
+        match self.in_doubt {
+            true => MailEnd::Unconfirmed,
+            false => MailEnd::Failed,
+        }
+    }
+
+    /// Ends the mail as `status` and records how. False if it had ended.
     async fn finish(
         &self,
         tx: &mut (dyn Tx + '_),
         state: &SigningState,
+        status: MailStatus,
         end: MailEnd,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        let status = match end {
-            MailEnd::Sent => MailStatus::Sent,
-            MailEnd::Failed | MailEnd::Unconfirmed => MailStatus::Failed,
-        };
         if !tx.finish_mail(self.mail.id, status).await? {
             return Ok(false);
         }
@@ -241,7 +252,15 @@ async fn send(
         return Ok(());
     };
     if !held.applies() {
-        let dropped = tx.finish_mail(id, MailStatus::Dropped).await;
+        // One that nobody got needs no word.
+        let dropped = match held.in_doubt {
+            true => {
+                let end = MailEnd::Unconfirmed;
+                held.finish(&mut *tx, state, MailStatus::Dropped, end, now)
+                    .await
+            }
+            false => tx.finish_mail(id, MailStatus::Dropped).await,
+        };
         dropped.map_err(retry)?;
         return Ok(tx.commit().await.map_err(retry)?);
     }
@@ -260,8 +279,8 @@ async fn send(
             (to, link)
         }
     };
-    // Before the mail goes out: a link that arrives must open, and whoever
-    // finds the mail unsettled must know that it may have arrived.
+    // Before the mail goes out: a link that arrives must open, and if nobody
+    // learns the result, the mail may have arrived.
     tx.begin_mail(id).await.map_err(retry)?;
     tx.commit().await.map_err(retry)?;
 
@@ -298,13 +317,14 @@ async fn send(
     });
     let mail = render(held.mail.kind, address, &vars, mailer.message_id(id));
     mailer.send(&mail).await.map_err(|e| match e {
-        MailError::Retry(e) => JobFailure::Retry(e),
-        MailError::Permanent(e) => JobFailure::Permanent(e),
+        MailError::Retry(e) => Failure::Refused(JobFailure::Retry(e)),
+        MailError::Permanent(e) => Failure::Refused(JobFailure::Permanent(e)),
+        MailError::Unknown(e) => Failure::NotSent(JobFailure::Retry(e)),
     })?;
 
     // Sending may have taken minutes.
     let now = now_millis(&*state.api.oauth.clock);
-    end(state, id, |_| MailEnd::Sent, now)
+    end(state, id, true, now)
         .await
         .map_err(Failure::NotRecorded)?;
     Ok(())
@@ -329,26 +349,36 @@ async fn link(
     Ok(state.config.link(token.expose()))
 }
 
-/// Gives the mail up after its last attempt failed.
-async fn give_up(state: &SigningState, id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError> {
-    end(state, id, |_| MailEnd::Failed, now).await
+/// Takes back the attempt that the mail server has just refused.
+async fn refused(state: &SigningState, id: Uuid) -> Result<(), StoreError> {
+    let mut tx = state.api.store.begin().await?;
+    tx.refuse_mail(id).await?;
+    tx.commit().await
 }
 
-/// Ends the mail if it is still queued, as `how` says.
+/// Gives the mail up if it is still queued.
+async fn give_up(state: &SigningState, id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError> {
+    end(state, id, false, now).await
+}
+
+/// Ends the mail if it is still queued: as sent, or given up.
 async fn end(
     state: &SigningState,
     id: Uuid,
-    how: impl FnOnce(&Held) -> MailEnd + Send,
+    sent: bool,
     now: OffsetDateTime,
 ) -> Result<bool, StoreError> {
     let mut tx = state.api.store.begin().await?;
     let Some(held) = hold(&mut *tx, id).await? else {
         return Ok(false);
     };
-    let end = how(&held);
-    let ended = held.finish(&mut *tx, state, end, now).await?;
+    let (status, end) = match sent {
+        true => (MailStatus::Sent, MailEnd::Sent),
+        false => (MailStatus::Failed, held.given_up()),
+    };
+    let ended = held.finish(&mut *tx, state, status, end, now).await?;
     tx.commit().await?;
-    if ended && end != MailEnd::Sent {
+    if ended && !sent {
         tracing::warn!(mail = %id, result = ?end, "a mail is given up");
     }
     Ok(ended)

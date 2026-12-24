@@ -16,10 +16,10 @@ use crate::write::{Target, Writer, append_audit, audit_effect};
 pub enum MailEnd {
     /// The mail server has taken it.
     Sent,
-    /// It is given up.
+    /// It is given up, and each attempt was refused.
     Failed,
-    /// It is given up too, but was handed over without the result being
-    /// recorded: it may have arrived.
+    /// It is given up or no longer applies, and the result of an attempt isn't
+    /// known: it may have arrived.
     Unconfirmed,
 }
 

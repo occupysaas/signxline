@@ -125,8 +125,9 @@ CREATE INDEX adopted_signature_recipient ON adopted_signature (recipient_guid);
 
 -- The mails: to a recipient, or to the envelope's sender. No link and no text:
 -- both are made when a mail is sent. `address_hash` tells whether a recipient
--- still has the address the mail was queued for. `attempted` is set before a
--- mail is handed over: from then on it may have arrived.
+-- still has the address the mail was queued for. `in_doubt` counts the attempts
+-- that may have been taken: one more when each starts, one less when it is
+-- refused. As long as it isn't 0, the mail may have arrived.
 CREATE TABLE email_outbox (
     id TEXT PRIMARY KEY,
     recipient_guid TEXT REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
@@ -134,7 +135,7 @@ CREATE TABLE email_outbox (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     address_hash BLOB,
-    attempted INTEGER NOT NULL DEFAULT 0,
+    in_doubt INTEGER NOT NULL DEFAULT 0,
     CHECK ((recipient_guid IS NULL) <> (envelope_id IS NULL)),
     CHECK ((recipient_guid IS NULL) = (address_hash IS NULL))
 );

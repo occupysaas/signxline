@@ -75,7 +75,19 @@ enum Step {
     SignIn,
     Sender,
     Recipient,
+    Data,
     Content,
+}
+
+impl Step {
+    /// The error of a step that got no answer it can use. Without one to the
+    /// content nobody knows whether the server has kept the mail.
+    fn unanswered(self, text: String) -> MailError {
+        match self {
+            Step::Content => MailError::Unknown(text),
+            _ => MailError::Retry(text),
+        }
+    }
 }
 
 impl fmt::Display for Step {
@@ -86,7 +98,7 @@ impl fmt::Display for Step {
             Step::SignIn => "signing in to the mail server",
             Step::Sender => "naming the sender to the mail server",
             Step::Recipient => "naming the recipient to the mail server",
-            Step::Content => "handing the mail to the mail server",
+            Step::Data | Step::Content => "handing the mail to the mail server",
         })
     }
 }
@@ -191,8 +203,8 @@ impl SmtpMailer {
             let reply = step(Step::Recipient, limit, connection.command(recipient)).await?;
             expect(Step::Recipient, &reply, PositiveCompletion)?;
         }
-        let reply = step(Step::Content, limit, connection.command(Data)).await?;
-        expect(Step::Content, &reply, PositiveIntermediate)?;
+        let reply = step(Step::Data, limit, connection.command(Data)).await?;
+        expect(Step::Data, &reply, PositiveIntermediate)?;
         let content = mail.formatted();
         let limit = self.options.content_timeout;
         let reply = step(Step::Content, limit, connection.message(&content)).await?;
@@ -224,7 +236,7 @@ async fn step<T>(
 ) -> Result<T, MailError> {
     match tokio::time::timeout(limit, work).await {
         Ok(done) => done.map_err(|e| failure(step, &e)),
-        Err(_) => Err(MailError::Retry(format!("{step}: no answer in time"))),
+        Err(_) => Err(step.unanswered(format!("{step}: no answer in time"))),
     }
 }
 
@@ -247,13 +259,13 @@ fn failure(step: Step, error: &Error) -> MailError {
             text += &format!(" {class}.{subject}.{detail}");
         }
         return match step {
-            Step::Recipient | Step::Content if error.is_permanent() && !settings => {
+            Step::Recipient | Step::Data | Step::Content if error.is_permanent() && !settings => {
                 MailError::Permanent(text)
             }
             _ => MailError::Retry(text),
         };
     }
-    MailError::Retry(match step {
+    step.unanswered(match step {
         // From the network or TLS, before anything about a mail was said: for
         // example that the certificate isn't trusted.
         Step::Connect | Step::StartTls if !error.is_response() => format!("{step}: {error}"),
@@ -276,13 +288,12 @@ fn enhanced_code(error: &Error) -> Option<[u16; 3]> {
     numbers.next().is_none().then_some(code)
 }
 
-/// A positive reply of the wrong class belongs to another command.
+/// A positive reply of the wrong class belongs to another command, so it is no
+/// answer.
 fn expect(step: Step, reply: &Response, severity: Severity) -> Result<(), MailError> {
     if reply.code().severity == severity {
         return Ok(());
     }
     let code = reply.code();
-    Err(MailError::Retry(format!(
-        "{step}: unexpected answer {code}"
-    )))
+    Err(step.unanswered(format!("{step}: unexpected answer {code}")))
 }

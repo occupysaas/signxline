@@ -194,6 +194,13 @@ async fn replies_decide_about_a_retry() {
             permanent,
             "{command} {reply}: {error:?}"
         );
+        // A refusal is a definite no, and so is anything before the content.
+        let unknown = (command, reply) == (".", "354 ben@example.test");
+        assert_eq!(
+            matches!(error, MailError::Unknown(_)),
+            unknown,
+            "{command} {reply}: {error:?}"
+        );
         if [ECHO_4, ECHO_5].contains(&reply) {
             assert!(
                 error.to_string().contains(&reply[..3]),
@@ -239,11 +246,15 @@ async fn a_failed_sign_in_says_why() {
 
 /// Nobody knows then whether the server kept the mail, so it goes again.
 #[tokio::test]
-async fn a_connection_lost_after_the_content_is_a_retry() {
-    let server = Server::start(Script::new(Tls::None).reply(".", HANG_UP)).await;
-    let error = server.mailer(Tls::None).send(&message()).await.unwrap_err();
-    assert!(matches!(error, MailError::Retry(_)), "{error:?}");
-    assert_eq!(server.seen().mails.len(), 1);
+async fn a_connection_lost_after_the_content_leaves_it_open() {
+    for (command, taken) in [("DATA", 0), (".", 1)] {
+        let server = Server::start(Script::new(Tls::None).reply(command, HANG_UP)).await;
+        let error = server.mailer(Tls::None).send(&message()).await.unwrap_err();
+        let unknown = matches!(error, MailError::Unknown(_));
+        assert_eq!(unknown, taken == 1, "{command}: {error:?}");
+        assert!(!matches!(error, MailError::Permanent(_)));
+        assert_eq!(server.seen().mails.len(), taken);
+    }
 }
 
 #[tokio::test]
@@ -266,7 +277,11 @@ async fn a_silent_server_is_given_up() {
         let mailer = SmtpMailer::new(&config, options).unwrap();
         let sent = tokio::time::timeout(Duration::from_secs(20), mailer.send(&message())).await;
         let error = sent.expect("the mailer's own limit").unwrap_err();
-        assert!(matches!(error, MailError::Retry(_)), "{command}: {error:?}");
+        let as_wanted = match command {
+            "." => matches!(error, MailError::Unknown(_)),
+            _ => matches!(error, MailError::Retry(_)),
+        };
+        assert!(as_wanted, "{command}: {error:?}");
         assert!(
             error.to_string().contains("no answer"),
             "{command}: {error}"

@@ -2120,12 +2120,12 @@ pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
     let to_sender = MailTarget::Sender(s.envelope.id);
     let old = s.queue(to_first, MailKind::Invitation).await;
     let sender = s.queue(to_sender, MailKind::Declined).await;
-    let place = |mail: &MailRow, same_address, attempted| MailPlace {
+    let place = |mail: &MailRow, same_address, in_doubt| MailPlace {
         mail: mail.clone(),
         account: s.envelope.account_id,
         envelope: s.envelope.id,
         same_address,
-        attempted,
+        in_doubt,
     };
     for mail in [&old, &sender] {
         let found = tx!(s, tx => tx.mail_place(mail.id));
@@ -2147,6 +2147,42 @@ pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
     }
 }
 
+/// A mail may have arrived from the start of an attempt until that is refused,
+/// or for good if nobody learns its result.
+pub(super) async fn a_refusal_takes_back_one_attempt(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let to_first = MailTarget::Recipient(s.first.recipient_id_guid);
+    let mail = s.queue(to_first, MailKind::Invitation).await;
+    let begin = async || assert!(tx!(s, tx => tx.begin_mail(mail.id)));
+    let refuse = async || tx!(s, tx => tx.refuse_mail(mail.id));
+    let in_doubt = async || {
+        let place = tx!(s, tx => tx.mail_place(mail.id)).unwrap();
+        assert_eq!(s.invited().await.len(), usize::from(place.in_doubt));
+        place.in_doubt
+    };
+    assert!(!in_doubt().await);
+    // Nothing to take back.
+    assert!(!refuse().await);
+    for _ in 0..2 {
+        begin().await;
+        assert!(in_doubt().await);
+        assert!(refuse().await);
+        assert!(!in_doubt().await);
+    }
+    // Two at once, or one whose result is lost and another.
+    begin().await;
+    begin().await;
+    assert!(refuse().await);
+    assert!(in_doubt().await);
+    // The other's comes after the mail has ended.
+    assert!(tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Failed)));
+    assert!(in_doubt().await);
+    assert!(refuse().await);
+    assert!(!in_doubt().await);
+    assert!(!refuse().await);
+    assert!(!tx!(s, tx => tx.refuse_mail(Uuid::new_v4())));
+}
+
 pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let (first, second) = (s.first.recipient_id_guid, s.second.recipient_id_guid);
@@ -2156,8 +2192,8 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
     s.queue(MailTarget::Sender(s.envelope.id), MailKind::Declined)
         .await;
     assert!(s.invited().await.is_empty());
-    // One that is queued has told them nothing. From the first attempt on it
-    // may have arrived: the server can take a mail and the answer get lost.
+    // One that is queued has told them nothing. From the start of an attempt
+    // it may have arrived: the server can take a mail and the answer get lost.
     let mail = s
         .queue(MailTarget::Recipient(second), MailKind::Invitation)
         .await;
@@ -2175,6 +2211,10 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
         assert_eq!(s.invited().await, HashSet::from([second]));
         assert!(tx!(s, tx => tx.finish_mail(mail.id, status)));
         assert_eq!(s.invited().await, HashSet::from([second]), "{status:?}");
+        // One that was sent has arrived, whatever came of another attempt.
+        assert!(tx!(s, tx => tx.refuse_mail(mail.id)));
+        let sent = status == MailStatus::Sent;
+        assert_eq!(s.invited().await.contains(&second), sent, "{status:?}");
     }
     s.remove(2).await;
     let mail = s
