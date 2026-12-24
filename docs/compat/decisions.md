@@ -159,7 +159,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `recycle_on_void` has no description. `PUT /envelopes/status` takes one
   of `from_date`, `envelope_ids` and `transaction_ids`. Most filters of
   the folder items are marked as reserved. No page says what a server that
-  lacks a feature should answer.
+  lacks a feature should answer. For `null` in a field of a recipient:
+  `docusign/code-examples-node` commit `079c5eb2`, under
+  `lib/eSignature/examples/`: `accessCodeAuthentication.js` line 97 and
+  `kbaAuthentication.js` line 97.
 - **Decision:** A documented field whose omission would change what is
   signed, who signs or how a signer is checked is refused with
   `NOT_IMPLEMENTED_IN_THIS_RELEASE`, which names the field. Every
@@ -174,7 +177,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `phoneAuthentication`, `smsAuthentication`,
     `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
-    All of the above count as sent whatever their value, `null` included.
+    All of the above count as sent whatever their value, an empty one too.
+    `null` counts as sent at the top level and in a recipient type. In a
+    field of a recipient it counts as not sent: it asks for no check, so
+    leaving it out drops nothing. Two published examples send
+    `smsAuthentication` as `null` beside the check that they do ask for.
   - **Refused only when the value asks for something.** `null`, `false`, an
     empty list or object, and a text that is blank or says `false` ask for
     nothing, so leaving them out changes nothing and they are accepted: a

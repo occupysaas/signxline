@@ -6,9 +6,11 @@
 //!   sending a different envelope. [`check_fields`] reads the raw JSON for
 //!   them before the definition is parsed into its typed form. There are two
 //!   groups, looked for one after the other.
-//! - The first group ([`REFUSED_FIELDS`]) is refused whatever the value: a
-//!   key counts as present when it is in the object, `null` included. The
-//!   first one found is named, in the order of [`REFUSED_FIELDS`]: the
+//! - The first group ([`REFUSED_FIELDS`]) is refused whatever the value, an
+//!   empty one too: a key counts as present when it is in the object, `null`
+//!   included. Only a field of a recipient ([`REFUSED_ON_RECIPIENT`]) that is
+//!   `null` counts as not sent: it asks for no check, so nothing is left out.
+//!   The first one found is named, in the order of [`REFUSED_FIELDS`]: the
 //!   top level, then the recipient types, then the fields of a recipient of
 //!   `signers`, `carbonCopies` or `certifiedDeliveries` (the last
 //!   [`SIGNER_ONLY`] of [`REFUSED_ON_RECIPIENT`] on a signer only: the
@@ -100,6 +102,7 @@ pub const REFUSED_RECIPIENT_TYPES: [&str; 10] = [
 /// how the recipient is authenticated and how the signature is made. The
 /// last [`SIGNER_ONLY`] of them are documented on a signer only: on a
 /// carbon copy or a certified delivery they are unknown fields, ignored.
+/// `null` in any of them counts as not sent.
 pub const REFUSED_ON_RECIPIENT: [&str; 8] = [
     "signingGroupId",
     "identityVerification",
@@ -165,6 +168,7 @@ pub const ASKED_ON_RECIPIENT: [&str; 11] = [
 pub const ASKED_SIGNER_ONLY: usize = 5;
 
 /// Every field refused whatever its value, in the order they are looked for.
+/// `null` in a field of [`REFUSED_ON_RECIPIENT`] counts as not sent.
 pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
@@ -389,6 +393,11 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
     IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
+/// True when the key is there with any value but `null`.
+fn present_unless_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<IgnoredAny>::deserialize(deserializer).map(|value| value.is_some())
+}
+
 /// Whether the value asks for something ([`Asks`]).
 fn asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     deserializer.deserialize_any(Asks { neutral: None })
@@ -568,21 +577,21 @@ impl RequestBody for RecipientsProbe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecipientProbe {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     signing_group_id: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     identity_verification: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     phone_authentication: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     sms_authentication: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     id_check_configuration_name: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     id_check_information_input: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     recipient_signature_providers: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     require_signer_certificate: bool,
     #[serde(default, deserialize_with = "asks_unless_email")]
     delivery_method: bool,
@@ -919,12 +928,20 @@ mod tests {
         assert_eq!(len, MAX_PAIRS);
     }
 
-    /// Each refused field, where it is documented, with a value and with
-    /// `null`.
+    /// Each refused field, where it is documented, with a value, empty ones,
+    /// and `null`, which only the fields of a recipient may have.
     #[test]
     fn each_refused_field_is_named() {
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
-            for value in [json!("x"), Value::Null] {
+            for value in [
+                json!("x"),
+                json!(""),
+                json!([]),
+                json!({}),
+                json!(false),
+                Value::Null,
+            ] {
+                let passes = i >= 14 && value.is_null();
                 let body = match i {
                     0..=3 => json!({ field: value }),
                     4..=13 => json!({"recipients": { field: value }}),
@@ -933,11 +950,12 @@ mod tests {
                     }
                     _ => json!({"recipients": {"signers": [{}, { field: value }]}}),
                 };
-                assert_eq!(
-                    check(body.clone()).unwrap_err(),
-                    ApiError::NotImplementedInThisRelease { field },
-                    "{body}"
-                );
+                let expected = if passes {
+                    Ok(vec![])
+                } else {
+                    Err(ApiError::NotImplementedInThisRelease { field })
+                };
+                assert_eq!(check(body.clone()), expected, "{body}");
             }
         }
     }
@@ -1082,10 +1100,13 @@ mod tests {
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate().skip(4) {
             let body = match i {
                 4..=13 => json!({ field: null }),
-                _ => json!({"signers": [{}, { field: null }]}),
+                _ => json!({"signers": [{}, { field: {} }]}),
             };
             let refused = ApiError::NotImplementedInThisRelease { field };
             assert_eq!(check(body), Some(refused));
+            if i > 13 {
+                assert_eq!(check(json!({"signers": [{}, { field: null }]})), None);
+            }
         }
         // The top-level fields of a definition are unknown here.
         assert_eq!(check(json!({"templateId": "x", "signers": null})), None);
@@ -1279,7 +1300,7 @@ mod tests {
         }
     }
 
-    /// The fields refused whatever their value are looked for first.
+    /// The fields refused with an empty value too are looked for first.
     #[test]
     fn asked_fields_come_after_the_others() {
         let body = json!({
@@ -1288,7 +1309,7 @@ mod tests {
             "documents": [{"remoteUrl": "x"}],
             "recipients": {
                 "signers": [{"deliveryMethod": "SMS"}],
-                "certifiedDeliveries": [{"idCheckInformationInput": null}],
+                "certifiedDeliveries": [{"idCheckInformationInput": {}}],
             },
         });
         assert_eq!(

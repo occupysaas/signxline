@@ -32,6 +32,7 @@
           ]
         },
         "AccessCode": "4711-made-up",
+        "smsAuthentication": null,
         "requireIdLookup": "false"
       }
     ]

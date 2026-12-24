@@ -15,14 +15,15 @@ use signxline_api::fields::{
     check_documents_fields, check_fields, check_recipients_fields, check_update_fields,
 };
 use signxline_core::envelope::EnvelopeStatus;
+use signxline_oauth::password::verify_password;
 
 const CREATE: &str = "Envelopes_PostEnvelopes";
 const UPDATE: (&str, Method) = ("Envelopes_PutEnvelope", Method::PUT);
 
 /// The body of the Node example `accessCodeAuthentication.js` (commit
 /// `079c5eb2`) with its field names, their case and its values where they
-/// matter; the texts and the document are our own. The example also sends
-/// `"smsAuthentication": null`, see [`node_body_with_a_null_sms_check`].
+/// matter; the texts and the document are our own. It sends
+/// `"smsAuthentication": null`, which asks for no check (D-0005).
 const NODE_ACCESS_CODE: &str = include_str!("fixtures/node-access-code.json");
 
 /// `POST /envelopes` with this text as the body.
@@ -65,7 +66,9 @@ async fn node_access_code_body() {
     assert_eq!(recipients[0].recipient_id, 1);
     assert_eq!(recipients[0].name, "Ada Signer");
     assert_eq!(recipients[0].email, "ada@example.test");
-    assert!(recipients[0].access_code_hash.is_some());
+    let code = recipients[0].access_code_hash.as_ref().unwrap();
+    assert!(verify_password(code, "4711-made-up"));
+    assert!(!verify_password(code, ""));
     let documents = e.read_documents(id).await;
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].document_id, 1);
@@ -73,16 +76,62 @@ async fn node_access_code_body() {
     assert_eq!(e.read_content(&documents[0]).await, b"%PDF-1.7\n%%EOF\n");
 }
 
-/// The rest of what the example sends. D-0005 refuses `smsAuthentication`
-/// whatever its value, `null` included, and D-0180 doesn't change that.
+/// `kbaAuthentication.js` sends the same, but for these fields of the signer.
+/// It asks for a check of who signs, so it is refused, and the message names
+/// that field, not the `null` beside it.
 #[tokio::test]
-async fn node_body_with_a_null_sms_check() {
+async fn node_knowledge_based_body() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let mut body: Value = serde_json::from_str(NODE_ACCESS_CODE).unwrap();
-    body["recipients"]["Signers"][0]["smsAuthentication"] = Value::Null;
+    let signer = body["recipients"]["Signers"][0].as_object_mut().unwrap();
+    signer.remove("AccessCode");
+    signer.insert("idCheckConfigurationName".to_owned(), json!("ID Check"));
+    signer.insert("requireIdLookup".to_owned(), json!("true"));
     let got = create(&e, &token, &body.to_string()).await;
     assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": idCheckConfigurationName"), "{message}");
+    assert_eq!(e.envelope_count().await, 0);
+}
+
+/// `null` in a field that says how a recipient is checked asks for no check
+/// (D-0005). Any other value is refused, an empty one too, in a create and in
+/// an update of a recipient.
+#[tokio::test]
+async fn a_null_check_of_a_recipient_passes() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &definition("created")).await;
+    let update = ("Recipients_PutRecipients", Method::PUT);
+    for field in REFUSED_ON_RECIPIENT {
+        for value in [
+            Value::Null,
+            json!({}),
+            json!([]),
+            json!(""),
+            json!({"a": "b"}),
+            json!("x"),
+        ] {
+            let mut new = definition("created");
+            new["recipients"]["signers"][0][field] = value.clone();
+            let recipients = new["recipients"].clone();
+            let created = create(&e, &token, &new.to_string()).await;
+            let updated = e
+                .on_envelope(update.clone(), id, "/recipients", &token, Some(&recipients))
+                .await;
+            if value.is_null() {
+                assert_eq!(created.0, StatusCode::CREATED, "{field}: {}", created.1);
+                assert_eq!(updated.0, StatusCode::OK, "{field}: {}", updated.1);
+                continue;
+            }
+            for got in [created, updated] {
+                assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+                let message = got.1["message"].as_str().unwrap();
+                assert!(message.ends_with(&format!(": {field}")), "{message}");
+            }
+        }
+    }
 }
 
 /// Every name of the JSON text `value` in capitals.
@@ -134,7 +183,7 @@ fn refused_fields_in_any_case() {
     }
     // The fields of a recipient on the lists of the other two types.
     for list in ["carbonCopies", "certifiedDeliveries"] {
-        let recipients = json!({ list: [{"signingGroupId": null}] });
+        let recipients = json!({ list: [{"signingGroupId": "x"}] });
         assert_refused(check_recipients, &recipients, "signingGroupId");
     }
     for field in REFUSED_FIELDS {
