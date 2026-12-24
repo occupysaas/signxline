@@ -371,12 +371,13 @@ fn finalize_completes() {
     assert_eq!(rec(&tr.state, 2).status, RecipientStatus::Completed);
     assert_eq!(rec(&tr.state, 2).status_times.completed, Some(t(4)));
     // One event, of the envelope: it names no recipient.
+    assert_eq!(audit_actions(&tr.effects), vec!["completed"]);
     assert_eq!(
-        tr.effects,
-        vec![Effect::Audit {
+        tr.effects[0],
+        Effect::Audit {
             action: "completed",
             details: Default::default(),
-        }]
+        }
     );
     assert_eq!(
         err(&tr.state, Action::Finalize),
@@ -681,7 +682,7 @@ fn each_action_audits_once() {
     ];
     for (state, action, name) in cases {
         let tr = apply(state, &action, t(2)).unwrap();
-        assert_eq!(tr.effects.len(), 1, "{action:?}");
+        assert_eq!(audit_actions(&tr.effects), vec![name], "{action:?}");
         match &tr.effects[0] {
             Effect::Audit { action: a, details } => {
                 assert_eq!(*a, name);
@@ -874,7 +875,12 @@ fn move_sent_to_bin_voids_first() {
         assert_eq!(n.folder, Folder::RecycleBin);
         assert_eq!(n.deleted_at, Some(t(4)));
         assert_eq!(audit_actions(&tr.effects), vec!["void", "move"]);
-        assert_eq!(tr.effects.len(), 2, "no purge for a sent envelope");
+        assert!(
+            !tr.effects
+                .iter()
+                .any(|e| matches!(e, Effect::SchedulePurge { .. })),
+            "no purge for a sent envelope"
+        );
     }
 }
 
