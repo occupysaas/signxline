@@ -119,6 +119,26 @@ for (const [scenario, changes] of Object.entries(WRONG)) {
   }
 }
 
+test("a wrong answer is told, also if the plain request would fail later", async (t) => {
+  const lost = [];
+  const note = (error) => lost.push(error);
+  process.on("unhandledRejection", note);
+  t.after(() => process.off("unhandledRejection", note));
+  for (const [scenario, changes] of Object.entries(WRONG)) {
+    const number = Number(scenario);
+    const { api, call } = world();
+    const wrongly = async (input) => {
+      const answer = structuredClone(await call(number)(input));
+      Object.values(changes)[0](answer.data);
+      return answer;
+    };
+    const get = () => new Promise((_, reject) => setTimeout(() => reject(new Error("too late")), 20));
+    await assert.rejects(runWithStandIn(number, wrongly, { ...api, get }), /^Error: the example/);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(lost, []);
+});
+
 test("scenario 13 fails if an envelope isn't where it must be, or isn't voided", async () => {
   const attempt = (change) => {
     const { api, call, state } = world();

@@ -343,6 +343,7 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
 // --- What is kept
 
 const GONE = "[removed]";
+const MOST_ROUNDS = 20;
 
 // Two layers. First the run's own secrets, by their exact values, however they
 // are written. Then patterns, for what the harness doesn't know. Patterns will
@@ -368,10 +369,13 @@ export function keySecrets(key) {
   return [key, ...lines.filter((line) => line.length >= SHORTEST_SECRET && !line.startsWith("-"))];
 }
 
-const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const NAMED = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'",
+  sol: "/", plus: "+", equals: "=", lowbar: "_", hyphen: "-", dash: "-", period: ".",
+};
 const ESCAPES = [
   [
-    /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos));/gi,
+    /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|sol|plus|equals|lowbar|hyphen|dash|period));/gi,
     (entity, decimal, hex, name) => {
       const code = decimal ? Number(decimal) : parseInt(hex, 16);
       return name ? NAMED[name.toLowerCase()] : code <= 0x10ffff ? String.fromCodePoint(code) : entity;
@@ -446,10 +450,19 @@ function undo(text, steps = UNDONE) {
   return { plain, from, to };
 }
 
+export const isLongEnough = (secret) => typeof secret === "string" && undo(secret).plain.length >= SHORTEST_SECRET;
+
+// Whether a form can be found in the replacement, or where some follow each
+// other. Then it would be found again and again.
+const isInGone = (form) => GONE.repeat(Math.ceil(form.length / GONE.length) + 1).includes(form);
+
 // What a secret is looked for as, after `undo`.
 function formsOf(secret) {
-  if (typeof secret !== "string" || undo(secret).plain.length < SHORTEST_SECRET) {
+  if (!isLongEnough(secret)) {
     throw new Error(`a secret to remove must be a text of at least ${SHORTEST_SECRET} characters`);
+  }
+  if (isInGone(undo(secret).plain)) {
+    throw new Error(`a secret to remove can't be a part of the replacement, ${GONE}`);
   }
   // As a form writes spaces.
   const forms = [secret, secret.replaceAll(" ", "+")];
@@ -463,7 +476,7 @@ function formsOf(secret) {
       forms.push(moved.slice(Math.ceil((offset * 8) / 6), Math.floor(((offset + bytes.length) * 8) / 6)));
     }
   }
-  return forms.map((form) => undo(form).plain).filter((form) => form.length >= SHORTEST_SECRET);
+  return forms.map((form) => undo(form).plain).filter((form) => form.length >= SHORTEST_SECRET && !isInGone(form));
 }
 
 function removeKnown(text, forms) {
@@ -589,15 +602,18 @@ const removePatterns = (text) =>
 function redactor(secrets) {
   const forms = new Set(secrets.flatMap(formsOf));
   return (text) => {
-    // What is removed can show a pattern in what is left. Each round leaves
-    // less, so this ends.
-    let last;
+    // What is removed can show a pattern or a secret in what is left, which can
+    // also begin or end within the replacement. Two rounds are usual.
     let clean = String(text);
-    do {
-      last = clean;
+    for (let round = 0; round < MOST_ROUNDS; round++) {
+      const last = clean;
       clean = removePatterns(removeKnown(last, forms));
-    } while (clean !== last);
-    return clean;
+      if (clean === last) {
+        return clean;
+      }
+    }
+    // Nobody knows what is still in it.
+    return GONE;
   };
 }
 

@@ -80,10 +80,11 @@ function same(what, found, wanted) {
 const pick = (names) => (value) => Object.fromEntries(names.map((name) => [name, value[name]]));
 const ids = (items) => (items ?? []).map(({ envelopeId }) => envelopeId);
 
-// The same check for what the example got and for what a plain request gets.
+// The same check for what the example got and for what a plain request gets. The
+// request starts only then: if the first check failed, nobody would wait for it.
 const both = async (data, read, check) => {
   check("the example", data);
-  check("a plain request", await read);
+  check("a plain request", await read());
 };
 const lastDay = () => `/envelopes?from_date=${new Date(Date.now() - 86_400_000).toISOString()}`;
 
@@ -92,20 +93,20 @@ const lastDay = () => `/envelopes?from_date=${new Date(Date.now() - 86_400_000).
 const CHECKS = {
   4: async ({ call, api, envelopeId }) => {
     const { data } = await call({});
-    await both(data, api.get(lastDay()), (who, { envelopes }) => {
+    await both(data, () => api.get(lastDay()), (who, { envelopes }) => {
       const found = (envelopes ?? []).filter((envelope) => envelope.envelopeId === envelopeId);
       same(`${who}: the envelope in the list`, found.map(({ status }) => status), ["sent"]);
     });
   },
   5: async ({ call, api, envelopeId }) => {
     const { data } = await call({ envelopeId });
-    await both(data, api.get(`/envelopes/${envelopeId}`), (who, envelope) =>
+    await both(data, () => api.get(`/envelopes/${envelopeId}`), (who, envelope) =>
       same(who, pick(["envelopeId", "status"])(envelope), { envelopeId, status: "sent" }),
     );
   },
   6: async ({ call, api, envelopeId, made }) => {
     const { data } = await call({ envelopeId });
-    await both(data, api.get(`/envelopes/${envelopeId}/recipients`), (who, recipients) => {
+    await both(data, () => api.get(`/envelopes/${envelopeId}/recipients`), (who, recipients) => {
       for (const kind of ["signers", "carbonCopies"]) {
         const names = ["email", "name", "recipientId", "routingOrder"];
         same(`${who}: ${kind}`, (recipients[kind] ?? []).map(pick(names)), made.recipients[kind].map(pick(names)));
@@ -114,7 +115,7 @@ const CHECKS = {
   },
   7: async ({ call, api, envelopeId, made }) => {
     const { data } = await call({ envelopeId });
-    await both(data, api.get(`/envelopes/${envelopeId}/documents`), (who, documents) => {
+    await both(data, () => api.get(`/envelopes/${envelopeId}/documents`), (who, documents) => {
       same(`${who}: the envelope`, documents.envelopeId, envelopeId);
       const names = pick(["documentId", "name"]);
       same(`${who}: the documents`, (documents.envelopeDocuments ?? []).map(names), made.documents.map(names));
@@ -122,7 +123,7 @@ const CHECKS = {
   },
   12: async ({ call, api, envelopeId }) => {
     const { data } = await call({ envelopeId });
-    await both(data, api.get(`/envelopes/${envelopeId}/custom_fields`), (who, { textCustomFields }) =>
+    await both(data, () => api.get(`/envelopes/${envelopeId}/custom_fields`), (who, { textCustomFields }) =>
       same(`${who}: the text fields`, (textCustomFields ?? []).map(pick(Object.keys(SALARY))), [SALARY]),
     );
   },
@@ -180,4 +181,16 @@ export function answerOf(stdout, status) {
     throw new Error(`the driver ended with status ${status}, after an answer`);
   }
   return answer;
+}
+
+// The links in what a driver said, whatever else is wrong with it.
+export function linksOf(stdout) {
+  return stdout.split("\n").flatMap((line) => {
+    try {
+      const url = JSON.parse(line)?.url;
+      return typeof url === "string" ? [url] : [];
+    } catch {
+      return [];
+    }
+  });
 }

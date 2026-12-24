@@ -51,7 +51,8 @@ function start(program, args, { env = process.env } = {}) {
 
 // Runs a program to its end and gives `{status, stdout, stderr}`. An exit status
 // other than 0 is an error, unless `check` is false; a program that can't be
-// started or takes longer than `timeout` always is one.
+// started or takes longer than `timeout` always is one. The error for the time
+// has what was said until then, as it was said, in `stdout` and `stderr`.
 export function run(program, args, { input = "", timeout = 60_000, check = true, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const child = start(program, args, options);
@@ -77,7 +78,7 @@ export function run(program, args, { input = "", timeout = 60_000, check = true,
       if (stopped) {
         reject(new Error(stopped));
       } else if (late) {
-        reject(new Error(`${name}: no end after ${timeout / 1000} s`));
+        reject(Object.assign(new Error(`${name}: no end after ${timeout / 1000} s`), { stdout, stderr }));
       } else if (check && status !== 0) {
         const last = lastWords(stderr.trim() ? stderr : stdout.toString());
         reject(new Error(`${name}: ${signal ?? `exit status ${status}`}: ${last}`));

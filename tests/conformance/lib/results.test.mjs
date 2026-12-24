@@ -574,7 +574,7 @@ const quotedPrintable = (text, size, end) =>
     .join(`=${end}`);
 
 test("the run's own secrets are removed, however they are written", () => {
-  for (const secret of [known, plain, token]) {
+  for (const secret of [known, plain, token, "a_b-c.d/e+f="]) {
     const once = encodeURIComponent(secret);
     const b64s = ["base64", "base64url"].map((kind) => Buffer.from(secret).toString(kind));
     const forms = {
@@ -601,6 +601,9 @@ test("the run's own secrets are removed, however they are written", () => {
       "quoted-printable, \\n": quotedPrintable(secret, 9, "\n"),
       "quoted-printable in JSON": quotedPrintable(secret, 5, "\\r\\n"),
       html: secret.replaceAll("/", "&#x2F;").replaceAll("+", "&#43;").replaceAll("=", "&#61;"),
+      "html names": secret.replaceAll("/", "&sol;").replaceAll("+", "&plus;").replaceAll("=", "&equals;")
+        .replaceAll("_", "&lowbar;").replaceAll("-", "&hyphen;"),
+      "html names, others": secret.replaceAll("-", "&dash;").replaceAll(".", "&period;"),
       "all html": [...secret].map((c) => `&#${c.codePointAt(0)};`).join(""),
     };
     for (const [what, form] of Object.entries(forms)) {
@@ -673,6 +676,20 @@ test("a text that was redacted stays as it is", () => {
     // `checkLogs` doesn't know the secrets.
     assert.equal(redact(once), once, JSON.stringify(text));
   }
+});
+
+test("redacting always ends", () => {
+  // In a process of its own, as nothing else could stop it.
+  const attempt = (text, secret) =>
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { redact } from ${JSON.stringify(new URL("results.mjs", import.meta.url).href)};
+      try { process.stdout.write(redact(${JSON.stringify(text)}, [${JSON.stringify(secret)}])); }
+      catch (error) { process.stdout.write("refused: " + error.message); }`], { encoding: "utf8", timeout: 5000 });
+  for (const secret of ["removed", "[removed]", "emoved]", "ed][remo", "ed] [remo"]) {
+    assert.match(attempt("x removed y [removed][removed]", secret), /^refused: .*replacement/, secret);
+  }
+  // Each round shows the secret once more. After too many, nothing is left.
+  assert.equal(attempt(`${"c".repeat(5000)}[removed]`, "c[remov"), "[removed]");
 });
 
 test("a report with many texts and secrets is written at once", (t) => {

@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -351,12 +351,47 @@ test("an image of another program than the checkout is refused, unless it is nam
   assert.equal(unknown.status, 2);
 });
 
+// Throws in the harness itself as soon as it makes the run's keys. No container
+// is needed: the `docker` in front only waits there.
+for (const [what, crash] of [
+  ["a rejection that nobody handles", "Promise.reject(error)"],
+  ["an exception that nobody catches", "setTimeout(() => { throw error; })"],
+]) {
+  test(`${what} ends the run in order`, async (t) => {
+    const harness = await harnessWith(t, "node", "true");
+    const [marker, crasher] = [join(harness.dir, "marker"), join(harness.dir, "crash.mjs")];
+    const link = "q7Vd-Tz0_kPmW2nXbY4cHsJfR9uLaE1oGiN5tQ3xZ8w";
+    writeFileSync(crasher, `import { existsSync } from "node:fs";
+      if (process.argv[1]?.endsWith("run.mjs")) {
+        const timer = setInterval(() => {
+          if (existsSync(${JSON.stringify(marker)})) {
+            clearInterval(timer);
+            const error = new Error("no answer from /s/${link}");
+            ${crash};
+          }
+        }, 50);
+        timer.unref();
+      }`);
+    const PATH = dockerInFront(harness.dir, `case "$*" in "run --rm"*) touch '${marker}'; exec sleep 60 ;; esac\nexec "$REAL" "$@"`);
+    const run = start(harness, { PATH, NODE_OPTIONS: `--import=${crasher}` });
+    const { status, out } = await run.ended;
+    assert.equal(status, 1, out);
+    assert.match(out, /no answer from \/s\/\[removed\]/);
+    assert.ok(!out.includes(link), out);
+    assertGone(run, harness);
+  });
+}
+
 test("missing images: exit 2 within 10 s, with the command to run", async (t) => {
   const harness = await harnessWith(t, "node", "true");
   const attempt = async (env, message) => {
+    // An older report must not be taken for one of this run.
+    const report = join(env.CONFORMANCE_CACHE ?? harness.cache, "report");
+    mkdirSync(report);
     const before = Date.now();
     const { status, out } = await start(harness, env).ended;
     assert.ok(Date.now() - before < 10_000);
+    assert.ok(!existsSync(report));
     assert.match(out, message);
     assert.equal(status, 2);
     assert.deepEqual(readdirSync(harness.temporary), []);

@@ -29,13 +29,14 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { BASE_PATH, connect } from "./lib/api.mjs";
+import { connect } from "./lib/api.mjs";
 import { readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
+import { driverOf } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
 import { keySecrets, kindOf, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
-import { answerOf, PEOPLE, runWithStandIn, WAITS } from "./lib/scenarios.mjs";
+import { runWithStandIn, WAITS } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -394,31 +395,6 @@ async function needClosedNetworks(project, services) {
   }
 }
 
-// Runs a language's driver for one scenario. `log` gets all that was said, and
-// `writeLog` removes the secrets from it. Those that only turn up here are kept
-// for that.
-function driverOf(project, language, scenario, app, token, log) {
-  return async (input) => {
-    const page = { account: app.account, basePath: BASE_PATH, returnUrl: "http://localhost:3000/ds-return" };
-    const all = { ...page, ...PEOPLE, ...input };
-    log(`driver ${scenario} ${JSON.stringify(all)}`);
-    if (input.accessCode) {
-      keep(input.accessCode);
-    }
-    const command = ["driver", String(scenario), JSON.stringify({ ...all, token })];
-    const { status, stdout, stderr } = await run("docker", ["exec", `${project}-${language}-1`, ...command], {
-      check: false,
-      timeout: 120_000,
-    });
-    log(`${stdout}${stderr}`);
-    const answer = answerOf(stdout.toString(), status);
-    if (answer.url) {
-      keep(new URL(answer.url).pathname.split("/").at(-1));
-    }
-    return answer;
-  };
-}
-
 // One cell of the report, and the text of its log if it was run.
 async function runCell(project, scenario, language, app, api) {
   const why = hasRunner(language) ? WAITS[scenario] : "its examples have no image to run in yet";
@@ -428,13 +404,14 @@ async function runCell(project, scenario, language, app, api) {
   const lines = [];
   const log = (line) => lines.push(line.trimEnd());
   const start = Date.now();
+  const call = driverOf(`${project}-${language}-1`, scenario, { account: app.account, token: api.token, log });
   let result = "pass";
   let reason = "";
   try {
-    await runWithStandIn(scenario, driverOf(project, language, scenario, app, api.token, log), api);
+    await runWithStandIn(scenario, call, api);
     log("Every check passed.");
   } catch (error) {
-    if (signalled) {
+    if (signalled || crashed) {
       throw error;
     }
     result = "fail";
@@ -481,13 +458,13 @@ function tell(found, languages, program) {
 }
 
 async function runScenarios(languages, scenario) {
+  // First of all: no older one may pass for the report of this run.
+  await rm(report, { recursive: true, force: true });
   if (process.platform !== "linux") {
     throw new CannotStart("A run needs Linux: it proves the isolation with an address of the containers' host.");
   }
   const pins = await readPins();
   const images = await findImages(languages, pins);
-  // No older one may pass for the report of this run.
-  await rm(report, { recursive: true, force: true });
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
   // Only its owner can enter it.
   const dir = await mkdtemp(join(tmpdir(), `${project}-`));
@@ -549,6 +526,9 @@ async function runScenarios(languages, scenario) {
     // Once more, before any result is told: a container could have been given
     // another network in the meantime.
     await needClosedNetworks(project, services);
+    if (crashed) {
+      throw new Error("stopped");
+    }
     const found = {
       pins,
       sources,
@@ -567,6 +547,7 @@ async function runScenarios(languages, scenario) {
 // --- Stopping
 
 let signalled = null;
+let crashed = false;
 let cleaning = false;
 let uncleaned = false;
 
@@ -611,6 +592,20 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     if (!signalled && !cleaning) {
       signalled = signal;
       console.error("Stopping, and removing what this run made.");
+      stopAll("stopped");
+    }
+  });
+}
+// A mistake in the harness. Node would end at once, print it as it is, and leave
+// the containers and the keys.
+for (const event of ["uncaughtException", "unhandledRejection"]) {
+  process.on(event, (error) => {
+    crashed = true;
+    // For one that comes after everything else.
+    process.exitCode = 1;
+    console.error(hide(`FAILED  a mistake in the harness: ${error?.stack ?? error}`));
+    // The clean-up needs its own programs.
+    if (!cleaning) {
       stopAll("stopped");
     }
   });
@@ -667,13 +662,13 @@ try {
     process.exitCode = await runScenarios(what.languages, what.scenario);
   }
 } catch (error) {
-  if (!signalled) {
+  if (!signalled && !crashed) {
     console.error(hide(error instanceof Failed ? `FAILED  ${error.message}` : error.message));
   }
   process.exitCode = error instanceof CannotStart ? 2 : 1;
 }
 if (signalled) {
   process.exitCode = 128 + constants.signals[signalled];
-} else if (uncleaned) {
+} else if (uncleaned || crashed) {
   process.exitCode = 1;
 }
