@@ -4,16 +4,25 @@
 //! recipients, its documents and its custom fields as the caller may see them
 //! (spec §7.3, D-0130), lets a pure function decide on a [`Change`], and
 //! writes the envelope's row with a compare-and-set on its `version`, then
-//! what changes of its recipients, its documents and its custom fields, then
-//! one audit event per effect and the deliveries of its Connect events, and
-//! commits. So two concurrent writes cannot
-//! both win, and the audit chain cannot fork.
+//! what changes of its recipients, its documents and its custom fields, what a
+//! signer's change does to their signing rows, then one audit event per
+//! effect, the mails the change causes (Plan 1.5 spec §7.4) and the deliveries
+//! of its Connect events, and commits. So two concurrent writes cannot both
+//! win, and the audit chain cannot fork.
+//!
+//! Users and signing recipients share it ([`Writer`]). A recipient reads as the
+//! envelope's sender, and has a narrower right: each run first checks that
+//! their session still holds, and stops with [`WriteError::SessionOver`] if
+//! it doesn't. The function then works out from the same rows which step they
+//! are at. A [`Fresh`] holds more than a recipient may see, and never leaves
+//! the server.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
 //! locks the envelope's row ahead of its children's, the order the purge
-//! takes them in too, and a loser has written nothing yet. The store's
-//! compare-and-set is only ever run after a read with the caller's `Viewer`
-//! in the same transaction.
+//! takes them in too, and a loser has written nothing yet. For a recipient,
+//! whose row and session are locked for the check, the envelope's row is
+//! locked before that. The store's compare-and-set is only ever run after a
+//! read with the writer's `Viewer` in the same transaction.
 //!
 //! A write that loses is rolled back. [`Retry::Fresh`] runs the function again
 //! on fresh rows, up to [`ATTEMPTS`] times in all, and then answers
@@ -30,22 +39,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use signxline_core::EnvelopeId;
+use serde_json::{Value, json};
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
 use signxline_core::connect::net_events;
 use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
 };
+use signxline_core::mail::{MailRecipient, MailSide, MailTo, mails};
+use signxline_core::{EnvelopeId, UserId};
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, Tx,
+    Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, CustomFieldRow, DELIVER_MAIL_KIND,
+    DELIVER_MAIL_MAX_ATTEMPTS, DocumentRow, EnvelopeRow, MailRow, MailStatus, MailTarget, NewJob,
+    RecipientRow, SessionGrant, SigningSessionRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::connect;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
-use crate::guard::Caller;
 use crate::intake;
 use crate::state::ApiState;
 
@@ -57,7 +70,7 @@ const ATTEMPTS: u32 = 10;
 const RETRY_WAIT: Duration = Duration::from_millis(5);
 
 /// What happens to a write that loses its compare-and-set.
-pub(crate) enum Retry {
+pub enum Retry {
     /// Again from a fresh read, up to [`ATTEMPTS`] runs, then
     /// `ENVELOPE_INVALID_STATUS`.
     Fresh,
@@ -68,9 +81,12 @@ pub(crate) enum Retry {
 
 /// Why a write did not succeed. Nothing was written, except that after
 /// [`WriteError::AtCommit`] it is not known.
-pub(crate) enum WriteError {
+#[derive(Debug)]
+pub enum WriteError {
     /// The envelope has another version than expected.
     Lost,
+    /// The recipient's session doesn't hold any more.
+    SessionOver,
     /// The change was refused, or a fault before `commit` was called.
     Refused(ApiError),
     /// `commit` was called and failed: the change may have been applied.
@@ -86,35 +102,66 @@ impl From<ApiError> for WriteError {
 impl From<WriteError> for ApiError {
     fn from(e: WriteError) -> Self {
         match e {
-            WriteError::Lost => ApiError::EnvelopeInvalidStatus,
+            // No operation of this API writes with a session.
+            WriteError::Lost | WriteError::SessionOver => ApiError::EnvelopeInvalidStatus,
             WriteError::Refused(e) | WriteError::AtCommit(e) => e,
         }
     }
 }
 
+/// Who writes: a user, or a recipient who signs.
+pub struct Writer {
+    pub account: Account,
+    /// What SQL limits every read and write to.
+    pub viewer: Viewer,
+    /// Who the audit events name.
+    pub actor: Actor,
+    /// The session of a recipient who signs, checked in every write.
+    pub signer: Option<SessionGrant>,
+}
+
+impl Writer {
+    /// The recipient `name` who signs in the session of `grant` an envelope
+    /// that `sender` sent.
+    pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
+        Writer {
+            account,
+            viewer: Viewer {
+                user: sender,
+                admin: false,
+            },
+            actor: Actor::Recipient {
+                guid: grant.at.guid,
+                name: name.to_owned(),
+            },
+            signer: Some(grant),
+        }
+    }
+}
+
 /// Who writes which envelope, when and from where.
-pub(crate) struct Target<'a> {
-    pub(crate) state: &'a ApiState,
-    pub(crate) caller: &'a Caller,
-    pub(crate) envelope_id: EnvelopeId,
+pub struct Target<'a> {
+    pub state: &'a ApiState,
+    pub writer: &'a Writer,
+    pub envelope_id: EnvelopeId,
     /// The time the write records, in whole milliseconds: that of the
     /// request, or the one after its slow work ([`Target::stamp`], and for a
     /// send the one after its preparation).
-    pub(crate) now: OffsetDateTime,
-    pub(crate) client_ip: Option<String>,
+    pub now: OffsetDateTime,
+    pub client_ip: Option<String>,
 }
 
 impl<'a> Target<'a> {
     /// The target of a request that came in now.
-    pub(crate) fn new(
+    pub fn new(
         state: &'a ApiState,
-        caller: &'a Caller,
+        writer: &'a Writer,
         envelope_id: EnvelopeId,
         client_ip: Option<String>,
     ) -> Target<'a> {
         Target {
             state,
-            caller,
+            writer,
             envelope_id,
             now: now_millis(&*state.oauth.clock),
             client_ip,
@@ -124,23 +171,32 @@ impl<'a> Target<'a> {
     /// Takes the time anew. For right before the write, after work that may
     /// be slow (a hash, a blob): another request may have written meanwhile,
     /// and the times an envelope records must not run backwards.
-    pub(crate) fn stamp(&mut self) {
+    pub fn stamp(&mut self) {
         self.now = now_millis(&*self.state.oauth.clock);
     }
 }
 
 /// An envelope as it is now, read in one transaction.
-pub(crate) struct Fresh {
-    pub(crate) envelope: EnvelopeRow,
-    pub(crate) recipients: Vec<RecipientRow>,
-    pub(crate) documents: Vec<DocumentRow>,
-    pub(crate) custom_fields: Vec<CustomFieldRow>,
+pub struct Fresh {
+    pub envelope: EnvelopeRow,
+    pub recipients: Vec<RecipientRow>,
+    /// By order, then ID. Like every list a signer's content revision is made
+    /// of, always in the same order.
+    pub documents: Vec<DocumentRow>,
+    pub custom_fields: Vec<CustomFieldRow>,
+    /// The signer's session as the write that is running found it. None for a
+    /// user, and none outside a write.
+    pub session: Option<SigningSessionRow>,
+    /// What the signer has saved so far, by field ID. Empty for a user.
+    pub signing_values: Vec<(Uuid, Value)>,
+    /// The signer's adoptions, newest first. Empty for a user.
+    pub adopted: Vec<AdoptedSignatureRow>,
 }
 
 impl Fresh {
     /// [`Fresh::read`] in a transaction of its own, which ends before this
     /// returns.
-    pub(crate) async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
+    pub async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
         let mut tx = target.state.store.begin().await.map_err(store_error)?;
         let fresh = Fresh::read(&mut *tx, target).await?;
         tx.rollback().await.map_err(store_error)?;
@@ -149,12 +205,9 @@ impl Fresh {
 
     /// Reads the target in `tx`. One the caller may not see is
     /// `ENVELOPE_DOES_NOT_EXIST`, as one that does not exist (D-0130).
-    pub(crate) async fn read(
-        tx: &mut (dyn Tx + '_),
-        target: &Target<'_>,
-    ) -> Result<Fresh, ApiError> {
-        let account = target.caller.account.id;
-        let viewer = target.caller.viewer;
+    pub async fn read(tx: &mut (dyn Tx + '_), target: &Target<'_>) -> Result<Fresh, ApiError> {
+        let account = target.writer.account.id;
+        let viewer = target.writer.viewer;
         let envelope = tx
             .get_envelope(account, target.envelope_id, &viewer)
             .await
@@ -172,17 +225,29 @@ impl Fresh {
             .custom_fields(account, &viewer, target.envelope_id)
             .await
             .map_err(store_error)?;
+        let (signing_values, adopted) = match &target.writer.signer {
+            Some(grant) => (
+                tx.signing_values(&grant.at).await.map_err(store_error)?,
+                tx.adopted_signatures(&grant.at)
+                    .await
+                    .map_err(store_error)?,
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         Ok(Fresh {
             envelope,
             recipients,
             documents,
             custom_fields,
+            session: None,
+            signing_values,
+            adopted,
         })
     }
 
     /// The change that changes nothing, for a function that goes through the
     /// items of a request to add to.
-    pub(crate) fn unchanged(&self) -> Change<()> {
+    pub fn unchanged(&self) -> Change<()> {
         let transition = Transition {
             state: self.state(),
             effects: Vec::new(),
@@ -215,7 +280,7 @@ impl Fresh {
     }
 
     /// The state the core's rules run on.
-    pub(crate) fn state(&self) -> EnvelopeState {
+    pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
             status: row.status,
@@ -278,17 +343,36 @@ pub(crate) enum CustomFieldWrite {
     Delete(u32),
 }
 
+/// What a signer's change writes besides the envelope's rows.
+pub struct SigningChange {
+    /// The signer's own row, as it will be.
+    pub recipient: RecipientRow,
+    /// The values they finished with, by field ID. The saved ones are then
+    /// deleted, in the same transaction.
+    pub values: Option<BTreeMap<Uuid, Value>>,
+    pub session: SessionChange,
+}
+
+/// What becomes of the signer's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionChange {
+    Keep,
+    /// It may only read from now on.
+    ReadOnly,
+    End,
+}
+
 /// What a write does to an envelope. One without events writes nothing: the
 /// envelope keeps its version.
-pub(crate) struct Change<T> {
+pub struct Change<T> {
     /// The effects in order, each with the envelope's status after it.
-    pub(crate) events: Vec<(Effect, EnvelopeStatus)>,
+    pub events: Vec<(Effect, EnvelopeStatus)>,
     /// Whether [`take`](Self::take) made it of several transitions. Their
     /// Connect events are then those of the whole (`net_events`).
     several: bool,
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
-    pub(crate) state: EnvelopeState,
+    pub state: EnvelopeState,
     /// The new subject, when it changes. The core does not know it.
     pub(crate) email_subject: Option<String>,
     /// The new blurb, when it changes.
@@ -306,13 +390,18 @@ pub(crate) struct Change<T> {
     pub(crate) documents: Vec<DocumentWrite>,
     /// The writes of custom fields, in order.
     pub(crate) custom_fields: Vec<CustomFieldWrite>,
+    /// Only with a [`Writer::signer`], whose recipient it must be.
+    pub signing: Option<SigningChange>,
+    /// Whether everyone whose turn it is gets their invitation again. The
+    /// state doesn't show it.
+    pub(crate) resend: bool,
     /// What [`write_envelope`] returns once the change is committed.
-    pub(crate) value: T,
+    pub value: T,
 }
 
 impl<T> Change<T> {
     /// The change a core transition makes.
-    pub(crate) fn new(transition: Transition, value: T) -> Change<T> {
+    pub fn new(transition: Transition, value: T) -> Change<T> {
         let Transition { state, effects } = transition;
         let status = state.status;
         Change {
@@ -327,12 +416,14 @@ impl<T> Change<T> {
             recipients_removed: Vec::new(),
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            signing: None,
+            resend: false,
             value,
         }
     }
 
     /// The same change with another value.
-    pub(crate) fn with<U>(self, value: U) -> Change<U> {
+    pub fn with<U>(self, value: U) -> Change<U> {
         Change {
             events: self.events,
             several: self.several,
@@ -345,6 +436,8 @@ impl<T> Change<T> {
             recipients_removed: self.recipients_removed,
             documents: self.documents,
             custom_fields: self.custom_fields,
+            signing: self.signing,
+            resend: self.resend,
             value,
         }
     }
@@ -417,7 +510,8 @@ impl<T> Change<T> {
             }
         }
         let mut own = BTreeMap::new();
-        for row in &self.recipients_changed {
+        let signer = self.signing.iter().map(|signing| &signing.recipient);
+        for row in self.recipients_changed.iter().chain(signer) {
             let id = row.recipient_id;
             if !expected.contains(&id) || own.insert(id, row).is_some() {
                 return Err(differ());
@@ -480,11 +574,7 @@ pub(crate) fn routed(row: &RecipientRow, state: &RecipientState) -> RecipientRow
 
 /// Writes the change `f` decides on (module documentation). `f` is pure: it
 /// may run several times, each time on fresh rows, and its transaction is open.
-pub(crate) async fn write_envelope<T, F>(
-    target: &Target<'_>,
-    retry: Retry,
-    f: F,
-) -> Result<T, WriteError>
+pub async fn write_envelope<T, F>(target: &Target<'_>, retry: Retry, f: F) -> Result<T, WriteError>
 where
     T: Send,
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
@@ -513,13 +603,17 @@ where
     T: Send,
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
 {
-    let caller = target.caller;
-    let account = caller.account.id;
-    let viewer = caller.viewer;
+    let account = target.writer.account.id;
+    let viewer = target.writer.viewer;
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
-    let fresh = Fresh::read(&mut *tx, target).await?;
+    let session = match &target.writer.signer {
+        Some(grant) => Some(check_session(&mut *tx, target, grant).await?),
+        None => None,
+    };
+    let mut fresh = Fresh::read(&mut *tx, target).await?;
+    fresh.session = session;
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
@@ -531,6 +625,7 @@ where
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
             || change.writes_items()
+            || change.signing.is_some()
         {
             return Err(ApiError::internal("write", &"a change without an audit event").into());
         }
@@ -548,6 +643,10 @@ where
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
+    // Plan 1.4b: tabs are written here, `SigningChange::values` into them.
+    if let Some(signing) = &change.signing {
+        write_signing(&mut *tx, target, signing).await?;
+    }
     // A move of a draft to the recycle bin enqueues its purge in this
     // transaction (spec §8.5), so a committed deletion always has its job.
     // Only the audit effects go on to `audit_rows`, which refuses any other.
@@ -571,7 +670,6 @@ where
     if change.several {
         connect_events = net_events(&fresh.state(), &change.state);
     }
-    connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     let last = tx
         .last_audit_event(account, &viewer, envelope_id)
         .await
@@ -584,11 +682,138 @@ where
             .map_err(store_error)?;
         done(written, "an audit event was not written")?;
     }
+    queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
+    connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     tx.commit()
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &replaced).await;
     Ok(change.value)
+}
+
+/// The session of `grant`, if it still holds and is one of this envelope. The
+/// rows of the envelope, the recipient and the session stay locked, in this
+/// order, until the transaction ends.
+async fn check_session(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    grant: &SessionGrant,
+) -> Result<SigningSessionRow, WriteError> {
+    let writer = target.writer;
+    let account = writer.account.id;
+    tx.lock_envelope(account, &writer.viewer, target.envelope_id)
+        .await
+        .map_err(store_error)?;
+    let idle = target.state.session_idle;
+    let held = tx
+        .signing_session(grant.session, grant.secret_hash, idle, target.now)
+        .await
+        .map_err(store_error)?;
+    match held {
+        Some((session, at))
+            if at == grant.at && at.account == account && at.envelope == target.envelope_id =>
+        {
+            Ok(session)
+        }
+        _ => Err(WriteError::SessionOver),
+    }
+}
+
+/// Writes the signing rows of a signer's change in `tx`. Their recipient's row
+/// is written with the others.
+async fn write_signing(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    signing: &SigningChange,
+) -> Result<(), ApiError> {
+    let row = &signing.recipient;
+    let grant = target
+        .writer
+        .signer
+        .filter(|g| g.at.guid == row.recipient_id_guid && g.at.recipient == row.recipient_id)
+        .ok_or_else(|| ApiError::internal("write", &"a signing change of someone else"))?;
+    if signing.values.is_some() {
+        tx.delete_signing_values(&grant.at)
+            .await
+            .map_err(store_error)?;
+    }
+    match signing.session {
+        SessionChange::Keep => Ok(()),
+        SessionChange::ReadOnly => tx.grant_read_only(grant.session).await,
+        SessionChange::End => tx.end_signing_session(grant.session).await,
+    }
+    .map_err(store_error)
+}
+
+/// Queues in `tx` the mails that a change of the envelope causes, each with
+/// its job. `before` is `None` for a create. The recipients' rows are read
+/// again, so they must be written already.
+pub(crate) async fn queue_mails(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    before: Option<&Fresh>,
+    after: &EnvelopeState,
+    resend: bool,
+) -> Result<(), ApiError> {
+    let account = target.writer.account.id;
+    let envelope_id = target.envelope_id;
+    let rows = tx
+        .recipients(account, &target.writer.viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let invited = tx
+        .invited_recipients(account, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let recipient = |row: &RecipientRow, invited_before| MailRecipient {
+        recipient_id: row.recipient_id,
+        guid: row.recipient_id_guid,
+        email: row.email.clone(),
+        embedded: row.client_user_id.is_some(),
+        invited_before,
+    };
+    let now: Vec<_> = rows
+        .iter()
+        .map(|row| recipient(row, invited.contains(&row.recipient_id_guid)))
+        .collect();
+    // Who was invited before counts on the side after the change only.
+    let old = before.map(|fresh| {
+        let rows = fresh.recipients.iter().map(|row| recipient(row, false));
+        (fresh.state(), rows.collect::<Vec<_>>())
+    });
+    let old = old
+        .as_ref()
+        .map(|(state, recipients)| MailSide { state, recipients });
+    let new = MailSide {
+        state: after,
+        recipients: &now,
+    };
+    for mail in mails(old, new, resend) {
+        let to = match mail.to {
+            MailTo::Sender => MailTarget::Sender(envelope_id),
+            MailTo::Recipient(id) => rows
+                .iter()
+                .find(|row| row.recipient_id == id)
+                .map(|row| MailTarget::Recipient(row.recipient_id_guid))
+                .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?,
+        };
+        let row = MailRow {
+            id: Uuid::new_v4(),
+            to,
+            kind: mail.kind,
+            status: MailStatus::Queued,
+        };
+        tx.insert_mail(&row).await.map_err(store_error)?;
+        tx.enqueue_job(NewJob {
+            kind: DELIVER_MAIL_KIND.to_owned(),
+            payload: json!({ "mail": row.id }),
+            max_attempts: DELIVER_MAIL_MAX_ATTEMPTS,
+            ..NewJob::default()
+        })
+        .await
+        .map_err(store_error)?;
+    }
+    Ok(())
 }
 
 /// A row the store did not write where it must be there is a fault.
@@ -607,8 +832,8 @@ async fn write_recipients(
     removed: &[u32],
     writes: &RecipientWrites,
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.writer.account.id;
+    let viewer = target.writer.viewer;
     let envelope_id = target.envelope_id;
     for &recipient_id in removed {
         let written = tx
@@ -643,8 +868,8 @@ async fn write_documents(
     stored: &[DocumentRow],
     writes: &[DocumentWrite],
 ) -> Result<Vec<BlobMeta>, ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.writer.account.id;
+    let viewer = target.writer.viewer;
     let envelope_id = target.envelope_id;
     let mut replaced = Vec::new();
     for write in writes {
@@ -694,8 +919,8 @@ async fn write_custom_fields(
     target: &Target<'_>,
     writes: &[CustomFieldWrite],
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.writer.account.id;
+    let viewer = target.writer.viewer;
     let envelope_id = target.envelope_id;
     for write in writes {
         let written = match write {
@@ -719,23 +944,18 @@ async fn write_custom_fields(
 }
 
 /// An audit effect with these details.
-pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, String>) -> Effect {
+pub fn audit_effect(action: &'static str, details: BTreeMap<String, String>) -> Effect {
     Effect::Audit { action, details }
 }
 
 /// The audit rows of `events`, each with the envelope's status after it,
-/// chained after `last` (none for a new envelope). The actor is the caller
+/// chained after `last` (none for a new envelope). The actor is the writer's
 /// (D-0137).
 pub(crate) fn audit_rows(
     target: &Target<'_>,
     last: Option<(AuditRecord, [u8; 32])>,
     events: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
-    let caller = target.caller;
-    let actor = Actor::User {
-        id: caller.viewer.user,
-        name: caller.guard.principal.user.name.clone(),
-    };
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
@@ -763,7 +983,7 @@ pub(crate) fn audit_rows(
             AuditEvent {
                 envelope_id: target.envelope_id,
                 at: target.now,
-                actor: actor.clone(),
+                actor: target.writer.actor.clone(),
                 action: action.to_owned(),
                 details,
                 client_ip: target.client_ip.clone(),
@@ -772,7 +992,7 @@ pub(crate) fn audit_rows(
         );
         let hash = audit_hash(&record).map_err(|e| ApiError::internal("audit hash", &e))?;
         rows.push(AuditEventRow {
-            account_id: caller.account.id,
+            account_id: target.writer.account.id,
             record: record.clone(),
             hash,
         });
@@ -807,6 +1027,14 @@ mod tests {
             delivered_at: None,
             completed_at: None,
             declined_at: None,
+            auth_version: 1,
+            link_version: 1,
+            delivery_ip: None,
+            signing_ip: None,
+            user_agent: None,
+            disclosure: None,
+            decline_reason: None,
+            signed_hash: None,
         }
     }
 

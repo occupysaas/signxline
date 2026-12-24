@@ -278,7 +278,8 @@ pub async fn get_custom_fields(
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<CustomFieldsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let fresh = Fresh::load(&target).await?;
     Ok(Json(response(&fresh.custom_fields)))
 }
@@ -296,7 +297,8 @@ pub async fn add_custom_fields(
     let input: CustomFieldsInput = parse_json(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| add(&items, fresh)).await?;
     Ok((StatusCode::CREATED, Json(answer)))
 }
@@ -314,7 +316,8 @@ pub async fn update_custom_fields(
     let input: CustomFieldsInput = parse_json(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let answer =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| update(&items, fresh)).await?;
     Ok(Json(answer))
@@ -333,7 +336,8 @@ pub async fn delete_custom_fields(
     let input: CustomFieldsInput<CustomFieldRef> = parse_json(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let answer =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(answer))

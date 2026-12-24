@@ -460,7 +460,7 @@ pub(crate) async fn store_notification(
     target: &Target<'_>,
     settings: &Settings,
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
+    let account = target.writer.account.id;
     let stored = tx
         .insert_event_notification(account, target.envelope_id, &to_json(settings)?)
         .await
@@ -489,7 +489,7 @@ pub(crate) async fn enqueue(
     if events.is_empty() {
         return Ok(());
     }
-    let account = target.caller.account.id;
+    let account = target.writer.account.id;
     let envelope_id = target.envelope_id;
     let mut receivers = Vec::new();
     for row in tx.connect_configs(account).await.map_err(store_error)? {

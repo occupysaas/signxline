@@ -256,8 +256,9 @@ pub async fn move_envelopes(
     check_moves(&state, &caller, &ids, to).await?;
 
     let mut moved = Vec::with_capacity(ids.len());
+    let writer = caller.writer();
     for id in ids {
-        let target = Target::new(&state, &caller, id, client_ip.clone());
+        let target = Target::new(&state, &writer, id, client_ip.clone());
         let now = target.now;
         let written = write_envelope(&target, Retry::Fresh, move |fresh: &Fresh| {
             move_change(fresh, to, now)
@@ -346,6 +347,9 @@ async fn check_moves(
             recipients: Vec::new(),
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            session: None,
+            signing_values: Vec::new(),
+            adopted: Vec::new(),
         };
         apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
     }

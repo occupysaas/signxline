@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use signxline_connect::ConnectConfig;
 use signxline_convert::{Converter, NoConverter};
@@ -11,6 +12,9 @@ use signxline_store::{Blobs, Store};
 use crate::config::ApiConfig;
 use crate::fields::IgnoredFieldLog;
 use crate::prepare::{HeaderCheck, Preparer};
+
+/// The default of [`ApiState::session_idle`] (Plan 1.5 spec §5.3).
+pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 
 /// What the REST routes need. One state serves the whole process. The
 /// OAuth state is the one the OAuth router uses (its keys, clock, hosts and
@@ -27,6 +31,9 @@ pub struct ApiState {
     /// Conversion of documents that are not PDFs. What it doesn't accept is
     /// refused at intake.
     pub converter: Arc<dyn Converter>,
+    /// How long a signing session lasts without a request. A write checks it
+    /// again.
+    pub session_idle: Duration,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
 }
@@ -49,6 +56,7 @@ impl ApiState {
             connect,
             preparer: Arc::new(HeaderCheck),
             converter: Arc::new(NoConverter),
+            session_idle: SESSION_IDLE,
             ignored: IgnoredFieldLog::default(),
         }
     }

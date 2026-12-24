@@ -88,7 +88,7 @@ use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
 use crate::state::ApiState;
 use crate::write::{
-    Change, DocumentWrite, Fresh, Retry, Target, WriteError, audit_effect, audit_rows,
+    Change, DocumentWrite, Fresh, Retry, Target, WriteError, audit_effect, audit_rows, queue_mails,
     write_envelope,
 };
 
@@ -276,7 +276,7 @@ fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
 
 /// The time now: the OAuth state's clock, in UTC, in whole
 /// milliseconds (what both drivers store).
-pub(crate) fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
+pub fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
     let now = clock.now().to_offset(UtcOffset::UTC);
     now.replace_nanosecond(u32::from(now.millisecond()) * 1_000_000)
         .unwrap_or(now)
@@ -299,7 +299,7 @@ pub(crate) fn transition_error(e: TransitionError) -> ApiError {
 }
 
 /// A store error: a server fault. Store errors carry no request value.
-pub(crate) fn store_error(e: StoreError) -> ApiError {
+pub fn store_error(e: StoreError) -> ApiError {
     ApiError::internal("store", &e)
 }
 
@@ -387,9 +387,10 @@ async fn write_new(
         status_date_time: date_time(rows.envelope.last_status_at)?,
         uri: envelope_uri(envelope_id),
     };
+    let writer = caller.writer();
     let target = Target {
         state,
-        caller,
+        writer: &writer,
         envelope_id,
         now: new.now,
         client_ip: new.client_ip.take(),
@@ -414,6 +415,8 @@ async fn write_new(
             _ => None,
         })
         .collect();
+    let state = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
+    queue_mails(&mut *tx, &target, None, state, false).await?;
     connect::enqueue(&mut *tx, &target, rows.envelope.sender_user_id, &events).await?;
     tx.commit()
         .await
@@ -657,6 +660,14 @@ impl Rows {
                 delivered_at: routed.status_times.delivered,
                 completed_at: routed.status_times.completed,
                 declined_at: routed.status_times.declined,
+                auth_version: 1,
+                link_version: 1,
+                delivery_ip: None,
+                signing_ip: None,
+                user_agent: None,
+                disclosure: None,
+                decline_reason: None,
+                signed_hash: None,
             });
         }
         let custom_fields = new
@@ -930,7 +941,8 @@ pub async fn put_envelope(
     state.ignored.note_all(caller.account.id, &ignored);
     let update = check_update(&query, parse_json(&raw)?)?;
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {
         send_draft(&target, &update).await?
     } else {
@@ -1045,6 +1057,7 @@ impl Update {
             envelope_id: row.id.to_string(),
         };
         let mut change = Change::new(transition, summary);
+        change.resend = self.action == Some(Action::Resend);
         if !fields.is_empty() {
             let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);
             // Before the action, so with the status before it.
@@ -1085,7 +1098,7 @@ async fn send_once(
     start: Instant,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
-    let account = &target.caller.account;
+    let account = &target.writer.account;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, target).await?;
@@ -1122,7 +1135,7 @@ async fn send_once(
     // request came in.
     let write = Target {
         state,
-        caller: target.caller,
+        writer: target.writer,
         envelope_id: target.envelope_id,
         now: now_millis(&*state.oauth.clock),
         client_ip: target.client_ip.clone(),
@@ -1141,7 +1154,7 @@ async fn send_once(
         Ok(change)
     })
     .await;
-    if let Err(WriteError::Lost | WriteError::Refused(_)) = &written {
+    if let Err(WriteError::Lost | WriteError::SessionOver | WriteError::Refused(_)) = &written {
         discard_pdfs(state, pdfs).await;
     }
     written

@@ -432,7 +432,8 @@ pub async fn get_recipients(
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let fresh = Fresh::load(&target).await?;
     response(&fresh.recipients, fresh.envelope.current_routing_order).map(Json)
 }
@@ -457,7 +458,8 @@ pub async fn add_recipients(
     }
     check_count(&checked)?;
 
-    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
     Fresh::load(&target).await?.check_open()?;
     let mut items = Vec::with_capacity(checked.len());
     for (named, new) in checked {
@@ -502,7 +504,8 @@ pub async fn update_recipients(
     }
     check_count(&checked)?;
 
-    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
     Fresh::load(&target).await?.check_open()?;
     let mut items = Vec::with_capacity(checked.len());
     for (named, own, mut new) in checked {
@@ -546,7 +549,8 @@ pub async fn remove_recipients(
         .collect();
     check_count(&items)?;
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove(&items, fresh, target.now)
     })
@@ -565,7 +569,8 @@ pub async fn remove_recipient(
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
     drop(req);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove_one(recipient_id, fresh, target.now)
@@ -655,6 +660,14 @@ fn new_row(
         delivered_at: None,
         completed_at: None,
         declined_at: None,
+        auth_version: 1,
+        link_version: 1,
+        delivery_ip: None,
+        signing_ip: None,
+        user_agent: None,
+        disclosure: None,
+        decline_reason: None,
+        signed_hash: None,
     }
 }
 

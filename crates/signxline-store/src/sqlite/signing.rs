@@ -1,0 +1,661 @@
+//! [`SigningTx`] on SQLite. The other driver's file is the same but for
+//! column types and has row locks, where here the transaction holds the whole
+//! database's write lock; change both together.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use signxline_core::mail::MailKind;
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid};
+use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{SqliteTx, VISIBLE, bind_visible, from_millis, millis, opt_millis, opt_time};
+use crate::envelopes::{u32_from_db, u64_from_db, u64_to_db};
+use crate::oauth::hash32;
+use crate::signing::{
+    CODE_LOCK, CODES_BEFORE_LOCK, ENDED_SESSION_KEPT, EXPIRED_VIEW_KEPT, SaveStep, address_hash,
+    idle_cutoff, mail_from_db, mail_kind, missing, save_over,
+};
+use crate::time_text::{id, json, to_json};
+use crate::{
+    AdoptedSignatureRow, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
+    RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, SigningLinkRow,
+    SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
+};
+
+const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url,
+     frame_ancestors, authentication, created_at, expires_at, used_at";
+
+const SESSION_COLUMNS: &str = "s.id, s.secret_hash, s.recipient_guid, s.auth_version,
+     s.view_hash, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at";
+
+/// Where the recipient `r` in the envelope `e` is.
+const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
+     r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
+     r.auth_version AS at_auth_version";
+
+const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status";
+
+fn at_row(r: &SqliteRow) -> Result<RecipientAt, StoreError> {
+    Ok(RecipientAt {
+        account: id(&r.try_get::<String, _>("at_account")?)?,
+        envelope: id(&r.try_get::<String, _>("at_envelope")?)?,
+        recipient: u32_from_db(r.try_get("at_recipient")?)?,
+        guid: id(&r.try_get::<String, _>("at_guid")?)?,
+        auth_version: u32_from_db(r.try_get("at_auth_version")?)?,
+    })
+}
+
+fn link_row(r: &SqliteRow) -> Result<SigningLinkRow, StoreError> {
+    Ok(SigningLinkRow {
+        token_hash: hash32(r.try_get("token_hash")?)?,
+        guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
+        link_version: u32_from_db(r.try_get("link_version")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+    })
+}
+
+fn view_row(r: &SqliteRow) -> Result<RecipientViewRow, StoreError> {
+    Ok(RecipientViewRow {
+        token_hash: hash32(r.try_get("token_hash")?)?,
+        guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
+        auth_version: u32_from_db(r.try_get("auth_version")?)?,
+        return_url: r.try_get("return_url")?,
+        frame_ancestors: json(&r.try_get::<String, _>("frame_ancestors")?)?,
+        authentication: json(&r.try_get::<String, _>("authentication")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+        used_at: opt_time(r, "used_at")?,
+    })
+}
+
+fn session_row(r: &SqliteRow) -> Result<SigningSessionRow, StoreError> {
+    Ok(SigningSessionRow {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        secret_hash: hash32(r.try_get("secret_hash")?)?,
+        guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
+        auth_version: u32_from_db(r.try_get("auth_version")?)?,
+        view: r
+            .try_get::<Option<Vec<u8>>, _>("view_hash")?
+            .map(hash32)
+            .transpose()?,
+        access_ok: r.try_get("access_ok")?,
+        read_only: r.try_get("read_only")?,
+        ended_at: opt_time(r, "ended_at")?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        last_seen_at: from_millis(r.try_get("last_seen_at")?)?,
+    })
+}
+
+fn adopted_row(r: &SqliteRow) -> Result<AdoptedSignatureRow, StoreError> {
+    Ok(AdoptedSignatureRow {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
+        initials: r.try_get("initials")?,
+        method: r.try_get("method")?,
+        font: r.try_get("font")?,
+        blob: id(&r.try_get::<String, _>("blob_id")?)?,
+        sha256: hash32(r.try_get("sha256")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+    })
+}
+
+fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
+    mail_from_db(
+        &r.try_get::<String, _>("id")?,
+        r.try_get("recipient_guid")?,
+        r.try_get("envelope_id")?,
+        &r.try_get::<String, _>("kind")?,
+        &r.try_get::<String, _>("status")?,
+    )
+}
+
+#[async_trait]
+impl SigningTx for SqliteTx {
+    async fn lock_envelope(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<bool, StoreError> {
+        // Every transaction holds the write lock from its start.
+        let found = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM envelope e WHERE {VISIBLE}"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    async fn insert_signing_link(&mut self, l: &SigningLinkRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO signing_link (token_hash, recipient_guid, link_version, created_at,
+                                       expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(l.token_hash.to_vec())
+        .bind(l.guid.to_string())
+        .bind(i64::from(l.link_version))
+        .bind(millis(l.created_at))
+        .bind(millis(l.expires_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn signing_link(
+        &mut self,
+        token_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT l.token_hash, l.recipient_guid, l.link_version, l.created_at, l.expires_at,
+                    {AT_COLUMNS}
+             FROM signing_link l
+             JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE l.token_hash = ?1 AND l.expires_at > ?2
+               AND l.link_version = r.link_version AND r.client_user_id IS NULL"
+        )))
+        .bind(token_hash.to_vec())
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(|r| Ok((link_row(r)?, at_row(r)?)))
+        .transpose()
+    }
+
+    async fn insert_recipient_view(&mut self, v: &RecipientViewRow) -> Result<(), StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO recipient_view ({VIEW_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+        )))
+        .bind(v.token_hash.to_vec())
+        .bind(v.guid.to_string())
+        .bind(i64::from(v.auth_version))
+        .bind(&v.return_url)
+        .bind(to_json(&v.frame_ancestors))
+        .bind(to_json(&v.authentication))
+        .bind(millis(v.created_at))
+        .bind(millis(v.expires_at))
+        .bind(opt_millis(v.used_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn recipient_view(
+        &mut self,
+        token_hash: [u8; 32],
+    ) -> Result<Option<RecipientViewRow>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {VIEW_COLUMNS} FROM recipient_view WHERE token_hash = ?1"
+        )))
+        .bind(token_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(view_row)
+        .transpose()
+    }
+
+    async fn use_recipient_view(
+        &mut self,
+        token_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<ViewUse, StoreError> {
+        let opened = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE recipient_view SET used_at = ?2
+             WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2
+               AND auth_version = (SELECT r.auth_version FROM recipient r
+                                   WHERE r.recipient_id_guid = recipient_guid)
+             RETURNING {VIEW_COLUMNS}"
+        )))
+        .bind(token_hash.to_vec())
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(row) = &opened {
+            return Ok(ViewUse::Opened(view_row(row)?));
+        }
+        Ok(match self.recipient_view(token_hash).await? {
+            Some(view) => ViewUse::Spent(view),
+            None => ViewUse::Unknown,
+        })
+    }
+
+    async fn insert_signing_session(&mut self, s: &SigningSessionRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO signing_session (id, secret_hash, recipient_guid, auth_version,
+                                          view_hash, access_ok, read_only, ended_at, created_at,
+                                          last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(s.id.to_string())
+        .bind(s.secret_hash.to_vec())
+        .bind(s.guid.to_string())
+        .bind(i64::from(s.auth_version))
+        .bind(s.view.map(|v| v.to_vec()))
+        .bind(s.access_ok)
+        .bind(s.read_only)
+        .bind(opt_millis(s.ended_at))
+        .bind(millis(s.created_at))
+        .bind(millis(s.last_seen_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn signing_session(
+        &mut self,
+        session: Uuid,
+        secret_hash: [u8; 32],
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
+        let held = sqlx::query(
+            "UPDATE signing_session SET last_seen_at = MAX(last_seen_at, ?3)
+             WHERE id = ?1 AND secret_hash = ?2 AND ended_at IS NULL
+               AND last_seen_at > ?4 AND created_at > ?5
+               AND auth_version = (SELECT r.auth_version FROM recipient r
+                                   WHERE r.recipient_id_guid = recipient_guid)",
+        )
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .bind(millis(now))
+        .bind(millis(idle_cutoff(now, idle)?))
+        .bind(millis(now - SIGNING_SESSION_MAX))
+        .execute(&mut *self.tx)
+        .await?;
+        if held.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE s.id = ?1"
+        )))
+        .bind(session.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(Some((session_row(&row)?, at_row(&row)?)))
+    }
+
+    async fn ended_session(
+        &mut self,
+        session: Uuid,
+        secret_hash: [u8; 32],
+    ) -> Result<Option<SigningSessionRow>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS} FROM signing_session s
+             WHERE s.id = ?1 AND s.secret_hash = ?2"
+        )))
+        .bind(session.to_string())
+        .bind(secret_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(session_row)
+        .transpose()
+    }
+
+    async fn grant_read_only(&mut self, session: Uuid) -> Result<(), StoreError> {
+        sqlx::query("UPDATE signing_session SET read_only = TRUE WHERE id = ?1")
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn session_frame_ancestors(&mut self, session: Uuid) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT v.frame_ancestors
+             FROM signing_session s JOIN recipient_view v ON v.token_hash = s.view_hash
+             WHERE s.id = ?1",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
+
+    async fn allow_signing_session(&mut self, session: Uuid) -> Result<(), StoreError> {
+        sqlx::query("UPDATE signing_session SET access_ok = TRUE WHERE id = ?1")
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn end_signing_session(&mut self, session: Uuid) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE signing_session SET ended_at = last_seen_at
+             WHERE id = ?1 AND ended_at IS NULL",
+        )
+        .bind(session.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn begin_code_attempt(
+        &mut self,
+        at: &RecipientAt,
+        now: OffsetDateTime,
+    ) -> Result<CodeAttempt, StoreError> {
+        let guid = at.guid.to_string();
+        let counted: Option<i64> = sqlx::query_scalar(
+            "UPDATE recipient SET
+                failed_codes = CASE WHEN locked_until IS NULL THEN failed_codes + 1 ELSE 1 END,
+                locked_until = CASE WHEN locked_until IS NULL AND failed_codes + 1 >= ?3
+                                    THEN ?4 END
+             WHERE recipient_id_guid = ?1 AND (locked_until IS NULL OR locked_until <= ?2)
+             RETURNING failed_codes",
+        )
+        .bind(&guid)
+        .bind(millis(now))
+        .bind(CODES_BEFORE_LOCK)
+        .bind(millis(now + CODE_LOCK))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(count) = counted {
+            return Ok(CodeAttempt::Allowed {
+                attempt: u32_from_db(count)?,
+            });
+        }
+        let until: Option<i64> = sqlx::query_scalar(
+            "SELECT locked_until FROM recipient
+             WHERE recipient_id_guid = ?1 AND locked_until IS NOT NULL",
+        )
+        .bind(&guid)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(CodeAttempt::Locked {
+            until: from_millis(until.ok_or_else(|| missing("the recipient"))?)?,
+        })
+    }
+
+    async fn accept_code(&mut self, at: &RecipientAt, attempt: u32) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE recipient SET
+                failed_codes = MAX(failed_codes - ?3, 0),
+                locked_until = CASE WHEN failed_codes - ?3 >= ?4 THEN locked_until END
+             WHERE recipient_id_guid = ?1 AND auth_version = ?2",
+        )
+        .bind(at.guid.to_string())
+        .bind(i64::from(at.auth_version))
+        .bind(i64::from(attempt))
+        .bind(CODES_BEFORE_LOCK)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn put_signing_value(
+        &mut self,
+        grant: &SessionGrant,
+        field: Uuid,
+        seq: u64,
+        value: Option<&Value>,
+    ) -> Result<Save, StoreError> {
+        let guid = grant.at.guid.to_string();
+        let may = sqlx::query(
+            "SELECT 1
+             FROM signing_session s
+             JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE s.id = ?1 AND s.secret_hash = ?2 AND s.recipient_guid = ?3
+               AND s.ended_at IS NULL AND NOT s.read_only
+               AND s.auth_version = r.auth_version
+               AND (r.access_code_hash IS NULL OR s.access_ok)
+               AND r.status = 'delivered' AND e.status IN ('sent', 'delivered')",
+        )
+        .bind(grant.session.to_string())
+        .bind(grant.secret_hash.to_vec())
+        .bind(&guid)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if may.is_none() {
+            return Ok(Save::Refused);
+        }
+        let stored = sqlx::query(
+            "SELECT seq, value FROM signing_value WHERE recipient_guid = ?1 AND field_id = ?2",
+        )
+        .bind(&guid)
+        .bind(field.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| {
+            let value: Option<String> = r.try_get("value")?;
+            Ok::<_, StoreError>((
+                u64_from_db(r.try_get("seq")?)?,
+                value.map(|v| json(&v)).transpose()?,
+            ))
+        })
+        .transpose()?;
+        if let SaveStep::Answer(answer) = save_over(stored, seq, value) {
+            return Ok(answer);
+        }
+        sqlx::query(
+            "INSERT INTO signing_value (recipient_guid, field_id, seq, value)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (recipient_guid, field_id) DO UPDATE SET
+                seq = excluded.seq, value = excluded.value",
+        )
+        .bind(&guid)
+        .bind(field.to_string())
+        .bind(u64_to_db(seq)?)
+        .bind(value.map(to_json))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(Save::Saved)
+    }
+
+    async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError> {
+        sqlx::query(
+            "SELECT field_id, value FROM signing_value
+             WHERE recipient_guid = ?1 AND value IS NOT NULL
+             ORDER BY field_id",
+        )
+        .bind(at.guid.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                id(&r.try_get::<String, _>("field_id")?)?,
+                json(&r.try_get::<String, _>("value")?)?,
+            ))
+        })
+        .collect()
+    }
+
+    async fn delete_signing_values(&mut self, at: &RecipientAt) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM signing_value WHERE recipient_guid = ?1")
+            .bind(at.guid.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_adopted_signature(
+        &mut self,
+        a: &AdoptedSignatureRow,
+    ) -> Result<(), StoreError> {
+        let done = sqlx::query(
+            "INSERT INTO adopted_signature (id, recipient_guid, initials, method, font, blob_id,
+                                            sha256, created_at)
+             SELECT ?1, r.recipient_id_guid, ?3, ?4, ?5, b.id, ?7, ?8
+             FROM recipient r
+             JOIN envelope e ON e.id = r.envelope_id
+             JOIN blob b ON b.account_id = e.account_id
+             WHERE r.recipient_id_guid = ?2 AND b.id = ?6",
+        )
+        .bind(a.id.to_string())
+        .bind(a.guid.to_string())
+        .bind(a.initials)
+        .bind(&a.method)
+        .bind(&a.font)
+        .bind(a.blob.to_string())
+        .bind(a.sha256.to_vec())
+        .bind(millis(a.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(missing("the recipient or the blob"))
+        }
+    }
+
+    async fn adopted_signatures(
+        &mut self,
+        at: &RecipientAt,
+    ) -> Result<Vec<AdoptedSignatureRow>, StoreError> {
+        sqlx::query(
+            "SELECT id, recipient_guid, initials, method, font, blob_id, sha256, created_at
+             FROM adopted_signature WHERE recipient_guid = ?1
+             ORDER BY created_at DESC, id",
+        )
+        .bind(at.guid.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(adopted_row)
+        .collect()
+    }
+
+    async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
+        let (recipient, envelope, address) = match m.to {
+            MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
+            MailTarget::Recipient(guid) => {
+                let guid = guid.to_string();
+                let email: Option<String> =
+                    sqlx::query_scalar("SELECT email FROM recipient WHERE recipient_id_guid = ?1")
+                        .bind(&guid)
+                        .fetch_optional(&mut *self.tx)
+                        .await?;
+                let email = email.ok_or_else(|| missing("the recipient"))?;
+                let address = address_hash(&guid, &email);
+                (Some(guid), None, Some(address.to_vec()))
+            }
+        };
+        sqlx::query(
+            "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
+                                       address_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(m.id.to_string())
+        .bind(recipient)
+        .bind(envelope)
+        .bind(mail_kind(m.kind))
+        .bind(m.status.as_str())
+        .bind(address)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn mail(&mut self, mail: Uuid) -> Result<Option<MailRow>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MAIL_COLUMNS} FROM email_outbox m WHERE m.id = ?1"
+        )))
+        .bind(mail.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(mail_row)
+        .transpose()
+    }
+
+    async fn finish_mail(&mut self, mail: Uuid, status: MailStatus) -> Result<bool, StoreError> {
+        let done = sqlx::query("UPDATE email_outbox SET status = ?2 WHERE id = ?1 AND status = ?3")
+            .bind(mail.to_string())
+            .bind(status.as_str())
+            .bind(MailStatus::Queued.as_str())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MAIL_COLUMNS}
+             FROM job j JOIN email_outbox m ON m.id = j.payload ->> 'mail'
+             WHERE j.kind = ?1 AND j.status = 'failed' AND m.status = ?2
+             ORDER BY m.id"
+        )))
+        .bind(DELIVER_MAIL_KIND)
+        .bind(MailStatus::Queued.as_str())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(mail_row)
+        .collect()
+    }
+
+    async fn invited_recipients(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+    ) -> Result<HashSet<RecipientIdGuid>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT r.recipient_id_guid, r.email, m.address_hash
+             FROM email_outbox m
+             JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
+             JOIN envelope e ON e.id = r.envelope_id
+             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .bind(mail_kind(MailKind::Invitation))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut invited = HashSet::new();
+        for row in rows {
+            let guid: String = row.try_get("recipient_id_guid")?;
+            let email: String = row.try_get("email")?;
+            if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &email) {
+                invited.insert(id(&guid)?);
+            }
+        }
+        Ok(invited)
+    }
+
+    async fn delete_expired_signing(&mut self, now: OffsetDateTime) -> Result<u64, StoreError> {
+        let mut deleted = 0;
+        deleted += sqlx::query("DELETE FROM signing_link WHERE expires_at <= ?1")
+            .bind(millis(now))
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        let ended = now - ENDED_SESSION_KEPT;
+        deleted +=
+            sqlx::query("DELETE FROM signing_session WHERE ended_at <= ?1 OR created_at <= ?2")
+                .bind(millis(ended))
+                .bind(millis(ended - SIGNING_SESSION_MAX))
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected();
+        deleted += sqlx::query("DELETE FROM recipient_view WHERE expires_at <= ?1")
+            .bind(millis(now - EXPIRED_VIEW_KEPT))
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        Ok(deleted)
+    }
+}

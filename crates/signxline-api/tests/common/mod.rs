@@ -36,8 +36,8 @@ use signxline_apitool::Contract;
 use signxline_connect::ConnectConfig;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
-    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
-    UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
+    SealedSecret, UserId,
 };
 use signxline_oauth::token;
 use signxline_oauth::{
@@ -46,12 +46,14 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse,
-    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
-    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob,
-    Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey,
-    Store, StoreError, Tx, User, UserStatus, Viewer,
+    Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
+    Blobs, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow,
+    DeliveryStatus, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow,
+    InstanceInfo, IntegrationKey, Job, KeyPurpose, LoginSession, MailRow, MailStatus, Membership,
+    Migration, NewDelivery, NewJob, Purge, RecipientAt, RecipientRow, RecipientViewRow,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, SigningKey,
+    SigningLinkRow, SigningSessionRow, SigningTx, Store, StoreError, Tx, User, UserStatus, ViewUse,
+    Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -772,6 +774,9 @@ pub struct Faults {
     /// ID the store gave it: also those of a transaction that did not
     /// commit. Recording changes nothing of the call.
     enqueued: Mutex<Vec<(JobId, NewJob)>>,
+    /// Every mail inserted, in order, also in a transaction that did not
+    /// commit.
+    mails: Mutex<Vec<MailRow>>,
 }
 
 impl Faults {
@@ -789,6 +794,7 @@ impl Faults {
             config_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
+            mails: Mutex::new(Vec::new()),
         }
     }
 
@@ -802,6 +808,14 @@ impl Faults {
             .filter(|(_, job)| job.kind == kind)
             .cloned()
             .collect()
+    }
+
+    /// The mails inserted through the REST state's store so far, in order.
+    pub fn mails(&self) -> Vec<MailRow> {
+        self.mails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn set_commit(&self, mode: CommitMode) {
@@ -1034,6 +1048,59 @@ fault_connect_tx! {
     finish_delivery(account: AccountId, id: Uuid, outcome: DeliveryStatus, status: Option<u16>, error: Option<&str>, at: OffsetDateTime) -> Result<bool, StoreError>;
     repair_streams(max: u32) -> Result<u32, StoreError>;
     delete_finished_deliveries(before: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
+/// Writes the `SigningTx` impl of [`FaultTx`]: it forwards, and records the
+/// mails inserted.
+macro_rules! fault_signing_tx {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> SigningTx for FaultTx<'a> {
+            /// Recorded, committed or not.
+            async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
+                self.faults
+                    .mails
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(m.clone());
+                self.inner.insert_mail(m).await
+            }
+
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_signing_tx! {
+    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
+    insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
+    signing_link(token_hash: [u8; 32], now: OffsetDateTime) -> Result<Option<(SigningLinkRow, RecipientAt)>, StoreError>;
+    insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;
+    recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
+    use_recipient_view(token_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
+    insert_signing_session(session: &SigningSessionRow) -> Result<(), StoreError>;
+    signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    ended_session(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<SigningSessionRow>, StoreError>;
+    grant_read_only(id: Uuid) -> Result<(), StoreError>;
+    session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
+    allow_signing_session(id: Uuid) -> Result<(), StoreError>;
+    end_signing_session(id: Uuid) -> Result<(), StoreError>;
+    begin_code_attempt(at: &RecipientAt, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
+    accept_code(at: &RecipientAt, attempt: u32) -> Result<(), StoreError>;
+    put_signing_value(grant: &SessionGrant, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
+    signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
+    delete_signing_values(at: &RecipientAt) -> Result<(), StoreError>;
+    insert_adopted_signature(adopted: &AdoptedSignatureRow) -> Result<(), StoreError>;
+    adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
+    mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
+    finish_mail(id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
+    mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
+    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
+    delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;
 }
 
 fault_tx! {

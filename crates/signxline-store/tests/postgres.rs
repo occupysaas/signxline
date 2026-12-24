@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record};
+use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record, verify_chain};
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, KeyRing, MasterKey, UserId};
 use signxline_store::postgres::PgStore;
 use signxline_store::{
-    Account, AuditEventRow, EnvelopeRow, Store, User, UserStatus, Viewer, store_from_url, storetest,
+    Account, AuditEventRow, EnvelopeRow, Migration, Store, User, UserStatus, Viewer,
+    store_from_url, storetest,
 };
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -79,6 +80,23 @@ async fn store_from_url_picks_the_driver() {
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
 async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
+    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.append_audit_event(account, &viewer, &event)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    (account, viewer, event)
+}
+
+/// Stores an account, its sender and an envelope. Returns the envelope's
+/// first audit event too, by the `actor` made from the sender, not stored.
+async fn stored_envelope(
+    store: &dyn Store,
+    actor: impl FnOnce(&User) -> Actor,
+) -> (AccountId, Viewer, AuditEventRow) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -123,7 +141,7 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
         AuditEvent {
             envelope_id: envelope.id,
             at,
-            actor: Actor::System,
+            actor: actor(&user),
             action: "Created".to_owned(),
             details: BTreeMap::new(),
             client_ip: None,
@@ -143,22 +161,16 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.insert_envelope(account.id, &envelope).await.unwrap();
-    assert!(
-        tx.append_audit_event(account.id, &viewer, &event)
-            .await
-            .unwrap()
-    );
     tx.commit().await.unwrap();
     (account.id, viewer, event)
 }
 
-/// In a schema of its own, runs each of `statements` on a connection of its
-/// own, expects the audit trigger to refuse each, and the event to read
-/// back unchanged through the store. Skipped without `SIGNXLINE_TEST_PG_URL`.
-async fn refused(statements: &[&'static str]) {
+/// A new schema: a connection to drop it with, its name and the URL that uses
+/// it. `None` without `SIGNXLINE_TEST_PG_URL`.
+async fn own_schema() -> Option<(PgConnection, String, String)> {
     let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
         println!("skipped: SIGNXLINE_TEST_PG_URL unset");
-        return;
+        return None;
     };
     let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
     let mut admin = PgConnection::connect(&base).await.unwrap();
@@ -167,6 +179,17 @@ async fn refused(statements: &[&'static str]) {
         .await
         .unwrap();
     let url = url_with_schema(&base, &schema);
+    Some((admin, schema, url))
+}
+
+/// In a schema of its own, runs each of `statements` on a connection of its
+/// own, expects it to be refused with an error that contains `expected`, and
+/// the event to read back unchanged through the store. Skipped without
+/// `SIGNXLINE_TEST_PG_URL`.
+async fn refused(statements: &[&'static str], expected: &str) {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
     let store = PgStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
     let (account, viewer, event) = stored_audit_event(&store).await;
@@ -176,8 +199,8 @@ async fn refused(statements: &[&'static str]) {
         let err = sqlx::query(sql)
             .execute(&mut raw)
             .await
-            .expect_err("the audit trigger refuses it");
-        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+            .expect_err("it is refused");
+        assert!(err.to_string().contains(expected), "{sql}: {err}");
     }
     raw.close().await.unwrap();
 
@@ -198,20 +221,107 @@ async fn refused(statements: &[&'static str]) {
 
 #[tokio::test]
 async fn audit_update_refused() {
-    refused(&[
-        "UPDATE audit_event SET action = 'x'",
-        // An upsert of a stored (envelope_id, seq) updates it: refused too.
-        "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id, actor_name,
+    refused(
+        &[
+            "UPDATE audit_event SET action = 'x'",
+            // An upsert of a stored (envelope_id, seq) updates it: refused too.
+            "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id, actor_name,
                                   action, details, client_ip, envelope_status, prev_hash, hash)
          SELECT account_id, envelope_id, seq, at, actor_user_id, actor_name, action, details,
                 client_ip, envelope_status, prev_hash, hash
          FROM audit_event WHERE TRUE
          ON CONFLICT (envelope_id, seq) DO UPDATE SET action = 'x'",
-    ])
+        ],
+        "append-only",
+    )
     .await;
 }
 
 #[tokio::test]
 async fn audit_delete_refused() {
-    refused(&["DELETE FROM audit_event", "TRUNCATE audit_event"]).await;
+    refused(
+        &["DELETE FROM audit_event", "TRUNCATE audit_event"],
+        "append-only",
+    )
+    .await;
+}
+
+/// The migrations before the one that added `actor_kind`.
+fn before_signing(store: &dyn Store) -> &'static [Migration] {
+    let all = store.migrations();
+    let signing = all.iter().position(|m| m.name == "signing").unwrap();
+    &all[..signing]
+}
+
+/// An event written before `actor_kind` existed reads back as it was, and its
+/// hash still verifies.
+#[tokio::test]
+async fn an_older_audit_event_still_verifies() {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
+    let store = PgStore::open(&url).await.unwrap();
+    store.migrate_with(before_signing(&store)).await.unwrap();
+    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+        id: user.id,
+        name: user.name.clone(),
+    })
+    .await;
+    let r = &event.record;
+    let mut raw = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id, actor_name,
+                                  action, details, client_ip, envelope_status, prev_hash, hash)
+         VALUES ($1, $2, 1, $3, $4, 'A User', $5, '{}', NULL, 'created', $6, $7)",
+    )
+    .bind(account.to_string())
+    .bind(r.envelope_id.to_string())
+    .bind(r.at)
+    .bind(viewer.user.to_string())
+    .bind(&r.action)
+    .bind(r.prev_hash.to_vec())
+    .bind(event.hash.to_vec())
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    raw.close().await.unwrap();
+
+    store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let read = tx.audit_events(account, &viewer, r.envelope_id).await;
+    let read = read.unwrap();
+    assert_eq!(read, [event]);
+    assert_eq!(
+        verify_chain(&[(read[0].record.clone(), read[0].hash)]),
+        Ok(())
+    );
+    tx.commit().await.unwrap();
+    drop(store);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn audit_actor_kind_checked() {
+    let statement = |actor: &str| -> &'static str {
+        let sql = format!(
+            "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_kind, actor_user_id,
+                                      actor_name, action, details, client_ip, envelope_status,
+                                      prev_hash, hash)
+             SELECT account_id, envelope_id, seq + 1, at, {actor}, action, details, client_ip,
+                    envelope_status, prev_hash, hash
+             FROM audit_event"
+        );
+        sql.leak()
+    };
+    refused(
+        &[
+            statement("'user', 'x', 'X'"),
+            statement("'recipient', NULL, NULL"),
+        ],
+        "violates check constraint",
+    )
+    .await;
 }

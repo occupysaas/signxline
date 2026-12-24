@@ -157,6 +157,8 @@ async fn recipients_crud_on_draft() {
     let expected = RecipientRow {
         name: "New".to_owned(),
         note: Some("N".to_owned()),
+        // The new name ends their sessions, not their links.
+        auth_version: 2,
         ..third
     };
     assert_eq!(recipient(&e, id, 3).await, expected);
@@ -774,6 +776,8 @@ async fn empty_access_code_clears_it() {
     let expected = RecipientRow {
         access_code_hash: None,
         client_user_id: None,
+        auth_version: 2,
+        link_version: 2,
         ..row
     };
     assert_eq!(recipient(&e, id, 1).await, expected);

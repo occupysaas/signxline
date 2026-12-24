@@ -10,6 +10,7 @@ mod migrate;
 mod model;
 mod oauth;
 pub mod postgres;
+mod signing;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
@@ -43,6 +44,11 @@ pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User,
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
+};
+pub use signing::{
+    AdoptedSignatureRow, CodeAttempt, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, MailRow,
+    MailStatus, MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant,
+    SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };
 
 /// A database: SQLite or PostgreSQL.
@@ -126,9 +132,9 @@ pub trait Store: Send + Sync {
 }
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect
-/// part is [`ConnectTx`].
+/// part is [`ConnectTx`], its signing part [`SigningTx`].
 #[async_trait]
-pub trait Tx: ConnectTx {
+pub trait Tx: ConnectTx + SigningTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -451,7 +457,11 @@ pub trait Tx: ConnectTx {
         envelope: EnvelopeId,
         recipient: &RecipientRow,
     ) -> Result<bool, StoreError>;
-    /// Updates the recipient with the row's recipient ID; its GUID stays.
+    /// Updates the recipient with the row's recipient ID; its GUID stays. A
+    /// new name, address, client user ID or access code hash raises
+    /// `auth_version` and clears the count of wrong codes and the lock; a new
+    /// address or client user ID raises `link_version`; each but the code
+    /// clears `disclosure`, whatever the row says.
     /// False if there is none or the envelope is not visible.
     async fn update_recipient(
         &mut self,

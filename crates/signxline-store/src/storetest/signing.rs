@@ -1,0 +1,1024 @@
+//! Links, views, sessions, access codes, values, adoptions and mails (Plan
+//! 1.5 spec §4.6, §5, §6.6, §7.3, §7.4).
+
+use signxline_core::mail::MailKind;
+
+use super::*;
+use crate::{
+    AdoptedSignatureRow, CodeAttempt, DELIVER_MAIL_KIND, MailRow, MailStatus, MailTarget,
+    RecipientAt, RecipientViewRow, Save, SessionGrant, SigningLinkRow, SigningSessionRow, ViewUse,
+};
+
+const IDLE: Duration = Duration::from_secs(20 * 60);
+const MINUTE: i64 = 60;
+const HOUR: i64 = 3600;
+
+/// `n` seconds from a fixed time.
+fn at(n: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_800_000_000 + n).unwrap()
+}
+
+/// A sent envelope with two signers, the first of whom has opened it.
+struct Signing {
+    store: Arc<dyn Store>,
+    team: Team,
+    envelope: EnvelopeRow,
+    first: RecipientRow,
+    second: RecipientRow,
+}
+
+async fn signing(store: Arc<dyn Store>) -> Signing {
+    migrated(&store).await;
+    let team = team(&store, "A").await;
+    let envelope = EnvelopeRow {
+        status: EnvelopeStatus::Sent,
+        ..envelope(&team, at(0))
+    };
+    let first = RecipientRow {
+        status: RecipientStatus::Delivered,
+        ..recipient(envelope.id, 1, 1)
+    };
+    let second = RecipientRow {
+        status: RecipientStatus::Sent,
+        ..recipient(envelope.id, 2, 1)
+    };
+    put_envelope(&store, &envelope).await;
+    let s = Signing {
+        store,
+        team,
+        envelope,
+        first,
+        second,
+    };
+    for r in [&s.first, &s.second] {
+        s.insert(r).await;
+    }
+    s
+}
+
+/// Runs `$body` in a transaction of its own named `$tx`, and commits it.
+macro_rules! tx {
+    ($s:expr, $tx:ident => $body:expr) => {{
+        let mut $tx = $s.store.begin().await.unwrap();
+        let out = $body.await.unwrap();
+        $tx.commit().await.unwrap();
+        out
+    }};
+}
+
+impl Signing {
+    fn account(&self) -> AccountId {
+        self.team.account.id
+    }
+
+    async fn insert(&self, r: &RecipientRow) {
+        let v = self.team.sender();
+        assert!(tx!(self, tx => tx.insert_recipient(self.account(), &v, self.envelope.id, r)));
+    }
+
+    async fn remove(&self, recipient_id: u32) {
+        let v = self.team.sender();
+        assert!(
+            tx!(self, tx => tx.delete_recipient(self.account(), &v, self.envelope.id, recipient_id))
+        );
+    }
+
+    /// The recipient's row as stored.
+    async fn read(&self, recipient_id: u32) -> RecipientRow {
+        let v = self.team.sender();
+        tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id))
+            .into_iter()
+            .find(|r| r.recipient_id == recipient_id)
+            .unwrap()
+    }
+
+    /// Changes the recipient's row, as an envelope write does.
+    async fn change(&self, recipient_id: u32, change: impl FnOnce(&mut RecipientRow)) {
+        let mut row = self.read(recipient_id).await;
+        change(&mut row);
+        let v = self.team.sender();
+        assert!(tx!(self, tx => tx.update_recipient(self.account(), &v, self.envelope.id, &row)));
+    }
+
+    /// Where the recipient is now.
+    async fn at(&self, recipient_id: u32) -> RecipientAt {
+        let row = self.read(recipient_id).await;
+        RecipientAt {
+            account: self.account(),
+            envelope: self.envelope.id,
+            recipient: recipient_id,
+            guid: row.recipient_id_guid,
+            auth_version: row.auth_version,
+        }
+    }
+
+    async fn link(&self, recipient_id: u32) -> SigningLinkRow {
+        let r = self.read(recipient_id).await;
+        let link = SigningLinkRow {
+            token_hash: hash(),
+            guid: r.recipient_id_guid,
+            link_version: r.link_version,
+            created_at: at(0),
+            expires_at: at(HOUR),
+        };
+        tx!(self, tx => tx.insert_signing_link(&link));
+        link
+    }
+
+    async fn follows(&self, link: &SigningLinkRow, now: OffsetDateTime) -> Option<RecipientAt> {
+        let found = tx!(self, tx => tx.signing_link(link.token_hash, now));
+        found.map(|(row, at)| {
+            assert_eq!(row, *link);
+            at
+        })
+    }
+
+    async fn view(&self, recipient_id: u32) -> RecipientViewRow {
+        let r = self.at(recipient_id).await;
+        let view = RecipientViewRow {
+            token_hash: hash(),
+            guid: r.guid,
+            auth_version: r.auth_version,
+            return_url: "https://app.example/back?x=1".to_owned(),
+            frame_ancestors: vec!["https://app.example".to_owned()],
+            authentication: json!({ "method": "password", "note": "\u{0}" }),
+            created_at: at(0),
+            expires_at: at(5 * MINUTE),
+            used_at: None,
+        };
+        tx!(self, tx => tx.insert_recipient_view(&view));
+        view
+    }
+
+    /// A session opened at `at(0)`, by `view` or by a link.
+    async fn session(
+        &self,
+        recipient_id: u32,
+        view: Option<&RecipientViewRow>,
+    ) -> SigningSessionRow {
+        let r = self.at(recipient_id).await;
+        let session = SigningSessionRow {
+            id: Uuid::new_v4(),
+            secret_hash: hash(),
+            guid: r.guid,
+            auth_version: r.auth_version,
+            view: view.map(|v| v.token_hash),
+            access_ok: false,
+            read_only: false,
+            ended_at: None,
+            created_at: at(0),
+            last_seen_at: at(0),
+        };
+        tx!(self, tx => tx.insert_signing_session(&session));
+        session
+    }
+
+    async fn holds(
+        &self,
+        s: &SigningSessionRow,
+        now: OffsetDateTime,
+    ) -> Option<(SigningSessionRow, RecipientAt)> {
+        tx!(self, tx => tx.signing_session(s.id, s.secret_hash, IDLE, now))
+    }
+
+    async fn grant(&self, recipient_id: u32, s: &SigningSessionRow) -> SessionGrant {
+        SessionGrant {
+            session: s.id,
+            secret_hash: s.secret_hash,
+            at: self.at(recipient_id).await,
+        }
+    }
+
+    async fn save(
+        &self,
+        grant: &SessionGrant,
+        field: Uuid,
+        seq: u64,
+        value: Option<serde_json::Value>,
+    ) -> Save {
+        tx!(self, tx => tx.put_signing_value(grant, field, seq, value.as_ref()))
+    }
+
+    async fn values(&self, at: &RecipientAt) -> Vec<(Uuid, serde_json::Value)> {
+        tx!(self, tx => tx.signing_values(at))
+    }
+
+    async fn try_code(&self, at: &RecipientAt, now: OffsetDateTime) -> CodeAttempt {
+        tx!(self, tx => tx.begin_code_attempt(at, now))
+    }
+
+    async fn accept(&self, at: &RecipientAt, attempt: u32) {
+        tx!(self, tx => tx.accept_code(at, attempt));
+    }
+
+    async fn queue(&self, to: MailTarget, kind: MailKind) -> MailRow {
+        let mail = MailRow {
+            id: Uuid::new_v4(),
+            to,
+            kind,
+            status: MailStatus::Queued,
+        };
+        tx!(self, tx => tx.insert_mail(&mail));
+        mail
+    }
+
+    async fn invited(&self) -> HashSet<RecipientIdGuid> {
+        tx!(self, tx => tx.invited_recipients(self.account(), self.envelope.id))
+    }
+}
+
+pub(super) async fn view_opens_once(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let view = s.view(1).await;
+    assert_eq!(
+        tx!(s, tx => tx.recipient_view(view.token_hash)),
+        Some(view.clone())
+    );
+    let gate = overlap_gate(&s.store);
+    let tasks: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, gate, hash) = (s.store.clone(), gate.clone(), view.token_hash);
+            tokio::spawn(async move {
+                let mut tx = store.begin().await.unwrap();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                let used = tx.use_recipient_view(hash, at(10)).await.unwrap();
+                tx.commit().await.unwrap();
+                used
+            })
+        })
+        .collect();
+    let used = RecipientViewRow {
+        used_at: Some(at(10)),
+        ..view
+    };
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(timeout(RACE_WAIT, task).await.expect("deadlock").unwrap());
+    }
+    for wanted in [ViewUse::Opened(used.clone()), ViewUse::Spent(used)] {
+        assert_eq!(results.iter().filter(|r| **r == wanted).count(), 1);
+    }
+
+    let late = s.view(1).await;
+    assert_eq!(
+        tx!(s, tx => tx.use_recipient_view(late.token_hash, late.expires_at)),
+        ViewUse::Spent(late)
+    );
+    assert_eq!(
+        tx!(s, tx => tx.use_recipient_view(hash(), at(0))),
+        ViewUse::Unknown
+    );
+    assert_eq!(tx!(s, tx => tx.recipient_view(hash())), None);
+}
+
+pub(super) async fn link_follows_the_address(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (one, two) = (s.link(1).await, s.link(1).await);
+    let here = s.at(1).await;
+    for link in [&one, &two] {
+        assert_eq!(s.follows(link, at(1)).await, Some(here));
+    }
+    assert_eq!(s.follows(&one, one.expires_at).await, None);
+    // A new access code doesn't end a link.
+    s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
+        .await;
+    assert_eq!(
+        s.follows(&one, at(1)).await.map(|at| at.auth_version),
+        Some(2)
+    );
+
+    let email = s.first.email.clone();
+    s.change(1, |r| r.email = "new@example.test".to_owned())
+        .await;
+    assert_eq!(s.follows(&one, at(1)).await, None);
+    s.change(1, |r| r.email = email).await;
+    assert_eq!(s.follows(&one, at(1)).await, None);
+
+    let link = s.link(1).await;
+    assert!(s.follows(&link, at(1)).await.is_some());
+    s.change(1, |r| r.client_user_id = Some("c".to_owned()))
+        .await;
+    assert_eq!(s.follows(&link, at(1)).await, None);
+    // Not even one made for the recipient as they are now.
+    let embedded = s.link(1).await;
+    assert_eq!(s.follows(&embedded, at(1)).await, None);
+    s.change(1, |r| r.client_user_id = None).await;
+    assert_eq!(s.follows(&link, at(1)).await, None);
+
+    let link = s.link(1).await;
+    s.remove(1).await;
+    assert_eq!(s.follows(&link, at(1)).await, None);
+    s.insert(&recipient(s.envelope.id, 1, 1)).await;
+    assert_eq!(s.follows(&link, at(1)).await, None);
+}
+
+pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    type Change = fn(&mut RecipientRow);
+    // What changes, whether that ends sessions, and whether the acceptance of
+    // the disclosure goes too.
+    let changes: [(&str, Change, bool, bool); 12] = [
+        ("name", |r| r.name = "New".to_owned(), true, true),
+        (
+            "email",
+            |r| r.email = "n@example.test".to_owned(),
+            true,
+            true,
+        ),
+        (
+            "client set",
+            |r| r.client_user_id = Some("1".to_owned()),
+            true,
+            true,
+        ),
+        (
+            "client changed",
+            |r| r.client_user_id = Some("2".to_owned()),
+            true,
+            true,
+        ),
+        ("client cleared", |r| r.client_user_id = None, true, true),
+        (
+            "code set",
+            |r| r.access_code_hash = Some(Secret("1".to_owned())),
+            true,
+            false,
+        ),
+        (
+            "code changed",
+            |r| r.access_code_hash = Some(Secret("2".to_owned())),
+            true,
+            false,
+        ),
+        ("code cleared", |r| r.access_code_hash = None, true, false),
+        ("note", |r| r.note = Some("n".to_owned()), false, false),
+        ("order", |r| r.routing_order = 5, false, false),
+        (
+            "status",
+            |r| r.status = RecipientStatus::Completed,
+            false,
+            false,
+        ),
+        ("nothing", |_| {}, false, false),
+    ];
+    let accepted = json!({ "language": "en", "hash": "00" });
+    for (what, change, ends, forgets) in changes {
+        s.change(1, |r| r.disclosure = Some(accepted.clone())).await;
+        let before = s.read(1).await;
+        assert_eq!(before.disclosure, Some(accepted.clone()), "{what}");
+        let (session, view) = (s.session(1, None).await, s.view(1).await);
+        assert!(s.holds(&session, at(1)).await.is_some(), "{what}");
+        for _ in 0..3 {
+            s.try_code(&s.at(1).await, at(1)).await;
+        }
+
+        s.change(1, change).await;
+        let after = s.read(1).await;
+        assert_eq!(
+            after.auth_version,
+            before.auth_version + u32::from(ends),
+            "{what}"
+        );
+        assert_eq!(after.disclosure.is_none(), forgets, "{what}");
+        assert_eq!(s.holds(&session, at(2)).await.is_none(), ends, "{what}");
+        let used = tx!(s, tx => tx.use_recipient_view(view.token_hash, at(2)));
+        assert_eq!(matches!(used, ViewUse::Spent(_)), ends, "{what}: {used:?}");
+        // The count of wrong codes starts again with who is asked for one.
+        let next = s.at(1).await;
+        let attempt = if ends { 1 } else { 4 };
+        assert_eq!(
+            s.try_code(&next, at(3)).await,
+            CodeAttempt::Allowed { attempt },
+            "{what}"
+        );
+        s.accept(&next, 5).await;
+    }
+
+    // A new code lifts the lock.
+    let here = s.at(1).await;
+    for _ in 0..5 {
+        s.try_code(&here, at(4)).await;
+    }
+    assert!(matches!(
+        s.try_code(&here, at(5)).await,
+        CodeAttempt::Locked { .. }
+    ));
+    s.change(1, |r| r.access_code_hash = Some(Secret("3".to_owned())))
+        .await;
+    assert_eq!(
+        s.try_code(&here, at(6)).await,
+        CodeAttempt::Allowed { attempt: 1 }
+    );
+    // The right old code says nothing about the new one.
+    s.accept(&here, 1).await;
+    assert_eq!(
+        s.try_code(&here, at(7)).await,
+        CodeAttempt::Allowed { attempt: 2 }
+    );
+}
+
+pub(super) async fn parallel_codes_all_count(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let here = s.at(1).await;
+    // As in `overlap_gate`: on SQLite the transactions can't overlap.
+    let gate = (s.store.driver() == Driver::Postgres).then(|| Arc::new(Barrier::new(8)));
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let (store, gate) = (s.store.clone(), gate.clone());
+            tokio::spawn(async move {
+                let mut tx = store.begin().await.unwrap();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                let attempt = tx.begin_code_attempt(&here, at(0)).await.unwrap();
+                tx.commit().await.unwrap();
+                attempt
+            })
+        })
+        .collect();
+    let mut attempts = Vec::new();
+    let mut locked = 0;
+    let until = at(15 * MINUTE);
+    for task in tasks {
+        match timeout(RACE_WAIT, task).await.expect("deadlock").unwrap() {
+            CodeAttempt::Allowed { attempt } => attempts.push(attempt),
+            CodeAttempt::Locked { until: u } => {
+                assert_eq!(u, until);
+                locked += 1;
+            }
+        }
+    }
+    attempts.sort_unstable();
+    assert_eq!((attempts, locked), (vec![1, 2, 3, 4, 5], 3));
+    assert_eq!(
+        s.try_code(&here, until - ms(1)).await,
+        CodeAttempt::Locked { until }
+    );
+    // Another recipient isn't locked.
+    assert_eq!(
+        s.try_code(&s.at(2).await, at(1)).await,
+        CodeAttempt::Allowed { attempt: 1 }
+    );
+    assert_eq!(
+        s.try_code(&here, until).await,
+        CodeAttempt::Allowed { attempt: 1 }
+    );
+}
+
+pub(super) async fn codes_count_from_the_right_one(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let here = s.at(1).await;
+    let allowed = |attempt| CodeAttempt::Allowed { attempt };
+    // The fifth was right: it lifts the lock it set.
+    for n in 1..=5 {
+        assert_eq!(s.try_code(&here, at(0)).await, allowed(n));
+    }
+    s.accept(&here, 5).await;
+    assert_eq!(s.try_code(&here, at(1)).await, allowed(1));
+    // The first was right, and four wrong ones began while it was checked.
+    for n in 2..=5 {
+        assert_eq!(s.try_code(&here, at(1)).await, allowed(n));
+    }
+    assert!(matches!(
+        s.try_code(&here, at(2)).await,
+        CodeAttempt::Locked { .. }
+    ));
+    s.accept(&here, 1).await;
+    assert_eq!(s.try_code(&here, at(2)).await, allowed(5));
+    // Two right ones at once don't go below none.
+    s.accept(&here, 5).await;
+    s.accept(&here, 5).await;
+    assert_eq!(s.try_code(&here, at(3)).await, allowed(1));
+
+    s.remove(1).await;
+    let mut tx = s.store.begin().await.unwrap();
+    assert!(tx.begin_code_attempt(&here, at(4)).await.is_err());
+}
+
+pub(super) async fn session_ends(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let idle = i64::try_from(IDLE.as_secs()).unwrap();
+    let session = s.session(1, None).await;
+    let here = s.at(1).await;
+    assert_eq!(
+        s.holds(&session, at(idle - 1)).await,
+        Some((
+            SigningSessionRow {
+                last_seen_at: at(idle - 1),
+                ..session.clone()
+            },
+            here
+        ))
+    );
+    // A request that began earlier doesn't move it back.
+    let (seen, _) = s.holds(&session, at(5)).await.unwrap();
+    assert_eq!(seen.last_seen_at, at(idle - 1));
+    assert_eq!(s.holds(&session, at(2 * idle - 1)).await, None);
+    // It stays over, and its page can still be told where to go.
+    assert!(s.holds(&session, at(2 * idle - 2)).await.is_some());
+
+    let busy = s.session(1, None).await;
+    let mut now = 0;
+    while now + idle / 2 < 12 * HOUR {
+        now += idle / 2;
+        assert!(s.holds(&busy, at(now)).await.is_some(), "{now}");
+    }
+    assert!(s.holds(&busy, at(12 * HOUR - 1)).await.is_some());
+    assert_eq!(s.holds(&busy, at(12 * HOUR)).await, None);
+
+    let fresh = s.session(1, None).await;
+    let other = SigningSessionRow {
+        secret_hash: hash(),
+        ..fresh.clone()
+    };
+    assert_eq!(s.holds(&other, at(1)).await, None);
+    let unknown = SigningSessionRow {
+        id: Uuid::new_v4(),
+        ..fresh.clone()
+    };
+    assert_eq!(s.holds(&unknown, at(1)).await, None);
+    assert!(s.holds(&fresh, at(1)).await.is_some());
+}
+
+pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let view = s.view(1).await;
+    let (framed, linked) = (s.session(1, Some(&view)).await, s.session(1, None).await);
+    assert_eq!(
+        tx!(s, tx => tx.session_frame_ancestors(framed.id)),
+        view.frame_ancestors
+    );
+    assert!(tx!(s, tx => tx.session_frame_ancestors(linked.id)).is_empty());
+    assert!(tx!(s, tx => tx.session_frame_ancestors(Uuid::new_v4())).is_empty());
+
+    tx!(s, tx => tx.allow_signing_session(framed.id));
+    tx!(s, tx => tx.grant_read_only(framed.id));
+    let (row, _) = s.holds(&framed, at(30)).await.unwrap();
+    assert!(row.access_ok && row.read_only);
+    let (row, _) = s.holds(&linked, at(30)).await.unwrap();
+    assert!(!row.access_ok && !row.read_only);
+
+    tx!(s, tx => tx.end_signing_session(framed.id));
+    assert_eq!(s.holds(&framed, at(31)).await, None);
+    assert!(s.holds(&linked, at(31)).await.is_some());
+    let ended = SigningSessionRow {
+        access_ok: true,
+        read_only: true,
+        ended_at: Some(at(30)),
+        last_seen_at: at(30),
+        ..framed.clone()
+    };
+    assert_eq!(
+        tx!(s, tx => tx.ended_session(framed.id, framed.secret_hash)),
+        Some(ended)
+    );
+    assert_eq!(tx!(s, tx => tx.ended_session(framed.id, hash())), None);
+}
+
+pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let session = s.session(1, None).await;
+    let grant = s.grant(1, &session).await;
+    let (field, other) = (Uuid::from_u128(2), Uuid::from_u128(1));
+    let text = |t: &str| Some(json!({ "text": t }));
+    let behind = |seq| Save::Behind { seq };
+
+    assert_eq!(s.save(&grant, field, 3, text("c")).await, Save::Saved);
+    assert_eq!(s.save(&grant, field, 2, text("b")).await, behind(3));
+    assert_eq!(s.save(&grant, field, 3, text("c")).await, Save::Saved);
+    assert_eq!(s.save(&grant, field, 3, text("other")).await, behind(3));
+    assert_eq!(s.save(&grant, field, 3, None).await, behind(3));
+    assert_eq!(s.save(&grant, other, 1, text("\u{0}")).await, Save::Saved);
+    // By field ID, whatever the order they came in.
+    assert_eq!(
+        s.values(&grant.at).await,
+        [(other, text("\u{0}").unwrap()), (field, text("c").unwrap())]
+    );
+
+    // Cleared: gone, but its number still counts. A stored `null` is a value.
+    assert_eq!(s.save(&grant, field, 5, None).await, Save::Saved);
+    assert_eq!(s.save(&grant, field, 5, None).await, Save::Saved);
+    assert_eq!(s.save(&grant, field, 4, text("late")).await, behind(5));
+    assert_eq!(s.save(&grant, field, 5, Some(json!(null))).await, behind(5));
+    assert_eq!(s.values(&grant.at).await, [(other, text("\u{0}").unwrap())]);
+
+    // Two at once, in either order: the higher one stays.
+    let mut tasks = Vec::new();
+    for seq in [8, 7] {
+        let store = s.store.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let value = json!(seq);
+            let saved = tx.put_signing_value(&grant, field, seq, Some(&value));
+            let saved = saved.await.unwrap();
+            tx.commit().await.unwrap();
+            saved
+        }));
+    }
+    for (task, seq) in tasks.into_iter().zip([8, 7]) {
+        let saved = timeout(RACE_WAIT, task).await.expect("deadlock").unwrap();
+        assert!(
+            saved == Save::Saved || (seq == 7 && saved == behind(8)),
+            "{seq}: {saved:?}"
+        );
+    }
+    assert_eq!(s.values(&grant.at).await[1], (field, json!(8)));
+
+    let other = s.at(2).await;
+    tx!(s, tx => tx.delete_signing_values(&other));
+    assert_eq!(s.values(&grant.at).await.len(), 2);
+    tx!(s, tx => tx.delete_signing_values(&grant.at));
+    assert!(s.values(&grant.at).await.is_empty());
+}
+
+pub(super) async fn a_value_needs_a_session_that_may(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let field = Uuid::new_v4();
+    let value = || Some(json!("x"));
+    let session = s.session(1, None).await;
+    let grant = s.grant(1, &session).await;
+    let wrong = [
+        SessionGrant {
+            secret_hash: hash(),
+            ..grant
+        },
+        SessionGrant {
+            session: Uuid::new_v4(),
+            ..grant
+        },
+        // Another recipient's values with one's own session.
+        SessionGrant {
+            at: s.at(2).await,
+            ..grant
+        },
+    ];
+    for grant in wrong {
+        assert_eq!(s.save(&grant, field, 1, value()).await, Save::Refused);
+    }
+    // The second signer hasn't opened the envelope.
+    let unopened = s.session(2, None).await;
+    let unopened = s.grant(2, &unopened).await;
+    assert_eq!(s.save(&unopened, field, 1, value()).await, Save::Refused);
+
+    let ended = s.session(1, None).await;
+    tx!(s, tx => tx.end_signing_session(ended.id));
+    let ended = s.grant(1, &ended).await;
+    assert_eq!(s.save(&ended, field, 1, value()).await, Save::Refused);
+    let reader = s.session(1, None).await;
+    tx!(s, tx => tx.grant_read_only(reader.id));
+    let reader = s.grant(1, &reader).await;
+    assert_eq!(s.save(&reader, field, 1, value()).await, Save::Refused);
+
+    assert_eq!(s.save(&grant, field, 1, value()).await, Save::Saved);
+    // With a code, only a session that gave it.
+    s.change(1, |r| r.access_code_hash = Some(Secret("h".to_owned())))
+        .await;
+    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Refused);
+    let session = s.session(1, None).await;
+    let grant = s.grant(1, &session).await;
+    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Refused);
+    tx!(s, tx => tx.allow_signing_session(session.id));
+    assert_eq!(s.save(&grant, field, 2, value()).await, Save::Saved);
+
+    let voided = EnvelopeRow {
+        status: EnvelopeStatus::Voided,
+        ..s.envelope.clone()
+    };
+    let v = s.team.sender();
+    assert!(tx!(s, tx => tx.update_envelope_if_version(s.account(), &v, &voided, 1)));
+    assert_eq!(s.save(&grant, field, 3, value()).await, Save::Refused);
+}
+
+pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let session = s.session(1, None).await;
+    let grant = s.grant(1, &session).await;
+    let field = Uuid::new_v4();
+    assert_eq!(s.save(&grant, field, 1, Some(json!(1))).await, Save::Saved);
+
+    let (finished, wait) = oneshot::channel();
+    let finish = {
+        let (store, account, v) = (s.store.clone(), s.account(), s.team.sender());
+        let (envelope, session) = (s.envelope.id, session.clone());
+        let done = RecipientRow {
+            status: RecipientStatus::Completed,
+            ..s.read(1).await
+        };
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            assert!(tx.lock_envelope(account, &v, envelope).await.unwrap());
+            let held = tx.signing_session(session.id, session.secret_hash, IDLE, at(1));
+            assert!(held.await.unwrap().is_some());
+            finished.send(()).unwrap();
+            // The save below waits for this transaction by now.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                tx.update_recipient(account, &v, envelope, &done)
+                    .await
+                    .unwrap()
+            );
+            tx.delete_signing_values(&grant.at).await.unwrap();
+            tx.commit().await.unwrap();
+        })
+    };
+    wait.await.unwrap();
+    let late = timeout(RACE_WAIT, s.save(&grant, field, 2, Some(json!(2)))).await;
+    assert_eq!(late.expect("deadlock"), Save::Refused);
+    timeout(RACE_WAIT, finish).await.expect("deadlock").unwrap();
+    assert!(s.values(&grant.at).await.is_empty());
+
+    // Only a visible envelope can be locked.
+    let mut tx = s.store.begin().await.unwrap();
+    for (account, viewer, seen) in [
+        (s.account(), s.team.admin(), true),
+        (s.account(), s.team.other(), false),
+        (AccountId::new(), s.team.sender(), false),
+    ] {
+        let locked = tx.lock_envelope(account, &viewer, s.envelope.id).await;
+        assert_eq!(locked.unwrap(), seen);
+    }
+}
+
+pub(super) async fn old_adoptions_stay(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let guid = s.first.recipient_id_guid;
+    let mut stored = Vec::new();
+    for (n, method, font) in [(0, "drawn", None), (1, "typed", Some("A Script"))] {
+        let blob = blob_meta(&s.team.account);
+        let adopted = AdoptedSignatureRow {
+            id: Uuid::new_v4(),
+            guid,
+            initials: n == 1,
+            method: method.to_owned(),
+            font: font.map(str::to_owned),
+            blob: blob.id,
+            sha256: hash(),
+            created_at: at(n),
+        };
+        tx!(s, tx => tx.insert_blob_meta(&blob));
+        tx!(s, tx => tx.insert_adopted_signature(&adopted));
+        stored.insert(0, adopted);
+    }
+    let (here, other) = (s.at(1).await, s.at(2).await);
+    assert_eq!(tx!(s, tx => tx.adopted_signatures(&here)), stored);
+    assert!(tx!(s, tx => tx.adopted_signatures(&other)).is_empty());
+
+    // The sweep deletes objects without a `blob` row; these have theirs.
+    let blobs: Vec<_> = stored.iter().map(|a| (s.account(), a.blob)).collect();
+    let present = tx!(s, tx => tx.blob_ids_present(&blobs));
+    assert_eq!(present, stored.iter().map(|a| a.blob).collect());
+
+    let again = AdoptedSignatureRow {
+        id: Uuid::new_v4(),
+        ..stored[0].clone()
+    };
+    let mut tx = s.store.begin().await.unwrap();
+    let result = tx.insert_adopted_signature(&again).await;
+    assert!(is_conflict(&result), "{result:?}");
+    tx.rollback().await.unwrap();
+    // A blob of another account can't be adopted.
+    let foreign = account("B");
+    put_account(&s.store, &foreign).await;
+    let blob = blob_meta(&foreign);
+    tx!(s, tx => tx.insert_blob_meta(&blob));
+    let stolen = AdoptedSignatureRow {
+        blob: blob.id,
+        ..again
+    };
+    let mut tx = s.store.begin().await.unwrap();
+    assert!(tx.insert_adopted_signature(&stolen).await.is_err());
+}
+
+pub(super) async fn recipient_actor_round_trips(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
+    let actors = [
+        Actor::User {
+            id: s.team.sender.id,
+            name: "A User".to_owned(),
+        },
+        Actor::Recipient {
+            guid: s.first.recipient_id_guid,
+            name: "Ana".to_owned(),
+        },
+        Actor::System,
+    ];
+    let mut events: Vec<AuditEventRow> = Vec::new();
+    for actor in actors {
+        let event = audit_event(a, e, events.last(), at(0), actor, Some("192.0.2.1"));
+        assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event)));
+        events.push(event);
+    }
+    let stored = tx!(s, tx => tx.audit_events(a, &v, e));
+    assert_eq!(stored, events);
+    let chain: Vec<_> = stored.iter().map(|r| (r.record.clone(), r.hash)).collect();
+    assert_eq!(verify_chain(&chain), Ok(()));
+}
+
+pub(super) async fn mails_end_once(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let to_first = MailTarget::Recipient(s.first.recipient_id_guid);
+    let mails = [
+        s.queue(to_first, MailKind::Invitation).await,
+        s.queue(to_first, MailKind::Voided).await,
+        s.queue(MailTarget::Sender(s.envelope.id), MailKind::Declined)
+            .await,
+    ];
+    for mail in &mails {
+        assert_eq!(tx!(s, tx => tx.mail(mail.id)), Some(mail.clone()));
+    }
+    assert_eq!(tx!(s, tx => tx.mail(Uuid::new_v4())), None);
+
+    for (mail, status) in
+        mails
+            .iter()
+            .zip([MailStatus::Sent, MailStatus::Dropped, MailStatus::Failed])
+    {
+        assert!(tx!(s, tx => tx.finish_mail(mail.id, status)));
+        assert!(!tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Failed)));
+        let ended = tx!(s, tx => tx.mail(mail.id)).unwrap();
+        assert_eq!(ended.status, status);
+    }
+    assert!(!tx!(s, tx => tx.finish_mail(Uuid::new_v4(), MailStatus::Sent)));
+
+    // Of the mails whose job has failed, those nobody has ended.
+    let mut failed = Vec::new();
+    for (fails, ends) in [(true, false), (true, true), (false, false)] {
+        let mail = s.queue(to_first, MailKind::Invitation).await;
+        let job = NewJob {
+            kind: DELIVER_MAIL_KIND.to_owned(),
+            payload: json!({ "mail": mail.id }),
+            ..NewJob::default()
+        };
+        tx!(s, tx => tx.enqueue_job(job));
+        let claimed = s.store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, IDLE).await;
+        let claimed = claimed.unwrap().remove(0);
+        let token = claimed.lease.unwrap();
+        let result = s.store.fail_job(claimed.id, &token, "no", fails).await;
+        result.unwrap();
+        if ends {
+            assert!(tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Failed)));
+        } else if fails {
+            failed.push(mail);
+        }
+    }
+    assert_eq!(tx!(s, tx => tx.mails_of_failed_jobs()), failed);
+
+    // To nobody.
+    let mut tx = s.store.begin().await.unwrap();
+    let lost = MailRow {
+        id: Uuid::new_v4(),
+        to: MailTarget::Recipient(RecipientIdGuid::new()),
+        kind: MailKind::Voided,
+        status: MailStatus::Queued,
+    };
+    assert!(tx.insert_mail(&lost).await.is_err());
+}
+
+pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (first, second) = (s.first.recipient_id_guid, s.second.recipient_id_guid);
+    assert!(s.invited().await.is_empty());
+    s.queue(MailTarget::Recipient(second), MailKind::Voided)
+        .await;
+    s.queue(MailTarget::Sender(s.envelope.id), MailKind::Declined)
+        .await;
+    assert!(s.invited().await.is_empty());
+    let mail = s
+        .queue(MailTarget::Recipient(first), MailKind::Invitation)
+        .await;
+    assert_eq!(s.invited().await, HashSet::from([first]));
+    // It counts whatever became of it.
+    assert!(tx!(s, tx => tx.finish_mail(mail.id, MailStatus::Sent)));
+    assert_eq!(s.invited().await, HashSet::from([first]));
+    let foreign = tx!(s, tx => tx.invited_recipients(AccountId::new(), s.envelope.id));
+    assert!(foreign.is_empty());
+
+    let email = s.first.email.clone();
+    s.change(1, |r| r.email = "new@example.test".to_owned())
+        .await;
+    assert!(s.invited().await.is_empty());
+    s.change(1, |r| r.email = email).await;
+    assert_eq!(s.invited().await, HashSet::from([first]));
+}
+
+pub(super) async fn expired_signing_rows_go(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let clean = async |now: OffsetDateTime| tx!(s, tx => tx.delete_expired_signing(now));
+    let day = 24 * HOUR;
+
+    let link = s.link(1).await;
+    assert_eq!(clean(link.expires_at - ms(1)).await, 0);
+    assert_eq!(clean(link.expires_at).await, 1);
+
+    // Ended at `at(30)`, and never ended, so over after 12 hours at the latest.
+    let (ended, left) = (s.session(1, None).await, s.session(1, None).await);
+    let row = |session: &SigningSessionRow| {
+        let (id, secret) = (session.id, session.secret_hash);
+        let store = s.store.clone();
+        async move {
+            let mut tx = store.begin().await.unwrap();
+            tx.ended_session(id, secret).await.unwrap()
+        }
+    };
+    assert!(s.holds(&ended, at(30)).await.is_some());
+    tx!(s, tx => tx.end_signing_session(ended.id));
+    assert_eq!(clean(at(30 + day) - ms(1)).await, 0);
+    assert_eq!(clean(at(30 + day)).await, 1);
+    assert!(row(&ended).await.is_none());
+    assert!(row(&left).await.is_some());
+    assert_eq!(clean(at(12 * HOUR + day) - ms(1)).await, 0);
+    assert_eq!(clean(at(12 * HOUR + day)).await, 1);
+    assert!(row(&left).await.is_none());
+
+    let view = s.view(1).await;
+    let kept = view.expires_at + time::Duration::days(30);
+    assert_eq!(clean(kept - ms(1)).await, 0);
+    assert!(tx!(s, tx => tx.recipient_view(view.token_hash)).is_some());
+    assert_eq!(clean(kept).await, 1);
+    assert!(tx!(s, tx => tx.recipient_view(view.token_hash)).is_none());
+}
+
+/// A link, a view, a session, a value, an adoption and two mails of recipient
+/// 1, and an audit event by them.
+async fn everything(s: &Signing) -> (SigningLinkRow, RecipientViewRow, SessionGrant, MailRow) {
+    let link = s.link(1).await;
+    let view = s.view(1).await;
+    let session = s.session(1, Some(&view)).await;
+    let grant = s.grant(1, &session).await;
+    let saved = s.save(&grant, Uuid::new_v4(), 1, Some(json!(1))).await;
+    assert_eq!(saved, Save::Saved);
+    let blob = blob_meta(&s.team.account);
+    let adopted = AdoptedSignatureRow {
+        id: Uuid::new_v4(),
+        guid: grant.at.guid,
+        initials: false,
+        method: "drawn".to_owned(),
+        font: None,
+        blob: blob.id,
+        sha256: hash(),
+        created_at: at(0),
+    };
+    tx!(s, tx => tx.insert_blob_meta(&blob));
+    tx!(s, tx => tx.insert_adopted_signature(&adopted));
+    let mail = s
+        .queue(MailTarget::Recipient(grant.at.guid), MailKind::Invitation)
+        .await;
+    (link, view, grant, mail)
+}
+
+pub(super) async fn a_removed_recipient_leaves_only_the_trail(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
+    let (link, view, grant, mail) = everything(&s).await;
+    let to_sender = s.queue(MailTarget::Sender(e), MailKind::Declined).await;
+    let actor = Actor::Recipient {
+        guid: grant.at.guid,
+        name: s.first.name.clone(),
+    };
+    let event = audit_event(a, e, None, at(0), actor, None);
+    assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event)));
+
+    s.remove(1).await;
+    let mut tx = s.store.begin().await.unwrap();
+    assert_eq!(tx.signing_link(link.token_hash, at(1)).await.unwrap(), None);
+    assert_eq!(tx.recipient_view(view.token_hash).await.unwrap(), None);
+    let session = tx.ended_session(grant.session, grant.secret_hash).await;
+    assert_eq!(session.unwrap(), None);
+    assert!(tx.signing_values(&grant.at).await.unwrap().is_empty());
+    assert!(tx.adopted_signatures(&grant.at).await.unwrap().is_empty());
+    assert_eq!(tx.mail(mail.id).await.unwrap(), None);
+    assert_eq!(tx.mail(to_sender.id).await.unwrap(), Some(to_sender));
+    // Nothing is left for the clean-up either.
+    let deleted = tx.delete_expired_signing(at(400 * 24 * HOUR)).await;
+    assert_eq!(deleted.unwrap(), 0);
+    assert_eq!(tx.audit_events(a, &v, e).await.unwrap(), [event]);
+}
+
+/// The clean-up leaves a row that a transaction holds, so it can't deadlock
+/// with one that holds the recipient and goes on to their rows.
+pub(super) async fn cleanup_waits_for_nobody(store: Arc<dyn Store>) {
+    if store.driver() == Driver::Sqlite {
+        // One writer at a time: nothing overlaps.
+        return;
+    }
+    let s = signing(store).await;
+    let (held, free) = (s.session(1, None).await, s.session(1, None).await);
+    let much_later = at(100 * HOUR);
+    let mut tx = s.store.begin().await.unwrap();
+    assert!(
+        tx.signing_session(held.id, held.secret_hash, IDLE, at(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let clean = async { tx!(s, tx => tx.delete_expired_signing(much_later)) };
+    assert_eq!(timeout(RACE_WAIT, clean).await.expect("it waited"), 1);
+    tx.commit().await.unwrap();
+    let left = tx!(s, tx => tx.ended_session(held.id, held.secret_hash));
+    assert!(left.is_some());
+    assert!(tx!(s, tx => tx.ended_session(free.id, free.secret_hash)).is_none());
+    assert_eq!(tx!(s, tx => tx.delete_expired_signing(much_later)), 1);
+}

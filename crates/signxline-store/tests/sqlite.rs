@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record};
+use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record, verify_chain};
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, KeyRing, MasterKey, UserId};
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, EnvelopeRow, Store, User, UserStatus, Viewer, storetest,
+    Account, AuditEventRow, EnvelopeRow, Migration, Store, User, UserStatus, Viewer, storetest,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -30,6 +30,23 @@ async fn storetest_on_sqlite() {
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
 async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
+    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.append_audit_event(account, &viewer, &event)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    (account, viewer, event)
+}
+
+/// Stores an account, its sender and an envelope. Returns the envelope's
+/// first audit event too, by the `actor` made from the sender, not stored.
+async fn stored_envelope(
+    store: &dyn Store,
+    actor: impl FnOnce(&User) -> Actor,
+) -> (AccountId, Viewer, AuditEventRow) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -74,7 +91,7 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
         AuditEvent {
             envelope_id: envelope.id,
             at,
-            actor: Actor::System,
+            actor: actor(&user),
             action: "Created".to_owned(),
             details: BTreeMap::new(),
             client_ip: None,
@@ -94,11 +111,6 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.insert_envelope(account.id, &envelope).await.unwrap();
-    assert!(
-        tx.append_audit_event(account.id, &viewer, &event)
-            .await
-            .unwrap()
-    );
     tx.commit().await.unwrap();
     (account.id, viewer, event)
 }
@@ -179,4 +191,69 @@ async fn audit_replace_refused() {
         "rowid",
     )
     .await;
+}
+
+/// The migrations before the one that added `actor_kind`.
+fn before_signing(store: &dyn Store) -> &'static [Migration] {
+    let all = store.migrations();
+    let signing = all.iter().position(|m| m.name == "signing").unwrap();
+    &all[..signing]
+}
+
+/// An event written before `actor_kind` existed reads back as it was, and its
+/// hash still verifies.
+#[tokio::test]
+async fn an_older_audit_event_still_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate_with(before_signing(&store)).await.unwrap();
+    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+        id: user.id,
+        name: user.name.clone(),
+    })
+    .await;
+    let r = &event.record;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id, actor_name,
+                                  action, details, client_ip, envelope_status, prev_hash, hash)
+         VALUES (?, ?, 1, ?, ?, 'A User', ?, '{}', NULL, 'created', ?, ?)",
+    )
+    .bind(account.to_string())
+    .bind(r.envelope_id.to_string())
+    .bind(r.at.unix_timestamp() * 1000)
+    .bind(viewer.user.to_string())
+    .bind(&r.action)
+    .bind(r.prev_hash.to_vec())
+    .bind(event.hash.to_vec())
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    raw.close().await.unwrap();
+
+    store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let read = tx.audit_events(account, &viewer, r.envelope_id).await;
+    let read = read.unwrap();
+    assert_eq!(read, [event]);
+    assert_eq!(
+        verify_chain(&[(read[0].record.clone(), read[0].hash)]),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn audit_actor_kind_checked() {
+    for actor in ["'user', 'x', 'X'", "'recipient', NULL, NULL"] {
+        let sql = format!(
+            "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_kind, actor_user_id,
+                                      actor_name, action, details, client_ip, envelope_status,
+                                      prev_hash, hash)
+             SELECT account_id, envelope_id, seq + 1, at, {actor}, action, details, client_ip,
+                    envelope_status, prev_hash, hash
+             FROM audit_event"
+        );
+        refused_with(sql.leak(), "CHECK constraint failed").await;
+    }
 }

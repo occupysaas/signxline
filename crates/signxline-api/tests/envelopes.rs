@@ -22,13 +22,18 @@ use serde_json::{Value, json};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
+use signxline_api::write::{
+    Change, Fresh, Retry, SessionChange, SigningChange, Target, WriteError, Writer, write_envelope,
+};
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
-use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientStatus};
+use signxline_core::envelope::{Action, EnvelopeStatus, Folder, RecipientStatus, apply};
+use signxline_core::mail::MailKind;
 use signxline_core::{EnvelopeId, UserId};
 use signxline_oauth::FixedClock;
 use signxline_store::{
-    Account, EnvelopeFilter, EnvelopeRow, RecipientRow, Role, Store, User, Viewer,
+    Account, DELIVER_MAIL_KIND, EnvelopeFilter, EnvelopeRow, MailTarget, RecipientAt, RecipientRow,
+    Role, Save, SessionGrant, SigningSessionRow, Store, User, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -2613,4 +2618,393 @@ async fn status_of_many_needs_request_body() {
     assert_code(&got, "INVALID_REQUEST_BODY");
     let got = status_of_many(&e, &token, form, &body).await;
     assert_eq!(ids_of(&got), texts(&[id]));
+}
+
+// ------------------------------------------------------------------- mails
+
+/// The mails queued after the first `skip`, by kind and by whom they go to
+/// (`None` is the sender), after checking that every mail is stored and has
+/// one job.
+async fn mails_after(e: &Env, id: EnvelopeId, skip: usize) -> Vec<(MailKind, Option<u32>)> {
+    let mails = e.faults.mails();
+    let jobs = e.faults.enqueued(DELIVER_MAIL_KIND);
+    assert_eq!(mails.len(), jobs.len());
+    let recipients = read_recipients(e, id).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let mut out = Vec::new();
+    for (mail, (_, job)) in mails.iter().zip(&jobs) {
+        assert_eq!(tx.mail(mail.id).await.unwrap().as_ref(), Some(mail));
+        assert_eq!(job.payload, json!({ "mail": mail.id }));
+        assert_eq!(job.max_attempts, 12);
+        let to = match mail.to {
+            MailTarget::Sender(envelope) => {
+                assert_eq!(envelope, id);
+                None
+            }
+            MailTarget::Recipient(guid) => Some(
+                recipients
+                    .iter()
+                    .find(|r| r.recipient_id_guid == guid)
+                    .unwrap()
+                    .recipient_id,
+            ),
+        };
+        out.push((mail.kind, to));
+    }
+    tx.rollback().await.unwrap();
+    out.split_off(skip)
+}
+
+fn invitation(recipient: u32) -> (MailKind, Option<u32>) {
+    (MailKind::Invitation, Some(recipient))
+}
+
+/// Three signers and a carbon copy in the first routing order, the second
+/// signer embedded, and a signer in the second.
+fn with_everyone(status: &str) -> Value {
+    let mut embedded = signer(2);
+    embedded["clientUserId"] = json!("1000");
+    let mut later = signer(5);
+    later["routingOrder"] = json!("2");
+    json!({
+        "status": status,
+        "emailSubject": "Subject",
+        "documents": [doc(1, &pdf(100))],
+        "recipients": {
+            "signers": [signer(1), embedded, signer(3), later],
+            "carbonCopies": [signer(4)],
+        },
+    })
+}
+
+#[tokio::test]
+async fn a_send_queues_invitations() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    // In one request, and as a draft that is sent later.
+    let (code, summary) = create(&e, &token, &with_everyone("sent")).await;
+    assert_eq!(code, StatusCode::CREATED, "{summary}");
+    let id = envelope_id(&summary);
+    let wanted = vec![invitation(1), invitation(3)];
+    assert_eq!(mails_after(&e, id, 0).await, wanted);
+
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let (_, summary) = create(&e, &token, &with_everyone("created")).await;
+    let id = envelope_id(&summary);
+    assert!(mails_after(&e, id, 0).await.is_empty());
+    assert_updated(
+        &update(&e, &token, id, "", &json!({"status": "sent"})).await,
+        id,
+    );
+    assert_eq!(mails_after(&e, id, 0).await, wanted);
+
+    // A resend asks the same again.
+    let got = update(&e, &token, id, "?resend_envelope=true", &json!({})).await;
+    assert_updated(&got, id);
+    assert_eq!(mails_after(&e, id, 2).await, wanted);
+
+    let void = json!({"status": "voided", "voidedReason": "R"});
+    assert_updated(&update(&e, &token, id, "", &void).await, id);
+    let voided = vec![(MailKind::Voided, Some(1)), (MailKind::Voided, Some(3))];
+    assert_eq!(mails_after(&e, id, 4).await, voided);
+}
+
+#[tokio::test]
+async fn a_refused_send_queues_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    // Nobody to send it to.
+    let mut body = with_everyone("created");
+    body["recipients"] = json!({});
+    let (_, summary) = create(&e, &token, &body).await;
+    let id = envelope_id(&summary);
+    let got = update(&e, &token, id, "", &json!({"status": "sent"})).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    // Sent already.
+    let id = create_one(&e, &token, "sent").await;
+    assert_eq!(e.faults.mails().len(), 1);
+    let got = update(&e, &token, id, "", &json!({"status": "sent"})).await;
+    assert_code(&got, "ENVELOPE_INVALID_STATUS");
+    assert_eq!(e.faults.mails().len(), 1);
+    assert_eq!(e.faults.enqueued(DELIVER_MAIL_KIND).len(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_write_queues_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "created").await;
+    let send = json!({"status": "sent"});
+    e.faults.lose_updates.store(10, Ordering::SeqCst);
+    let got = update(&e, &token, id, "", &send).await;
+    assert_code(&got, "ENVELOPE_INVALID_STATUS");
+    assert!(e.faults.mails().is_empty());
+    assert!(e.faults.enqueued(DELIVER_MAIL_KIND).is_empty());
+
+    // One that wins at the second try queues once.
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    assert_updated(&update(&e, &token, id, "", &send).await, id);
+    assert_eq!(mails_after(&e, id, 0).await, [invitation(1)]);
+
+    // And one whose commit fails leaves neither the mail nor its job.
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "created").await;
+    e.faults.set_commit(CommitMode::Fail);
+    let got = update(&e, &token, id, "", &send).await;
+    assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", got.1);
+    let (mail, job) = (
+        e.faults.mails().remove(0),
+        e.faults.enqueued(DELIVER_MAIL_KIND).remove(0),
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(tx.mail(mail.id).await.unwrap(), None);
+    tx.rollback().await.unwrap();
+    assert!(e.store.get_job(job.0).await.unwrap().is_none());
+}
+
+/// Recipient 1 is invited, then waits again behind a new one. They still hold
+/// their invitation when the envelope is voided, unless their address has
+/// changed: the new one never got any.
+#[tokio::test]
+async fn void_reaches_those_invited_before() {
+    for new_address in [false, true] {
+        let e = env().await;
+        let token = e.token_a(&e.sender_a).await;
+        let mut first = signer(1);
+        first["routingOrder"] = json!("2");
+        let mut body = with_everyone("sent");
+        body["recipients"] = json!({"signers": [first]});
+        let (_, summary) = create(&e, &token, &body).await;
+        let id = envelope_id(&summary);
+
+        let mut lower = signer(2);
+        lower["routingOrder"] = json!("1");
+        let post = ("Recipients_PostRecipients", Method::POST);
+        let body = json!({"signers": [lower]});
+        let got = e.on_envelope(post, id, "/recipients", &token, Some(&body));
+        let (code, answer) = got.await;
+        assert_eq!(code, StatusCode::CREATED, "{answer}");
+        let waiting = &read_recipients(&e, id).await[1];
+        assert_eq!(waiting.recipient_id, 1);
+        assert_eq!(waiting.status, RecipientStatus::Created);
+        if new_address {
+            let put = ("Recipients_PutRecipients", Method::PUT);
+            let body = json!({"signers": [{"recipientId": "1", "email": "new@example.test"}]});
+            let got = e.on_envelope(put, id, "/recipients", &token, Some(&body));
+            let (code, answer) = got.await;
+            assert_eq!(code, StatusCode::OK, "{answer}");
+            assert_eq!(read_recipients(&e, id).await[1].email, "new@example.test");
+        }
+        let wanted = [invitation(1), invitation(2)];
+        assert_eq!(mails_after(&e, id, 0).await, wanted);
+
+        let void = json!({"status": "voided", "voidedReason": "R"});
+        assert_updated(&update(&e, &token, id, "", &void).await, id);
+        let mut told = vec![(MailKind::Voided, Some(2))];
+        if !new_address {
+            told.push((MailKind::Voided, Some(1)));
+        }
+        assert_eq!(mails_after(&e, id, 2).await, told, "{new_address}");
+    }
+}
+
+// ----------------------------------------------------- signers as writers
+
+/// The writer that recipient `recipient_id` is in a new session.
+async fn signer_writer(e: &Env, id: EnvelopeId, recipient_id: u32) -> Writer {
+    let rows = read_recipients(e, id).await;
+    let row = rows
+        .iter()
+        .find(|r| r.recipient_id == recipient_id)
+        .unwrap();
+    let session = SigningSessionRow {
+        id: uuid::Uuid::new_v4(),
+        secret_hash: [7; 32],
+        guid: row.recipient_id_guid,
+        auth_version: row.auth_version,
+        view: None,
+        access_ok: false,
+        read_only: false,
+        ended_at: None,
+        created_at: t0(),
+        last_seen_at: t0(),
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_signing_session(&session).await.unwrap();
+    tx.commit().await.unwrap();
+    let grant = SessionGrant {
+        session: session.id,
+        secret_hash: session.secret_hash,
+        at: RecipientAt {
+            account: e.a.id,
+            envelope: id,
+            recipient: recipient_id,
+            guid: row.recipient_id_guid,
+            auth_version: row.auth_version,
+        },
+    };
+    Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+}
+
+/// Applies `action` of the writer's recipient as the signing page will, and
+/// sets their user agent.
+async fn sign(
+    e: &Env,
+    writer: &Writer,
+    id: EnvelopeId,
+    action: fn(u32) -> Action,
+    session: SessionChange,
+) -> Result<usize, WriteError> {
+    let target = Target::new(&e.api, writer, id, Some("192.0.2.7".to_owned()));
+    let now = target.now;
+    let recipient_id = writer.signer.unwrap().at.recipient;
+    write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
+        assert!(fresh.session.is_some());
+        let action = action(recipient_id);
+        let next =
+            apply(&fresh.state(), &action, now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
+        let mut row = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == recipient_id)
+            .unwrap()
+            .clone();
+        row.user_agent = Some("A browser".to_owned());
+        let mut change = Change::new(next, fresh.signing_values.len());
+        change.signing = Some(SigningChange {
+            recipient: row,
+            values: (session != SessionChange::Keep).then(BTreeMap::new),
+            session,
+        });
+        Ok(change)
+    })
+    .await
+}
+
+fn delivered(recipient_id: u32) -> Action {
+    Action::Delivered { recipient_id }
+}
+
+fn completed(recipient_id: u32) -> Action {
+    Action::Completed { recipient_id }
+}
+
+#[tokio::test]
+async fn a_signer_writes_with_their_session() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let writer = signer_writer(&e, id, 1).await;
+    let grant = writer.signer.unwrap();
+    let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
+    assert_eq!(opened.unwrap(), 0);
+    let row = read_recipients(&e, id).await.remove(0);
+    assert_eq!(row.status, RecipientStatus::Delivered);
+    assert_eq!(row.user_agent.as_deref(), Some("A browser"));
+
+    let mut tx = e.store.begin().await.unwrap();
+    let value = json!("x");
+    let saved = tx.put_signing_value(&grant, uuid::Uuid::new_v4(), 1, Some(&value));
+    assert_eq!(saved.await.unwrap(), Save::Saved);
+    tx.commit().await.unwrap();
+
+    // The end: the next signer is invited, in the write that ends the session
+    // and deletes the saved values.
+    let finished = sign(&e, &writer, id, completed, SessionChange::End).await;
+    assert_eq!(finished.unwrap(), 1);
+    assert_eq!(mails_after(&e, id, 0).await, [invitation(1), invitation(2)]);
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.signing_values(&grant.at).await.unwrap().is_empty());
+    let session = tx.ended_session(grant.session, grant.secret_hash).await;
+    assert!(session.unwrap().unwrap().ended_at.is_some());
+    tx.rollback().await.unwrap();
+
+    // The trail names the recipient, and where they were.
+    let records = audit_records(&e, id).await;
+    let theirs = Actor::Recipient {
+        guid: row.recipient_id_guid,
+        name: "Signer 1".to_owned(),
+    };
+    let by_them: Vec<_> = records.iter().filter(|r| r.actor == theirs).collect();
+    assert_eq!(by_them.len(), records.len() - 2);
+    assert!(!by_them.is_empty());
+    for record in by_them {
+        assert_eq!(record.client_ip.as_deref(), Some("192.0.2.7"));
+    }
+}
+
+#[tokio::test]
+async fn a_signer_without_a_session_writes_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let other = create_one(&e, &token, "sent").await;
+    let before = (read_envelope(&e, id).await, audit_records(&e, id).await);
+    let open =
+        async |writer: &Writer, id| sign(&e, writer, id, delivered, SessionChange::Keep).await;
+
+    let mut wrong = signer_writer(&e, id, 1).await;
+    wrong.signer.as_mut().unwrap().secret_hash = [8; 32];
+    let mut another = signer_writer(&e, id, 1).await;
+    another.signer.as_mut().unwrap().at.recipient = 2;
+    let elsewhere = signer_writer(&e, other, 1).await;
+    let ended = signer_writer(&e, id, 1).await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.end_signing_session(ended.signer.unwrap().session)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for writer in [&wrong, &another, &elsewhere, &ended] {
+        let result = open(writer, id).await;
+        assert!(matches!(result, Err(WriteError::SessionOver)), "{result:?}");
+    }
+    // Idle for too long.
+    let idle = signer_writer(&e, id, 1).await;
+    e.clock.set(t0() + Duration::minutes(20));
+    let result = open(&idle, id).await;
+    assert!(matches!(result, Err(WriteError::SessionOver)), "{result:?}");
+    e.clock.set(t0());
+
+    assert_eq!(read_envelope(&e, id).await, before.0);
+    assert_eq!(audit_records(&e, id).await, before.1);
+    assert!(open(&idle, id).await.is_ok());
+}
+
+/// A signing change is the signer's own, never another recipient's or a
+/// user's.
+#[tokio::test]
+async fn a_signing_change_is_the_signers_own() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let before = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+    let signer = signer_writer(&e, id, 1).await;
+    let user = Writer {
+        signer: None,
+        ..signer_writer(&e, id, 1).await
+    };
+    for (writer, recipient) in [(&signer, 1), (&user, 0)] {
+        let target = Target::new(&e.api, writer, id, None);
+        let now = target.now;
+        let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
+            let next = apply(&fresh.state(), &delivered(1), now)
+                .map_err(|_| ApiError::EnvelopeInvalidStatus)?;
+            let mut change = Change::new(next, ());
+            change.signing = Some(SigningChange {
+                recipient: fresh.recipients[recipient].clone(),
+                values: None,
+                session: SessionChange::End,
+            });
+            Ok(change)
+        })
+        .await;
+        assert!(
+            matches!(written, Err(WriteError::Refused(ApiError::Internal))),
+            "{written:?}"
+        );
+    }
+    let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+    assert_eq!(after, before);
 }

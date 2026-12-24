@@ -121,7 +121,8 @@ pub async fn get_documents(
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<EnvelopeDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let fresh = Fresh::load(&target).await?;
     Ok(Json(EnvelopeDocumentsResult {
         envelope_id: envelope_id.to_string(),
@@ -264,7 +265,8 @@ pub async fn put_documents(
         .collect();
     check_count(&listed)?;
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     // A document without content replaces none.
@@ -332,7 +334,8 @@ pub async fn put_document(
     {
         return Err(ApiError::UnsupportedMediaType);
     }
-    let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     let document_id = caller_id(raw_id).map_err(|_| ApiError::InvalidRequestParameter)?;
@@ -379,7 +382,8 @@ pub async fn delete_documents(
         })
         .collect();
     check_count(&items)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let envelope_documents =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(EnvelopeDocumentsResult {
@@ -537,7 +541,7 @@ async fn store(
         items.push(match document {
             Ok((spec, bytes)) => {
                 let content_type = intake::content_type(&spec.file_extension);
-                let put = blobs.put(&target.caller.account, content_type, &bytes);
+                let put = blobs.put(&target.writer.account, content_type, &bytes);
                 match put.await {
                     Ok(meta) => {
                         metas.push(meta.clone());

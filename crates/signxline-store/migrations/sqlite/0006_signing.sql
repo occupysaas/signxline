@@ -1,0 +1,109 @@
+-- Plan 1.5: how recipients come in and sign: links, recipient views,
+-- sessions, wrong access codes, saved values and adopted signatures; the
+-- mails to send; and recipients as actors of audit events.
+-- Times here are milliseconds since the Unix epoch, as in 0004. Of a token or
+-- a session's secret only the SHA-256 is stored.
+--
+-- Everything of a recipient hangs on its GUID and goes with it: a
+-- `recipient_id` can be used again. The audit trail refers to nothing.
+
+-- `auth_version` goes up when the name, address, client user ID or access
+-- code changes, and ends the sessions and views made before. `link_version`
+-- goes up when the address or client user ID changes, and ends the links.
+ALTER TABLE recipient ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE recipient ADD COLUMN link_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE recipient ADD COLUMN delivery_ip TEXT;
+ALTER TABLE recipient ADD COLUMN signing_ip TEXT;
+ALTER TABLE recipient ADD COLUMN user_agent TEXT;
+ALTER TABLE recipient ADD COLUMN disclosure TEXT;
+ALTER TABLE recipient ADD COLUMN decline_reason TEXT;
+ALTER TABLE recipient ADD COLUMN signed_hash BLOB;
+-- Access codes tried since the last right one, and the lock they led to.
+ALTER TABLE recipient ADD COLUMN failed_codes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE recipient ADD COLUMN locked_until INTEGER;
+
+CREATE TABLE signing_link (
+    token_hash BLOB PRIMARY KEY,
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    link_version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX signing_link_recipient ON signing_link (recipient_guid);
+CREATE INDEX signing_link_expires ON signing_link (expires_at);
+
+CREATE TABLE recipient_view (
+    token_hash BLOB PRIMARY KEY,
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    auth_version INTEGER NOT NULL,
+    return_url TEXT NOT NULL,
+    frame_ancestors TEXT NOT NULL,
+    authentication TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE INDEX recipient_view_recipient ON recipient_view (recipient_guid);
+CREATE INDEX recipient_view_expires ON recipient_view (expires_at);
+
+CREATE TABLE signing_session (
+    id TEXT PRIMARY KEY,
+    secret_hash BLOB NOT NULL,
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    auth_version INTEGER NOT NULL,
+    view_hash BLOB REFERENCES recipient_view (token_hash) ON DELETE CASCADE,
+    access_ok INTEGER NOT NULL,
+    read_only INTEGER NOT NULL,
+    ended_at INTEGER,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+);
+CREATE INDEX signing_session_recipient ON signing_session (recipient_guid);
+CREATE INDEX signing_session_view ON signing_session (view_hash);
+CREATE INDEX signing_session_created ON signing_session (created_at);
+
+-- What a signer has filled in so far, by the ID of the field. That ID has no
+-- foreign key, as there is no table of fields (tabs) before Plan 1.4b; whoever
+-- saves a value checks it against the recipient's fields. A `value` of NULL
+-- was cleared; its row stays, so that a late save doesn't bring it back.
+CREATE TABLE signing_value (
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    field_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    value TEXT,
+    PRIMARY KEY (recipient_guid, field_id)
+);
+
+-- Never updated: a field holds the ID of the one it was signed with.
+CREATE TABLE adopted_signature (
+    id TEXT PRIMARY KEY,
+    recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    initials INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    font TEXT,
+    blob_id TEXT NOT NULL UNIQUE REFERENCES blob (id),
+    sha256 BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX adopted_signature_recipient ON adopted_signature (recipient_guid);
+
+-- The mails: to a recipient, or to the envelope's sender. No link and no text:
+-- both are made when a mail is sent. `address_hash` tells whether a recipient
+-- still has the address the mail was queued for.
+CREATE TABLE email_outbox (
+    id TEXT PRIMARY KEY,
+    recipient_guid TEXT REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
+    envelope_id TEXT REFERENCES envelope (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    address_hash BLOB,
+    CHECK ((recipient_guid IS NULL) <> (envelope_id IS NULL)),
+    CHECK ((recipient_guid IS NULL) = (address_hash IS NULL))
+);
+CREATE INDEX email_outbox_recipient ON email_outbox (recipient_guid);
+CREATE INDEX email_outbox_envelope ON email_outbox (envelope_id);
+
+-- NULL: a user, or the system, as before. `recipient`: `actor_user_id` holds
+-- the recipient's GUID. No old row is written, so every hash stays right.
+ALTER TABLE audit_event ADD COLUMN actor_kind TEXT
+    CHECK (actor_kind IS NULL OR (actor_kind = 'recipient' AND actor_user_id IS NOT NULL));

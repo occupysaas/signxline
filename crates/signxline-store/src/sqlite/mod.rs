@@ -1,6 +1,7 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
 mod connect;
+mod signing;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -66,6 +67,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "connect",
         sql: include_str!("../../migrations/sqlite/0005_connect.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "signing",
+        sql: include_str!("../../migrations/sqlite/0006_signing.sql"),
     },
 ];
 
@@ -633,13 +639,25 @@ const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.nam
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
-     r.declined_at";
+     r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
+     r.disclosure, r.decline_reason, r.signed_hash";
+
+/// In [`Tx::update_recipient`]: the stored recipient has the new address and
+/// client user ID, so a link stays good.
+const SAME_WAY_IN: &str =
+    "recipient.email = new.email AND recipient.client_user_id IS new.client_user_id";
+
+/// There too: a session or a view stays good.
+const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
+     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.access_code_hash IS new.access_code_hash";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
 
-const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_user_id,
-     a.actor_name, a.action, a.details, a.client_ip, a.envelope_status, a.prev_hash, a.hash";
+const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_kind,
+     a.actor_user_id, a.actor_name, a.action, a.details, a.client_ip, a.envelope_status,
+     a.prev_hash, a.hash";
 
 const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type,
      b.wrapped_dek, b.storage_key, b.created_at";
@@ -736,6 +754,20 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
         delivered_at: opt_time(r, "delivered_at")?,
         completed_at: opt_time(r, "completed_at")?,
         declined_at: opt_time(r, "declined_at")?,
+        auth_version: u32_from_db(r.try_get("auth_version")?)?,
+        link_version: u32_from_db(r.try_get("link_version")?)?,
+        delivery_ip: r.try_get("delivery_ip")?,
+        signing_ip: r.try_get("signing_ip")?,
+        user_agent: r.try_get("user_agent")?,
+        disclosure: r
+            .try_get::<Option<String>, _>("disclosure")?
+            .map(|d| json(&d))
+            .transpose()?,
+        decline_reason: r.try_get("decline_reason")?,
+        signed_hash: r
+            .try_get::<Option<Vec<u8>>, _>("signed_hash")?
+            .map(hash32)
+            .transpose()?,
     })
 }
 
@@ -759,7 +791,11 @@ fn audit_row(r: &SqliteRow) -> Result<AuditEventRow, StoreError> {
             envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
             seq: u64_from_db(r.try_get("seq")?)?,
             at: from_millis(r.try_get("at")?)?,
-            actor: actor_from_db(r.try_get("actor_user_id")?, r.try_get("actor_name")?)?,
+            actor: actor_from_db(
+                r.try_get("actor_kind")?,
+                r.try_get("actor_user_id")?,
+                r.try_get("actor_name")?,
+            )?,
             action: r.try_get("action")?,
             details: json(&r.try_get::<String, _>("details")?)?,
             client_ip: r.try_get("client_ip")?,
@@ -1835,8 +1871,10 @@ impl Tx for SqliteTx {
             "INSERT INTO recipient (envelope_id, recipient_id, recipient_id_guid, kind,
                                     routing_order, name, email, client_user_id,
                                     access_code_hash, note, email_subject, email_body, status,
-                                    sent_at, delivered_at, completed_at, declined_at)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    sent_at, delivered_at, completed_at, declined_at,
+                                    delivery_ip, signing_ip, user_agent, decline_reason,
+                                    signed_hash, disclosure)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -1854,7 +1892,13 @@ impl Tx for SqliteTx {
         .bind(opt_millis(r.sent_at))
         .bind(opt_millis(r.delivered_at))
         .bind(opt_millis(r.completed_at))
-        .bind(opt_millis(r.declined_at));
+        .bind(opt_millis(r.declined_at))
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(r.disclosure.as_ref().map(to_json));
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
@@ -1871,19 +1915,25 @@ impl Tx for SqliteTx {
         check_envelope(r.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE recipient SET
-                kind = ?, routing_order = ?, name = ?, email = ?, client_user_id = ?,
-                access_code_hash = ?, note = ?, email_subject = ?, email_body = ?, status = ?,
-                sent_at = ?, delivered_at = ?, completed_at = ?, declined_at = ?
+                kind = ?, routing_order = ?, note = ?, email_subject = ?, email_body = ?,
+                status = ?, sent_at = ?, delivered_at = ?, completed_at = ?, declined_at = ?,
+                delivery_ip = ?, signing_ip = ?, user_agent = ?, decline_reason = ?,
+                signed_hash = ?, name = new.name, email = new.email,
+                client_user_id = new.client_user_id, access_code_hash = new.access_code_hash,
+                disclosure = CASE WHEN recipient.name = new.name AND {SAME_WAY_IN}
+                                  THEN new.disclosure END,
+                auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
+                link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
+                failed_codes = CASE WHEN {SAME_AUTH} THEN failed_codes ELSE 0 END,
+                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
+             FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
+                          ? AS disclosure) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
         )))
         .bind(r.kind.as_str())
         .bind(i64::from(r.routing_order))
-        .bind(&r.name)
-        .bind(&r.email)
-        .bind(&r.client_user_id)
-        .bind(r.access_code_hash.as_ref().map(Secret::expose))
         .bind(&r.note)
         .bind(&r.email_subject)
         .bind(&r.email_body)
@@ -1892,6 +1942,16 @@ impl Tx for SqliteTx {
         .bind(opt_millis(r.delivered_at))
         .bind(opt_millis(r.completed_at))
         .bind(opt_millis(r.declined_at))
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(&r.name)
+        .bind(&r.email)
+        .bind(&r.client_user_id)
+        .bind(r.access_code_hash.as_ref().map(Secret::expose))
+        .bind(r.disclosure.as_ref().map(to_json))
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer)
@@ -2197,24 +2257,25 @@ impl Tx for SqliteTx {
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
-        let (actor_user_id, actor_name) = actor_to_db(&r.actor)?;
+        let actor = actor_to_db(&r.actor);
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                       actor_name, action, details, client_ip, envelope_status,
-                                      prev_hash, hash)
-             SELECT e.account_id, e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                      prev_hash, hash, actor_kind)
+             SELECT e.account_id, e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(u64_to_db(r.seq)?)
         .bind(millis(r.at))
-        .bind(actor_user_id)
-        .bind(actor_name)
+        .bind(actor.id)
+        .bind(actor.name)
         .bind(&r.action)
         .bind(to_json(&r.details))
         .bind(&r.client_ip)
         .bind(r.envelope_status.as_str())
         .bind(r.prev_hash.to_vec())
-        .bind(event.hash.to_vec());
+        .bind(event.hash.to_vec())
+        .bind(actor.kind);
         let done = bind_visible(q, account, r.envelope_id, viewer)
             .execute(&mut *self.tx)
             .await

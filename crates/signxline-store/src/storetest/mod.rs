@@ -6,6 +6,7 @@
 //! ```
 
 mod connect;
+mod signing;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
@@ -33,6 +34,7 @@ use crate::{
 };
 
 use connect::*;
+use signing::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -152,6 +154,23 @@ const CASES: &[(&str, Case)] = cases![
     a_name_is_looked_up_and_added_at_once,
     a_backlog_does_not_go_first,
     converted_document_keeps_its_source,
+    view_opens_once,
+    link_follows_the_address,
+    changes_end_sessions_and_views,
+    parallel_codes_all_count,
+    codes_count_from_the_right_one,
+    session_ends,
+    a_session_can_be_ended,
+    higher_seq_wins,
+    a_value_needs_a_session_that_may,
+    no_value_after_the_finish,
+    old_adoptions_stay,
+    recipient_actor_round_trips,
+    mails_end_once,
+    invited_at_this_address,
+    expired_signing_rows_go,
+    a_removed_recipient_leaves_only_the_trail,
+    cleanup_waits_for_nobody,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -2576,6 +2595,14 @@ fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> Rec
         delivered_at: None,
         completed_at: None,
         declined_at: None,
+        auth_version: 1,
+        link_version: 1,
+        delivery_ip: None,
+        signing_ip: None,
+        user_agent: None,
+        disclosure: None,
+        decline_reason: None,
+        signed_hash: None,
     }
 }
 
@@ -3107,10 +3134,20 @@ async fn recipient_update_and_delete(store: Arc<dyn Store>) {
     changed.delivered_at = Some(now() + ms(222));
     changed.completed_at = Some(now() + ms(333));
     changed.declined_at = Some(now() + ms(444));
+    changed.delivery_ip = Some("192.0.2.1".to_owned());
+    changed.signing_ip = Some("2001:db8::1".to_owned());
+    changed.user_agent = Some("A browser".to_owned());
+    changed.decline_reason = Some("A reason".to_owned());
+    changed.signed_hash = Some(hash());
+    // The store counts these.
+    changed.auth_version = 7;
+    changed.link_version = 7;
     assert!(tx.update_recipient(a, &v, e.id, &changed).await.unwrap());
     // The GUID stays.
     let updated = RecipientRow {
         recipient_id_guid: r1.recipient_id_guid,
+        auth_version: 2,
+        link_version: 2,
         ..changed.clone()
     };
     assert_eq!(

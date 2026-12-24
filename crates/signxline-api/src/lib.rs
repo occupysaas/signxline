@@ -34,7 +34,7 @@ pub mod prepare;
 pub mod recipients;
 pub mod routes;
 pub mod state;
-mod write;
+pub mod write;
 
 pub use config::ApiConfig;
 pub use error::{ALL_CODES, ApiError};
