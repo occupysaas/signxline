@@ -6,7 +6,8 @@
 # Prints one JSON line per validator:
 #   {"validator", "verdict", "level", "timestamp", "detail"}
 # Exit 0: both give a full pass at exactly that level. 1: at least one doesn't.
-# 2: wrong usage, or a validator didn't run.
+# 2: wrong usage, a certificate or list that can't be read, or a validator that
+# didn't run.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
@@ -51,6 +52,6 @@ for name in pyhanko dss; do
       status=2
       ;;
   esac
-  printf '%s\n' "$line"
+  [ -z "$line" ] || printf '%s\n' "$line"
 done
 exit "$status"

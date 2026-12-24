@@ -1,5 +1,6 @@
 """Judge the one signature of a PDF with pyHanko. Prints one JSON line; exit 0
-only for a full pass at exactly the level asked for.
+only for a full pass at exactly the level asked for, 1 for a file that fails, 2
+without a line if a certificate or list can't be read.
 
 usage: python check.py <B-B|B-T>
 Reads /in/file.pdf, the trusted certificates (PEM or DER) in /in/trust and the
@@ -29,12 +30,26 @@ def files(folder):
     return sorted(str(p) for p in (IN / folder).iterdir())
 
 
-def context():
+def read_inputs():
+    """The trusted certificates and the lists. Raises if one can't be read."""
+    certificates = []
+    for path in files('trust'):
+        found = list(load_certs_from_pemder([path]))
+        if not found:
+            raise ValueError(f'no certificate in {path}')
+        certificates += found
+    lists = [crl.CertificateList.load(Path(p).read_bytes(), strict=True) for p in files('crl')]
+    for item in [*certificates, *lists]:
+        item.native  # the parser is lazy: this reads all of it
+    return certificates, lists
+
+
+def context(certificates, lists):
     # 'require': a certificate without an answer about its revocation fails,
     # also if it names no list. The trusted certificates themselves are exempt.
     return ValidationContext(
-        trust_roots=list(load_certs_from_pemder(files('trust'))),
-        crls=[crl.CertificateList.load(Path(p).read_bytes()) for p in files('crl')],
+        trust_roots=certificates,
+        crls=lists,
         revocation_mode='require',
         allow_fetching=False,
     )
@@ -73,7 +88,7 @@ def problem_of(status):
     return None
 
 
-async def judge(want):
+async def judge(want, certificates, lists):
     result = {'validator': 'pyhanko', 'verdict': 'fail', 'level': 'none', 'timestamp': 'none', 'detail': ''}
     with open(IN / 'file.pdf', 'rb') as f:
         reader = PdfFileReader(f)
@@ -83,7 +98,7 @@ async def judge(want):
             return result
         sig = signatures[0]
         result['level'] = level_of(reader, sig)
-        status = await async_validate_pdf_signature(sig, context(), context())
+        status = await async_validate_pdf_signature(sig, context(certificates, lists), context(certificates, lists))
 
         problems = []
         if problem := problem_of(status):
@@ -122,7 +137,12 @@ def main():
     notes = Notes()
     logging.basicConfig(handlers=[notes])
     try:
-        result = asyncio.run(judge(sys.argv[1]))
+        inputs = read_inputs()
+    except Exception as e:
+        print(f"can't read the certificates and lists: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        result = asyncio.run(judge(sys.argv[1], *inputs))
     except Exception as e:
         # A file that can't be read is a failed file, with the reason.
         result = {'validator': 'pyhanko', 'verdict': 'fail', 'level': 'none', 'timestamp': 'none'}

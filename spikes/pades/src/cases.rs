@@ -1,9 +1,10 @@
 //! The test files of `tests/validators/run-table.sh` (Plan 1.6, task 1).
 
-use crate::authority::Authority;
+use crate::authority::{Authority, LIST_AGE};
 use crate::{SealKey, Timestamper, seal_with};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use time::Duration;
 
 const SPACE: usize = 16_384;
 
@@ -73,9 +74,9 @@ pub fn write_all(dir: &Path) -> std::io::Result<()> {
         std::fs::write(dir.join("file.pdf"), pdf)?;
         std::fs::write(dir.join("trust/seal.pem"), &authority.cert_pem)?;
         std::fs::write(dir.join("trust/tsa.pem"), &tsa_authority.cert_pem)?;
-        std::fs::write(dir.join("crl/seal.crl"), authority.crl(revoked))?;
-        std::fs::write(dir.join("crl/tsa.crl"), tsa_authority.crl(&[]))?;
-        std::fs::write(dir.join("crl/foreign.crl"), foreign.crl(&[]))
+        std::fs::write(dir.join("crl/seal.crl"), authority.crl(revoked, LIST_AGE))?;
+        std::fs::write(dir.join("crl/tsa.crl"), tsa_authority.crl(&[], LIST_AGE))?;
+        std::fs::write(dir.join("crl/foreign.crl"), foreign.crl(&[], LIST_AGE))
     };
     let seal = |key: &SealKey, stamp: Option<Timestamper>| {
         seal_with(&pdf(true), key, SPACE, stamp).expect("seal")
@@ -86,6 +87,23 @@ pub fn write_all(dir: &Path) -> std::io::Result<()> {
     write("revoked", &sealed, &[&key])?;
     write("no-list", &sealed, &[])?;
     std::fs::remove_file(dir.join("no-list/crl/seal.crl"))?;
+    let write_list = |case: &str, authority: &Authority, age: Duration| {
+        write(case, &sealed, &[])?;
+        std::fs::write(dir.join(case).join("crl/seal.crl"), authority.crl(&[], age))
+    };
+    write_list("old-list", &authority, Duration::hours(2))?;
+    write_list("future-list", &authority, -Duration::HOUR)?;
+
+    // The list ended ten days ago, long after the certificates started.
+    let old = Authority::with_age("signxline spike old authority", Duration::days(50));
+    let sealed_by_old = seal(&old.issue_seal("signxline spike old seal"), None);
+    write("expired-list", &sealed_by_old, &[])?;
+    let expired = dir.join("expired-list");
+    std::fs::write(expired.join("trust/seal.pem"), &old.cert_pem)?;
+    std::fs::write(
+        expired.join("crl/seal.crl"),
+        old.crl(&[], Duration::days(40)),
+    )?;
     write("foreign", &seal(&foreign_key, None), &[])?;
     write(
         "timestamped",

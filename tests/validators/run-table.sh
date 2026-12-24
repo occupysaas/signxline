@@ -17,22 +17,46 @@ problem() {
   failed=$((failed + 1))
 }
 
-# row <case> <level> <pass|fail> <what pyHanko's line has> <what the DSS line has>
+# row <case> <level> <want> <what pyHanko's line has> <what the DSS line has>
+# <want> is pass, fail, or only-pyhanko or only-dss if just that one passes.
 # The last two are extended regular expressions, matched against the JSON line.
 row() {
-  local case="$1" level="$2" want="$3" dir="$work/$1" out exit_code=0 name pattern line
-  echo "== $case, asked for $level, should $want"
+  local case="$1" level="$2" want="$3" dir="$work/$1" out exit_code=0 name pattern line verdict
+  echo "== $case, asked for $level: $want"
   out="$("$here/validate.sh" "$dir/file.pdf" --trust "$dir/trust" --crl "$dir/crl" --level "$level")" || exit_code=$?
   printf '%s\n' "$out"
   case "$want/$exit_code" in
-    pass/0 | fail/1) ;;
+    pass/0 | fail/1 | only-*/1) ;;
     *) problem "exit code $exit_code" ;;
   esac
   for name in pyhanko dss; do
     if [ "$name" = pyhanko ]; then pattern="$4"; else pattern="$5"; fi
     line="$(grep "^{\"validator\": *\"$name\"" <<<"$out" || true)"
-    grep -qE "\"verdict\": *\"$want\"" <<<"$line" || problem "$name should $want"
+    case "$want" in
+      pass | "only-$name") verdict=pass ;;
+      *) verdict=fail ;;
+    esac
+    grep -qE "\"verdict\": *\"$verdict\"" <<<"$line" || problem "$name should $verdict"
     grep -qE "$pattern" <<<"$line" || problem "$name doesn't say: $pattern"
+  done
+}
+
+# unusable <trust|crl>: a certificate or list that can't be read says nothing
+# about the file, so no validator may judge it.
+unusable() {
+  local dir="$work/unusable-$1" out exit_code=0 name
+  echo "== an unreadable file in $1: neither judges"
+  cp -r "$work/sealed" "$dir"
+  if [ "$1" = crl ]; then
+    head -c 200 "$work/sealed/crl/seal.crl" >"$dir/crl/seal.crl" # cut off
+  else
+    echo junk >"$dir/trust/junk"
+  fi
+  out="$("$here/validate.sh" "$dir/file.pdf" --trust "$dir/trust" --crl "$dir/crl" --level B-B 2>&1)" || exit_code=$?
+  printf '%s\n' "$out"
+  [ "$exit_code" -eq 2 ] || problem "exit code $exit_code"
+  for name in pyhanko dss; do
+    grep -q "^$name didn't run (exit code 2)" <<<"$out" || problem "$name should not judge"
   done
 }
 
@@ -59,7 +83,15 @@ row foreign B-B fail 'NO_CERTIFICATE_CHAIN_FOUND' 'NO_CERTIFICATE_CHAIN_FOUND'
 row revoked B-B fail 'REVOKED' 'REVOKED_NO_POE.*The certificate is revoked'
 # Without the authority's list nothing passes, so the lists really are checked.
 row no-list B-B fail 'no revocation information could be found' 'No revocation data found'
+# A list from before the certificate, a list past its end, and one from a clock
+# that is ahead. The validators don't agree on them.
+row old-list B-B only-pyhanko 'VALID, TRUSTED' "issued before the certificate's issuance time"
+row expired-list B-B only-dss 'TRY_LATER' 'TOTAL_PASSED'
+row future-list B-B only-dss 'CRL is too recent' 'TOTAL_PASSED'
 row wrong-timestamp B-T fail 'timestamp: HASH_FAILURE' 'timestamp: FAILED/HASH_FAILURE'
+
+unusable trust
+unusable crl
 
 # A seal doesn't break PDF/A. Rule 6.6.2.1 asks for the metadata.
 pdfa timestamped pass '"detail": ""'

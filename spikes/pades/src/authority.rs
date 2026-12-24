@@ -27,12 +27,17 @@ fn now() -> OffsetDateTime {
         .expect("zero is a valid nanosecond")
 }
 
-fn params(name: &str) -> CertificateParams {
+/// Certificates start an hour ago and lists five minutes ago, so that a
+/// validator whose clock is a little behind doesn't refuse them as too new.
+pub const CERTIFICATE_AGE: Duration = Duration::HOUR;
+pub const LIST_AGE: Duration = Duration::minutes(5);
+
+fn params(name: &str, age: Duration) -> CertificateParams {
     let mut p = CertificateParams::default();
     p.distinguished_name.push(DnType::CommonName, name);
     p.distinguished_name
         .push(DnType::OrganizationName, "signxline spike");
-    p.not_before = now() - Duration::HOUR;
+    p.not_before = now() - age;
     p
 }
 
@@ -55,12 +60,18 @@ pub struct Authority {
     pub cert_pem: String,
     cert_der: Vec<u8>,
     issuer: Issuer<'static, KeyPair>,
+    age: Duration,
 }
 
 impl Authority {
     pub fn new(name: &str) -> Self {
+        Self::with_age(name, CERTIFICATE_AGE)
+    }
+
+    /// An authority that started `age` ago, like all certificates it issues.
+    pub fn with_age(name: &str, age: Duration) -> Self {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
-        let mut p = params(name);
+        let mut p = params(name, age);
         p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         p.not_after = p.not_before + Duration::days(20 * 365);
@@ -69,6 +80,7 @@ impl Authority {
             cert_pem: cert.pem(),
             cert_der: cert.der().to_vec(),
             issuer: Issuer::new(p, key),
+            age,
         }
     }
 
@@ -80,7 +92,7 @@ impl Authority {
         extensions: Vec<CustomExtension>,
     ) -> SealKey {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
-        let mut p = params(name);
+        let mut p = params(name, self.age);
         p.is_ca = IsCa::ExplicitNoCa;
         p.key_usages = usages;
         p.custom_extensions = extensions;
@@ -125,9 +137,10 @@ impl Authority {
         ))
     }
 
-    /// The authority's revocation list (DER), made a minute ago and valid for 30 days.
-    pub fn crl(&self, revoked: &[&SealKey]) -> Vec<u8> {
-        let this_update = now() - Duration::MINUTE;
+    /// The authority's revocation list (DER), from `age` ago and valid for 30
+    /// days. The certificates in `revoked` are revoked now.
+    pub fn crl(&self, revoked: &[&SealKey], age: Duration) -> Vec<u8> {
+        let this_update = now() - age;
         let revoked_certs = revoked
             .iter()
             .map(|key| {
@@ -139,7 +152,7 @@ impl Authority {
                         .as_bytes()
                         .to_vec()
                         .into(),
-                    revocation_time: this_update,
+                    revocation_time: now(),
                     reason_code: Some(RevocationReason::KeyCompromise),
                     invalidity_date: None,
                 }

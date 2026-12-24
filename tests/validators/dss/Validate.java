@@ -10,19 +10,23 @@ import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
 import eu.europa.esig.dss.spi.x509.revocation.crl.ExternalResourcesCRLSource;
 import eu.europa.esig.dss.validation.SignedDocumentValidator;
 import eu.europa.esig.dss.validation.reports.Reports;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 /**
  * Judges the one signature of a PDF with the EU DSS library. Prints one JSON
- * line; exit 0 only for a full pass at exactly the level asked for.
+ * line; exit 0 only for a full pass at exactly the level asked for, 1 for a file
+ * that fails, 2 without a line if a certificate or list can't be read.
  *
  * usage: Validate B-B|B-T
  * Reads /in/file.pdf, the trusted certificates (PEM or DER) in /in/trust, the
@@ -39,9 +43,16 @@ public final class Validate {
     private final List<String> notes = new ArrayList<>();
 
     public static void main(String[] args) {
+        CommonCertificateVerifier verifier = null;
+        try {
+            verifier = verifier();
+        } catch (Exception e) {
+            System.err.println("can't read the certificates and lists: " + e);
+            System.exit(2);
+        }
         Validate run = new Validate();
         try {
-            run.judge(args[0], args.length > 1 && args[1].equals("--report"));
+            run.judge(verifier, args[0], args.length > 1 && args[1].equals("--report"));
         } catch (Exception e) {
             // A file that can't be read is a failed file, with the reason.
             run.problems.add(e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -55,19 +66,27 @@ public final class Validate {
         System.exit(pass ? 0 : 1);
     }
 
-    private void judge(String want, boolean printReport) throws Exception {
+    /** What to judge the file by: the trusted certificates and the lists. */
+    private static CommonCertificateVerifier verifier() throws Exception {
         CommonTrustedCertificateSource trusted = new CommonTrustedCertificateSource();
         CertificateFactory x509 = CertificateFactory.getInstance("X.509");
         for (File file : files("trust")) {
             try (InputStream in = new FileInputStream(file)) {
-                for (Certificate certificate : x509.generateCertificates(in)) {
+                Collection<? extends Certificate> certificates = x509.generateCertificates(in);
+                if (certificates.isEmpty()) {
+                    throw new IllegalStateException("no certificate in " + file);
+                }
+                for (Certificate certificate : certificates) {
                     trusted.addCertificate(new CertificateToken((X509Certificate) certificate));
                 }
             }
         }
         List<InputStream> lists = new ArrayList<>();
         for (File file : files("crl")) {
-            lists.add(new FileInputStream(file));
+            byte[] list = Files.readAllBytes(file.toPath());
+            // DSS itself would pass over a list that is cut off.
+            x509.generateCRL(new ByteArrayInputStream(list));
+            lists.add(new ByteArrayInputStream(list));
         }
 
         CommonCertificateVerifier verifier = new CommonCertificateVerifier();
@@ -76,7 +95,10 @@ public final class Validate {
         // No online sources: no certificates from issuers' addresses, no OCSP.
         verifier.setAIASource(null);
         verifier.setOcspSource(null);
+        return verifier;
+    }
 
+    private void judge(CommonCertificateVerifier verifier, String want, boolean printReport) throws Exception {
         SignedDocumentValidator validator =
                 SignedDocumentValidator.fromDocument(new FileDocument(new File(IN, "file.pdf")));
         validator.setCertificateVerifier(verifier);
