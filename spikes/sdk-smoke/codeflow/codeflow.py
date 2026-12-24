@@ -16,8 +16,8 @@ Prints `SMOKE codeflow-password PASS|FAIL <reason>` and
 results only: never a password, TOTP code, secret, cookie, code or token.
 
 With the argument `handoff` it runs user A's flow only and writes the access
-token to /handoff/access_token, for the C# runner, whose SDK cannot get one
-itself (D-0007). It then prints one `HANDOFF` line and no `SMOKE` line.
+token to /handoff/access_token, for the envelope calls of the C# runner. It
+then prints one `HANDOFF` line and no `SMOKE` line.
 """
 
 import base64

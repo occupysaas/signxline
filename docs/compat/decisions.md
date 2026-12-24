@@ -1244,7 +1244,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Decision:** A name that the contract knows matches in any case. It is
   done in one place, which both the parser and the probe of refused fields
   use. Names chosen by callers are left alone. The same name twice in one
-  object, in any case, is refused while the text is read.
+  object is refused while the text is read. In an object of the contract,
+  names that differ in case only are the same name, also where the contract
+  has no such field. In a map whose keys the caller chooses, and below a
+  field the contract doesn't have, only exactly equal names are. This holds
+  in fields that nobody reads too, where equal names were accepted before.
 - **Rationale:** The published how-to code only works if such names are
   taken. Refusing doubles before a map can drop one means that a check and
   its use can't see different values.
@@ -1300,8 +1304,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   of a response header, which is not this case. A search of the support site
   and blog showed no page on it.
 - **Decision:** Only if a header's last quote is never closed, a final
-  `;documentid=` with nothing but digits after it counts as the document ID.
-  In a correct header a semicolon inside quotes stays part of the name.
+  `;documentid=` with nothing but digits after it counts as the document ID,
+  and not as part of the name. In a correct header a semicolon inside quotes
+  stays part of the name.
 - **Rationale:** It takes the one broken form that is known and changes
   nothing for a correct header.
 

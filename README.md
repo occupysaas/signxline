@@ -32,11 +32,12 @@ by plan:
 - Plan 1.3 (contract and envelopes) is built. The REST API
   (`/restapi/v2.1`) creates, sends, voids and lists envelopes, with their
   recipients, documents, custom fields, folders and audit events, and keeps
-  the account's consumer disclosure. The DocuSign SDKs for Node, Python and
-  Java sign in, create a draft, send it, read it and its contents, and move
-  it to the recycle bin and back ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md));
-  the C# SDK does so with a token from another client (D-0007). Nobody can sign yet: there is no signing page
-  and no email. [The matrix](docs/compat/matrix.md) lists what differs.
+  the account's consumer disclosure. The DocuSign SDKs for Node, Python,
+  Java and C# sign in, create a draft, send it, read it and its contents, and
+  move it to the recycle bin and back
+  ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). Nobody can sign yet:
+  there is no signing page and no email.
+  [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
   account or for one envelope; their JSON messages are signed, kept in order
   and tried again. With a Gotenberg sidecar, HTML, Office and image files are

@@ -631,6 +631,26 @@ async fn multipart_file_disposition() {
     assert_eq!(stored_documents(&e, id).await, vec![(1, one), (2, two)]);
 }
 
+/// The C# example's header, whose quote is never closed (D-0182).
+#[tokio::test]
+async fn multipart_unclosed_quote() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let (one, two) = (pdf(100), pdf(200));
+    let definition = json!({"documents": [listed(1), listed(3)]});
+    let parts: [(&str, &[u8]); 2] = [
+        ("file; filename=\"one.pdf;documentid=1", &one),
+        ("file; filename=\"two.pdf;documentid=3", &two),
+    ];
+    let (status, summary) = create_multipart(&e, &token, multipart(&definition, &parts)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = envelope_id(&summary);
+    assert_eq!(stored_documents(&e, id).await, vec![(1, one), (3, two)]);
+    for document in e.read_documents(id).await {
+        assert!(!document.name.contains("documentid"), "{}", document.name);
+    }
+}
+
 #[tokio::test]
 async fn request_debug_hides_bytes_and_code() {
     let content = format!("{MARKER}-content");
