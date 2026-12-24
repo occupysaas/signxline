@@ -71,6 +71,21 @@ test("the settings of an example are beside its source before it runs, and in th
   assert.deepEqual(readdirSync(join(harness.source, "app")), ["ds_config_sample.py"]);
 });
 
+test("a file that comes with the settings, and isn't one of them, stops the run", async (t) => {
+  const harness = await harnessWith(t, "python", "true", { "app/ds_config_sample.py": "the sample\n" });
+  const file = join(harness.copy, "lib/added.mjs");
+  const text = readFileSync(file, "utf8");
+  const more = text.replace("  for (const file of added) {", '  await writeFile(join(source, "app/more.py"), "");\n$&');
+  assert.notEqual(more, text);
+  writeFileSync(file, more);
+  const run = start(harness);
+  const { status, out } = await run.ended;
+  assert.match(out, /FAILED  python: .* is not commit .*:\n  app\/more\.py\n/, out);
+  assert.doesNotMatch(out, /isolation: checked|python: built/);
+  assert.equal(status, 1);
+  assertGone(run, harness);
+});
+
 // An example's driver that asks signxline itself. It also says what it knows:
 // its token, a link, and the key, whole and line by line. `answer` is what it
 // tells of the envelope.
@@ -129,6 +144,27 @@ test("a wrong answer of an example fails the run, and the other cells are still 
   assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 13 }, (_, i) => i + 1));
   assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
   assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 6);
+});
+
+test("a mistake of the harness in a scenario ends the run, and is no failure of the example", async (t) => {
+  const harness = await harnessWith(t, "node", driver("data"));
+  const [marker, crasher] = [join(harness.dir, "marker"), join(harness.dir, "crash.mjs")];
+  // Breaks the handler of the driver's end, and nothing after it.
+  writeFileSync(crasher, `import { existsSync } from "node:fs";
+    const { concat } = Buffer;
+    Buffer.concat = (...args) => {
+      if (Buffer.concat.broken || !existsSync(${JSON.stringify(marker)})) return concat(...args);
+      Buffer.concat.broken = true;
+      throw new Error("can't be joined");
+    };`);
+  const PATH = dockerInFront(harness.dir, `case "$*" in *"-node-1 driver 5 "*) sleep 1; touch '${marker}' ;; esac\nexec "$REAL" "$@"`);
+  const run = start(harness, { PATH, NODE_OPTIONS: `--import=${crasher}` }, "run", null);
+  const { status, out } = await run.ended;
+  assert.match(out, /^FAILED  a mistake in the harness: Error: can't be joined$/m, out);
+  assert.doesNotMatch(out, /^node \d+ \(/m);
+  assert.ok(!existsSync(join(harness.cache, "report")));
+  assert.equal(status, 1);
+  assertGone(run, harness);
 });
 
 test("no key of the run is in an error that quotes it", async (t) => {
@@ -373,7 +409,7 @@ test("an image of another program than the checkout is refused, unless it is nam
 for (const [what, crash, then] of [
   ["a rejection that nobody handles", "Promise.reject(error)", "exec sleep 60"],
   ["an exception that nobody catches", "setTimeout(() => { throw error; })", "exec sleep 60"],
-  ["an exception in the handler of a program's end", 
+  ["an exception in the handler of a program's end",
     "const { concat } = Buffer; Buffer.concat = () => { Buffer.concat = concat; throw error; }", "sleep 1; exit 0"],
 ]) {
   test(`${what} ends the run in order`, async (t) => {

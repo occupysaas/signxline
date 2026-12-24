@@ -106,6 +106,36 @@ EnvelopesApi.create_recipient_view_with_http_info = lambda self, account_id, env
   }
 });
 
+test("Python's driver uses the bin that the example's own page names", async (t) => {
+  const code = `
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, "/source")
+import app.eSignature.views.eg045_delete_restore_envelope as page
+from docusign_esign import FoldersApi
+page.delete_folder_id = "another"
+FoldersApi.move_envelopes_with_http_info = lambda self, account_id, folder_id, folders_request: (
+    {"to": folder_id, "from": folders_request.from_folder_id}, 200, {})
+FoldersApi.list_with_http_info = lambda self, account_id: (
+    SimpleNamespace(folders=[SimpleNamespace(name="Sent Items", folder_id="sent", folders=None)]), 200, {})
+`;
+  const found = [(await answer(t, code, "13")).data, (await answer(t, code, "13", { folderName: "Sent Items" })).data];
+  assert.deepEqual(found, [{ to: "another", from: null }, { to: "sent", from: "another" }]);
+});
+
+test("every package in the image of Python is in the list with its hash, and nothing else", async (t) => {
+  const name = (line) => line.split(" ")[0].toLowerCase().replaceAll("_", "-");
+  const listed = readFileSync(fileURLToPath(new URL("../python/packages.lock", import.meta.url)), "utf8")
+    .split(/\n(?! )/).filter((entry) => /^\w/.test(entry));
+  for (const entry of listed) {
+    assert.match(entry, /^[\w.-]+==[\w.]+( \\\n    --hash=sha256:[0-9a-f]{64})+$/);
+  }
+  const { lines } = await inRunner(t, "python", ["pip", "list", "--format=freeze"]);
+  // pip itself comes with the base image.
+  const found = lines.map(name).filter((line) => !line.startsWith("pip=="));
+  assert.deepEqual(found.sort(), listed.map(name).sort());
+});
+
 test("Python's driver tells an error as its answer", async (t) => {
   const { status, lines } = await inRunner(t, "python", ["driver", "14", "{}"]);
   assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 14" }]);

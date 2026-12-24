@@ -78,6 +78,7 @@ def access_code(_):
 def delete_or_restore(given):
     """The example has two pages: one deletes, and one restores to a folder that the person names."""
     from app.eSignature.utils import get_folder_id_by_name
+    from app.eSignature.views.eg045_delete_restore_envelope import delete_folder_id
 
     controller = example("eg045_delete_restore_envelope").Eg045DeleteRestoreEnvelopeController
     args = {
@@ -88,8 +89,8 @@ def delete_or_restore(given):
     }
     name = given.get("folderName")
     if not name:
-        return {"data": plain(controller.delete_envelope({**args, "delete_folder_id": "recyclebin"}))}
-    args["from_folder_id"] = "recyclebin"
+        return {"data": plain(controller.delete_envelope({**args, "delete_folder_id": delete_folder_id}))}
+    args["from_folder_id"] = delete_folder_id
     folder_id = get_folder_id_by_name(controller.get_folders(args).folders, name)
     if folder_id is None:
         raise RuntimeError(f"the example finds no folder {name}")

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { run, serve } from "./command.mjs";
+import { isMistake, run, serve } from "./command.mjs";
 import { keep } from "./secrets.mjs";
 
 const token = "q7Vd-Tz0_kPmW2nXbY4cHsJfR9uLaE1oGiN5tQ3xZ8w";
@@ -43,4 +43,31 @@ test("an exception in a handler is the error of the program that was started", a
     await assert.rejects(late(start("sh", ["-c", "echo unreadable >&2; exit 1"])), /^Error: can't be read$/, start.name);
   }
   assert.deepEqual(lost, []);
+});
+
+// In a program of its own, as the test runner takes such an exception for itself.
+test("an exception in a handler is not lost after the program has started", async () => {
+  const script = `
+    import { isMistake, serve } from ${JSON.stringify(new URL("command.mjs", import.meta.url).href)};
+    const { trim } = String.prototype;
+    String.prototype.trim = function () {
+      if (this.includes("unreadable")) throw new Error("can't be read");
+      return trim.call(this);
+    };
+    process.on("uncaughtException", (error) => console.log("told:", error.message, isMistake(error)));
+    console.log((await serve("sh", ["-c", "echo ready; sleep 0.2; echo unreadable >&2; exit 1"])).line);`;
+  const { stdout } = await run(process.execPath, ["--input-type=module", "-e", script]);
+  assert.equal(stdout.toString(), "ready\ntold: can't be read true\n");
+});
+
+test("only an exception in a handler is a mistake of the harness", async (t) => {
+  const running = run("true", []);
+  // Only its handlers come after this.
+  const { mock } = t.mock.method(Buffer, "concat", () => {
+    throw new Error("can't be joined");
+  });
+  await assert.rejects(running, (error) => isMistake(error));
+  mock.restore();
+  await assert.rejects(run("false", []), (error) => !isMistake(error));
+  await assert.rejects(run("sleep", ["5"], { timeout: 50 }), (error) => !isMistake(error));
 });

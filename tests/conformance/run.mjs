@@ -25,14 +25,14 @@ import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { addSettings } from "./lib/added.mjs";
 import { connect } from "./lib/api.mjs";
-import { readCheckout, recipeOf } from "./lib/checkout.mjs";
-import { docker, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
+import { listsOf, readCheckout, recipeOf } from "./lib/checkout.mjs";
+import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { driverOf } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
@@ -111,16 +111,19 @@ const programOf = ({ commit, changed }) => `commit ${commit}${changed ? " with u
 
 // --- Prepare
 
-// Without a `context` the Dockerfile gets an empty folder.
-async function build(name, { context, args = [] }) {
+// Without a `context` the Dockerfile gets a folder with nothing but `files`.
+async function build(name, { context, files = [], args = [] }) {
   const folder = await mkdtemp(join(tmpdir(), "signxline-conformance-"));
   try {
     const idFile = join(folder, "id");
-    const empty = join(folder, "empty");
-    await mkdir(empty);
+    const own = join(folder, "context");
+    await mkdir(own);
+    for (const file of files) {
+      await copyFile(file, join(own, basename(file)));
+    }
     // Podman's own image format has no health check. Docker ignores this.
     const env = { ...process.env, BUILDAH_FORMAT: "docker" };
-    await run("docker", ["build", "-t", name, "--iidfile", idFile, ...args, context ?? empty], { env, timeout: 3_600_000 });
+    await run("docker", ["build", "-t", name, "--iidfile", idFile, ...args, context ?? own], { env, timeout: 3_600_000 });
     return (await readFile(idFile, "utf8")).trim();
   } finally {
     await rm(folder, { recursive: true, force: true });
@@ -156,7 +159,8 @@ async function prepare(languages) {
     console.log(`${language}: building the image with its dependencies`);
     const from = await recipeOf(dockerfileOf(language), pins.sources[language].commit);
     const args = ["--build-context", `source=${sourceOf(language)}`, "-f", dockerfileOf(language)];
-    prepared.runners[language] = { image: await build(`signxline-conformance-${language}`, { args }), from };
+    const files = listsOf(dockerfileOf(language));
+    prepared.runners[language] = { image: await build(`signxline-conformance-${language}`, { files, args }), from };
   }
   await writeFile(`${preparedFile}.${process.pid}`, JSON.stringify(prepared, null, 2));
   await rename(`${preparedFile}.${process.pid}`, preparedFile);
@@ -426,7 +430,8 @@ async function runCell(project, scenario, language, app, api) {
     await runWithStandIn(scenario, call, api);
     log("Every check passed.");
   } catch (error) {
-    if (signalled || crashed) {
+    // None of these says anything about the example.
+    if (signalled || crashed || isMistake(error)) {
       throw error;
     }
     result = "fail";
@@ -569,6 +574,8 @@ let crashed = false;
 let cleaning = false;
 let uncleaned = false;
 
+const asMistake = (error) => hide(`FAILED  a mistake in the harness: ${error?.stack ?? error}`);
+
 // Never throws, as that would hide why the run ended. It tells what it couldn't
 // remove, and the run is then no success, whatever else it was.
 async function cleanUp(project, dir, service) {
@@ -621,7 +628,7 @@ for (const event of ["uncaughtException", "unhandledRejection"]) {
     crashed = true;
     // For one that comes after everything else.
     process.exitCode = 1;
-    console.error(hide(`FAILED  a mistake in the harness: ${error?.stack ?? error}`));
+    console.error(asMistake(error));
     // The clean-up needs its own programs.
     if (!cleaning) {
       stopAll("stopped");
@@ -681,7 +688,8 @@ try {
   }
 } catch (error) {
   if (!signalled && !crashed) {
-    console.error(hide(error instanceof Failed ? `FAILED  ${error.message}` : error.message));
+    const text = hide(error instanceof Failed ? `FAILED  ${error.message}` : error.message);
+    console.error(isMistake(error) ? asMistake(error) : text);
   }
   process.exitCode = error instanceof CannotStart ? 2 : 1;
 }

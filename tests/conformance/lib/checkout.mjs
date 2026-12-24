@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, readFile, readlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { git } from "./source.mjs";
 
 // Engines take these before .dockerignore or Dockerfile. Only those two are read here.
@@ -81,8 +81,16 @@ export async function readCheckout(root) {
   return { commit, changed, content: all.digest("hex") };
 }
 
+// The list of a language's packages, with a hash for each. One whose examples
+// have such a list of their own needs none.
+export function listsOf(dockerfile) {
+  const file = join(dirname(dockerfile), "packages.lock");
+  return existsSync(file) ? [file] : [];
+}
+
 // What the image of a language is made from: its Dockerfile, whose base has a
-// digest, and the pinned commit. It is given nothing else.
+// digest, that list, and the pinned commit. It is given nothing else.
 export async function recipeOf(dockerfile, commit) {
-  return createHash("sha256").update(JSON.stringify([await readFile(dockerfile, "utf8"), commit])).digest("hex");
+  const files = await Promise.all([dockerfile, ...listsOf(dockerfile)].map((file) => readFile(file, "utf8")));
+  return createHash("sha256").update(JSON.stringify([...files, commit])).digest("hex");
 }

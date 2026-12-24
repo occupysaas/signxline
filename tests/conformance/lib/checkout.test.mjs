@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readCheckout } from "./checkout.mjs";
+import { readCheckout, recipeOf } from "./checkout.mjs";
 import { checkout, commitAll, folder } from "./fixture.mjs";
 
 test("whatever goes into the image counts, and nothing else", async (t) => {
@@ -94,4 +94,16 @@ for (const name of [".containerignore", "Dockerfile.dockerignore", "Dockerfile.c
 
 test("without a repository there is no answer", async (t) => {
   await assert.rejects(readCheckout(folder(t)));
+});
+
+test("the list of a language's packages is a part of its image", async (t) => {
+  const file = join(folder(t), "Dockerfile");
+  writeFileSync(file, "FROM scratch\n");
+  const seen = [await recipeOf(file, "commit")];
+  for (const list of ["", "a==1\n", "a==2\n"]) {
+    writeFileSync(join(file, "../packages.lock"), list);
+    seen.push(await recipeOf(file, "commit"));
+  }
+  assert.equal(new Set(seen).size, 4);
+  assert.equal(await recipeOf(file, "commit"), seen[3]);
 });

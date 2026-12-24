@@ -1,14 +1,19 @@
 # Where DocuSign's Python examples run. `run.mjs` gives the pinned commit as
-# `source`, and an empty folder for the rest. The examples themselves are not in
+# `source`, and packages.lock for the rest. The examples themselves are not in
 # the image: they are mounted at /source once they are checked, and /harness is
 # this folder.
 FROM docker.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 WORKDIR /deps
 COPY --from=source requirements.txt ./
-# The examples' list leaves some versions open. With the date, which an older pip
-# doesn't know, they stay the same.
-RUN pip install --no-cache-dir --root-user-action ignore pip==26.0.1 \
-	&& pip install --no-cache-dir --root-user-action ignore --uploaded-prior-to 2026-12-24T00:00:00Z -r requirements.txt
+COPY packages.lock ./
+# One package has only its source, and setuptools builds it. pip would fetch
+# another one for that, without a hash. The last line fails if the examples need
+# what isn't there.
+RUN export PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
+	&& grep -A 1 '^setuptools==' packages.lock > setuptools.lock \
+	&& pip install --require-hashes --no-deps -r setuptools.lock \
+	&& pip install --require-hashes --no-deps --no-build-isolation -r packages.lock \
+	&& pip install --no-index -r requirements.txt && pip check
 # The SDK trusts the list of certifi and no setting (D-0001). So each start
 # writes that list with the authority of the run's own certificate at its end.
 RUN bundle="$(python -c 'import certifi; print(certifi.where())')" && cp "$bundle" authorities.pem \

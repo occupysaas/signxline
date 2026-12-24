@@ -49,6 +49,12 @@ function start(program, args, { env = process.env } = {}) {
   return child;
 }
 
+const mistakes = new Set();
+
+// Whether an error is the harness's own: no program that was started is to
+// blame for it.
+export const isMistake = (error) => mistakes.has(error);
+
 // For the handlers of a program, which `failed` hears of if one of them throws.
 // Nothing else would settle the promise then, and whoever waits for it would
 // never clean up.
@@ -56,6 +62,7 @@ const guard = (failed) => (handler) => (...args) => {
   try {
     handler(...args);
   } catch (error) {
+    mistakes.add(error);
     failed(error);
   }
 };
@@ -119,9 +126,15 @@ export function serve(program, args, options = {}) {
       end(child, "SIGKILL");
       reject(new Error(`${program}: ${why}: ${lastWords(err)}`));
     };
+    let started = false;
     const guarded = guard((error) => {
       clearTimeout(timer);
       end(child, "SIGKILL");
+      if (started) {
+        // Nobody waits for the promise any more. So this goes where Node tells
+        // of an exception that nobody catches.
+        throw error;
+      }
       reject(error);
     });
     const timer = setTimeout(guarded(() => fail("no answer after 10 s")), 10_000);
@@ -130,6 +143,7 @@ export function serve(program, args, options = {}) {
       out += data;
       if (out.includes("\n")) {
         clearTimeout(timer);
+        started = true;
         resolve({ line: out.split("\n", 1)[0], stop: () => end(child, "SIGKILL") });
       }
     }));
