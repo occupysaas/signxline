@@ -208,22 +208,56 @@ pub struct SealedFile { pub envelope: EnvelopeId, pub kind: SealedKind, pub docu
     pub blob: BlobId, pub size: u64, pub sha256: [u8; 32] }
 insert_sealed_files(&[SealedFile]); sealed_files(EnvelopeId) -> Vec<SealedFile>
 completable(limit: u32) -> Vec<(EnvelopeId, u64)>     // Store: open, nobody left to act, no live job
-seal_authority_current(); insert_seal_authority(..) -> bool; seal_authorities()
-seal_key_current(AccountId); insert_seal_key(..) -> bool; seal_key(id); revoke_seal_key(id, at)
+pub struct SealAuthority { pub id: SealAuthorityId, pub certificate: Vec<u8>, pub private_key: SealedSecret,
+    pub not_before: OffsetDateTime, pub not_after: OffsetDateTime, pub replaced_at: Option<OffsetDateTime>,
+    pub crl_number: u64, pub crl: Option<SealCrl> }      // crl_number: the highest ever used, 0 before the first
+pub struct SealCrl { pub der: Vec<u8>, pub this_update: OffsetDateTime, pub next_update: OffsetDateTime }
+pub struct SealKey { pub id: SealKeyId, pub authority: SealAuthorityId, pub account: AccountId, pub serial: Vec<u8>,
+    pub certificate: Vec<u8>, pub private_key: SealedSecret, pub not_before: OffsetDateTime, pub not_after: OffsetDateTime,
+    pub replaced_at: Option<OffsetDateTime>, pub revoked_at: Option<OffsetDateTime> }
+pub struct RevokedCertificate { pub serial: Vec<u8>, pub revoked_at: OffsetDateTime }
+seal_authority_current() -> Option<SealAuthority>; seal_authorities() -> Vec<SealAuthority>
+insert_seal_authority(&SealAuthority) -> bool
+lock_seal_authority(SealAuthorityId) -> Option<SealAuthority>      // locks the row until the transaction ends, then reads it
+replace_seal_authority(SealAuthorityId, at: OffsetDateTime) -> bool // out of use; false if it already was
+put_seal_crl(SealAuthorityId, number: u64, &SealCrl)               // Conflict unless number is above crl_number
+remove_seal_crl(SealAuthorityId)                                   // crl_number stays
+seal_key_current(AccountId) -> Option<SealKey>; seal_key(SealKeyId) -> Option<SealKey>
+seal_keys_in_use(SealAuthorityId) -> Vec<SealKey>
+insert_seal_key(&SealKey) -> bool                                  // sets account.seal_key_id
+replace_seal_key(SealKeyId, at: OffsetDateTime) -> bool            // out of use, not revoked; false if it already was
+revoke_seal_key(SealKeyId, at: OffsetDateTime) -> bool             // out of use and revoked, also if replaced before; false if revoked before
+revoked_seal_certificates(SealAuthorityId) -> Vec<RevokedCertificate>
 insert_download_link(..); download_link(&[u8; 32]); insert_download_session(..); download_session(&[u8; 32])
 insert_laid_values(..); laid_values(EnvelopeId)
 keep_font(&[u8; 32], &[u8]); font(&[u8; 32]) -> Option<Vec<u8>>   // one row per font file ever used
 account_dates(AccountId) -> DateSettings; set_account_dates(AccountId, &DateSettings)
 ```
 Columns as in spec §9, and a table `font_file` (hash, bytes). The two `insert_seal_*` return `false` when another
-transaction made the current one first.
+transaction made the current one first. Whoever makes a list, or changes a key of an authority,
+calls `lock_seal_authority` first and reads the rest after it. `replace_seal_key` and
+`revoke_seal_key` clear `account.seal_key_id` if it names that key. PostgreSQL locks with
+`FOR UPDATE`; SQLite's `BEGIN IMMEDIATE` already does. `SealAuthorityId` and `SealKeyId`
+are new, made like `IntegrationKeyId`; `SealedSecret` is the store's type for the token keys.
 
 - [ ] **Step 1: Write the failing cases** in `storetest`: a second
   `(envelope, kind, document)` is `Conflict`; `UPDATE` and `DELETE` on
   `sealed_file` fail in the database itself; two current keys for one account
   can't exist, tried at once on two connections; `completable` skips envelopes
   with a queued or running job, voided ones and those with an open signer, and
-  finds one without a job; wrapped keys never appear in `Debug`.
+  finds one without a job; wrapped keys never appear in `Debug`. For the seal keys,
+  on both databases:
+  - the lock: while one transaction holds `lock_seal_authority`, a second one that
+    asks for it waits; after the first has revoked a key, put a list and
+    committed, the second reads the new `crl_number` and the revoked certificate
+  - a replaced key: not in `seal_key_current` or `seal_keys_in_use`, still found by
+    `seal_key`, not in `revoked_seal_certificates`, and a new key can be inserted
+  - a revoked key: the same, but in `revoked_seal_certificates` with its time,
+    also if it was replaced before; a second revocation keeps the first time
+  - a replaced authority: not current, still in `seal_authorities`, its list can be
+    renewed, and a new authority can be inserted
+  - `put_seal_crl` with the same or a lower number is `Conflict`, also after
+    `remove_seal_crl`
 - [ ] **Step 2:** `cargo test -p signxline-store` — FAIL. **Step 3:** Implement.
 - [ ] **Step 4:** `make test`, `make test-pg` — PASS. **Step 5:** Commit:
   `feat(store): sealed files, seal keys and download links`.
@@ -397,14 +431,21 @@ pub struct Tsa { pub url: Url, pub roots: Vec<Certificate>, pub client: reqwest:
 hourly and daily jobs, `README.md`.
 
 **Interfaces — Produces:** `Keys::current(&self, AccountId) -> Result<SealIdentity>`
-(makes authority and key when missing or due); one function makes every list, in
-a transaction that locks the authority and reads the revoked certificates under
-that lock (spec §6.2: new certificate, revocation, renewal, command);
-`Keys::still_good(&mut dyn Tx, &SealIdentity) -> Result<bool>`; `GET /seal/{authority}.crl` with
+(makes authority and key when missing or due);
+`Keys::still_good(&mut dyn Tx, &SealIdentity) -> Result<bool>` (not revoked, and
+valid now; a replaced key may finish its job); `GET /seal/{authority}.crl` with
 `application/pkix-crl` and `GET /seal/{authority}.cer` with
 `application/pkix-cert` (DER); commands `keys rotate seal --account <id> [--revoke]`,
 `keys export-ca`, `keys export-crl`, `keys reset-crl`; config `seal.{public_url, tsa_url,
 tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
+
+**Interfaces — Consumes:** Task 3's seal functions. One function makes every list
+(spec §6.2: new certificate, revocation, renewal, command): `lock_seal_authority`,
+then `seal_keys_in_use` and `revoked_seal_certificates`, then `put_seal_crl` with
+`crl_number + 1`. `--revoke` calls `revoke_seal_key` in that transaction. `keys
+reset-crl` uses `replace_seal_key` for certificates from the future, and
+`replace_seal_authority` with `remove_seal_crl` for such an authority. The hourly
+job goes through `seal_authorities` on every run.
 
 - [ ] **Step 1: Failing tests:** two servers at first use make one authority and
   one key; a certificate never outlives its authority; renewal with 364 days
@@ -424,6 +465,14 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   list five minutes before now with a higher number and the same revoked
   certificates, the certificate from the future out of use, and the account's
   next file sealed with a new one; an authority from the future is replaced;
+  that replaced authority, a year ahead: no list, its address answers 404, and the
+  hourly job neither warns nor raises the metric, which `keys reset-crl` had
+  cleared by its next run; a key revoked meanwhile is marked; once the clock has
+  passed its `notBefore`, the job makes a list with a higher number that contains
+  the key, and renews it after 7 days;
+  a stored list a year ahead, in an authority that has started, no renewal due:
+  the next hourly run warns with both times and raises the metric, and so does the
+  run after it; a list five minutes back does neither;
   `--revoke` while the stored list is a day ahead: it succeeds, the key is
   unusable at once (`still_good` fails), the new list contains it, with a higher
   number and the stored list's `thisUpdate`, and the warning names both times and
@@ -488,7 +537,8 @@ document (spec §6.5):
 3. `combined` without and with the certificate, from the unsealed parts: make,
    verify, seal; with one document the first is that document's sealed file
 
-**Interfaces — Consumes:** Tasks 2, 3, 7 to 10. **Produces:** `MailKind::Completed`
+**Interfaces — Consumes:** Tasks 2, 3, 7 to 10; of Task 9 `Keys::current` before the first
+seal and `Keys::still_good` in the last transaction. **Produces:** `MailKind::Completed`
 with its recipients (spec §8.1), the `download_link` rows and the queued mails, in
 the last transaction (template and page are Task 14);
 `COMPLETE_KIND = "complete_envelope"`, `NewJob` with dedupe key

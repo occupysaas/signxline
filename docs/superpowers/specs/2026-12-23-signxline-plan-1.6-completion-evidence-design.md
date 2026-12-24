@@ -303,8 +303,8 @@ certificate says so.
   minutes. The date of a revocation is the real time.
 - **A wrong clock.** If the stored list's `thisUpdate` or the newest `notBefore`
   is ahead of the server's clock, one of the clocks is or was wrong. Then no
-  certificate is issued and no list is renewed. The error names the server's time, the stored
-  time and `keys reset-crl`. A completion that needs a new certificate, or whose
+  certificate is issued and no list is renewed. The error names the server's
+  time, the stored time and `keys reset-crl`. A completion that needs a new certificate, or whose
   certificate hasn't started yet, fails and is retried (§4.1). If a small
   difference was the cause, a later attempt works by itself.
 - **A revocation always works,** also with a wrong clock, since a key may have
@@ -322,8 +322,19 @@ certificate says so.
   in the future are taken out of use, and the next completion makes new ones; an
   authority that starts in the future is replaced in the same way, and has to be
   trusted anew. Files sealed with such a certificate don't pass before its start.
-- **If a list can't be made**, for any reason, a warning is logged and the metric
-  `signxline_crl_renewal_failed` goes up.
+- **A replaced authority that hasn't started** has no list: `keys reset-crl`
+  removes the one it had and keeps the number. Until its `notBefore` it gets no
+  new list, its address answers 404, and it raises no warning. A revocation still
+  marks its key. Once it has started, the hourly job makes its next list, with a
+  higher number and all revoked certificates, and from then on it is renewed like
+  any other.
+- **The hourly job looks at every authority on every run.** A list's age is not
+  the only trigger: the job also checks whether a stored time is ahead of the
+  clock, as above, even if no renewal is due. Otherwise a list dated a year ahead
+  would go unnoticed for a year.
+- **If a list can't be made, or a stored time is ahead**, a warning is logged and
+  the metric `signxline_crl_renewal_failed` is raised. It goes back when a run
+  finds nothing wrong.
 - **What the certificates and the list hold.** Authority: basic constraints (CA,
   path length 0) and key usage `keyCertSign` and `cRLSign`, both critical, and a
   subject key identifier. Seal certificate: basic constraints (not a CA), key
@@ -499,8 +510,14 @@ One migration, numbered at merge time:
   `combined_certificate`, `certificate`), document number (0 where there is
   none, so that the unique key over envelope, kind and number works on both
   databases), blob, size, SHA-256
-- `seal_authority` and `seal_key`: certificate, wrapped key, times, revoked at;
-  `account.seal_key_id`
+- `seal_authority`: certificate, wrapped key, start and end, replaced at; the
+  number of its newest list; the list with its `thisUpdate` and `nextUpdate`, or
+  none
+- `seal_key`: authority, account, serial number, certificate, wrapped key, start
+  and end, replaced at, revoked at; `account.seal_key_id` names the one in use.
+  *Replaced* means out of use, but still good for the files it sealed. *Revoked*
+  means out of use and on the list. Only one authority and one key per account
+  are in use at a time
 - `download_link`: hash, envelope, recipient with `link_version` or sender with
   address, times
 - `download_session`: hash, envelope, kind, recipient with `auth_version` or
