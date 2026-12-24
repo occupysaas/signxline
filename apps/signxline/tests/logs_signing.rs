@@ -26,11 +26,9 @@ use server::{Script, Server};
 use signxline::server::{router, serve, signing_state};
 use signxline::worker::handlers;
 use signxline::{ServeRole, telemetry};
-use signxline_core::UserId;
 use signxline_mail::{Mailer, SmtpMailer, SmtpOptions, Tls};
-use signxline_oauth::random;
 use signxline_signing::deliver;
-use signxline_store::{DELIVER_MAIL_KIND, RecipientViewRow, Viewer};
+use signxline_store::DELIVER_MAIL_KIND;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -38,6 +36,9 @@ use tower::ServiceExt;
 const ORIGIN: &str = "http://localhost:8080";
 const NAME: &str = "Marigold Fenwick";
 const ADDRESS: &str = "marigold.fenwick@example.test";
+const CLIENT_USER: &str = "orchard-7731";
+/// What the request for a view says beside the person.
+const SAID: &str = "greengage-4418";
 const SUBJECT: &str = "Orchard lease 5f3a9c";
 
 /// Keeps what is written to the `log` crate.
@@ -61,7 +62,7 @@ fn captured_log() -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-async fn send(e: &Rest, code: &str) -> String {
+async fn send(e: &Rest, code: &str, client_user: Option<&str>) -> String {
     let envelope = json!({
         "status": "sent",
         "emailSubject": SUBJECT,
@@ -72,6 +73,7 @@ async fn send(e: &Rest, code: &str) -> String {
         }],
         "recipients": {"signers": [{
             "recipientId": "1", "name": NAME, "email": ADDRESS, "accessCode": code,
+            "clientUserId": client_user,
         }]},
     });
     let made = e.call(Method::POST, "/envelopes", envelope).await;
@@ -113,31 +115,24 @@ async fn page(
     (status, set, body)
 }
 
-/// A view of the envelope's recipient, as `createRecipientView` will make it.
-async fn view(e: &Rest, envelope: &str) -> String {
-    let token = random::token().expose().to_owned();
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
-    let mut tx = e.app.store.begin().await.unwrap();
-    let rows = tx.recipients(e.account, &anyone, envelope.parse().unwrap());
-    let row = rows.await.unwrap().remove(0);
-    let now = OffsetDateTime::now_utc();
-    let view = RecipientViewRow {
-        token_hash: random::hash(&token),
-        guid: row.recipient_id_guid,
-        auth_version: row.auth_version,
-        return_url: format!("https://app.example/?state={token}"),
-        frame_ancestors: Vec::new(),
-        authentication: json!({}),
-        created_at: now,
-        expires_at: now + time::Duration::minutes(5),
-        used_at: None,
-    };
-    tx.insert_recipient_view(&view).await.unwrap();
-    tx.commit().await.unwrap();
-    token
+/// The token of a view of an envelope whose signer has a `clientUserId`.
+async fn view(e: &Rest, code: &str) -> String {
+    let envelope = send(e, code, Some(CLIENT_USER)).await;
+    let request = json!({
+        "assertionId": SAID,
+        "authenticationMethod": "Password",
+        "clientUserId": CLIENT_USER,
+        "email": ADDRESS,
+        "frameAncestors": [format!("https://{SAID}.example")],
+        "messageOrigins": [format!("https://{SAID}.example")],
+        "returnUrl": format!("https://app.example/?state={SAID}"),
+        "userName": NAME,
+    });
+    let path = format!("/envelopes/{envelope}/views/recipient");
+    let made = e.call(Method::POST, &path, request).await;
+    let url = made["url"].as_str().unwrap();
+    let start = format!("{ORIGIN}/signing/view/");
+    url.strip_prefix(&start).unwrap().to_owned()
 }
 
 #[tokio::test]
@@ -153,7 +148,7 @@ async fn the_way_in_logs_no_secret() {
     log::set_max_level(log::LevelFilter::Trace);
 
     let (code, wrong) = ("Pear-71-Quince", "Plum-28-Medlar");
-    let envelope = send(&e, code).await;
+    send(&e, code, None).await;
     let stop = CancellationToken::new();
     let jobs = handlers(&e.app.config.api);
     let run = serve(e.app.clone(), ServeRole::Worker, jobs, stop.clone());
@@ -172,7 +167,7 @@ async fn the_way_in_logs_no_secret() {
     // By TLS: once with a certificate nobody vouches for, then taken.
     let state = signing_state(&e.app).unwrap();
     for tls in [Tls::Implicit, Tls::StartTls] {
-        send(&e, code).await;
+        send(&e, code, None).await;
         let server = Server::start(Script::new(tls)).await;
         let lease = Duration::from_secs(60);
         let claimed = e.app.store.claim_jobs("w", &[DELIVER_MAIL_KIND], 1, lease);
@@ -189,7 +184,7 @@ async fn the_way_in_logs_no_secret() {
     let tokens: Vec<_> = mails.iter().map(|mail| link_token(mail)).collect();
 
     let http = router(e.app.clone());
-    let view = view(&e, &envelope).await;
+    let view = view(&e, code).await;
     let sessions = "/signing/api/sessions";
     let mut secrets = Vec::new();
     for (kind, token) in [("link", &tokens[0]), ("view", &view)] {
@@ -227,6 +222,8 @@ async fn the_way_in_logs_no_secret() {
         ("the address", ADDRESS.to_owned()),
         ("the subject", SUBJECT.to_owned()),
         ("the view's token", view),
+        ("the client user ID", CLIENT_USER.to_owned()),
+        ("what else the view's request says", SAID.to_owned()),
     ];
     hidden.extend(tokens.into_iter().map(|token| ("a link's token", token)));
     hidden.extend(secrets.into_iter().map(|secret| ("a cookie", secret)));

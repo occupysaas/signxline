@@ -12,7 +12,8 @@
 //! **Message.** signxline's own wording, built only from the action and
 //! its details (`message`). The details name recipients, documents and
 //! custom fields by ID only, so the message cannot carry a name, an email
-//! address, a document's name or a void reason.
+//! address, a document's name or a void reason. Those of `view_created` also
+//! say, in the caller's own words, how the caller authenticated the recipient.
 //!
 //! **The chain is checked on every read.** A chain that
 //! `signxline_core::audit::verify_chain` refuses, or one with no event at all
@@ -85,6 +86,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "completed" => "Recipient completed",
         "declined" => "Recipient declined",
         "authentication_failed" => "Recipient failed authentication",
+        "view_created" => "Signing view created",
         "add_document" => "Document added",
         "replace_document" => "Document replaced",
         "delete_document" => "Document deleted",

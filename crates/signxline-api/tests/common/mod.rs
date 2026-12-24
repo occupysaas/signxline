@@ -66,6 +66,8 @@ pub const REST_HOST: &str = "api.example";
 /// `https://` and the OAuth host, as the server issues tokens (Plan 1.2
 /// spec §7.6).
 pub const ISS: &str = "https://auth.example";
+/// `signing.url`.
+pub const SIGNING_URL: &str = "https://sign.example";
 /// The largest response body the tests read.
 const MAX_BODY: usize = 1 << 20;
 
@@ -173,6 +175,7 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         config,
         ConnectConfig::default(),
     );
+    state.signing_url = Some(SIGNING_URL.parse().unwrap());
     change(&mut state);
     let api = Arc::new(state);
     let app = router(api.clone());

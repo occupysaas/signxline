@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-/// Every code an [`ApiError`] answers with (spec §7.2): the seventeen the
+/// Every code an [`ApiError`] answers with (spec §7.2): the nineteen the
 /// public pages list, then signxline's own nine (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
@@ -26,6 +26,8 @@ pub const ALL_CODES: &[&str] = &[
     "DOCUMENT_DOES_NOT_EXIST",
     "DOCUMENT_UPLOAD_NOT_ALLOWED",
     "UNKNOWN_ENVELOPE_RECIPIENT",
+    "RECIPIENT_NOT_IN_SEQUENCE",
+    "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
     "RECIPIENT_UPDATE_FAILED",
     "NO_DOCUMENT_RECEIVED",
     "UNABLE_TO_LOAD_DOCUMENT",
@@ -52,7 +54,7 @@ pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 
 /// An error of the REST API (spec §7.2): one variant per code, plus
 /// [`ApiError::Internal`]. `INVALID_REQUEST_BODY` has two variants, one per
-/// status (`400`, `415`).
+/// status (`400`, `415`), and `UNKNOWN_ENVELOPE_RECIPIENT` two, one per message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
@@ -78,6 +80,15 @@ pub enum ApiError {
     DocumentUploadNotAllowed,
     /// `UNKNOWN_ENVELOPE_RECIPIENT`, with the caller's `recipientId`.
     UnknownEnvelopeRecipient { recipient_id: String },
+    /// `UNKNOWN_ENVELOPE_RECIPIENT`: no recipient is the person a view is asked
+    /// for (D-0151).
+    NoSuchPerson,
+    /// `RECIPIENT_NOT_IN_SEQUENCE`: a view for a recipient whose turn has not
+    /// come (D-0151).
+    RecipientNotInSequence,
+    /// `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE`: a view for a recipient without a
+    /// `clientUserId`, who signs by email (D-0151).
+    AccountNotAuthorizedForEnvelope,
     /// `RECIPIENT_UPDATE_FAILED`: a change of a recipient who has opened,
     /// signed or declined (Plan 1.5 spec §4.3).
     RecipientUpdateFailed,
@@ -151,7 +162,11 @@ impl ApiError {
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
-            ApiError::UnknownEnvelopeRecipient { .. } => "UNKNOWN_ENVELOPE_RECIPIENT",
+            ApiError::UnknownEnvelopeRecipient { .. } | ApiError::NoSuchPerson => {
+                "UNKNOWN_ENVELOPE_RECIPIENT"
+            }
+            ApiError::RecipientNotInSequence => "RECIPIENT_NOT_IN_SEQUENCE",
+            ApiError::AccountNotAuthorizedForEnvelope => "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
             ApiError::RecipientUpdateFailed => "RECIPIENT_UPDATE_FAILED",
             ApiError::NoDocumentReceived { .. } => "NO_DOCUMENT_RECEIVED",
             ApiError::UnableToLoadDocument { .. } => "UNABLE_TO_LOAD_DOCUMENT",
@@ -194,6 +209,9 @@ impl ApiError {
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
             | ApiError::UnknownEnvelopeRecipient { .. }
+            | ApiError::NoSuchPerson
+            | ApiError::RecipientNotInSequence
+            | ApiError::AccountNotAuthorizedForEnvelope
             | ApiError::RecipientUpdateFailed
             | ApiError::NoDocumentReceived { .. }
             | ApiError::UnableToLoadDocument { .. }
@@ -240,6 +258,15 @@ impl ApiError {
             }
             ApiError::UnknownEnvelopeRecipient { recipient_id } => {
                 format!("The recipient is not in the envelope: {recipient_id}")
+            }
+            ApiError::NoSuchPerson => {
+                "No recipient of the envelope matches the person given.".to_owned()
+            }
+            ApiError::RecipientNotInSequence => {
+                "The recipient cannot open the envelope yet.".to_owned()
+            }
+            ApiError::AccountNotAuthorizedForEnvelope => {
+                "The recipient has no clientUserId and signs by email.".to_owned()
             }
             ApiError::RecipientUpdateFailed => {
                 "The recipient has opened, signed or declined the envelope and cannot be changed."

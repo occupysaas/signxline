@@ -988,6 +988,67 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   put tabs off the image. Rewriting a file breaks its signatures anyway, and a
   signature that is left in it would look valid to a reader who doesn't check.
 
+## D-0151: Recipient views: matching, refusals, ignored fields
+
+- **Status:** Proposed.
+- **Context:** The public pages say what `createRecipientView` is for and list
+  its fields. They don't say how each mismatch is answered, which web
+  addresses are accepted, or what happens to a finished envelope: one place
+  allows views of `sent` envelopes only, another has an event for final ones.
+- **Sources:** all read 2026-12-24.
+  - The published OpenAPI file (commit `858a3ae`),
+    `Views_PostEnvelopeRecipientView`: `201` with `url`, `400` with
+    `errorDetails`; once, for five minutes; `authenticationMethod` and
+    `clientUserId` needed; `returnUrl` up to 470 characters, a longer one is
+    cut; `viewing_complete`.
+  - developers.docusign.com
+    `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`:
+    `RECIPIENT_NOT_IN_SEQUENCE` for a view before the recipient's turn,
+    `UNKNOWN_ENVELOPE_RECIPIENT` when name, address or `clientUserId` differ,
+    `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE` for, among other causes, a recipient
+    without a `clientUserId`, and `ENVELOPE_INVALID_STATUS`. No statuses.
+  - `/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/`,
+    `…/esign101/concepts/embedding/embedded-signing/` and
+    `…/how-to/request-signature-focused-view/`: `frameAncestors` and
+    `messageOrigins` are origins, without a path or a slash at the end.
+  - docusign.com
+    `/blog/developers/deep-dive-the-embedded-signing-recipient-view`: `userId`
+    with `clientUserId` instead of name and address.
+- **Decision:**
+  - **Who:** `userId` (the recipient's GUID), or `userName` and `email`. All
+    that is given must agree exactly, `recipientId` and `clientUserId` too; an
+    empty text counts as not given. If several recipients match, it is the one
+    who can act now, else one who can read.
+  - **Refusals**, all `400`, in this order: a draft is
+    `ENVELOPE_INVALID_STATUS`; no match is `UNKNOWN_ENVELOPE_RECIPIENT`; a
+    recipient without a `clientUserId` is
+    `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE`; one whose turn has not come is
+    `RECIPIENT_NOT_IN_SEQUENCE`. So is one who was never reached before the
+    envelope ended, and a carbon copy while others still sign.
+  - **Finished:** a recipient who has signed, or whose envelope is final, gets
+    a read-only view, which ends with `viewing_complete`.
+  - **`returnUrl`** is required: `https`, or `http` on loopback in dev mode,
+    without a user name or password, spaces or backslashes. One of more than
+    470 characters is refused, not cut.
+  - **`frameAncestors`:** at most 20 origins of at most 300 characters, by the
+    same rule for the scheme. Wildcards, IPv6 addresses and names with other
+    characters than letters, digits, `.`, `-` and `_` are refused; an
+    international name is given in its `xn--` form. Without any, no page may
+    frame the view.
+  - **`authenticationMethod`** is required, with any value. It and
+    `authenticationInstant`, `assertionId` and `securityDomain` are at most 255
+    characters without control characters, and are kept in the audit trail.
+  - A web address or text that breaks a rule is `INVALID_REQUEST_PARAMETER`.
+  - **Accepted without effect, and logged** (D-0005): `pingUrl`,
+    `pingFrequency`, `messageOrigins`, `displayFormat`, `xFrameOptions`,
+    `xFrameOptionsAllowFromUrl` and `clientURLs`. `messageOrigins` must still
+    be origins.
+- **Rationale:** The codes are the documented ones. A cut address is a broken
+  one, so refusing it shows the mistake where it was made. The origins become a
+  security header, in which a loose rule would let a caller write other
+  directives. How a copy, a repeated person and the limits are treated is an
+  assumption: no public page says it.
+
 ## D-0170: Connect events are effects of the state machine
 
 - **Status:** Proposed.

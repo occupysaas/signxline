@@ -1,21 +1,23 @@
-//! `POST /signing/api/sessions`: a token becomes a session and its cookie.
+//! `POST /signing/api/sessions`: a token becomes a session and its cookie. And
+//! the pages that ask for it.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Request, State as Shared};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State as Shared};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use signxline_api::entry::{self, Door, Opened, Opening};
-use signxline_api::views::return_to;
+use signxline_api::views::{framed_by, return_to};
 use signxline_core::Secret;
+use signxline_oauth::random;
 
 use crate::error::SigningError;
 use crate::routes::Peer;
-use crate::session::{self, Visit};
+use crate::session::{self, At, Visit, fault};
 use crate::state::{SigningState, State, Step};
 
 /// The body. No `Debug`: the token opens the envelope.
@@ -72,17 +74,61 @@ pub(crate) async fn open(
     Ok((StatusCode::CREATED, [(header::SET_COOKIE, cookie)], body).into_response())
 }
 
-/// The address a signing page is opened at. Nothing is read or changed, so
+/// The page at the address of an invitation. Nothing is read or changed, so
 /// that a mail scanner that follows the link leaves no trace.
+pub(crate) async fn link_page() -> Response {
+    page("'none'")
+}
+
+/// By name, as [`At`]. No `Debug`: the token opens the envelope.
+#[derive(Deserialize)]
+pub(crate) struct OfView {
+    token: String,
+}
+
+/// The page at the URL of a view. It reads who may frame it, and changes
+/// nothing. A view that was used or has expired keeps its frame: the page goes
+/// back to the sender's app inside it.
+pub(crate) async fn view_page(
+    Shared(state): Shared<Arc<SigningState>>,
+    of: Result<Path<OfView>, PathRejection>,
+) -> Result<Response, SigningError> {
+    let Ok(Path(OfView { token })) = of else {
+        return Ok(page("'none'"));
+    };
+    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let view = tx.recipient_view(random::hash(&token)).await;
+    let view = view.map_err(fault)?;
+    tx.rollback().await.map_err(fault)?;
+    let ancestors = view.map(|view| view.frame_ancestors).unwrap_or_default();
+    Ok(page(&framed_by(&ancestors, state.api.dev)))
+}
+
+/// The page at a session's own address, for a reload: framed as the view that
+/// opened the session. The ID opens nothing, so no cookie is asked for.
+pub(crate) async fn session_page(
+    Shared(state): Shared<Arc<SigningState>>,
+    at: Result<Path<At>, PathRejection>,
+) -> Result<Response, SigningError> {
+    let Ok(Path(At { id })) = at else {
+        return Ok(page("'none'"));
+    };
+    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let ancestors = tx.session_frame_ancestors(id).await.map_err(fault)?;
+    tx.rollback().await.map_err(fault)?;
+    Ok(page(&framed_by(&ancestors, state.api.dev)))
+}
+
+/// The page, which `ancestors` may frame.
 ///
 /// The app itself comes later (Plan 1.5 Task 9).
-pub(crate) async fn page(_: Request) -> Response {
+fn page(ancestors: &str) -> Response {
+    let policy = format!(
+        "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}"
+    );
     let headers = [
-        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ),
+        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
+        (header::CONTENT_SECURITY_POLICY, policy),
     ];
     let page = "<!doctype html><html lang=\"en\"><title>signxline</title>\
                 <p>The signing app is not part of this build.</p></html>";

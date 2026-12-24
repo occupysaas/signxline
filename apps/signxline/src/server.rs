@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::{ConfigError, check_serve_config, dev_http, signing_config};
+use crate::config::{ConfigError, Mode, check_serve_config, dev_http, signing_config};
 use crate::worker::{JobHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
@@ -79,7 +79,9 @@ fn api_state(app: &App, oauth: Arc<OAuthState>) -> ApiState {
     );
     if let Some(signing) = &app.config.signing {
         state.session_idle = signing.session_idle();
+        state.signing_url = Some(signing.url.clone());
     }
+    state.dev = app.config.server.mode == Mode::Dev;
     state
 }
 

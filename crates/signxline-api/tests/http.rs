@@ -59,10 +59,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 37);
+    assert_eq!(ROUTES.len(), 38);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 37);
+    assert_eq!(ops.len(), 38);
 }
 
 #[tokio::test]
@@ -331,6 +331,9 @@ fn listed(e: &ApiError) {
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
+        | ApiError::NoSuchPerson
+        | ApiError::RecipientNotInSequence
+        | ApiError::AccountNotAuthorizedForEnvelope
         | ApiError::RecipientUpdateFailed
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
@@ -410,6 +413,17 @@ async fn error_codes_listed() {
                 recipient_id: "3".to_owned(),
             },
             "UNKNOWN_ENVELOPE_RECIPIENT",
+            bad,
+        ),
+        (ApiError::NoSuchPerson, "UNKNOWN_ENVELOPE_RECIPIENT", bad),
+        (
+            ApiError::RecipientNotInSequence,
+            "RECIPIENT_NOT_IN_SEQUENCE",
+            bad,
+        ),
+        (
+            ApiError::AccountNotAuthorizedForEnvelope,
+            "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
             bad,
         ),
         (
@@ -502,8 +516,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 26);
-    assert_eq!(distinct.len(), 26);
+    assert_eq!(ALL_CODES.len(), 28);
+    assert_eq!(distinct.len(), 28);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

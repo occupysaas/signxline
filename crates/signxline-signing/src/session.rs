@@ -209,7 +209,7 @@ fn signer<'a>(writer: &Writer, fresh: &'a Fresh) -> Result<&'a RecipientRow, Api
         .ok_or_else(|| ApiError::internal("signing", &"a session without its recipient"))
 }
 
-fn fault(e: signxline_store::StoreError) -> SigningError {
+pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
     ApiError::internal("store", &e).into()
 }
 
@@ -248,7 +248,7 @@ impl FromRequestParts<Arc<SigningState>> for Signer {
 /// By name: the router around this one has a parameter of its own.
 #[derive(Deserialize)]
 pub(crate) struct At {
-    id: Uuid,
+    pub(crate) id: Uuid,
 }
 
 /// Around every route of a session: an answer `session_over` gets the way back,

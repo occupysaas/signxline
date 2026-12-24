@@ -357,6 +357,11 @@ definitions:
           $ref: '#/definitions/witness'
         type: array
     type: object
+  EnvelopeViews:
+    properties:
+      url:
+        type: string
+    type: object
   accessCodeFormat:
     properties:
       formatRequired:
@@ -17912,6 +17917,36 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeconsumerdisclosures/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/recipient:
+    post:
+      operationId: Views_PostEnvelopeRecipientView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: recipientViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/recipientViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

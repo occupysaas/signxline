@@ -202,7 +202,7 @@ pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, Ap
 
 /// A request's `recipientId`, or `INVALID_RECIPIENT_ID`, which repeats the
 /// ID only as [`shown_id`] allows.
-fn checked_id(raw: &str) -> Result<u32, ApiError> {
+pub(crate) fn checked_id(raw: &str) -> Result<u32, ApiError> {
     caller_id(raw).map_err(|_| ApiError::InvalidRecipientId {
         recipient_id: shown_id(raw),
     })

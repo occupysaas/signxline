@@ -18,7 +18,7 @@ use signxline_oauth::host::request_host;
 
 use crate::access::access_code;
 use crate::error::SigningError;
-use crate::open::{open, page};
+use crate::open::{link_page, open, session_page, view_page};
 use crate::session::{Visit, with_way_back};
 use crate::state::{SigningState, State};
 
@@ -43,9 +43,9 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), own_page));
     let inner = Router::new()
         .merge(api)
-        .route("/s/{token}", get(page))
-        .route("/signing/view/{token}", get(page))
-        .route("/signing/s/{id}", get(page))
+        .route("/s/{token}", get(link_page))
+        .route("/signing/view/{token}", get(view_page))
+        .route("/signing/s/{id}", get(session_page))
         .with_state(state.clone())
         .layer(middleware::from_fn(headers))
         .layer(middleware::from_fn_with_state(state, own_host))

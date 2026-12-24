@@ -281,7 +281,7 @@ impl Signing {
         token_in(&mails[0])
     }
 
-    /// A view of recipient 1, as `createRecipientView` will make it.
+    /// A view of recipient 1, as `createRecipientView` makes it.
     pub async fn view(&self, envelope: EnvelopeId, frame_ancestors: &[&str]) -> String {
         let row = self.recipients(envelope).await.remove(0);
         let token = random::token().expose().to_owned();

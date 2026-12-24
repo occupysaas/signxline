@@ -8,6 +8,7 @@ use signxline_connect::ConnectConfig;
 use signxline_convert::{Converter, NoConverter};
 use signxline_oauth::OAuthState;
 use signxline_store::{Blobs, Store};
+use url::Url;
 
 use crate::config::ApiConfig;
 use crate::fields::IgnoredFieldLog;
@@ -34,6 +35,11 @@ pub struct ApiState {
     /// How long a signing session lasts without a request. A write checks it
     /// again.
     pub session_idle: Duration,
+    /// `signing.url`, where recipient views open. Without it none can be made;
+    /// `serve` refuses to start then.
+    pub signing_url: Option<Url>,
+    /// `server.mode` is `dev`: a view's addresses may be `http` on loopback.
+    pub dev: bool,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
 }
@@ -57,6 +63,8 @@ impl ApiState {
             preparer: Arc::new(HeaderCheck),
             converter: Arc::new(NoConverter),
             session_idle: SESSION_IDLE,
+            signing_url: None,
+            dev: false,
             ignored: IgnoredFieldLog::default(),
         }
     }

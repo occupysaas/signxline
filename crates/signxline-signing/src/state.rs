@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use signxline_api::ApiState;
-use url::{Host, Url};
+use signxline_api::views::is_safe;
+use url::Url;
 
 /// `signing`: where the signing pages are and how long a way in lasts (Plan
 /// 1.5 spec §5).
@@ -52,21 +53,11 @@ impl SigningConfig {
     pub fn check(&self, dev: bool) -> Result<(), SigningConfigError> {
         let wrong = |key, problem| Err(SigningConfigError { key, problem });
         let url = &self.url;
-        let loopback = match url.host() {
-            Some(Host::Domain(name)) => name == "localhost",
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
-        match url.scheme() {
-            "https" => {}
-            "http" if dev && loopback => {}
-            _ => {
-                return wrong(
-                    "url",
-                    "needs https; http is for a loopback address in server.mode dev",
-                );
-            }
+        if !is_safe(url, dev) {
+            return wrong(
+                "url",
+                "needs https; http is for a loopback address in server.mode dev",
+            );
         }
         if url.path() != "/"
             || url.query().is_some()
