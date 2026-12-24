@@ -222,9 +222,12 @@ impl Mailer for SmtpMailer {
         let mail = message.to_email(&self.from)?;
         let mut connection = self.connect().await?;
         self.deliver(&mut connection, &mail).await?;
-        // The server has the mail, so nothing that happens now is an error.
-        let goodbye = connection.quit();
-        let _ = tokio::time::timeout(Duration::from_secs(5), goodbye).await;
+        // The server has the mail, so nothing that happens now is an error. Nor
+        // may it keep the caller from recording that.
+        tokio::spawn(async move {
+            let goodbye = connection.quit();
+            let _ = tokio::time::timeout(Duration::from_secs(5), goodbye).await;
+        });
         Ok(())
     }
 }

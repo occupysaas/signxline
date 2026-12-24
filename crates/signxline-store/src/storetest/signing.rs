@@ -2241,6 +2241,52 @@ pub(super) async fn a_refusal_takes_back_one_attempt(store: Arc<dyn Store>) {
     assert!(!tx!(s, tx => tx.refuse_mail(Uuid::new_v4())));
 }
 
+/// Before a recipient goes: of their mails, those that are queued and may have
+/// arrived. Not if that is rolled back.
+pub(super) async fn doubtful_mails_are_dropped(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let (first, second) = (s.first.recipient_id_guid, s.second.recipient_id_guid);
+    let begun = async |to, kind| {
+        let mail = s.queue(to, kind).await;
+        assert!(tx!(s, tx => tx.begin_mail(mail.id)));
+        mail
+    };
+    let to_first = MailTarget::Recipient(first);
+    let doubtful = begun(to_first, MailKind::Invitation).await;
+    let mut others = vec![
+        s.queue(to_first, MailKind::Voided).await,
+        begun(MailTarget::Recipient(second), MailKind::Invitation).await,
+        begun(MailTarget::Sender(s.envelope.id), MailKind::Declined).await,
+    ];
+    let refused = begun(to_first, MailKind::Invitation).await;
+    assert!(tx!(s, tx => tx.refuse_mail(refused.id)));
+    others.push(refused);
+    for status in [MailStatus::Sent, MailStatus::Dropped, MailStatus::Failed] {
+        let mail = begun(to_first, MailKind::Invitation).await;
+        assert!(tx!(s, tx => tx.finish_mail(mail.id, status)));
+        others.push(MailRow { status, ..mail });
+    }
+
+    let dropped = MailRow {
+        status: MailStatus::Dropped,
+        ..doubtful.clone()
+    };
+    let mut tx = s.store.begin().await.unwrap();
+    let mails = tx.drop_doubtful_mails(first).await.unwrap();
+    assert_eq!(mails, std::slice::from_ref(&dropped));
+    tx.rollback().await.unwrap();
+    assert_eq!(tx!(s, tx => tx.mail(doubtful.id)), Some(doubtful));
+
+    let mails = tx!(s, tx => tx.drop_doubtful_mails(first));
+    assert_eq!(mails, std::slice::from_ref(&dropped));
+    assert_eq!(tx!(s, tx => tx.mail(dropped.id)), Some(dropped));
+    // Once.
+    assert!(tx!(s, tx => tx.drop_doubtful_mails(first)).is_empty());
+    for other in others {
+        assert_eq!(tx!(s, tx => tx.mail(other.id)), Some(other));
+    }
+}
+
 pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let (first, second) = (s.first.recipient_id_guid, s.second.recipient_id_guid);

@@ -190,6 +190,7 @@ const CASES: &[(&str, Case)] = cases![
     mails_end_once,
     a_mail_knows_its_place,
     a_refusal_takes_back_one_attempt,
+    doubtful_mails_are_dropped,
     invited_at_this_address,
     expired_signing_rows_go,
     a_removed_recipient_leaves_only_the_trail,

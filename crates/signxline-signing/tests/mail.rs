@@ -7,6 +7,7 @@ use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
+use common::rest::{CommitMode, REST_HOST, account_path};
 use common::{Signing, signer, signing, token_in};
 use serde_json::json;
 use signxline_api::jobs::JobFailure;
@@ -753,6 +754,35 @@ async fn a_mail_that_was_taken_late_was_sent() {
         let told: Vec<_> = s.mails().await.into_iter().map(|m| m.to).collect();
         assert_eq!(told, ["signer1@example.test"], "{how}");
     }
+}
+
+/// The sender removes the recipient while the mail server has their mail: the
+/// trail says that it may have arrived, unless the removal is rolled back.
+#[tokio::test]
+async fn a_removal_that_fails_says_nothing() {
+    let s = signing().await;
+    let envelope = s.sent(vec![signer(1, 1), signer(2, 2)]).await;
+    let job = s.jobs().await.remove(0);
+    let (slow, tell) = Slow::new();
+    let mut run = Box::pin(deliver::run(&s.state, &slow, &job, s.env.clock.now()));
+    sending(&mut run, &slow).await;
+
+    s.env.faults.set_commit(CommitMode::Fail);
+    let path = format!("/envelopes/{envelope}/recipients/1");
+    let path = account_path(s.env.a.id, &path);
+    let token = Some(s.token.as_str());
+    let removed = s
+        .env
+        .send(REST_HOST, Method::DELETE, &path, token, Some(&json!(null)));
+    assert_eq!(removed.await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    s.env.faults.set_commit(CommitMode::Pass);
+    assert!(events(&s, envelope).await.is_empty());
+    assert_eq!(status(&s, &job).await, MailStatus::Queued);
+
+    tell.send(Ok(())).unwrap();
+    run.await.unwrap();
+    let sent = [event("mail_sent", "invitation", Some("1"))];
+    assert_eq!(events(&s, envelope).await, sent);
 }
 
 /// One mail that can't be settled doesn't keep the others.

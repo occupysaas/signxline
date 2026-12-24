@@ -1116,6 +1116,7 @@ fault_signing_tx! {
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
+    drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
     delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;

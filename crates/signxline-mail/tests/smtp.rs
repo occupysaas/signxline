@@ -292,9 +292,20 @@ async fn a_silent_server_is_given_up() {
 /// The mail is with the server by then: an error would send it again.
 #[tokio::test]
 async fn the_goodbye_does_not_matter() {
-    for reply in ["500 no", "421 gone"] {
+    // The last one never answers.
+    for reply in ["500 no", "421 gone", ""] {
         let server = Server::start(Script::new(Tls::None).reply("QUIT", reply)).await;
-        server.mailer(Tls::None).send(&message()).await.unwrap();
+        let mailer = server.mailer(Tls::None);
+        let message = message();
+        let sent = tokio::time::timeout(Duration::from_secs(3), mailer.send(&message)).await;
+        sent.expect("nobody waits for the answer").unwrap();
+        // It is said all the same.
+        for _ in 0..100 {
+            if server.got("QUIT") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(server.got("QUIT"));
     }
 }

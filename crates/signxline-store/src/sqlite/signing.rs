@@ -1054,6 +1054,25 @@ impl SigningTx for SqliteTx {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn drop_doubtful_mails(
+        &mut self,
+        guid: RecipientIdGuid,
+    ) -> Result<Vec<MailRow>, StoreError> {
+        sqlx::query(
+            "UPDATE email_outbox SET status = ?3
+             WHERE recipient_guid = ?1 AND status = ?2 AND in_doubt > 0
+             RETURNING id, recipient_guid, envelope_id, kind, status",
+        )
+        .bind(guid.to_string())
+        .bind(MailStatus::Queued.as_str())
+        .bind(MailStatus::Dropped.as_str())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(mail_row)
+        .collect()
+    }
+
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MAIL_COLUMNS}

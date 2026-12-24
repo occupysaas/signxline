@@ -18,6 +18,7 @@ signxline-oauth.workspace = true
 signxline-store.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid.workspace = true
@@ -30,5 +31,4 @@ signxline-apitool.workspace = true
 signxline-connect.workspace = true
 signxline-convert.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 tower.workspace = true

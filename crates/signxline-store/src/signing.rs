@@ -571,6 +571,13 @@ pub trait SigningTx: Send {
     /// [`Sent`](MailStatus::Sent), and nothing else. False, and nothing changes,
     /// if it can't.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
+    /// Drops the recipient's mails that are still queued and
+    /// [in doubt](MailPlace::in_doubt), and returns them: for a recipient who is
+    /// about to be removed, and their mails with them.
+    async fn drop_doubtful_mails(
+        &mut self,
+        guid: RecipientIdGuid,
+    ) -> Result<Vec<MailRow>, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;
     /// The envelope's recipients to whom an invitation may have gone at the

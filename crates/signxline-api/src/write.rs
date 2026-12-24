@@ -48,7 +48,7 @@ use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientStatus, RecipientTimes,
     StatusTimes, Transition,
 };
-use signxline_core::mail::{MailRecipient, MailSide, MailTo, mails};
+use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
 use signxline_core::{EnvelopeId, UserId};
 use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, BlobMeta, Checked, CustomFieldRow,
@@ -63,6 +63,7 @@ use crate::entry;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::intake;
+use crate::mails;
 use crate::state::ApiState;
 
 /// How often a write is run at most. A write loses only to one that won, so
@@ -763,6 +764,7 @@ where
                 auth_version: row.auth_version,
             };
             entry::settle_removed(&mut *tx, target, &at).await?;
+            mails::settle_removed(&mut *tx, target, &envelope, row).await?;
         }
     }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
@@ -928,7 +930,7 @@ pub(crate) async fn queue_mails(
         state: after,
         recipients: &now,
     };
-    for mail in mails(old, new, resend) {
+    for mail in mail::mails(old, new, resend) {
         let to = match mail.to {
             MailTo::Sender => MailTarget::Sender(envelope_id),
             MailTo::Recipient(id) => rows

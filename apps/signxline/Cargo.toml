@@ -51,6 +51,7 @@ signxline-pdf = { path = "../../crates/signxline-pdf" }
 # Schemas for the tests that run on PostgreSQL too.
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 url.workspace = true

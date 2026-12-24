@@ -13,9 +13,14 @@
 //! attempts are over and the result of one was never recorded, the trail says
 //! `mail_unconfirmed`, not that it failed.
 //!
+//! **Heard is recorded.** What the mail server has answered is written down by a
+//! task of its own, which goes on when the worker stops the run because its
+//! lease is lost.
+//!
 //! No address, name, text or link is in an error or a log line.
 
 use std::collections::HashSet;
+use std::time::Duration as StdDuration;
 
 use serde_json::Value;
 use signxline_api::ApiError;
@@ -32,10 +37,14 @@ use signxline_store::{
     SigningLinkRow, StoreError, Tx, Viewer,
 };
 use time::{Duration, OffsetDateTime};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::session::own_or;
 use crate::state::SigningState;
+
+/// How long it may take to record an answer of the mail server.
+const RECORD_MAX: StdDuration = StdDuration::from_secs(5 * 60);
 
 /// Sends the mail of `job`. One that is gone or has ended is done; one that no
 /// longer applies is dropped. A mail that isn't sent stays queued: the caller
@@ -56,17 +65,14 @@ pub async fn run(
         Ok(()) => return Ok(()),
         Err(Failure::NotSent(failure)) => failure,
         Err(Failure::Refused(failure)) => {
-            // By itself: it is true whatever becomes of the mail.
-            if let Err(e) = refused(state, id).await {
-                tracing::warn!(mail = %id, error = %e, "a refused mail stays in doubt");
-            }
+            // By itself: it is true whatever becomes of the mail. If that fails,
+            // it stays in doubt.
+            let own = state.clone();
+            let _ = record(id, async move { refused(&own, id).await }).await;
             failure
         }
         // It hasn't failed. After the last attempt [`settle`] ends it.
-        Err(Failure::NotRecorded(e)) => {
-            tracing::warn!(mail = %id, error = %e, "a mail that was sent could not be recorded");
-            retry(e)
-        }
+        Err(Failure::NotRecorded(e)) => retry(e),
     })
 }
 
@@ -343,10 +349,34 @@ async fn send(
 
     // Sending may have taken minutes.
     let now = now_millis(&*state.api.oauth.clock);
-    end(state, id, true, now)
+    let own = state.clone();
+    record(id, async move { end(&own, id, true, now).await })
         .await
         .map_err(Failure::NotRecorded)?;
     Ok(())
+}
+
+/// Runs `work`, which records what the mail server has answered about the mail
+/// `id`, and goes on with it if the caller is dropped meanwhile. So there must be
+/// no wait between the answer and the call.
+///
+/// It ends after [`RECORD_MAX`] at the latest, and with the program: a pool that
+/// shuts down waits for its runs, but not for what a stopped one has left. What
+/// isn't recorded by then stays in doubt.
+async fn record<T: Send + 'static>(
+    id: Uuid,
+    work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
+) -> Result<T, StoreError> {
+    let work = async move {
+        let done = tokio::time::timeout(RECORD_MAX, work).await;
+        let done = done.unwrap_or_else(|_| Err(StoreError::Db("it took too long".to_owned())));
+        if let Err(e) = &done {
+            tracing::warn!(mail = %id, error = %e, "the mail server's answer could not be recorded");
+        }
+        done
+    };
+    let done = tokio::spawn(work.in_current_span()).await;
+    done.unwrap_or_else(|e| Err(StoreError::Db(format!("the recording task: {e}"))))
 }
 
 /// Makes a link of the recipient `to` and stores its hash.

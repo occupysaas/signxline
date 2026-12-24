@@ -113,7 +113,7 @@ impl SigningConfig {
 
 /// What the signing routes and the mail job need. The `api` state's
 /// `session_idle` must be [`SigningConfig::session_idle`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SigningState {
     pub api: Arc<ApiState>,
     pub config: SigningConfig,
