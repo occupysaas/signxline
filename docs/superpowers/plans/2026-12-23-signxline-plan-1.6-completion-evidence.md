@@ -167,10 +167,14 @@ pub trait Metrics { fn measure(&self, font: &FontId, size: f32, run: &str) -> Op
 pub struct Extent { pub advance: f32, pub ink_left: f32, pub ink_right: f32,
     pub ascent: f32, pub descent: f32 }
 pub struct FontId { pub sha256: [u8; 32], pub index: u32 } // of the font file's bytes
-pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+/// `one_line`: the tab has no height; its text isn't wrapped and has no line breaks.
+pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub one_line: bool }
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
 pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<(FontId, String)> }
-pub enum LayoutError { NoGlyph(char), TooLong }
+/// `NotDrawable`: a font refuses a run though it has each character.
+/// `BadNumber`: a size (6 to 72), area or measure out of range; not the text's fault.
+/// Debug and Display never show the character or, for `Line`, the text.
+pub enum LayoutError { NoGlyph(char), NotDrawable, LineBreak, TooLong, BadNumber }
 pub fn area(tab: &TabBox, others: &[TabBox], page: (f32, f32)) -> Area;
 pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metrics)
     -> Result<Laid, LayoutError>;

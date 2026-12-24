@@ -6,11 +6,15 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::fmt;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Text gets no smaller than this to fit its area.
 pub const MIN_SIZE: f32 = 6.0;
+
+/// The largest font size of a tab.
+pub const MAX_SIZE: f32 = 72.0;
 
 /// How much smaller each try is than the one before.
 const SIZE_STEP: f32 = 0.5;
@@ -67,6 +71,8 @@ pub struct Area {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// The tab has no height of its own, so its value has a single line.
+    pub one_line: bool,
 }
 
 /// A value's text, ready to be drawn.
@@ -79,20 +85,58 @@ pub struct Laid {
 }
 
 /// One line: where the pen starts on the page, and the runs from there on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Line {
     pub x: f32,
     pub baseline: f32,
     pub runs: Vec<(FontId, String)>,
 }
 
+/// Leaves out the text, so that what someone signed can't end up in a log.
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fonts: Vec<&FontId> = self.runs.iter().map(|(font, _)| font).collect();
+        let characters: usize = self.runs.iter().map(|(_, run)| run.chars().count()).sum();
+        f.debug_struct("Line")
+            .field("x", &self.x)
+            .field("baseline", &self.baseline)
+            .field("fonts", &fonts)
+            .field("characters", &characters)
+            .finish()
+    }
+}
+
 /// Why a text can't be drawn in its area.
-#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
-    #[error("no font has the character U+{:04X}", u32::from(*.0))]
+    /// The character is part of what someone typed: it is for them to see, and
+    /// neither message names it.
+    #[error("no font has one of the text's characters")]
     NoGlyph(char),
+    /// Each character has a glyph, but not all of them together.
+    #[error("the fonts can't draw the text")]
+    NotDrawable,
+    #[error("the text has more than one line, and its area has one")]
+    LineBreak,
     #[error("the text is too long for its area")]
     TooLong,
+    /// The fault of whoever gave the size, the area or the measures, not of
+    /// the text.
+    #[error("a size, a place or a measure is out of range")]
+    BadNumber,
+}
+
+/// Leaves out the character, as the message does.
+impl fmt::Debug for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoGlyph(_) => "NoGlyph(..)",
+            Self::NotDrawable => "NotDrawable",
+            Self::LineBreak => "LineBreak",
+            Self::TooLong => "TooLong",
+            Self::BadNumber => "BadNumber",
+        })
+    }
 }
 
 /// The area of a tab's value. `others` are the tabs on the same page, and may
@@ -100,7 +144,29 @@ pub enum LayoutError {
 ///
 /// Without a height it is one line. Without a width it reaches to the next tab
 /// that shares any of its height, or to the page's edge.
+///
+/// If a number of a tab or the page is negative or not finite, or a tab without
+/// a width is to the right of the page, `lay_out` refuses the area with
+/// `BadNumber`.
 pub fn area(tab: &TabBox, others: &[TabBox], page: (f32, f32)) -> Area {
+    let numbers = |t: &TabBox| {
+        let (width, height) = (t.width.unwrap_or(0.0), t.height.unwrap_or(0.0));
+        [t.x, t.y, t.font_size, width, height]
+    };
+    let mut all = others
+        .iter()
+        .chain([tab])
+        .flat_map(numbers)
+        .chain([page.0, page.1]);
+    if !all.all(is_length) {
+        return Area {
+            x: tab.x,
+            y: tab.y,
+            width: f32::NAN,
+            height: f32::NAN,
+            one_line: tab.height.is_none(),
+        };
+    }
     let height = height(tab);
     let width = tab.width.unwrap_or_else(|| {
         let end = others
@@ -108,14 +174,20 @@ pub fn area(tab: &TabBox, others: &[TabBox], page: (f32, f32)) -> Area {
             .filter(|o| o.x > tab.x && o.y < tab.y + height && tab.y < o.y + self::height(o))
             .map(|o| o.x)
             .fold(page.0, f32::min);
-        (end - tab.x).max(0.0)
+        end - tab.x
     });
     Area {
         x: tab.x,
         y: tab.y,
         width,
         height,
+        one_line: tab.height.is_none(),
     }
+}
+
+/// Finite and not negative.
+fn is_length(n: f32) -> bool {
+    n.is_finite() && n >= 0.0
 }
 
 fn height(tab: &TabBox) -> f32 {
@@ -128,7 +200,8 @@ fn height(tab: &TabBox) -> f32 {
 ///
 /// Lines break at `\r\n` and `\n`, at a space, and within a word that is wider
 /// than the area. Only the one space at a break is left out. The first of
-/// `fonts` that has a character draws it.
+/// `fonts` that has a character draws it. An area of one line takes no line
+/// break and isn't wrapped.
 pub fn lay_out(
     text: &str,
     fonts: &[FontId],
@@ -136,6 +209,17 @@ pub fn lay_out(
     area: Area,
     m: &dyn Metrics,
 ) -> Result<Laid, LayoutError> {
+    let numbers = [
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        area.x + area.width,
+        area.y + area.height,
+    ];
+    if !(MIN_SIZE..=MAX_SIZE).contains(&size) || !numbers.into_iter().all(is_length) {
+        return Err(LayoutError::BadNumber);
+    }
     if text.is_empty() {
         return Ok(Laid {
             fonts: Vec::new(),
@@ -144,11 +228,14 @@ pub fn lay_out(
         });
     }
     let text = text.replace("\r\n", "\n");
+    if area.one_line && text.contains('\n') {
+        return Err(LayoutError::LineBreak);
+    }
     let paragraphs: Vec<Paragraph> = text.split('\n').map(Paragraph::new).collect();
     let mut chosen = BTreeMap::new();
     for c in paragraphs.iter().flat_map(|p| p.text.chars()) {
         if let Entry::Vacant(entry) = chosen.entry(c) {
-            entry.insert(font_for(c, fonts, size, m).ok_or(LayoutError::NoGlyph(c))?);
+            entry.insert(font_for(c, fonts, size, m)?);
         }
     }
     let mut setter = Setter {
@@ -180,15 +267,36 @@ pub fn lay_out(
 }
 
 /// A control character has no glyph, whatever a font says.
-fn font_for(c: char, fonts: &[FontId], size: f32, m: &dyn Metrics) -> Option<FontId> {
-    if c.is_control() {
-        return None;
+fn font_for(c: char, fonts: &[FontId], size: f32, m: &dyn Metrics) -> Result<FontId, LayoutError> {
+    if !c.is_control() {
+        let run = c.to_string();
+        for font in fonts {
+            if measure(m, font, size, &run)?.is_some() {
+                return Ok(*font);
+            }
+        }
     }
-    let run = c.to_string();
-    fonts
-        .iter()
-        .find(|f| m.measure(f, size, &run).is_some())
-        .copied()
+    Err(LayoutError::NoGlyph(c))
+}
+
+/// Measures a run, and refuses numbers that nothing can be compared with.
+fn measure(
+    m: &dyn Metrics,
+    font: &FontId,
+    size: f32,
+    run: &str,
+) -> Result<Option<Extent>, LayoutError> {
+    let extent = m.measure(font, size, run);
+    let finite = extent.is_none_or(|e| {
+        [e.advance, e.ink_left, e.ink_right, e.ascent, e.descent]
+            .into_iter()
+            .all(f32::is_finite)
+    });
+    if finite {
+        Ok(extent)
+    } else {
+        Err(LayoutError::BadNumber)
+    }
 }
 
 /// Text without line breaks, and the offsets at which a line of it may end.
@@ -246,7 +354,12 @@ impl Setter<'_> {
         for p in paragraphs {
             let mut start = 0;
             loop {
-                let Some((end, set)) = self.next_line(p, start)? else {
+                let next = if self.area.one_line {
+                    self.set(p.text)?.map(|set| (p.text.len(), set))
+                } else {
+                    self.next_line(p, start)?
+                };
+                let Some((end, set)) = next else {
                     return Ok(None);
                 };
                 let baseline = self.area.y + used + set.ascent;
@@ -272,13 +385,22 @@ impl Setter<'_> {
 
     /// The line from `start`, and where it ends: at the last space or the end
     /// that fits, or else within the first word.
+    ///
+    /// The letters come first. They bound the words to try, so that the rest of
+    /// a long text isn't measured for every line.
     fn next_line(&self, p: &Paragraph, start: usize) -> Result<Option<(usize, Set)>, LayoutError> {
-        let words = &p.words[p.words.partition_point(|end| *end < start)..];
-        if let Some(found) = self.longest(p.text, start, words)? {
-            return Ok(Some(found));
-        }
         let letters = &p.letters[p.letters.partition_point(|end| *end <= start)..];
-        self.longest(p.text, start, letters)
+        let within = self.longest(p.text, start, letters)?;
+        let limit = within.as_ref().map_or(start, |(end, _)| *end);
+        let first = p.words.partition_point(|end| *end < start);
+        let last = p.words.partition_point(|end| *end <= limit);
+        for &end in p.words[first..last].iter().rev() {
+            // Its last letter may reach further than the one that follows it.
+            if let Some(set) = self.set(&p.text[start..end])? {
+                return Ok(Some((end, set)));
+            }
+        }
+        Ok(within)
     }
 
     /// The last of `ends` up to which a line from `start` fits. Doubles the
@@ -321,11 +443,7 @@ impl Setter<'_> {
         let (mut pen, mut left, mut right) = (0.0_f32, 0.0_f32, 0.0_f32);
         let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
         for (font, run) in &runs {
-            let first = run.chars().next().unwrap_or_default();
-            let extent = self
-                .m
-                .measure(font, self.size, run)
-                .ok_or(LayoutError::NoGlyph(first))?;
+            let extent = measure(self.m, font, self.size, run)?.ok_or(LayoutError::NotDrawable)?;
             left = left.min(pen + extent.ink_left);
             right = right.max(pen + extent.ink_right);
             pen += extent.advance;
@@ -334,11 +452,13 @@ impl Setter<'_> {
         }
         if runs.is_empty() {
             // An empty line is as high as one of the first font.
-            let blank = self
-                .fonts
-                .iter()
-                .find_map(|f| self.m.measure(f, self.size, " "));
-            (ascent, descent) = blank.map_or((self.size, 0.0), |b| (b.ascent, b.descent));
+            ascent = self.size;
+            for font in self.fonts {
+                if let Some(blank) = measure(self.m, font, self.size, " ")? {
+                    (ascent, descent) = (blank.ascent, blank.descent);
+                    break;
+                }
+            }
         }
         if pen > self.area.width || right - left > self.area.width {
             return Ok(None);
