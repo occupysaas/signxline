@@ -1,7 +1,7 @@
 //! Writes the files of the `built` set into the seed folders of the fuzz
-//! targets that read PDFs: `fuzz/corpus/read` and `fuzz/corpus/rewrite`. A
-//! seed with the same name is replaced, other files in the folders stay. The
-//! target `anchor` makes its own glyphs and needs no seeds.
+//! targets that read PDFs, such as `fuzz/corpus/read`. A seed with the same name
+//! is replaced, other files in the folders stay. The target `anchor` makes its
+//! own glyphs and needs no seeds.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-const TARGETS: [&str; 2] = ["read", "rewrite"];
+const TARGETS: [&str; 3] = ["read", "rewrite", "finish"];
 
 fn main() -> ExitCode {
     match write_seeds() {

@@ -1,5 +1,5 @@
-//! The document's XMP metadata: takes a claim of PDF/A out, and writes in which envelope
-//! the document was signed. The rest stays byte by byte.
+//! The document's XMP metadata: takes claims of PDF/A and PDF/UA out, and writes in which
+//! envelope the document was signed. The rest stays byte by byte.
 
 use std::ops::Range;
 
@@ -8,11 +8,15 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const PDFA: &str = "http://www.aiim.org/pdfa/ns/id/";
+/// The claims of PDF/A and of PDF/UA.
+const CLAIMS: [&str; 2] = [
+    "http://www.aiim.org/pdfa/ns/id/",
+    "http://www.aiim.org/pdfua/ns/id/",
+];
 /// The entries of signxline. It is a name only, and nothing is at this address.
 const OWN: &str = "https://github.com/occupysaas/signxline/ns/1.0/";
 
-/// What became of a claim of PDF/A.
+/// What became of these claims.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Claim {
     None,
@@ -24,15 +28,18 @@ pub(crate) enum Claim {
 
 pub(crate) fn without_claim(xmp: &[u8]) -> Claim {
     let text = decode(xmp);
-    match text.as_deref().and_then(|text| without(text, PDFA)) {
+    match text.as_deref().and_then(|text| without(text, &CLAIMS)) {
         Some((_, false)) => Claim::None,
         Some((left, true)) => Claim::Removed(left),
         None => {
             // In any encoding.
             let bytes: Vec<u8> = xmp.iter().copied().filter(|byte| *byte != 0).collect();
-            let namespace = PDFA.as_bytes();
-            let has_claim = bytes.windows(namespace.len()).any(|part| part == namespace);
-            if has_claim {
+            let has = |name: &&str| {
+                bytes
+                    .windows(name.len())
+                    .any(|part| part == name.as_bytes())
+            };
+            if CLAIMS.iter().any(has) {
                 Claim::Unreadable
             } else {
                 Claim::None
@@ -58,7 +65,7 @@ pub(crate) fn with_envelope(xmp: Option<&[u8]>, id: &str, hash: Option<&[u8; 32]
         hash.unwrap_or_default()
     );
     let old = xmp.and_then(decode).and_then(|text| {
-        let (mut text, _) = without(&text, OWN)?;
+        let (mut text, _) = without(&text, &[OWN])?;
         let end = end_of_entries(&text)?;
         text.insert_str(end, &entries);
         Some(text)
@@ -85,15 +92,15 @@ fn decode(xmp: &[u8]) -> Option<String> {
     }
 }
 
-/// The text without the elements and attributes of a namespace, and whether there were
+/// The text without the elements and attributes of these namespaces, and whether there were
 /// any. `None` if it isn't XML to its end.
-fn without(text: &str, namespace: &str) -> Option<(String, bool)> {
+fn without(text: &str, namespaces: &[&str]) -> Option<(String, bool)> {
     let mut reader = NsReader::from_str(text);
     let mut removed: Vec<Range<usize>> = Vec::new();
     loop {
         let start = usize::try_from(reader.buffer_position()).ok()?;
         let (found, event) = reader.read_resolved_event().ok()?;
-        let is_removed = is_in(&found, namespace);
+        let is_removed = is_in(&found, namespaces);
         match event {
             Event::Eof => break,
             Event::Start(element) if is_removed => {
@@ -104,7 +111,7 @@ fn without(text: &str, namespace: &str) -> Option<(String, bool)> {
                 removed.push(start..usize::try_from(reader.buffer_position()).ok()?);
             }
             Event::Start(element) | Event::Empty(element) => {
-                attributes(&reader, text, &element, namespace, &mut removed)?;
+                attributes(&reader, text, &element, namespaces, &mut removed)?;
             }
             _ => {}
         }
@@ -119,8 +126,8 @@ fn without(text: &str, namespace: &str) -> Option<(String, bool)> {
     Some((left, !removed.is_empty()))
 }
 
-fn is_in(found: &ResolveResult<'_>, namespace: &str) -> bool {
-    matches!(found, ResolveResult::Bound(found) if found.as_ref() == namespace.as_bytes())
+fn is_in(found: &ResolveResult<'_>, namespaces: &[&str]) -> bool {
+    matches!(found, ResolveResult::Bound(found) if namespaces.iter().any(|name| found.as_ref() == name.as_bytes()))
 }
 
 /// Adds the places of the attributes, each from its name to the quote at its end.
@@ -128,14 +135,14 @@ fn attributes(
     reader: &NsReader<&[u8]>,
     text: &str,
     element: &BytesStart<'_>,
-    namespace: &str,
+    namespaces: &[&str],
     removed: &mut Vec<Range<usize>>,
 ) -> Option<()> {
     let place = |part: &[u8]| (part.as_ptr() as usize).checked_sub(text.as_ptr() as usize);
     for attribute in element.attributes().with_checks(false) {
         let attribute = attribute.ok()?;
         let (found, _) = reader.resolver().resolve_attribute(attribute.key);
-        if is_in(&found, namespace) {
+        if is_in(&found, namespaces) {
             let start = place(attribute.key.as_ref())?;
             let end = place(&attribute.value)? + attribute.value.len() + 1;
             removed.push(start..end);
@@ -153,7 +160,7 @@ fn end_of_entries(text: &str) -> Option<usize> {
         match reader.read_resolved_event().ok()? {
             (_, Event::Eof) => return end,
             (found, Event::End(element))
-                if is_in(&found, RDF) && element.local_name().as_ref() == b"RDF" =>
+                if is_in(&found, &[RDF]) && element.local_name().as_ref() == b"RDF" =>
             {
                 end = Some(start);
             }
@@ -168,9 +175,10 @@ mod tests {
 
     #[test]
     fn only_the_claim_is_removed() {
+        let [pdfa, _] = CLAIMS;
         let claim =
-            format!("<a xmlns:p='{PDFA}' p:part='1' b='2'\np:x=\"3\">t<p:y>z</p:y><p:q/></a>");
-        let left = format!("<a xmlns:p='{PDFA}'  b='2'\n>t</a>");
+            format!("<a xmlns:p='{pdfa}' p:part='1' b='2'\np:x=\"3\">t<p:y>z</p:y><p:q/></a>");
+        let left = format!("<a xmlns:p='{pdfa}'  b='2'\n>t</a>");
         assert_eq!(
             without_claim(claim.as_bytes()),
             Claim::Removed(left.clone())
@@ -178,7 +186,7 @@ mod tests {
         assert_eq!(without_claim(left.as_bytes()), Claim::None);
         // Another namespace with the same prefix.
         assert_eq!(without_claim(b"<a xmlns:p='b' p:part='1'/>"), Claim::None);
-        let cut = format!("<a xmlns:p='{PDFA}'><p:part>");
+        let cut = format!("<a xmlns:p='{pdfa}'><p:part>");
         assert_eq!(without_claim(cut.as_bytes()), Claim::Unreadable);
         assert_eq!(without_claim(b"\xFF\xFF"), Claim::None);
     }

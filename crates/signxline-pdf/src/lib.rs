@@ -13,6 +13,7 @@
 
 mod active;
 mod anchor;
+mod annotations;
 mod ascent;
 mod document;
 mod error;

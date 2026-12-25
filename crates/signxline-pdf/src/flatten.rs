@@ -10,32 +10,28 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::rc::Rc;
 
-use hayro_interpret::kurbo::{Affine, Rect as Box, Shape};
-use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{self as syntax, Dict, MaybeRef, Name, ObjectIdentifier};
 use hayro_syntax::page::Page;
 use hayro_syntax::xref::XRef;
 use hayro_syntax::{Pdf, PdfData};
 use lopdf::{DecompressError, Dictionary, Object, ObjectId, Stream, dictionary};
 
-use crate::active::{self, Kind, LINK_ACTION, Look, Seen, is_web_address, kind_of};
+use crate::active::{self, ENTRY, Kind, LINK_ACTION, Look, Rules, Seen, Work};
+use crate::annotations::{Appearances, Shown, is_hidden};
 use crate::layers::Off;
 use crate::rewrite::{
-    Changes, Edits, Flat, Layer, add, damaged, dictionary_of, hayro_id, require, rewrite,
+    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, require, rewrite,
 };
 use crate::xmp::{self, Claim};
 use crate::{PdfError, form, layers};
 
 /// How many annotations are drawn into all pages. Pages can share a long list.
 const MAX_DRAWN: usize = 100_000;
-/// How many bytes all appearances may have when they are decoded, each counted once.
-const MAX_APPEARANCES: usize = 1024 * 1024 * 1024;
 /// The largest metadata that is read.
 pub(crate) const MAX_METADATA: usize = 16 * 1024 * 1024;
 
-/// The flags of an annotation that no viewer shows on the screen.
-const HIDDEN: u32 = 1 << 1;
-const NO_VIEW: u32 = 1 << 5;
+/// Where an item of the outline leads to others.
+pub(crate) const OUTLINE_ITEMS: [&str; 4] = ["First", "Last", "Next", "Prev"];
 
 /// A document that is ready to be drawn on.
 #[derive(Clone, PartialEq)]
@@ -43,8 +39,9 @@ pub struct Flattened {
     pub bytes: Vec<u8>,
     /// How many embedded files were left out.
     pub attachments_removed: u32,
-    /// Whether the document said that it conforms to PDF/A.
-    pub pdfa_claim_removed: bool,
+    /// Whether the document said that it conforms to PDF/A or PDF/UA. Values that are
+    /// drawn on it have no tags, and their images can be transparent.
+    pub claim_removed: bool,
 }
 
 /// Shows the size only, so that a document can't end up in a log.
@@ -53,7 +50,7 @@ impl fmt::Debug for Flattened {
         f.debug_struct("Flattened")
             .field("bytes", &self.bytes.len())
             .field("attachments_removed", &self.attachments_removed)
-            .field("pdfa_claim_removed", &self.pdfa_claim_removed)
+            .field("claim_removed", &self.claim_removed)
             .finish()
     }
 }
@@ -166,7 +163,7 @@ impl Role {
 
 pub(crate) fn flatten(data: &PdfData) -> Result<Flattened, PdfError> {
     let mut attachments_removed = 0;
-    let mut pdfa_claim_removed = false;
+    let mut claim_removed = false;
     let edit = |file: &mut lopdf::Document, pdf: &Pdf| {
         // It reads all objects, which can repair the list of them.
         let own = Pdf::new(data.clone()).map_err(|_| PdfError::CannotRewrite)?;
@@ -174,30 +171,37 @@ pub(crate) fn flatten(data: &PdfData) -> Result<Flattened, PdfError> {
             return Err(PdfError::Signed);
         }
         let off = layers::check(file)?;
+        let catalog = file.catalog().ok().map(|dict| Seen { file, dict });
+        let rules = Rules::new(catalog.as_ref());
         let kept: [&[u8]; 4] = [b"Root", b"Info", b"ID", b"Size"];
         let trailer = std::mem::take(&mut file.trailer).into_iter();
         // Files that only the trailer leads to are counted too.
-        attachments_removed = count_files(file, trailer.clone().collect());
+        attachments_removed = count_files(file, trailer.clone().collect())?;
         file.trailer = trailer
             .filter(|(key, _)| kept.contains(&key.as_slice()))
             .collect();
-        let edits = edit(file, pdf, off)?;
-        pdfa_claim_removed = edits.metadata.is_some();
+        let edits = edit(file, pdf, off, &rules)?;
+        claim_removed = edits.metadata.is_some();
         Ok(Changes::Edited(edits))
     };
     let bytes = rewrite(data, edit, |written| {
         // Nobody may depend on the comparison alone for this.
-        require(written.objects().into_iter().all(|object| !acts(object)))
+        let root = written.xref().root_id();
+        let rules = Rules::new(written.xref().get::<Dict<'_>>(root).as_ref());
+        let mut objects = written.objects().into_iter();
+        let is_harmless = objects.all(|object| !acts(&rules, object));
+        rules.check()?;
+        require(is_harmless)
     })?;
     Ok(Flattened {
         bytes,
         attachments_removed,
-        pdfa_claim_removed,
+        claim_removed,
     })
 }
 
 /// Whether an object of a written file has something in it that acts.
-fn acts(object: syntax::Object<'_>) -> bool {
+fn acts(rules: &Rules, object: syntax::Object<'_>) -> bool {
     let mut pending = vec![(object, true)];
     while let Some((object, is_own)) = pending.pop() {
         let dict = match object {
@@ -216,7 +220,7 @@ fn acts(object: syntax::Object<'_>) -> bool {
                 stream.dict().clone()
             }
             syntax::Object::Dict(dict) => {
-                let kind = kind_of(&dict);
+                let kind = rules.kind_of(&dict);
                 // The links of pages are objects of their own.
                 let is_link = is_own && kind == Kind::Annotation && is_kept_link(&dict);
                 if kind.is_removed() && !is_link {
@@ -230,7 +234,7 @@ fn acts(object: syntax::Object<'_>) -> bool {
             }
             _ => continue,
         };
-        if dict.keys().any(|key| active::is_removed_entry(&dict, &key)) {
+        if dict.keys().any(|key| rules.is_removed_entry(&dict, &key)) {
             return true;
         }
         pending.extend(dict.entries().filter_map(|(_, value)| match value {
@@ -241,26 +245,32 @@ fn acts(object: syntax::Object<'_>) -> bool {
     false
 }
 
-fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off) -> Result<Edits, PdfError> {
+fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off, rules: &Rules) -> Result<Edits, PdfError> {
     let mut flat = Flat::default();
     let mut edits = Edits::default();
-    draw_annotations(file, pdf, off, &mut edits, &mut flat)?;
-    trim_catalog(file, &mut edits, &mut flat)?;
+    draw_annotations(file, pdf, (off, rules), &mut edits, &mut flat)?;
+    trim_catalog(file, rules, &mut edits, &mut flat)?;
     trim_page_tree(file, &mut flat)?;
-    trim_outline(file, &mut flat)?;
+    trim_outline(file, rules, &mut flat)?;
 
     let mut active: HashSet<ObjectId> = HashSet::new();
+    // PostScript among the resources is for printers alone, and no page image shows it.
+    let mut scripts: HashSet<ObjectId> = HashSet::new();
     for (id, object) in &file.objects {
         let is_active = match object {
             Object::Dictionary(dict) => {
-                let kind = kind_of(&Seen { file, dict });
+                let kind = rules.kind_of(&Seen { file, dict });
                 let is_link =
                     kind == Kind::Annotation && flat.roles.get(&hayro_id(*id)) == Some(&Role::Link);
                 kind.is_removed() && !is_link
             }
             Object::Stream(stream) => {
                 let dict = &stream.dict;
-                active::is_active_stream(&Seen { file, dict })
+                let seen = Seen { file, dict };
+                if seen.name("Subtype").as_deref() == Some(b"PS") {
+                    scripts.insert(*id);
+                }
+                active::is_active_stream(&seen)
             }
             _ => false,
         };
@@ -268,8 +278,10 @@ fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off) -> Result<Edits, PdfErr
             active.insert(*id);
         }
     }
+    rules.check()?;
     // Something that a page needs can't be deleted, and it can't stay either.
-    require(active.is_disjoint(&drawn_objects(file)))?;
+    let drawn = drawn_objects(file);
+    require(active.difference(&scripts).all(|id| !drawn.contains(id)))?;
     let has_role = |id: &ObjectId| flat.roles.contains_key(&hayro_id(*id));
     require(!active.iter().any(has_role))?;
 
@@ -279,9 +291,10 @@ fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off) -> Result<Edits, PdfErr
             continue;
         };
         let mut object = std::mem::replace(object, Object::Null);
-        clean(file, &mut object);
+        clean(file, rules, &mut object);
         file.objects.insert(id, object);
     }
+    rules.check()?;
     for id in &active {
         file.objects.remove(id);
     }
@@ -293,9 +306,9 @@ fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off) -> Result<Edits, PdfErr
 
 /// Takes out everything that acts and is written directly inside an object. lopdf limits
 /// how deep that can be.
-fn clean(file: &lopdf::Document, object: &mut Object) {
+fn clean(file: &lopdf::Document, rules: &Rules, object: &mut Object) {
     let is_removed = |object: &Object| match object {
-        Object::Dictionary(dict) => kind_of(&Seen { file, dict }).is_removed(),
+        Object::Dictionary(dict) => rules.kind_of(&Seen { file, dict }).is_removed(),
         _ => false,
     };
     let dict = match object {
@@ -304,12 +317,12 @@ fn clean(file: &lopdf::Document, object: &mut Object) {
                 if is_removed(item) {
                     *item = Object::Null;
                 }
-                clean(file, item);
+                clean(file, rules, item);
             }
             return;
         }
         Object::Dictionary(dict) => {
-            if kind_of(&Seen { file, dict }) == Kind::Link {
+            if rules.kind_of(&Seen { file, dict }) == Kind::Link {
                 keep(dict, |key| {
                     LINK_ACTION.iter().any(|kept| kept.as_bytes() == key)
                 });
@@ -321,7 +334,7 @@ fn clean(file: &lopdf::Document, object: &mut Object) {
     };
     let seen = Seen { file, dict };
     let is_gone = |(key, value): &(&Vec<u8>, &Object)| {
-        is_removed(value) || active::is_removed_entry(&seen, key)
+        is_removed(value) || rules.is_removed_entry(&seen, key)
     };
     let gone: Vec<Vec<u8>> = dict
         .iter()
@@ -332,7 +345,7 @@ fn clean(file: &lopdf::Document, object: &mut Object) {
         dict.remove(&key);
     }
     for (_, value) in dict.iter_mut() {
-        clean(file, value);
+        clean(file, rules, value);
     }
 }
 
@@ -344,8 +357,9 @@ fn keep(dict: &mut Dictionary, is_kept: impl Fn(&[u8]) -> bool) {
 }
 
 /// Counts the embedded files that can be reached from the trailer. A file with several
-/// names, or with a copy for each system, counts once.
-fn count_files(file: &mut lopdf::Document, trailer: Dictionary) -> u32 {
+/// names, or with a copy for each system, counts once. Under a key that no standard knows,
+/// each counts.
+fn count_files(file: &mut lopdf::Document, trailer: Dictionary) -> Result<u32, PdfError> {
     file.trailer = trailer;
     let reached = file.traverse_objects(|_| {});
     let mut files = BTreeSet::new();
@@ -358,6 +372,7 @@ fn count_files(file: &mut lopdf::Document, trailer: Dictionary) -> u32 {
     let mut pending: Vec<(Option<ObjectId>, &Object)> =
         trailer.map(|value| (None, value)).chain(objects).collect();
     let mut streams = BTreeSet::new();
+    let work = Work::new();
     while let Some((id, object)) = pending.pop() {
         let dict = match object {
             Object::Array(items) => {
@@ -376,20 +391,30 @@ fn count_files(file: &mut lopdf::Document, trailer: Dictionary) -> u32 {
         };
         let names = dict.get_deref(b"EF", file).and_then(Object::as_dict);
         if let Ok(names) = names {
-            let mut found = ["UF", "F", "Unix", "Mac", "DOS"].iter().filter_map(|key| {
-                let id = names
-                    .get(key.as_bytes())
-                    .and_then(Object::as_reference)
-                    .ok()?;
+            const KEYS: [&[u8]; 5] = [b"UF", b"F", b"Unix", b"Mac", b"DOS"];
+            let stream = |name: &Object| {
+                let id = name.as_reference().ok()?;
                 matches!(file.get_object(id), Ok(Object::Stream(_))).then_some(id)
-            });
+            };
+            let known = KEYS.iter().filter_map(|key| names.get(key).ok());
+            let mut found = known.filter_map(stream);
             files.extend(found.next());
             copies.extend(found);
+            if active::is_file_name(&Seen { file, dict }, &work) {
+                if !work.spend(names.len().saturating_mul(ENTRY)) {
+                    break;
+                }
+                let unknown = names
+                    .iter()
+                    .filter(|(key, _)| !KEYS.contains(&key.as_slice()));
+                files.extend(unknown.filter_map(|(_, name)| stream(name)));
+            }
         }
         pending.extend(dict.iter().map(|(_, value)| (None, value)));
     }
+    work.check()?;
     files.extend(streams.difference(&copies));
-    u32::try_from(files.len()).unwrap_or(u32::MAX)
+    Ok(u32::try_from(files.len()).unwrap_or(u32::MAX))
 }
 
 /// Everything that decides how the pages look, without what isn't drawn. A resource in
@@ -446,14 +471,6 @@ fn drawn_entries<'a>(
     entries.map(|(_, value)| value)
 }
 
-/// Something that is drawn into a page.
-enum Shown {
-    /// A form with the matrix that puts it at its place.
-    Form(ObjectId, Affine),
-    /// Operators, as for a border.
-    Operators(String),
-}
-
 /// What becomes of a list of annotations.
 #[derive(Default)]
 struct Plan {
@@ -466,16 +483,12 @@ struct Plan {
 fn draw_annotations(
     file: &mut lopdf::Document,
     pdf: &Pdf,
-    off: Off,
+    (off, rules): (Off, &Rules),
     edits: &mut Edits,
     flat: &mut Flat,
 ) -> Result<(), PdfError> {
     let mut layer = Layer::new();
-    let mut looks = Appearances {
-        off,
-        forms: HashMap::new(),
-        size: 0,
-    };
+    let mut looks = Appearances::new(off);
     // Pages can share a list.
     let mut plans: HashMap<*const u8, Rc<Plan>> = HashMap::new();
     let mut left = MAX_DRAWN;
@@ -496,7 +509,7 @@ fn draw_annotations(
                 let items = dict.get_deref(b"Annots", file).and_then(Object::as_array);
                 let items = items.map_err(damaged)?.clone();
                 let mut plan = Plan::default();
-                plan.fill(file, pdf.xref(), (&list, items), &mut looks, flat)?;
+                plan.fill(file, pdf.xref(), (&list, items), (&mut looks, rules), flat)?;
                 if let Some(Object::Array(links)) = plan.links.take_if(|_| is_shared) {
                     plan.links = Some(add(file, links)?.into());
                 }
@@ -514,13 +527,25 @@ fn draw_annotations(
             .checked_sub(plan.drawn.len())
             .ok_or(PdfError::TooComplex)?;
         if !plan.drawn.is_empty() {
+            // Page images show an appearance with whatever state the page leaves, and here
+            // it is drawn with the state that the page starts with. They show no borders.
+            let has_forms = plan
+                .drawn
+                .iter()
+                .any(|shown| matches!(shown, Shown::Form(..)));
+            let leaves = if has_forms {
+                looks.check_forms(&page.resources().x_objects)?;
+                Leaves::Nothing
+            } else {
+                Leaves::Anything
+            };
             let drawing = drawing(file, &mut layer, id, page, &plan.drawn)?;
             edits.wrappers.pop();
-            let wrapper = layer.draw(file, pdf, id, page, drawing)?;
+            let wrapper = layer.draw(file, pdf, id, page, drawing, leaves)?;
             edits.wrappers.push(Some(wrapper));
         }
     }
-    edits.forms = looks.forms.into_keys().map(hayro_id).collect();
+    edits.forms = looks.into_forms().map(hayro_id).collect();
     Ok(())
 }
 
@@ -555,11 +580,6 @@ pub(crate) fn is_kept_link(annotation: &Dict<'_>) -> bool {
     is_link && !is_hidden(annotation) && annotation.get::<syntax::Rect>("Rect").is_some()
 }
 
-fn is_hidden(annotation: &Dict<'_>) -> bool {
-    let flags = annotation.get::<u32>("F").unwrap_or(0);
-    flags & (HIDDEN | NO_VIEW) != 0
-}
-
 impl Plan {
     /// Takes the list as both readers have it.
     fn fill(
@@ -567,7 +587,7 @@ impl Plan {
         file: &mut lopdf::Document,
         xref: &XRef,
         (list, items): (&syntax::Array<'_>, Vec<Object>),
-        looks: &mut Appearances,
+        (looks, rules): (&mut Appearances, &Rules),
         flat: &mut Flat,
     ) -> Result<(), PdfError> {
         form::check_complete(list).map_err(|_| PdfError::CannotRewrite)?;
@@ -590,7 +610,7 @@ impl Plan {
                 Object::Dictionary(link) => add(file, link)?,
                 _ => return Err(PdfError::CannotRewrite),
             };
-            trim_link(file, id)?;
+            trim_link(file, rules, id)?;
             set_role(flat, id, Role::Link)?;
             links.push(id.into());
         }
@@ -599,7 +619,7 @@ impl Plan {
     }
 }
 
-fn lopdf_id(id: ObjectIdentifier) -> Result<ObjectId, PdfError> {
+pub(crate) fn lopdf_id(id: ObjectIdentifier) -> Result<ObjectId, PdfError> {
     let generation = u16::try_from(id.gen_number).map_err(|_| PdfError::CannotRewrite)?;
     Ok((id.obj_number, generation))
 }
@@ -610,276 +630,9 @@ fn set_role(flat: &mut Flat, id: ObjectId, role: Role) -> Result<(), PdfError> {
     require(old.is_none_or(|old| old == role))
 }
 
-/// Forms that annotations are shown with, each looked at once.
-struct Appearances {
-    off: Off,
-    /// `None` if a form can't be drawn.
-    forms: HashMap<ObjectId, Option<Appearance>>,
-    size: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Appearance {
-    /// The box of the form, with its matrix applied.
-    bounds: Box,
-    paints: bool,
-}
-
-impl Appearances {
-    /// Refuses what is on a layer that is off. hayro shows it on a page image, and other
-    /// viewers don't.
-    fn check_layer(&self, file: &lopdf::Document, dict: &Dict<'_>) -> Result<(), PdfError> {
-        let is_hidden = match dict.get_ref("OC") {
-            Some(layer) => self.off.hides(file, lopdf_id(layer.into())?),
-            None => dict.get::<Dict<'_>>("OC").is_some(),
-        };
-        if is_hidden {
-            return Err(PdfError::LayersNotSupported);
-        }
-        Ok(())
-    }
-
-    /// How an annotation is shown, as the page images have it. `None` if it isn't.
-    fn of(
-        &mut self,
-        file: &mut lopdf::Document,
-        annotation: &Dict<'_>,
-    ) -> Result<Option<Shown>, PdfError> {
-        let subtype = annotation.name("Subtype").unwrap_or_default();
-        let rect = annotation.get::<syntax::Rect>("Rect");
-        let Some(rect) = rect.filter(|_| !is_hidden(annotation)) else {
-            return Ok(None);
-        };
-        let rect = Box::new(rect.x0, rect.y0, rect.x1, rect.y1);
-        require(rect.is_finite())?;
-        if rect.width() <= 0.0 || rect.height() <= 0.0 {
-            return Ok(None);
-        }
-
-        let normal = annotation.get::<Dict<'_>>("AP");
-        let normal = normal.and_then(|looks| looks.get::<syntax::Object<'_>>("N"));
-        let form = match normal {
-            None if subtype == b"Link" => return Ok(border(annotation, rect)),
-            None if subtype == b"Popup" => return Ok(None),
-            Some(syntax::Object::Stream(form)) => Some(form),
-            Some(syntax::Object::Dict(states)) => {
-                let state = annotation.get::<Name<'_>>("AS");
-                let is_off = state.as_ref().is_some_and(|state| **state == *b"Off");
-                let state = state.as_deref().unwrap_or(b"Off");
-                let form = states.get::<syntax::Stream<'_>>(state);
-                if form.is_none() && is_off {
-                    return Ok(None);
-                }
-                form
-            }
-            _ => None,
-        };
-        let appearance = match form {
-            Some(form) => {
-                self.check_layer(file, form.dict())?;
-                let id = lopdf_id(form.obj_id())?;
-                self.form(file, id, &form)?.map(|look| (id, look))
-            }
-            None => None,
-        };
-        let refused = if subtype == b"Widget" {
-            PdfError::FieldWithoutAppearance
-        } else {
-            PdfError::AnnotationWithoutAppearance
-        };
-        let (id, Appearance { bounds, paints }) = appearance.ok_or(refused.clone())?;
-        if !paints {
-            return Ok(None);
-        }
-        // As ISO 32000-1, 12.5.5 has it: the box of the form fills the rectangle.
-        let (x, y) = (
-            rect.width() / bounds.width(),
-            rect.height() / bounds.height(),
-        );
-        let matrix = Affine::new([
-            x,
-            0.0,
-            0.0,
-            y,
-            rect.x0 - x * bounds.x0,
-            rect.y0 - y * bounds.y0,
-        ]);
-        if !matrix.is_finite() {
-            return Err(refused);
-        }
-        Ok(Some(Shown::Form(id, matrix)))
-    }
-
-    fn form(
-        &mut self,
-        file: &mut lopdf::Document,
-        id: ObjectId,
-        form: &syntax::Stream<'_>,
-    ) -> Result<Option<Appearance>, PdfError> {
-        if let Some(known) = self.forms.get(&id) {
-            return Ok(*known);
-        }
-        let dict = form.dict();
-        let content = form.decoded_data().ok();
-        self.size += content.as_ref().map_or(0, |content| content.len());
-        if self.size > MAX_APPEARANCES {
-            return Err(PdfError::TooComplex);
-        }
-        let look = content
-            .zip(dict.get::<[f32; 4]>("BBox"))
-            .and_then(|(content, bounds)| {
-                let [x0, y0, x1, y1] = bounds.map(f64::from);
-                let matrix = dict.get::<[f64; 6]>("Matrix");
-                let matrix = matrix.map_or(Affine::IDENTITY, Affine::new);
-                let bounds = (matrix * Box::new(x0, y0, x1, y1).to_path(0.1)).bounding_box();
-                let paints = paints(&content);
-                let has_area = bounds.width() > 0.0 && bounds.height() > 0.0;
-                // One without a size is fine if there is nothing to see anyway.
-                let is_usable = bounds.is_finite() && (has_area || !paints);
-                is_usable.then_some(Appearance { bounds, paints })
-            });
-        if look.is_some() {
-            let Some(Object::Stream(stream)) = file.objects.get_mut(&id) else {
-                return Err(PdfError::CannotRewrite);
-            };
-            // It can be left out in an appearance, but not where a page draws a form.
-            if !stream
-                .dict
-                .get(b"Subtype")
-                .is_ok_and(|name| name == &Object::from("Form"))
-            {
-                stream.dict.set("Subtype", "Form");
-            }
-        }
-        self.forms.insert(id, look);
-        Ok(look)
-    }
-}
-
-/// Whether there is an operator that can leave a mark.
-fn paints(content: &[u8]) -> bool {
-    const PAINTING: [&[u8]; 17] = [
-        b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"S", b"s", b"sh", b"Do", b"Tj", b"TJ", b"'",
-        b"\"", b"BI", b"EI",
-    ];
-    let mut operators = UntypedIter::new(content);
-    while let Some(instruction) = operators.next() {
-        let operator: &[u8] = instruction.operator;
-        if PAINTING.contains(&operator) {
-            return true;
-        }
-    }
-    false
-}
-
-/// The border of a link. The standard has one of 1 point as the default, but no common
-/// viewer draws a border that nothing asks for.
-fn border(annotation: &Dict<'_>, rect: Box) -> Option<Shown> {
-    let numbers = |list: syntax::Array<'_>| -> Vec<f64> { list.iter::<f64>().collect() };
-    let mut radius = (0.0, 0.0);
-    let (width, style, dashes) = if let Some(style) = annotation.get::<Dict<'_>>("BS") {
-        let dashes = style.get::<syntax::Array<'_>>("D").map(numbers);
-        (
-            style.get::<f64>("W").unwrap_or(1.0),
-            style.name("S").unwrap_or_else(|| b"S".to_vec()),
-            dashes.unwrap_or_else(|| vec![3.0]),
-        )
-    } else {
-        let parts = annotation.get::<syntax::Array<'_>>("Border")?;
-        let parts: Vec<syntax::Object<'_>> = parts.iter().collect();
-        let number = |at: usize| match parts.get(at) {
-            Some(syntax::Object::Number(number)) => Some(number.as_f64()),
-            _ => None,
-        };
-        radius = (number(0)?, number(1)?);
-        let dashes = match parts.get(3) {
-            Some(syntax::Object::Array(dashes)) => numbers(dashes.clone()),
-            _ => Vec::new(),
-        };
-        let style: &[u8] = if dashes.is_empty() { b"S" } else { b"D" };
-        (number(2)?, style.to_vec(), dashes)
-    };
-    let color = match annotation.get::<syntax::Array<'_>>("C").map(numbers) {
-        None => String::from("0 G"),
-        Some(parts) => {
-            let operator = match parts.len() {
-                1 => "G",
-                3 => "RG",
-                4 => "K",
-                _ => return None,
-            };
-            let parts = parts
-                .iter()
-                .map(|part| format!("{:.4}", part.clamp(0.0, 1.0)));
-            format!("{} {operator}", parts.collect::<Vec<_>>().join(" "))
-        }
-    };
-    if !(width > 0.0 && width.is_finite()) || color.contains("NaN") {
-        return None;
-    }
-    let width = width.min(rect.width().min(rect.height()) / 2.0);
-    let is_dash = |dash: &f64| dash.is_finite() && *dash >= 0.0;
-    let has_dashes = style == b"D"
-        && (1..=16).contains(&dashes.len())
-        && dashes.iter().all(is_dash)
-        && dashes.iter().sum::<f64>() > 0.0;
-    let dashes: Vec<String> = if has_dashes {
-        dashes.iter().map(|dash| format!("{dash:.3}")).collect()
-    } else {
-        Vec::new()
-    };
-    let inner = rect.inset(-width / 2.0);
-    let path = if style == b"U" {
-        let Box { x0, y0, x1, .. } = inner;
-        format!("{x0:.3} {y0:.3} m {x1:.3} {y0:.3} l S")
-    } else {
-        outline(inner, radius)
-    };
-    let dashes = dashes.join(" ");
-    Some(Shown::Operators(format!(
-        "q\n{color}\n{width:.3} w\n[{dashes}] 0 d\n{path}\nQ\n"
-    )))
-}
-
-/// A rectangle, with round corners if it has a radius in both directions.
-fn outline(rect: Box, (across, up): (f64, f64)) -> String {
-    let Box { x0, y0, x1, y1 } = rect;
-    if !(across > 0.0 && up > 0.0) {
-        return format!(
-            "{x0:.3} {y0:.3} {:.3} {:.3} re S",
-            rect.width(),
-            rect.height()
-        );
-    }
-    let (rx, ry) = (across.min(rect.width() / 2.0), up.min(rect.height() / 2.0));
-    // How far the control points of a quarter of a circle are from its corner.
-    const CORNER: f64 = 0.447_715;
-    let (cx, cy) = (rx * CORNER, ry * CORNER);
-    let line = |x: f64, y: f64| format!("{x:.3} {y:.3} l");
-    let curve = |a: (f64, f64), b: (f64, f64), end: (f64, f64)| {
-        let (ax, ay) = a;
-        let (bx, by) = b;
-        let (x, y) = end;
-        format!("{ax:.3} {ay:.3} {bx:.3} {by:.3} {x:.3} {y:.3} c")
-    };
-    [
-        format!("{:.3} {y0:.3} m", x0 + rx),
-        line(x1 - rx, y0),
-        curve((x1 - cx, y0), (x1, y0 + cy), (x1, y0 + ry)),
-        line(x1, y1 - ry),
-        curve((x1, y1 - cy), (x1 - cx, y1), (x1 - rx, y1)),
-        line(x0 + rx, y1),
-        curve((x0 + cx, y1), (x0, y1 - cy), (x0, y1 - ry)),
-        line(x0, y0 + ry),
-        curve((x0, y0 + cy), (x0 + cx, y0), (x0 + rx, y0)),
-        String::from("s"),
-    ]
-    .join("\n")
-}
-
 /// Leaves a bare area: what it leads to, and no appearance or border.
-fn trim_link(file: &mut lopdf::Document, id: ObjectId) -> Result<(), PdfError> {
-    trim_action(file, id)?;
+fn trim_link(file: &mut lopdf::Document, rules: &Rules, id: ObjectId) -> Result<(), PdfError> {
+    trim_action(file, rules, id)?;
     let link = own_dictionary(file, id)?;
     keep(link, |key| Role::Link.keeps(key));
     link.set("Border", vec![Object::from(0), 0.into(), 0.into()]);
@@ -887,10 +640,9 @@ fn trim_link(file: &mut lopdf::Document, id: ObjectId) -> Result<(), PdfError> {
 }
 
 /// Takes the action out of a link or an item of the outline, unless it is a link.
-fn trim_action(file: &mut lopdf::Document, id: ObjectId) -> Result<(), PdfError> {
+fn trim_action(file: &mut lopdf::Document, rules: &Rules, id: ObjectId) -> Result<(), PdfError> {
     let dict = file.get_dictionary(id).map_err(damaged)?;
-    let action = Seen { file, dict }.dict("A");
-    if action.is_none_or(|action| kind_of(&action) != Kind::Link) {
+    if !rules.has_link(&Seen { file, dict }) {
         own_dictionary(file, id)?.remove(b"A");
     }
     Ok(())
@@ -904,15 +656,9 @@ fn own_dictionary(file: &mut lopdf::Document, id: ObjectId) -> Result<&mut Dicti
     }
 }
 
-/// Whether links can be relative to the base address of the document. Without one, they
-/// are relative to where the document is.
-pub(crate) fn has_web_base(catalog: &impl Look) -> bool {
-    let base = catalog.dict("URI").and_then(|uri| uri.text("Base"));
-    base.is_none_or(|base| is_web_address(&base))
-}
-
 fn trim_catalog(
     file: &mut lopdf::Document,
+    rules: &Rules,
     edits: &mut Edits,
     flat: &mut Flat,
 ) -> Result<(), PdfError> {
@@ -947,11 +693,13 @@ fn trim_catalog(
         dict: &catalog,
     };
     let shows_files = seen.name("PageMode").as_deref() == Some(b"UseAttachments");
-    let has_web_base = has_web_base(&seen);
+    if matches!(catalog.get(b"Outlines"), Ok(Object::Dictionary(_))) {
+        catalog.remove(b"Outlines");
+    }
     if shows_files {
         catalog.remove(b"PageMode");
     }
-    if !has_web_base {
+    if !rules.has_web_base() {
         catalog.remove(b"URI");
     }
 
@@ -1018,27 +766,33 @@ fn trim_page_tree(file: &mut lopdf::Document, flat: &mut Flat) -> Result<(), Pdf
     Ok(())
 }
 
-fn trim_outline(file: &mut lopdf::Document, flat: &mut Flat) -> Result<(), PdfError> {
-    let outline = |dict: &Dictionary, keys: &[&str]| -> Vec<ObjectId> {
-        let entries = keys.iter().filter_map(|key| dict.get(key.as_bytes()).ok());
-        entries
-            .filter_map(|entry| entry.as_reference().ok())
-            .collect()
-    };
+/// An item that is written inside another one, which no program does, is dropped. So all
+/// that are left are objects of their own.
+fn trim_outline(
+    file: &mut lopdf::Document,
+    rules: &Rules,
+    flat: &mut Flat,
+) -> Result<(), PdfError> {
     let catalog = file.catalog().map_err(damaged)?;
-    let mut pending = outline(catalog, &["Outlines"]);
-    if let Ok(Object::Dictionary(root)) = catalog.get(b"Outlines") {
-        pending = outline(root, &["First", "Last"]);
-    }
+    let root = catalog.get(b"Outlines").and_then(Object::as_reference);
+    let mut pending: Vec<ObjectId> = root.into_iter().collect();
     let mut seen: HashSet<ObjectId> = HashSet::new();
     while let Some(item) = pending.pop() {
         if !seen.insert(item) || !matches!(file.objects.get(&item), Some(Object::Dictionary(_))) {
             continue;
         }
-        trim_action(file, item)?;
+        trim_action(file, rules, item)?;
         let dict = own_dictionary(file, item)?;
         keep(dict, |key| Role::Outline.keeps(key));
-        pending.extend(outline(dict, &["First", "Last", "Next", "Prev"]));
+        for key in OUTLINE_ITEMS {
+            match dict.get(key.as_bytes()) {
+                Ok(Object::Reference(next)) => pending.push(*next),
+                Ok(Object::Dictionary(_)) => {
+                    dict.remove(key.as_bytes());
+                }
+                _ => {}
+            }
+        }
         set_role(flat, item, Role::Outline)?;
     }
     Ok(())
@@ -1049,4 +803,48 @@ pub(crate) fn new_metadata(xmp: String) -> Stream {
     let dict = dictionary! { "Type" => "Metadata", "Subtype" => "XML" };
     // Other programs look for it in the bytes of the file.
     Stream::new(dict, xmp.into_bytes()).with_compression(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check of the written file finds these on its own.
+    #[test]
+    fn what_acts_is_found() {
+        let script = "/S /JavaScript /JS (a)";
+        // An object of the file, and whether it acts.
+        let table = [
+            (format!("<< {script} >>"), true),
+            (format!("<< {script} /P 1 /K 1 >>"), true),
+            (
+                format!("<< {script} /Type /StructElem /P 9 0 R /K 1 >>"),
+                true,
+            ),
+            (
+                format!("<< /First << /A << {script} /P 1 /K 1 >> >> >>"),
+                true,
+            ),
+            (format!("<< /Dest << {script} /P 1 /K 1 >> >>"), true),
+            (format!("[(a) << /D << {script} >> >>]"), true),
+            ("<< /UF (a) /EF << /Other 4 0 R >> >>".into(), true),
+            ("<< /EF << /Other 4 0 R >> >>".into(), false),
+            ("<< /S /URI /URI (a.exe) >>".into(), true),
+            ("<< /S /URI /URI (https://a.example) >>".into(), false),
+            ("<< /S /Sound /P 9 0 R /K 1 >>".into(), false),
+        ];
+        for (object, expected) in table {
+            let file = format!(
+                "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+                 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+                 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >> endobj\n\
+                 4 0 obj << /Length 1 >> stream\na\nendstream endobj\n\
+                 5 0 obj {object} endobj\ntrailer << /Root 1 0 R >>"
+            );
+            let pdf = Pdf::new(file.into_bytes()).expect("the file");
+            let rules = Rules::new(None::<&Dict<'_>>);
+            let found = pdf.objects().into_iter().any(|object| acts(&rules, object));
+            assert_eq!(found, expected, "{object}");
+        }
+    }
 }

@@ -52,9 +52,17 @@ applied. Page numbers start at 1.
 - What form fields and other annotations show becomes a part of the page, and
   they are removed. Links stay as bare areas.
 - Scripts, other actions, embedded files, media and XFA forms are removed.
-  Links to web addresses and to places in the document stay.
-- A claim to conform to PDF/A is removed, since it isn't true any more. The
-  tags of the document stay.
+  Links to places in the document stay, and those to `http`, `https` and `mailto`
+  addresses. One to a relative address stays only if the document names a web
+  address as their base, since otherwise it leads to a file beside the document.
+- A claim to conform to PDF/A or PDF/UA is removed, since it isn't true any more.
+  The tags of the document stay.
+- Page images show an annotation with whatever state the content of the page leaves,
+  such as a clip or an open layer. A page that leaves one, and has annotations with
+  an appearance, is `CannotRewrite`.
+
+So flatten a document before anybody looks at it, and render the page images from the
+result. Then `draw` completes the very file that signers saw.
 
 `Document::draw` puts texts, images, boxes and circles over the pages of such a
 file. Texts are taken as `lay_out` of `signxline-core` made them, and their
@@ -80,7 +88,8 @@ document, so they can be logged.
   appearance (`FieldWithoutAppearance`, `AnnotationWithoutAppearance`), and one
   whose layers are shown in more than one way (`LayersNotSupported`).
 - Drawing refuses a value that can't be drawn whole (`UnusableValue`): with a
-  glyph that no font has, a damaged image, or a place that isn't on the page.
+  glyph that no font has, a damaged image, a text outside its area, or a place that
+  isn't on the page.
   It gives `CannotRewrite` for a file that has annotations other than bare
   links, since they would be shown over the values.
 - A document with too many glyphs or fields, too much text or page content, or
@@ -126,7 +135,7 @@ message.
 |---------|--------------|
 | `make test` | All tests, and a corpus of 99 files that are made in code |
 | `make test-corpus` | Fetches 433 real and malformed PDFs at pinned commits, checks them, and runs them |
-| `make fuzz` | Fuzzes opening, the anchor search, and rewriting with flattening and drawing, one minute each. Needs a nightly toolchain and cargo-fuzz, see the `Makefile` |
+| `make fuzz` | Fuzzes opening, the anchor search, rewriting, and flattening with drawing, one minute each. Needs a nightly toolchain and cargo-fuzz, see the `Makefile` |
 | `SIGNXLINE_BLESS=1 cargo test -p signxline-pdf --test render --test overlay` | Writes the golden images again. Look at each one before you commit it |
 
 The design is in

@@ -328,12 +328,12 @@ since it needs `rustybuzz`, which is unmaintained (RUSTSEC-2026-0206).
 
 **Interfaces — Produces:**
 ```rust
-pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32, pub pdfa_claim_removed: bool }
+pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32, pub claim_removed: bool }
 impl Document {
     pub fn flatten(&self) -> Result<Flattened, PdfError>;                        // §5.1 1–2
     pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError>; // §5.1 3–4
 }
-pub enum Drawn { Text { page: u32, laid: Laid }, Image { page: u32, area: Area, png: Vec<u8> },
+pub enum Drawn { Text { page: u32, area: Area, laid: Laid }, Image { page: u32, area: Area, png: Vec<u8> },
     Check { page: u32, area: Area, on: bool }, Radio { page: u32, area: Area, on: bool } }
 pub struct Meta { pub envelope_id: String, pub audit_hash: Option<[u8; 32]>, pub stamp: bool }
 ```
@@ -342,13 +342,18 @@ run.direction)` and `krilla`'s `draw_glyphs`, in the order of `runs`: the pen st
 at `Line::x` and moves by the run's `advance`.
 
 New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearance`,
-`LayersNotSupported`.
+`LayersNotSupported`, `UnusableValue`.
+
+**When they run** (spec §5.1): `flatten` at the send. Its output is stored as the
+envelope's working copy (1.4b's `working_blob_id`), from which page images are rendered,
+together with `attachments_removed` for the certificate. The completion runs `draw`
+alone, on that copy.
 
 - [ ] **Step 1: Failing tests**
 
 | Test | Asserts |
 |---|---|
-| `active_content_is_gone` | one fixture per kind in spec §5.1(2); a scan of all reachable objects finds none; URI and GoTo links work as before |
+| `active_content_is_gone` | one fixture per kind in spec §5.1(2); a scan of all reachable objects finds none; `http`, `https`, `mailto` and GoTo links work as before, relative ones only with a base on the web |
 | `fields_look_the_same` | render before and after differ by no more than the golden tolerance of `tests/render.rs`; checkbox state and rotated widgets included |
 | `field_without_appearance` | `FieldWithoutAppearance`; a hidden one is just removed |
 | `an_annotation_never_covers_a_value` | an opaque stamp under a signature: the signature's pixels are visible; the same for a link with an appearance |
@@ -356,7 +361,7 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
 | `image_keeps_its_shape` | 1600×600 into 100×50: undistorted, bottom left |
 | `only_that_changed` | the object comparison of `rewrite.rs`, with exactly the pages, form, names and metadata excepted |
 | `signed_input` | `Signed` |
-| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `pdfa_claim_removed` set; the completion job then logs it with envelope and document ID (asserted in Task 11's tests) |
+| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `claim_removed` set, and the same for PDF/UA; the preparation at the send then logs it with envelope and document ID (asserted in Task 12's tests) |
 | `tags_stay` | a tagged input keeps its structure tree and its references |
 | `golden_per_tab_type` | one golden render for each tab type of spec §5.2, with bold, a fallback font, a list's `text` and a formatted number |
 | `text_is_searchable` | `Document::text` finds the drawn value |
@@ -366,7 +371,7 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
   values; its page becomes a form XObject at the end of the content, inside
   `q … Q` around the old content.
 - [ ] **Step 4:** PASS, and `make test-corpus`: every file either flattens or
-  gives one of the named errors. Add both calls to the fuzz targets and run
+  gives one of the named errors. Add a fuzz target `finish` for both calls and run
   `make fuzz FUZZ_SECONDS=60`.
 - [ ] **Step 5:** Commit: `feat(pdf): flatten documents and draw values`.
 
@@ -569,7 +574,8 @@ Modify: the finish and `route` callers that leave nobody to act, `jobs.rs`,
 **Order of making,** since the certificate names the hash of each sealed
 document (spec §6.5):
 
-1. each document: make, verify, seal, hash
+1. each document: make from the working copy, which the send flattened (Task 5), with
+   `draw` alone; verify, seal, hash
 2. the certificate from those hashes: make, verify, seal
 3. `combined` without and with the certificate, from the unsealed parts: make,
    verify, seal; with one document the first is that document's sealed file
@@ -617,6 +623,9 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 `fn cost(laid: &[Laid], images: &[u64], fonts: &Fonts) -> u64` (each font at full
 size, once per document).
 
+**Before the trial** the send flattens each document (Task 5) and stores the result as its
+working copy, with the number of embedded files left out. It logs a removed claim of PDF/A
+or PDF/UA with envelope and document ID. Page images come from this copy.
 **What the trial makes:** every output of Task 11, in its order, with a test key.
 **With what:** the stored documents; real names, subject and custom data; the
 longest value each tab allows, in the widest glyph of its font; for every signer
@@ -627,7 +636,9 @@ changes a recipient or a tab, before its commit. Values already signed keep
 their `Laid`. This is in addition to 1.4b's marks, which stay valid for
 everything else.
 
-- [ ] **Step 1: Failing tests:** each new `PdfError` of Task 5 and 6 at the send
+- [ ] **Step 1: Failing tests:** the working copy after the send is flattened, page
+  images are rendered from it, and the completed file is `draw` on the same bytes;
+  each new `PdfError` of Task 5 and 6 at the send
   gives `UNABLE_TO_LOAD_DOCUMENT` for `Signed` and `PDF_VALIDATION_FAILED`
   otherwise, naming the document, and commits nothing; 2001 pages or 10,001 tabs
   are refused; a value, a recipient's name or the subject without a glyph is

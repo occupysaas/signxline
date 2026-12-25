@@ -3,15 +3,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::sync::Arc;
 
 use hayro_interpret::kurbo::{self, Affine, BezPath, Shape};
 use hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, SoftMask, TransformExt, font, interpret_page,
 };
-use hayro_syntax::object::Dict;
+use hayro_syntax::object::{self as syntax, Dict};
 use hayro_syntax::page::Page;
 use hayro_syntax::{Pdf, PdfData};
 use krilla::SerializeSettings;
@@ -22,31 +23,30 @@ use krilla::paint::{Fill, LineCap, LineJoin, Stroke};
 use krilla::surface::Surface;
 use krilla::text::Font;
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
+use sha2::{Digest, Sha256};
 use signxline_core::layout::{Area, FontId, Laid, Metrics};
 use signxline_fonts::Fonts;
 
 use crate::flatten::{is_kept_link, new_metadata, plain_metadata};
 use crate::geometry::Frame;
 use crate::rewrite::{
-    Changes, Edits, Layer, add, add_stamp_font, check_stamp, damaged, dictionary_of, hayro_id,
-    require, rewrite, stamp_content,
+    Changes, Edits, Layer, Leaves, add, add_stamp_font, check_stamp, damaged, dictionary_of,
+    hayro_id, require, rewrite, stamp_content,
 };
 use crate::{PdfError, Point, form, text, xmp};
 
 /// The largest image that is read, in pixels. A signature is far smaller.
 const MAX_PIXELS: u64 = 16_000_000;
-/// How far a value may reach over the edge of its page, for rounding.
+/// How far a value may reach over the edge of its page or its area, for rounding.
 const SLACK: f32 = 0.01;
 /// How far a drawn value may be from its place in the written file, in points.
 const TOLERANCE: f64 = 0.05;
-/// Around the values in the content of a page, so that they can be told from the rest.
-const TAG: &str = "SignxlineValues";
 
 /// A value to draw. Page numbers start at 1. Positions are those of the displayed page.
 #[derive(Clone, PartialEq)]
 pub enum Drawn {
-    /// Lines that were laid out with the fonts they are drawn with.
-    Text { page: u32, laid: Laid },
+    /// Lines that were laid out in this area, with the fonts they are drawn with.
+    Text { page: u32, area: Area, laid: Laid },
     /// A PNG, whole and undistorted, at the bottom left of the area.
     Image { page: u32, area: Area, png: Vec<u8> },
     /// A box, with a mark in it if it is chosen.
@@ -122,9 +122,11 @@ pub(crate) fn draw(
     }
     let values = Pdf::new(values(&source, &by_page, fonts)?).map_err(|_| PdfError::Internal)?;
 
+    let tag = tag(data);
     let edit = |file: &mut lopdf::Document, pdf: &Pdf| {
         check_annotations(pdf)?;
-        edit(file, pdf, &values, &by_page, stamp.as_deref(), meta).map(Changes::Edited)
+        let values = (&values, &*tag);
+        edit(file, pdf, values, &by_page, stamp.as_deref(), meta).map(Changes::Edited)
     };
     rewrite(data, edit, |written| {
         if let Some(stamp) = &stamp {
@@ -132,7 +134,7 @@ pub(crate) fn draw(
         }
         for (number, value) in by_page.keys().zip(values.pages().iter()) {
             let page = &written.pages()[*number as usize - 1];
-            require(is_drawn(page, value))?;
+            require(is_drawn(page, value, &tag))?;
         }
         Ok(())
     })
@@ -204,7 +206,7 @@ struct Brush<'a> {
 impl Brush<'_> {
     fn draw(&mut self, surface: &mut Surface<'_>, item: &Drawn) -> Result<(), PdfError> {
         match item {
-            Drawn::Text { laid, .. } => self.text(surface, laid),
+            Drawn::Text { area, laid, .. } => self.text(surface, *area, laid),
             Drawn::Image { area, png, .. } => self.image(surface, *area, png),
             Drawn::Check { area, on, .. } => self.check(surface, *area, *on),
             Drawn::Radio { area, on, .. } => self.radio(surface, *area, *on),
@@ -236,8 +238,9 @@ impl Brush<'_> {
         self.check_place([x, y, x + width, y + height])
     }
 
-    /// Each run is shaped as it was when it was measured.
-    fn text(&mut self, surface: &mut Surface<'_>, laid: &Laid) -> Result<(), PdfError> {
+    /// Each run is shaped as it was when it was measured. All ink must be in the area, so
+    /// that a text can't hide another value.
+    fn text(&mut self, surface: &mut Surface<'_>, area: Area, laid: &Laid) -> Result<(), PdfError> {
         let size = laid.size;
         for line in &laid.lines {
             let (mut pen, baseline) = (line.x, line.baseline);
@@ -246,12 +249,18 @@ impl Brush<'_> {
                     .fonts
                     .measure(&run.font, size, &run.text, run.direction);
                 let extent = extent.ok_or(PdfError::UnusableValue)?;
-                self.check_place([
+                let ink = [
                     pen + extent.ink_left,
                     baseline - extent.ascent,
                     pen + extent.ink_right,
                     baseline + extent.descent,
-                ])?;
+                ];
+                self.check_place(ink)?;
+                let is_inside = ink[0] >= area.x - SLACK
+                    && ink[1] >= area.y - SLACK
+                    && ink[2] <= area.x + area.width + SLACK
+                    && ink[3] <= area.y + area.height + SLACK;
+                is_inside.then_some(()).ok_or(PdfError::UnusableValue)?;
                 let glyphs = self.fonts.shape(&run.font, &run.text, run.direction);
                 let glyphs = glyphs.ok_or(PdfError::UnusableValue)?;
                 let font = self.font(&run.font)?;
@@ -425,7 +434,7 @@ fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn edit(
     file: &mut lopdf::Document,
     pdf: &Pdf,
-    values: &Pdf,
+    (values, tag): (&Pdf, &str),
     by_page: &ByPage<'_>,
     stamp: Option<&str>,
     meta: &Meta,
@@ -446,7 +455,7 @@ fn edit(
             let form = import.next_page(file, frame)?;
             edits.added.insert(hayro_id(form));
             let name = layer.name(file, id, page, "XObject", form)?;
-            let _ = write!(content, "/{TAG} BMC\nq\n/{name} Do\nQ\nEMC\n");
+            let _ = write!(content, "/{tag} BMC\nq\n/{name} Do\nQ\nEMC\n");
         }
         if let (Some(font), Some(stamp)) = (font, stamp) {
             let name = layer.name(file, id, page, "Font", font)?;
@@ -455,7 +464,7 @@ fn edit(
         edits.wrappers.push(if content.is_empty() {
             None
         } else {
-            Some(layer.draw(file, pdf, id, page, content)?)
+            Some(layer.draw(file, pdf, id, page, content, Leaves::Anything)?)
         });
     }
 
@@ -592,14 +601,15 @@ impl Import {
 
 /// Whether the page draws exactly these values, all at their place, and nothing before
 /// them can hide one: no clip, layer, mask, blend mode or group of the page is left.
-fn is_drawn(page: &Page<'_>, values: &Page<'_>) -> bool {
-    let expected = Watcher::watch(values, true);
-    let found = Watcher::watch(page, false);
+fn is_drawn(page: &Page<'_>, values: &Page<'_>, tag: &str) -> bool {
+    let expected = Watcher::watch(values, None, usize::MAX);
+    // One more is enough to tell a difference.
+    let found = Watcher::watch(page, Some(tag), expected.marks.len() + 1);
     // The form around the values has a clip of its own.
     let is_same = |(found, expected): (&Mark, &Mark)| {
         found.clips == expected.clips + 1
             && found.groups == expected.groups
-            && found.shape == expected.shape
+            && found.look == expected.look
             && found.is_plain == expected.is_plain
             && found
                 .place
@@ -612,10 +622,21 @@ fn is_drawn(page: &Page<'_>, values: &Page<'_>) -> bool {
         && found.marks.iter().zip(&expected.marks).all(is_same)
 }
 
+/// Marks the values on a page. No page can have it already, since it depends on every byte
+/// of the file.
+fn tag(data: &PdfData) -> String {
+    let hash = Sha256::digest(data.as_ref());
+    let mut tag = String::from("Signxline");
+    for byte in &hash[..16] {
+        let _ = write!(tag, "{byte:02x}");
+    }
+    tag
+}
+
 /// Something that is drawn.
 struct Mark {
-    /// The code of a glyph, or the size of an image.
-    shape: (u32, u32),
+    /// A hash of what it looks like, apart from its place.
+    look: u64,
     /// The matrix, or the box of a path.
     place: [f64; 6],
     clips: usize,
@@ -625,18 +646,23 @@ struct Mark {
 }
 
 /// Records the marks of the values on a page.
-struct Watcher {
+struct Watcher<'t> {
     marks: Vec<Mark>,
+    /// How many marks are recorded at most.
+    limit: usize,
+    /// The tag that the values have, or `None` if everything on the page is a value.
+    tag: Option<&'t str>,
     clips: usize,
     groups: usize,
     /// How many marked contents are open, from that of the values on.
     open: usize,
-    /// Whether nothing of the page was left when the values began.
+    /// Whether the values began once, and nothing of the page was left then.
     is_clear: bool,
+    has_begun: bool,
 }
 
-impl Watcher {
-    fn watch(page: &Page<'_>, is_open: bool) -> Self {
+impl<'t> Watcher<'t> {
+    fn watch(page: &Page<'_>, tag: Option<&'t str>, limit: usize) -> Self {
         let cache = InterpreterCache::new();
         let (width, height) = page.render_dimensions();
         let mut context = Context::new(
@@ -648,38 +674,55 @@ impl Watcher {
         );
         let mut watcher = Watcher {
             marks: Vec::new(),
+            limit,
+            tag,
+            has_begun: false,
             clips: 0,
             groups: 0,
-            open: usize::from(is_open),
-            is_clear: is_open,
+            open: usize::from(tag.is_none()),
+            is_clear: tag.is_none(),
         };
         interpret_page(page, &mut context, &mut watcher);
         watcher
     }
 
-    fn add(&mut self, shape: (u32, u32), place: [f64; 6], is_plain: bool) {
-        if self.open > 0 {
-            self.marks.push(Mark {
-                shape,
-                place,
-                clips: self.clips,
-                groups: self.groups,
-                is_plain,
-            });
-        }
+    fn add(&mut self, look: u64, place: [f64; 6], is_plain: bool) {
+        self.marks.push(Mark {
+            look,
+            place,
+            clips: self.clips,
+            groups: self.groups,
+            is_plain,
+        });
     }
+
+    /// Whether the next mark counts. The marks of the page don't, and it can have very
+    /// many.
+    fn is_recording(&self) -> bool {
+        self.open > 0 && self.marks.len() < self.limit
+    }
+}
+
+fn hash(look: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    look.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn is_plain(mask: &Option<SoftMask<'_>>, blend_mode: BlendMode) -> bool {
     mask.is_none() && matches!(blend_mode, BlendMode::Normal)
 }
 
-impl<'a> Device<'a> for Watcher {
+impl<'a> Device<'a> for Watcher<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+        if !self.is_recording() {
+            return;
+        }
         let bounds = (props.transform * path.clone()).bounding_box();
         let place = [bounds.x0, bounds.y0, bounds.x1, bounds.y1, 0.0, 0.0];
         let is_plain = is_plain(&props.soft_mask, props.blend_mode);
-        self.add((0, path.elements().len() as u32), place, is_plain);
+        let look = hash(&("path", path.elements().len(), props.paint.cache_key()));
+        self.add(look, place, is_plain);
     }
 
     fn push_clip_path(&mut self, _: &ClipPath) {
@@ -692,16 +735,36 @@ impl<'a> Device<'a> for Watcher {
 
     fn draw_glyph_run(&mut self, run: &font::GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         let is_plain = is_plain(&props.soft_mask, props.blend_mode);
+        let paint = props.paint.cache_key();
         for glyph in run.glyphs() {
+            if !self.is_recording() {
+                return;
+            }
+            // The same code can be another letter in another font.
+            let outline = match &**glyph {
+                font::Glyph::Outline(glyph) => Some(glyph.outline().to_svg()),
+                font::Glyph::Type3(_) => None,
+            };
+            let look = hash(&("glyph", glyph.char_code(), outline, paint));
             let place: Affine = props.transform * glyph.transform();
-            self.add((glyph.char_code(), 1), place.as_coeffs(), is_plain);
+            self.add(look, place.as_coeffs(), is_plain);
         }
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        if !self.is_recording() {
+            return;
+        }
         let is_plain = is_plain(&props.soft_mask, props.blend_mode);
+        let content = match &image {
+            Image::Stencil(image) => image.stream(),
+            Image::Raster(image) => image.stream(),
+        };
+        let mask = content.dict().get::<syntax::Stream<'_>>("SMask");
+        let mask = mask.as_ref().map(|mask| mask.raw_data());
         let size = (image.width(), image.height());
-        self.add(size, props.transform.as_coeffs(), is_plain);
+        let look = hash(&("image", size, content.raw_data(), mask));
+        self.add(look, props.transform.as_coeffs(), is_plain);
     }
 
     fn pop_clip(&mut self) {
@@ -715,15 +778,128 @@ impl<'a> Device<'a> for Watcher {
     fn begin_marked_content(&mut self, tag: &[u8], _: Option<&Dict<'_>>) {
         if self.open > 0 {
             self.open += 1;
-        } else if tag == TAG.as_bytes() {
-            // Only the last one is ours, which comes after all of the page.
+        } else if self.tag.is_some_and(|own| own.as_bytes() == tag) {
             self.open = 1;
-            self.marks.clear();
-            self.is_clear = self.clips == 0 && self.groups == 0;
+            self.is_clear = !self.has_begun && self.clips == 0 && self.groups == 0;
+            self.has_begun = true;
         }
     }
 
     fn end_marked_content(&mut self) {
         self.open = self.open.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Area = Area {
+        x: 10.0,
+        y: 10.0,
+        width: 80.0,
+        height: 20.0,
+        one_line: false,
+    };
+
+    fn blank() -> PdfData {
+        let mut file = lopdf::Document::with_version("1.7");
+        let tree = file.new_object_id();
+        let page = dictionary! {
+            "Type" => "Page", "Parent" => tree,
+            "MediaBox" => vec![Object::from(0), 0.into(), 100.into(), 100.into()],
+        };
+        let page = file.add_object(page);
+        let kids = dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()] };
+        file.set_object(tree, kids);
+        let root = file.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        file.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        file.save_to(&mut bytes).expect("the file");
+        bytes.into()
+    }
+
+    fn image(shade: u8) -> Drawn {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().expect("the header");
+        writer
+            .write_image_data(&[shade, 0, 0, 255, 0, 0, 0, 255 - shade])
+            .expect("the pixels");
+        drop(writer);
+        let area = AREA;
+        Drawn::Image { page: 1, area, png }
+    }
+
+    /// A page can use the tag, or repeat a form in it many times.
+    #[test]
+    fn only_so_many_marks_are_recorded() {
+        let mut file = lopdf::Document::load_mem(blank().as_ref()).expect("the file");
+        let content = b"/A BMC 0 0 9 9 re f 0 0 9 9 re f 0 0 9 9 re f EMC 0 0 9 9 re f";
+        let content = lopdf::Stream::new(Dictionary::new(), content.to_vec());
+        let content = file.add_object(content);
+        let page = file.page_iter().next().expect("the page");
+        let page = file.get_dictionary_mut(page).expect("the page");
+        page.set("Contents", content);
+        let mut bytes = Vec::new();
+        file.save_to(&mut bytes).expect("the file");
+        let pdf = Pdf::new(bytes).expect("the file");
+        for (tag, limit, count) in [
+            (Some("A"), 9, 3),
+            (Some("A"), 2, 2),
+            (Some("B"), 9, 0),
+            (None, 9, 4),
+        ] {
+            let watcher = Watcher::watch(&pdf.pages()[0], tag, limit);
+            assert_eq!(watcher.marks.len(), count, "{tag:?}, {limit}");
+        }
+    }
+
+    /// Values that have the same place, and glyphs with the same codes.
+    #[test]
+    fn values_that_look_different_are_told_apart() {
+        let fonts = Fonts::load(None).expect("the fonts");
+        let text = |value: &str, bold: bool| {
+            let chain = fonts.chain("CourierNew", bold);
+            let laid = signxline_core::layout::lay_out(value, &chain, 12.0, AREA, &fonts);
+            let laid = laid.expect("the text must fit");
+            let area = AREA;
+            Drawn::Text {
+                page: 1,
+                area,
+                laid,
+            }
+        };
+        let meta = Meta {
+            envelope_id: "a".into(),
+            audit_hash: None,
+            stamp: false,
+        };
+        let items = [
+            text("Ada", false),
+            text("Ada", true),
+            text("Bob", false),
+            image(1),
+            image(2),
+        ];
+        let data = blank();
+        let source = Pdf::new(data.clone()).expect("the source");
+        let alone: Vec<Pdf> = items
+            .iter()
+            .map(|item| {
+                let by_page = ByPage::from([(1, vec![item])]);
+                let values = values(&source, &by_page, &fonts).expect("the values");
+                Pdf::new(values).expect("the values")
+            })
+            .collect();
+        for (at, item) in items.iter().enumerate() {
+            let written = draw(&data, std::slice::from_ref(item), &fonts, &meta);
+            let written = Pdf::new(written.expect("the file")).expect("the file");
+            for (other, values) in alone.iter().enumerate() {
+                let is_same = is_drawn(&written.pages()[0], &values.pages()[0], &tag(&data));
+                assert_eq!(is_same, at == other, "{at} and {other}");
+            }
+        }
     }
 }

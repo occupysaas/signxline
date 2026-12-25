@@ -154,7 +154,10 @@ and the longest value of each tab, and drops the result.
 
 ### 5.1 What happens to a document (D-0160)
 
-In the worker, starting from the working copy **(1.4b)**:
+Steps 1 and 2 (flattening) run in the worker **at the send**. Their output becomes the
+envelope's working copy, `working_blob_id` **(1.4b)**, and page images are rendered from
+it. So signers see the very bytes that steps 3 and 4 complete, and at the completion
+only those two run.
 
 1. **Form fields that are left** are drawn as the page images of the signing
    page show them, then removed. A visible field without a usable appearance is
@@ -162,11 +165,14 @@ In the worker, starting from the working copy **(1.4b)**:
    annotations (comments, stamps, drawings) are drawn into the page in the same
    way and removed, since a reader would paint them over the signatures. Links
    stay as bare areas: an appearance or border of their own is drawn into the
-   page too and then taken off the link. An annotation that can't be drawn is
-   refused at the send.
+   page too and then taken off the link. Borders are simplified, for example a
+   bevelled one to a plain frame. An annotation that can't be drawn is refused at
+   the send, as is a page whose content would change how its annotations look.
 2. **Active content is removed:** JavaScript, `OpenAction` and other automatic
    actions, launch, submit and import actions, XFA, sound, video, 3D and
-   embedded files. Links to web addresses and to places in the document stay.
+   embedded files. Links to web addresses (`http`, `https`, `mailto`) and to
+   places in the document stay, relative addresses only if the document names a
+   web address as their base. A claim to conform to PDF/A or PDF/UA is removed.
    Because nobody saw an embedded file while signing, the certificate says how
    many were left out.
 3. **Values are drawn** (§5.2), and the envelope ID if `envelopeIdStamping` is

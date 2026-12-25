@@ -16,9 +16,7 @@ krilla = { workspace = true, features = ["raster-images"] }
 lopdf.workspace = true
 png.workspace = true
 quick-xml.workspace = true
+sha2.workspace = true
 signxline-core.workspace = true
 signxline-fonts.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-sha2.workspace = true

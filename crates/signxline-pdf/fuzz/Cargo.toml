@@ -41,3 +41,10 @@ path = "fuzz_targets/rewrite.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "finish"
+path = "fuzz_targets/finish.rs"
+test = false
+doc = false
+bench = false

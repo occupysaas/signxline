@@ -46,7 +46,7 @@ pub enum PdfError {
     #[error("the PDF has layers that aren't always shown the same way")]
     LayersNotSupported,
     /// A value can't be drawn: its fonts or characters are unknown, its image can't be
-    /// read, there is no page for it, or it isn't wholly on its page.
+    /// read, or it isn't wholly on its page and in its area.
     #[error("a value can't be drawn")]
     UnusableValue,
     /// The file opened, but it can't be loaded for writing, or the written

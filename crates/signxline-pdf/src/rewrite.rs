@@ -21,9 +21,9 @@ use hayro_syntax::xref::XRef;
 use hayro_syntax::{Pdf, PdfData};
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
 
-use crate::active::{self, Kind, LINK_ACTION};
+use crate::active::{Kind, LINK_ACTION, Rules};
 use crate::document::{Document, has_name};
-use crate::flatten::{self, Role, is_kept_link};
+use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
 use crate::form;
 use crate::geometry::Frame;
 use crate::text::{self, RawGlyph};
@@ -484,6 +484,12 @@ impl<'a> List<'a> {
     }
 }
 
+/// Whether an entry is a dictionary that isn't an object of its own.
+fn is_written_inside(dict: &Dict<'_>, key: &str) -> bool {
+    let value = dict.get_raw::<syntax::Object<'_>>(key);
+    matches!(value, Some(MaybeRef::NotRef(syntax::Object::Dict(_))))
+}
+
 /// Compares what hayro reads in two files, from the catalog, the pages and the
 /// document information on. Each object is compared with the one that has the
 /// same number and generation in the other file. lopdf writes both as it read
@@ -510,6 +516,8 @@ struct Comparison<'a> {
     /// Lists that many pages share: where they are in the original, and which
     /// object they are now.
     shared: HashSet<(*const u8, Option<ObjRef>)>,
+    /// What acts in the original.
+    rules: Rules,
 }
 
 impl<'a> Comparison<'a> {
@@ -531,10 +539,23 @@ impl<'a> Comparison<'a> {
             pending: Vec::new(),
             metadata: Vec::new(),
             shared: HashSet::new(),
+            rules: Rules::new(
+                before
+                    .xref()
+                    .get::<Dict<'a>>(before.xref().root_id())
+                    .as_ref(),
+            ),
         }
     }
 
     fn compare_files(mut self, info: Option<ObjectIdentifier>) -> Result<(), PdfError> {
+        let result = self.compare_all(info);
+        // Otherwise, a difference can be a wrong answer.
+        self.rules.check()?;
+        result
+    }
+
+    fn compare_all(&mut self, info: Option<ObjectIdentifier>) -> Result<(), PdfError> {
         let root = self.before.xref().root_id();
         require(root == self.after.xref().root_id())?;
         require(self.before.metadata() == self.after.metadata())?;
@@ -670,18 +691,20 @@ impl<'a> Comparison<'a> {
         without: &[&[u8]],
         is_stream: bool,
     ) -> Result<List<'a>, PdfError> {
-        let mut gone: Vec<Name<'a>> = Vec::new();
+        let mut gone: HashSet<Name<'a>> = HashSet::new();
         if self.is_flattened() {
             // An action that is a link keeps nothing else.
-            let is_link = !is_stream && active::kind_of(before) == Kind::Link;
+            let is_link = !is_stream && self.rules.kind_of(before) == Kind::Link;
             let is_gone = |key: &Name<'a>| {
                 (is_link && !LINK_ACTION.contains(&key.as_str()))
-                    || active::is_removed_entry(before, key)
+                    || self.rules.is_removed_entry(before, key)
             };
             gone = before.keys().filter(is_gone).collect();
             require(!gone.iter().any(|key| after.contains_key(key)))?;
         }
-        let without = |key: &Name<'a>| without.contains(&&**key) || gone.contains(key);
+        // A dictionary can have many entries that go.
+        let without: HashSet<&[u8]> = without.iter().copied().collect();
+        let without = |key: &Name<'a>| without.contains(&**key) || gone.contains(key);
         let added = after.keys().filter(|key| !before.contains_key(key));
         let keys = before.keys().chain(added);
         let keys: Vec<Name<'a>> = keys.filter(|key| !without(key)).collect();
@@ -733,7 +756,7 @@ impl<'a> Comparison<'a> {
                 return Ok(Some(self.entries(before, after, &[b"Length"], true)?));
             }
             (Object::Dict(before), Object::Null(_)) => {
-                self.is_flattened() && active::kind_of(&before).is_removed()
+                self.is_flattened() && self.rules.kind_of(&before).is_removed()
             }
             (Object::Null(_), Object::Null(_)) => true,
             (Object::Boolean(before), Object::Boolean(after)) => before == after,
@@ -887,9 +910,13 @@ impl<'a> Comparison<'a> {
                     without.push(b"PageMode");
                     require(!after.contains_key("PageMode"))?;
                 }
-                if !flatten::has_web_base(before) {
+                if !self.rules.has_web_base() {
                     without.push(b"URI");
                     require(!after.contains_key("URI"))?;
+                }
+                if is_written_inside(before, "Outlines") {
+                    without.push(b"Outlines");
+                    require(!after.contains_key("Outlines"))?;
                 }
                 if matches!(self.changes, Changes::Edited(edits) if edits.metadata.is_some()) {
                     without.push(b"Metadata");
@@ -900,10 +927,17 @@ impl<'a> Comparison<'a> {
                 without.extend([b"Contents".as_slice(), b"Resources", b"Annots"]);
             }
             Role::Outline | Role::Link => {
-                let action = before.get::<Dict<'a>>("A");
-                if action.is_none_or(|action| active::kind_of(&action) != Kind::Link) {
+                if !self.rules.has_link(before) {
                     without.push(b"A");
                     require(!after.contains_key("A"))?;
+                }
+                if role == Role::Outline {
+                    for key in OUTLINE_ITEMS {
+                        if is_written_inside(before, key) {
+                            without.push(key.as_bytes());
+                            require(!after.contains_key(key))?;
+                        }
+                    }
                 }
                 if role == Role::Link {
                     without.push(b"Border");
@@ -1111,7 +1145,14 @@ fn stamp(file: &mut lopdf::Document, pdf: &Pdf, text: &str) -> Result<Changes, P
     for (id, page) in pages.into_iter().zip(pdf.pages().iter()) {
         let name = layer.name(file, id, page, "Font", font)?;
         let content = stamp_content(Frame::new(page)?, &name, text);
-        wrappers.push(Some(layer.draw(file, pdf, id, page, content)?));
+        wrappers.push(Some(layer.draw(
+            file,
+            pdf,
+            id,
+            page,
+            content,
+            Leaves::Anything,
+        )?));
     }
     Ok(Changes::Edited(Edits {
         wrappers,
@@ -1161,7 +1202,8 @@ impl Layer {
     }
 
     /// Draws `drawing` after the content of a page, with the state that the page
-    /// starts with. Returns the streams around the old content. Once for each page.
+    /// starts with. Returns the streams around the old content. Once for each page. A page
+    /// that leaves more than it may is `CannotRewrite`.
     pub(crate) fn draw(
         &mut self,
         file: &mut lopdf::Document,
@@ -1169,11 +1211,14 @@ impl Layer {
         id: ObjectId,
         page: &Page<'_>,
         drawing: String,
+        leaves: Leaves,
     ) -> Result<[ObjectIdentifier; 2], PdfError> {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
         let without_streams = self.operators.checked_sub(streams.len());
         self.operators = without_streams.ok_or(PdfError::TooComplex)?;
         let wrapper = wrapper_for(pdf.xref(), &streams, &mut self.content)?;
+        let leaves_nothing = wrapper.before == 1 && wrapper.marks == 0;
+        require(leaves == Leaves::Anything || leaves_nothing)?;
         let without_wrapper = self.operators.checked_sub(wrapper.operators());
         self.operators = without_wrapper.ok_or(PdfError::TooComplex)?;
 
@@ -1279,6 +1324,19 @@ struct Wrapper {
     /// The number of marked-content sequences that the content leaves open. One
     /// in a hidden layer would hide the stamp, and `Q` doesn't end it.
     marks: usize,
+    /// Whether a path is open. A clip that waits for its end would come into effect with
+    /// what is drawn next.
+    in_path: bool,
+}
+
+/// What the content of a page may leave behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    /// Any state, which doesn't reach what is drawn afterwards.
+    Anything,
+    /// Nothing that an annotation would be shown with: a state that is changed below the
+    /// first one, or open marked content.
+    Nothing,
 }
 
 impl Wrapper {
@@ -1311,7 +1369,7 @@ impl Wrapper {
         // The depth is counted from the lowest point so far, which is `below`
         // the start.
         let (mut below, mut depth) = (0, 0);
-        let (mut in_text, mut marks) = (false, 0_usize);
+        let (mut in_text, mut marks, mut in_path) = (false, 0_usize, false);
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
         while let Some(instruction) = operators.next() {
@@ -1332,6 +1390,10 @@ impl Wrapper {
                 b"ET" => in_text = false,
                 b"BMC" | b"BDC" => marks += 1,
                 b"EMC" => marks = marks.saturating_sub(1),
+                b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => in_path = true,
+                b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" | b"n" => {
+                    in_path = false;
+                }
                 _ => {}
             }
         }
@@ -1343,11 +1405,12 @@ impl Wrapper {
             after: depth + 1,
             in_text,
             marks,
+            in_path,
         })
     }
 
     fn operators(&self) -> usize {
-        self.before + self.after + self.marks
+        self.before + self.after + self.marks + usize::from(self.in_path)
     }
 
     fn start(&self) -> String {
@@ -1356,9 +1419,10 @@ impl Wrapper {
 
     /// Starts with a line break, which ends a comment.
     fn end(&self) -> String {
+        let path = if self.in_path { "n\n" } else { "" };
         let text = if self.in_text { "ET\n" } else { "" };
         let marks = "EMC\n".repeat(self.marks);
-        format!("\n{text}{marks}{}", "Q\n".repeat(self.after))
+        format!("\n{path}{text}{marks}{}", "Q\n".repeat(self.after))
     }
 }
 
@@ -1955,6 +2019,7 @@ mod tests {
                 after,
                 in_text: false,
                 marks: 0,
+                in_path: false,
             };
             assert_eq!(wrapper(content.as_bytes()), Ok(expected), "{content}");
         }
@@ -1976,12 +2041,17 @@ mod tests {
                 after: 1,
                 in_text,
                 marks,
+                in_path: false,
             };
             assert_eq!(wrapper(content.as_bytes()), Ok(expected), "{content}");
         }
         let wrapper = wrapper(b"q /A BMC BT").expect("the counts");
         assert_eq!(wrapper.start(), "q\n");
         assert_eq!(wrapper.end(), "\nET\nEMC\nQ\nQ\n");
+        for (content, in_path) in [("9 9 m f", false), ("0 0 9 9 re", true), ("W", true)] {
+            let found = self::wrapper(content.as_bytes()).expect("the counts");
+            assert_eq!(found.in_path, in_path, "{content}");
+        }
     }
 
     #[test]

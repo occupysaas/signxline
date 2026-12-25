@@ -115,7 +115,7 @@ test-validators:
 # and `cargo install --locked cargo-fuzz --version 0.13.2`, and a C++ compiler.
 fuzz:
 	cargo run -p signxline-pdf --example fuzz_seeds
-	cd crates/signxline-pdf && for target in read anchor rewrite; do \
+	cd crates/signxline-pdf && for target in read anchor rewrite finish; do \
 		cargo +$(FUZZ_TOOLCHAIN) fuzz run $$target -- \
 			-max_total_time=$(FUZZ_SECONDS) -timeout=60 || exit 1; \
 	done

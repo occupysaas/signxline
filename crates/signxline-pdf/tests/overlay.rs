@@ -50,7 +50,7 @@ fn laid(value: &str, bold: bool, size: f32, area: Area) -> Laid {
 #[track_caller]
 fn text(page: u32, value: &str, area: Area) -> Drawn {
     let laid = laid(value, false, 12.0, area);
-    Drawn::Text { page, laid }
+    Drawn::Text { page, area, laid }
 }
 
 /// A PNG with one colour for each pixel.
@@ -334,6 +334,19 @@ fn only_links_without_a_border_can_stay() {
     }
 }
 
+/// A drawn page can be drawn on again, and it can use any tag for its content.
+#[test]
+fn tags_of_the_page_mean_nothing() {
+    let place = area(50.0, 50.0, 100.0, 40.0);
+    let content = "/SignxlineValues BMC 0 0 9 9 re f /SignxlineValues BMC EMC";
+    let doc = common::save_classic(common::document(&[page(content)]));
+    let first = draw(doc, &[text(1, "Ada", place)]);
+    let second = draw(first, &[text(1, "Bob", area(50.0, 150.0, 100.0, 40.0))]);
+    let pages = open(second).text().expect("the text");
+    let read: String = pages[0].glyphs.iter().map(|glyph| &*glyph.text).collect();
+    assert_eq!(read, "AdaBob");
+}
+
 /// Whatever state the content of a page leaves behind.
 #[test]
 fn the_page_never_hides_a_value() {
@@ -354,6 +367,8 @@ fn the_page_never_hides_a_value() {
         "/Fm Do",
         "0 0 1 rg 0 0 612 792 re f",
         "0 0 1 rg 0 0 612 792 re",
+        "0 0 9 9 re W",
+        "0 0 9 9 re W* q",
         "% a comment",
     ];
     for content in contents {
@@ -445,6 +460,7 @@ fn golden_per_tab_type() {
     let place = area(20.0, 10.0, 200.0, 40.0);
     let write = |value: &str, bold: bool| Drawn::Text {
         page: 1,
+        area: place,
         laid: laid(value, bold, 14.0, place),
     };
     let image = |png: Vec<u8>| Drawn::Image {
@@ -781,7 +797,22 @@ fn values_that_cannot_be_drawn() {
     let mut header = good.clone();
     // Its header says that it is 2^31 - 1 pixels wide.
     header[16..20].copy_from_slice(&[0x7F, 0xFF, 0xFF, 0xFF]);
+    // On the page, but not in the area of its tab.
+    let beside = |x: f32, y: f32| {
+        let mut laid = laid("Ada", false, 12.0, place);
+        laid.lines[0].x += x;
+        laid.lines[0].baseline += y;
+        Drawn::Text {
+            page: 1,
+            area: place,
+            laid,
+        }
+    };
     let bad = [
+        ("text left of its area", beside(-3.0, 0.0)),
+        ("text right of its area", beside(90.0, 0.0)),
+        ("text above its area", beside(0.0, -9.0)),
+        ("text below its area", beside(0.0, 38.0)),
         ("no PNG", image(place, b"GIF89a")),
         ("cut PNG", image(place, &good[..good.len() / 2])),
         ("huge PNG", image(place, &header)),
@@ -796,6 +827,7 @@ fn values_that_cannot_be_drawn() {
             "unknown font",
             Drawn::Text {
                 page: 1,
+                area: place,
                 laid: unknown,
             },
         ),
@@ -803,6 +835,7 @@ fn values_that_cannot_be_drawn() {
             "no glyph",
             Drawn::Text {
                 page: 1,
+                area: place,
                 laid: without_glyph,
             },
         ),
@@ -810,6 +843,7 @@ fn values_that_cannot_be_drawn() {
             "text over the edge",
             Drawn::Text {
                 page: 1,
+                area: place,
                 laid: moved,
             },
         ),
@@ -817,6 +851,7 @@ fn values_that_cannot_be_drawn() {
             "text without a place",
             Drawn::Text {
                 page: 1,
+                area: place,
                 laid: nowhere,
             },
         ),
@@ -824,6 +859,7 @@ fn values_that_cannot_be_drawn() {
             "infinite text",
             Drawn::Text {
                 page: 1,
+                area: place,
                 laid: huge,
             },
         ),
@@ -842,6 +878,7 @@ fn values_that_cannot_be_drawn() {
         assert_eq!(try_draw(blank(), &[value], &meta()), Err(error));
     }
     // Up to the edges is fine.
+    assert!(try_draw(blank(), &[beside(1.0, 1.0)], &meta()).is_ok());
     let whole = check(area(0.0, 0.0, 612.0, 792.0));
     assert!(try_draw(blank(), &[whole], &meta()).is_ok());
 }

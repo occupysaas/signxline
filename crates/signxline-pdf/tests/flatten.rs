@@ -151,6 +151,14 @@ fn set_outline(doc: &mut lopdf::Document, items: Vec<Dictionary>) -> Vec<ObjectI
     ids
 }
 
+/// A script with entries as an element of the structure has them.
+fn like_an_element() -> Dictionary {
+    let mut action = javascript();
+    action.set("P", 1);
+    action.set("K", 1);
+    action
+}
+
 type Hide = fn(&mut lopdf::Document);
 
 /// Each puts something active into a document, with `HIDDEN` in it, and a number of
@@ -398,6 +406,64 @@ const ACTIVE: &[(&str, u32, Hide)] = &[
         font.set("Custom", vec![Object::Array(vec![javascript().into()])]);
         common::add_resource(doc, 1, "Font", "F2", font);
     }),
+    ("outline that is written inside the catalog", 0, |doc| {
+        let item = dictionary! { "Title" => text("a"), "A" => like_an_element() };
+        catalog(doc).set("Outlines", dictionary! { "First" => item });
+    }),
+    ("item that is written inside an outline", 0, |doc| {
+        let ids = set_outline(doc, vec![Dictionary::new()]);
+        let item = dictionary! {
+            "Title" => text("a"), "A" => like_an_element(), "Custom" => text(HIDDEN),
+        };
+        let first = doc.get_dictionary_mut(ids[0]).expect("an item");
+        first.set("First", item.clone());
+        first.set("Next", item);
+    }),
+    ("script that looks like a part of the structure", 0, |doc| {
+        let parent = doc.add_object(dictionary! { "Type" => "StructElem", "S" => "P" });
+        let mut action = javascript();
+        action.set("Type", "StructElem");
+        action.set("P", parent);
+        action.set("K", 0);
+        let action = doc.add_object(action);
+        common::page_mut(doc, 1).set("PieceInfo", dictionary! { "App" => action });
+        add_annotation(doc, 1, link(dictionary! { "A" => action }));
+    }),
+    ("script as the place of a link", 0, |doc| {
+        add_annotation(doc, 1, link(dictionary! { "Dest" => like_an_element() }));
+        let action = doc.add_object(like_an_element());
+        add_annotation(doc, 1, link(dictionary! { "Dest" => action }));
+    }),
+    ("script as a named place", 0, |doc| {
+        let place = dictionary! { "D" => like_an_element() };
+        let names = vec![text("a"), like_an_element().into()];
+        let tree = dictionary! { "Names" => names };
+        catalog(doc).set(
+            "Dests",
+            dictionary! { "a" => like_an_element(), "b" => place },
+        );
+        catalog(doc).set("Names", dictionary! { "Dests" => tree });
+    }),
+    ("files under unknown keys", 2, |doc| {
+        let first = doc.add_object(Stream::new(Dictionary::new(), HIDDEN.into()));
+        let second = doc.add_object(Stream::new(Dictionary::new(), HIDDEN.into()));
+        let named = dictionary! { "UF" => text("a"), "EF" => dictionary! { "Other" => first } };
+        let files = doc.add_object(dictionary! { "Other" => second });
+        let typed = dictionary! { "Type" => "Filespec", "EF" => files };
+        let private = dictionary! { "A" => named, "B" => typed.clone(), "C" => typed };
+        common::page_mut(doc, 1).set("PieceInfo", private);
+    }),
+    ("PostScript", 0, |doc| {
+        let script = dictionary! { "Type" => "XObject", "Subtype" => "PS" };
+        let script = doc.add_object(Stream::new(script, HIDDEN.into()));
+        common::add_resource(doc, 1, "XObject", "P1", script);
+        let form = add_form(doc, UPRIGHT, "0 0 9 9 re f");
+        let dict = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+        let dict = &mut dict.expect("the form").dict;
+        dict.set("Subtype2", "PS");
+        dict.set("PS", script);
+        common::add_resource(doc, 1, "XObject", "P2", form);
+    }),
     ("attachment through a stream only", 1, |doc| {
         let file = dictionary! { "Type" => "EmbeddedFile" };
         let file = doc.add_object(Stream::new(file, HIDDEN.into()));
@@ -477,6 +543,9 @@ fn active_objects(doc: &lopdf::Document) -> Vec<String> {
         }
         if TYPES.contains(&name(b"Type")) {
             found.push(lossy(name(b"Type")));
+        }
+        if [name(b"Subtype"), name(b"Subtype2")].contains(&b"PS".as_slice()) {
+            found.push("PS".into());
         }
         if dict.has(b"Rect") && name(b"Subtype") != b"Link" {
             found.push(lossy(name(b"Subtype")));
@@ -580,6 +649,8 @@ fn links_work_as_before() {
         dictionary! { "Dests" => tree, "JavaScript" => script },
     );
     catalog(&mut doc).set("Dests", dictionary! { "old" => place() });
+    let base = dictionary! { "Base" => text("https://example.com/") };
+    catalog(&mut doc).set("URI", base);
     let web = doc.add_object(uri("https://example.com/a?b=c:d"));
     let targets = [
         dictionary! { "A" => web },
@@ -615,6 +686,89 @@ fn links_work_as_before() {
         .and_then(|catalog| flat.get_dict_in_dict(catalog, b"Names"));
     assert_eq!(names.expect("the names").len(), 1);
     assert!(flat.catalog().expect("the catalog").has(b"Dests"));
+    assert!(flat.catalog().expect("the catalog").has(b"URI"));
+}
+
+/// Without a base on the web, a relative address leads to a file beside the document.
+#[test]
+fn addresses_of_links() {
+    let web = Some("https://example.com/a/");
+    // The base, the address, and whether the link stays.
+    let table = [
+        (None, "http://example.com", true),
+        (None, "https://example.com/?a=b:c", true),
+        (None, "mailto:ada@example.com", true),
+        (None, "page.html", false),
+        (None, "../a.exe", false),
+        (None, "\\\\server\\share\\a.exe", false),
+        (None, "//server/share/a.exe", false),
+        (None, "ftp://example.com/a", false),
+        (None, "tel:+1", false),
+        (None, "file:///a", false),
+        (web, "page.html?a=b:c", true),
+        (web, "../a.exe", true),
+        (web, "\\\\server\\share\\a.exe", false),
+        (web, "a\\b", false),
+        (web, "file:///a", false),
+        (Some("file:///a/"), "page.html", false),
+        (Some("a/"), "page.html", false),
+        (Some("mailto:a"), "page.html", false),
+        (Some("\\\\server\\share"), "page.html", false),
+        (Some("file:///a/"), "https://example.com", true),
+    ];
+    for (base, address, stays) in table {
+        let mut doc = one_page();
+        if let Some(base) = base {
+            catalog(&mut doc).set("URI", dictionary! { "Base" => text(base) });
+        }
+        add_annotation(&mut doc, 1, link(dictionary! { "A" => uri(address) }));
+        let ids = set_outline(&mut doc, vec![dictionary! { "A" => uri(address) }]);
+        let flat = flat(&doc);
+        let links = flat.get_page_annotations(flat.get_pages()[&1]);
+        let item = flat.get_dictionary(ids[0]).expect("the item");
+        for holder in links.expect("the link").into_iter().chain([item]) {
+            assert_eq!(holder.has(b"A"), stays, "{base:?}, {address}");
+        }
+        let is_web = base.is_some_and(|base| base.starts_with("https:"));
+        assert_eq!(flat.catalog().expect("the catalog").has(b"URI"), is_web);
+    }
+}
+
+/// Small files in which many objects share a long list, so that looking at it for each of
+/// them takes far too long.
+#[test]
+fn shared_lists_are_not_read_without_end() {
+    const COUNT: usize = 5000;
+    let small = || Object::from(dictionary! { "X" => 1 });
+    type Holder = fn(ObjectId, ObjectId) -> Dictionary;
+    let shared: [(&str, Holder); 4] = [
+        ("AF", |list, _| dictionary! { "AF" => list }),
+        ("AA", |list, _| dictionary! { "AA" => list }),
+        (
+            "EF",
+            |list, _| dictionary! { "F" => text("a"), "EF" => list },
+        ),
+        ("OCGs", |list, layer| {
+            let rule = vec!["Or".into(), layer.into()];
+            dictionary! { "Type" => "OCMD", "OCGs" => list, "VE" => rule }
+        }),
+    ];
+    for (case, holder) in shared {
+        let mut doc = one_page();
+        let layer = common::add_layer(&mut doc, true);
+        let list = if matches!(case, "AA" | "EF") {
+            let entries = (0..COUNT).map(|at| (format!("K{at}"), small()));
+            doc.add_object(entries.collect::<Dictionary>())
+        } else {
+            let item = if case == "AF" { small() } else { layer.into() };
+            doc.add_object(vec![item; COUNT])
+        };
+        let holders = vec![Object::from(holder(list, layer)); COUNT];
+        let holders = doc.add_object(holders);
+        common::page_mut(&mut doc, 1).set("PieceInfo", dictionary! { "App" => holders });
+        let result = open(&doc).flatten().map(|_| ());
+        assert_eq!(result, Err(PdfError::TooComplex), "{case}");
+    }
 }
 
 /// Forms as appearances, with a line that shows which way is up.
@@ -686,6 +840,82 @@ fn fields_look_the_same() {
         assert!(!flat.catalog().expect("the catalog").has(b"AcroForm"));
         assert_eq!(active_objects(&flat), Vec::<String>::new());
     }
+}
+
+/// Annotations are shown with whatever state the page leaves, and flattened ones aren't.
+/// So a page that leaves something is refused.
+#[test]
+fn fields_look_the_same_whatever_the_page_leaves() {
+    let refused = Err(PdfError::CannotRewrite);
+    // What the page does, and the result.
+    let table = [
+        ("Q 1 0 0 rg", refused.clone()),
+        ("Q 0 0 50 50 re W n", refused.clone()),
+        ("Q 0.5 0 0 0.5 0 0 cm", refused.clone()),
+        ("Q /Clear gs", refused.clone()),
+        ("Q 3 Tr", refused.clone()),
+        ("q Q Q 0 0 50 50 re W n q", refused.clone()),
+        ("/OC /Hidden BDC", refused.clone()),
+        ("/P BMC q", refused.clone()),
+        ("/Open Do", refused.clone()),
+        ("/Nested Do", refused),
+        ("/OC /Hidden BDC EMC", Ok(())),
+        ("q 1 0 0 rg /Clear gs 0 0 50 50 re W n", Ok(())),
+        ("1 0 0 rg 0 0 50 50 re W", Ok(())),
+        ("0 0 50 50 re W*", Ok(())),
+    ];
+    for (content, expected) in table {
+        for has_field in [true, false] {
+            let mut doc = common::document(&[page(content)]);
+            let layer = common::add_layer(&mut doc, false);
+            let hidden = dictionary! { "Properties" => dictionary! { "Hidden" => layer } };
+            common::add_resource(&mut doc, 1, "Properties", "Hidden", layer);
+            let clear = dictionary! { "ca" => 0, "CA" => 0 };
+            common::add_resource(&mut doc, 1, "ExtGState", "Clear", clear);
+            if content.contains("Do") {
+                let open = add_form(&mut doc, UPRIGHT, "/OC /Hidden BDC");
+                let stream = doc.get_object_mut(open).and_then(Object::as_stream_mut);
+                stream.expect("the form").dict.set("Resources", hidden);
+                let nested = add_form(&mut doc, UPRIGHT, "/Open Do");
+                let inner = dictionary! { "XObject" => dictionary! { "Open" => open } };
+                let stream = doc.get_object_mut(nested).and_then(Object::as_stream_mut);
+                stream.expect("the form").dict.set("Resources", inner);
+                common::add_resource(&mut doc, 1, "XObject", "Open", open);
+                common::add_resource(&mut doc, 1, "XObject", "Nested", nested);
+            }
+            // A border isn't on a page image, so nothing can change it.
+            let style = dictionary! { "BS" => dictionary! { "W" => 2 } };
+            add_annotation(&mut doc, 1, link(style));
+            if has_field {
+                // The first path is small: a clip that waits for one would hide the second.
+                let content = "0 1 0 rg 0 0 99 99 re f 0 0 1 rg 300 400 200 200 re f";
+                let look = add_form(&mut doc, UPRIGHT, content);
+                common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+            }
+            let result = open(&doc).flatten().map(|_| ());
+            let expected = if has_field { expected.clone() } else { Ok(()) };
+            assert_eq!(result, expected, "{content}, field: {has_field}");
+            if has_field && expected.is_ok() {
+                // Without the border, which only the flattened file shows.
+                common::page_mut(&mut doc, 1)
+                    .get_mut(b"Annots")
+                    .and_then(Object::as_array_mut)
+                    .expect("the list")
+                    .remove(0);
+                assert_same_look(&doc, content);
+            }
+        }
+    }
+}
+
+/// An appearance that leaves a layer open would hide the ones after it.
+#[test]
+fn appearances_that_leave_a_layer_open() {
+    let mut doc = one_page();
+    let open_layer = add_form(&mut doc, UPRIGHT, "/P BMC 0 0 9 9 re f");
+    common::add_widget(&mut doc, 1, [100.0, 100.0, 200.0, 130.0], open_layer);
+    let result = open(&doc).flatten().map(|_| ());
+    assert_eq!(result, Err(PdfError::CannotRewrite));
 }
 
 /// An appearance without fonts of its own uses those of the page, and one that isn't
@@ -812,8 +1042,39 @@ fn annotation_without_appearance() {
         let mut doc = one_page();
         let note = dictionary! { "Subtype" => subtype, "Rect" => rect(9, 9, 40, 40) };
         add_annotation(&mut doc, 1, note);
-        let result = open(&doc).flatten().map(|flat| flat.pdfa_claim_removed);
+        let result = open(&doc).flatten().map(|flat| flat.claim_removed);
         assert_eq!(result, expected, "{subtype}");
+    }
+}
+
+/// Nobody knows where it is, so it can't be drawn. Only a hidden one is just removed.
+#[test]
+fn annotations_without_a_place() {
+    let field = Err(PdfError::FieldWithoutAppearance);
+    let other = Err(PdfError::AnnotationWithoutAppearance);
+    let bad: [Option<Object>; 5] = [
+        None,
+        Some(Object::Null),
+        Some(vec![1.into(), 2.into(), 3.into()].into()),
+        Some(vec![Object::from("a"), 2.into(), 3.into(), 4.into()].into()),
+        Some(text("a")),
+    ];
+    for (subtype, expected) in [("Widget", field), ("Stamp", other.clone()), ("Link", other)] {
+        for place in &bad {
+            for hidden in [false, true] {
+                let mut doc = one_page();
+                let flags = if hidden { 2 } else { 4 };
+                let id = annotation(&mut doc, subtype, dictionary! { "F" => flags });
+                let dict = doc.get_dictionary_mut(id).expect("the annotation");
+                dict.remove(b"Rect");
+                if let Some(place) = place {
+                    dict.set("Rect", place.clone());
+                }
+                let expected = if hidden { Ok(()) } else { expected.clone() };
+                let result = open(&doc).flatten().map(|_| ());
+                assert_eq!(result, expected, "{subtype}, {place:?}, hidden: {hidden}");
+            }
+        }
     }
 }
 
@@ -1044,6 +1305,28 @@ fn xmp(more: &str) -> String {
     )
 }
 
+/// Values have no tags, so a claim of PDF/UA isn't true any more either.
+#[test]
+fn pdfua_claim_is_gone() {
+    let ns = "http://www.aiim.org/pdfua/ns/id/";
+    let claim = format!(
+        "<rdf:Description rdf:about=\"\" xmlns:pdfuaid=\"{ns}\"><pdfuaid:part>1</pdfuaid:part>\
+         </rdf:Description>"
+    );
+    let both =
+        claim.clone() + "<rdf:Description xmlns:p='http://www.aiim.org/pdfa/ns/id/' p:part='3'/>";
+    for claim in [claim, both] {
+        let mut doc = one_page();
+        set_metadata(&mut doc, xmp(&claim).into_bytes());
+        let flat = flatten(&doc);
+        assert!(flat.claim_removed);
+        let flat = lopdf::Document::load_mem(&flat.bytes).expect("a readable file");
+        let left = String::from_utf8(metadata(&flat).expect("metadata")).expect("UTF-8");
+        assert!(!left.contains("part"), "{left}");
+        assert!(left.contains(DESCRIPTION), "{left}");
+    }
+}
+
 #[test]
 fn pdfa_claim_is_gone() {
     let ns = "http://www.aiim.org/pdfa/ns/id/";
@@ -1058,7 +1341,7 @@ fn pdfa_claim_is_gone() {
         let mut doc = one_page();
         set_metadata(&mut doc, xmp(claim).into_bytes());
         let flat = flatten(&doc);
-        assert!(flat.pdfa_claim_removed);
+        assert!(flat.claim_removed);
         let flat = lopdf::Document::load_mem(&flat.bytes).expect("a readable file");
         let left = String::from_utf8(metadata(&flat).expect("metadata")).expect("UTF-8");
         for word in ["part", "conformance"] {
@@ -1077,7 +1360,7 @@ fn pdfa_claim_is_gone() {
         let mut doc = one_page();
         set_metadata(&mut doc, xmp);
         let flat = flatten(&doc);
-        assert!(flat.pdfa_claim_removed);
+        assert!(flat.claim_removed);
         let flat = lopdf::Document::load_mem(&flat.bytes).expect("a readable file");
         let left = String::from_utf8(metadata(&flat).unwrap_or_default()).expect("UTF-8");
         assert!(!left.contains("conformance"), "{left}");
@@ -1087,7 +1370,7 @@ fn pdfa_claim_is_gone() {
     let mut doc = one_page();
     set_metadata(&mut doc, xmp("").into_bytes());
     let flat = flatten(&doc);
-    assert!(!flat.pdfa_claim_removed);
+    assert!(!flat.claim_removed);
     let flat = lopdf::Document::load_mem(&flat.bytes).expect("a readable file");
     assert_eq!(metadata(&flat), Some(xmp("").into_bytes()));
 }

@@ -624,7 +624,7 @@ fn finish(doc: &Document) -> String {
         }
         // Nothing is left to do.
         let again = written.flatten().map_err(|error| name(&error))?;
-        if again.attachments_removed != 0 || again.pdfa_claim_removed {
+        if again.attachments_removed != 0 || again.claim_removed {
             return Err("something was left in it".into());
         }
         Ok(written.draw(&values(&written), &FONTS, &meta()))
@@ -671,7 +671,11 @@ fn values(doc: &Document) -> Vec<Drawn> {
         let chain = FONTS.chain("Arial", false);
         let place = area(width / 4.0, width / 2.0);
         if let Ok(laid) = lay_out("Ada Lovelace", &chain, 12.0, place, &*FONTS) {
-            values.push(Drawn::Text { page, laid });
+            values.push(Drawn::Text {
+                page,
+                area: place,
+                laid,
+            });
         }
     }
     values

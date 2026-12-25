@@ -1404,6 +1404,7 @@ dependencies = [
  "lopdf",
  "png",
  "quick-xml",
+ "sha2",
  "signxline-core",
  "signxline-fonts",
  "thiserror",
