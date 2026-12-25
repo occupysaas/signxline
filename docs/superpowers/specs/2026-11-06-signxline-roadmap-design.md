@@ -548,9 +548,11 @@ WebForms APIs.
     the parser fuzzed in CI
   - sealed output validated by both pyHanko and the EU DSS validator in CI
   - an Adobe Reader check by hand at each release
-  - signing page budget: under 150 KB of gzipped JS/CSS and interactive
-    within 5 s on a Moto G-class profile with Fast-3G throttling
-    (Playwright/Lighthouse)
+  - signing page budget: under 150 KB of gzipped JS/CSS, a required check.
+    Interactive within 5 s on a Moto G-class profile with Fast-3G throttling
+    is a target, measured on hardware like production's and never a required
+    check (maintainer, 2026-12-24; see CONTRIBUTING.md, "Tests that depend on
+    speed")
 
 ## 10. Left to the builder
 

@@ -18,8 +18,8 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Email invitations over SMTP.
 - `createRecipientView`.
 - Playwright tests on mobile viewports and automated accessibility checks.
-- The performance budget from roadmap §9.1: under 150 KB of gzipped JS/CSS, and interactive within 5 s on a Moto G-class profile with Fast-3G throttling.
-- *Done when:* a Playwright signer completes an envelope's signing steps by email link and by embedded view on a 390×844 viewport, axe reports no WCAG 2.2 AA failures, and the signing page meets the performance budget above (design §1.1).
+- The performance budget from roadmap §9.1: under 150 KB of gzipped JS/CSS, a required check. Interactive within 5 s on a Moto G-class profile with Fast-3G throttling is a target, not a required check (see [CONTRIBUTING.md](../../CONTRIBUTING.md#tests-that-depend-on-speed)).
+- *Done when:* a Playwright signer completes an envelope's signing steps by email link and by embedded view on a 390×844 viewport, axe reports no WCAG 2.2 AA failures, and the signing page meets the size budget above (design §1.1).
 
 ## Out of scope
 

@@ -1,0 +1,20 @@
+name: Plan branch
+
+# The full checks of a plan's branch, on GitHub's machines instead of the
+# contributor's: every push to a `plan-*` branch runs all of `ci.yml`. In a
+# fork it does the same, once Actions are enabled there.
+on:
+  push:
+    branches: ["plan-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch replaces a run that hasn't finished.
+  group: plan-branch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml

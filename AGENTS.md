@@ -126,6 +126,22 @@ These rules apply to delegated agents as well as the controller. They
 change how often a run is checked. They don't change what must be tested
 or how accurately results are reported.
 
+## Where tests run
+
+Full suites run on GitHub Actions, not on the person's machine (maintainer,
+2026-12-24):
+
+- During a task, run `make lint` and that task's own tests, nothing more.
+- Review the task, then push the plan's branch (`plan-*`, never `main`) if
+  the person has allowed pushing. `.github/workflows/plan-branch.yml` runs
+  the full suites there. Go on with other work while they run.
+- Fix what fails on the same branch. Report results as for a local run: the
+  address of the run, each failed job and its actual failure. A job that was
+  cancelled or skipped has not passed.
+- A suite that no workflow runs yet still runs locally, once.
+- No test may fail because something was slow. CONTRIBUTING.md, "Tests that
+  depend on speed", has the rule.
+
 ## DocuSign
 
 Never observe a DocuSign account, service, web app or signing page without

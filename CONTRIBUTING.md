@@ -37,7 +37,7 @@ each platform. The server and its checks need none of it.
 | Command | What it does |
 |---------|--------------|
 | `make dev` | Runs the server with `examples/dev.yaml` |
-| `make test` | Runs all tests; PostgreSQL tests are skipped |
+| `make test` | Runs all tests; those that need PostgreSQL, S3 or Gotenberg are skipped, and it says so |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
@@ -65,6 +65,34 @@ and `make desktop-deny`.
 
 Test suites that run for more than a few minutes follow the etiquette in
 [`AGENTS.md`](AGENTS.md).
+
+### Where the full suites run
+
+The full suites take a lot of memory and processor time, so they run on
+GitHub Actions. While you work, run the tests of what you change, for example
+`cargo test -p signxline-core`. Pushing a branch named `plan-*` runs all of
+the CI workflow on it, in your fork too, once Actions are enabled there.
+Other branches get the same checks with their pull request.
+
+### Tests that depend on speed
+
+How long something takes depends on the processor, the memory and what else
+the machine is doing. So a test must never fail because something was slow:
+
+- **No required check has a time limit as its result.** That goes for
+  `make test` and the other suites, and for CI.
+- **Test a bound by what doesn't vary:** the bytes read, the rows, the number
+  of steps, the size of a file, or that input over a limit is refused.
+- **Measuring speed is optional.** Such a test is marked
+  `#[ignore = "speed: run by hand"]`, or has a command of its own that no
+  other command runs. It prints its figures and doesn't judge them. Locally
+  it helps to compare two versions while you make something faster.
+- **Real performance tests run on hardware like that of production,** with
+  nothing else running. Give the hardware with every figure you publish.
+
+Timeouts are something else. A test may check that a time limit of the server
+takes effect, that it isn't cut short, or that nothing hangs. Its own limit
+is then only there to end a test that hangs, so make it generous.
 
 ## How work is planned and built
 
@@ -134,10 +162,10 @@ Contributors work from a fork. Nobody pushes directly to this repository.
    stacked or partial pull requests, and don't plan for that in a spec or
    plan. Split the work into commits for review instead. Only the
    maintainer can ask for a split.
-3. Run `make lint`, `make deny` and `make test` (and `make test-pg` and
-   `make test-s3` when you touch storage), plus the relevant spike tests (see
-   `spikes/README.md`), and note the commands and results in the pull
-   request.
+3. Run `make lint`, `make deny` and the tests of what you changed, plus the
+   relevant spike tests (see `spikes/README.md`), and note the commands and
+   results in the pull request. The full suites run on GitHub, see
+   [Where the full suites run](#where-the-full-suites-run).
 4. Sign off every commit (see below).
 5. Open a pull request against `main` and complete the template, including
    the clean-room checklist. Write `Closes #<issue>` in it, so merging
