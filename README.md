@@ -342,13 +342,28 @@ it.
 - **Revoking a seal key.** `signxline keys rotate seal --account <id>`
   makes a new key, and files sealed with the old one stay good. If a key has
   leaked, add `--revoke`: the old key is on the revocation list at once and no
-  longer used. Use `--revoke --key <key-id>` to name a current or retired
-  internal key. Repeating that command is safe. Without the ID, each call
-  revokes the current key. With an operator certificate the ID is required,
-  and only the internal key is revoked. Contact the issuer to revoke the
-  operator certificate. Files sealed with a revoked key fail a
-  check, as nothing shows that they are older than the revocation. A file with a timestamp from before the
-  revocation still passes in some programs and not in others.
+  longer used. Without more, each call revokes the key in use. To revoke a
+  certain key, also one that was replaced before, use `--revoke --key <id>`,
+  which is safe to repeat. `signxline keys list seal --account <id>` shows
+  the IDs of all keys of an account, each with its certificate's serial
+  number, dates and state (in use, replaced or revoked), and `keys rotate
+  seal` prints the ID of the key that it replaced. With your own seal
+  certificate the ID is required, and only signxline's own key is revoked: ask
+  your certificate's issuer to revoke that one. Files sealed with a revoked
+  key fail a check, as nothing shows that they are older than the revocation.
+  A file with a timestamp from before the revocation still passes in some
+  programs and not in others.
+- **If a seal key can't be revoked.** The authority signs the revocation list,
+  so `--revoke` fails, and changes nothing, if the authority's private key can't
+  be opened: its row in the database is damaged, or the master key is lost, in
+  which case no command that needs the database works. **The leaked key then
+  stays in use.** Stop the workers, so that nothing more is sealed with it.
+  Restore the table `seal_authority`, or the whole database, from a backup, with
+  the master key that belongs to it, and run the command again. If there is no
+  such backup, no list can ever name the key. Then tell everybody who trusts the
+  authority's certificate (`keys export-ca`) to stop trusting it, which ends the
+  trust in all files sealed under it. To go on without waiting, set your own
+  seal certificate, which replaces all of signxline's keys.
 - **The clock and the revocation lists.** Lists are valid for 30 days and
   renewed weekly by an hourly job of the workers. If the clock was ahead and
   has been corrected, signxline makes no new seal certificate or list that
@@ -361,12 +376,15 @@ it.
   (PEM), or `seal.pkcs12_file` with `seal.pkcs12_password_file`, replace
   signxline's for all accounts: ECDSA P-256 or P-384, with the authorities
   between it and its root. `serve` doesn't start if they don't fit each other,
-  aren't for signing or aren't valid. A warning is logged from 60 days before
+  aren't for signing or aren't valid. It logs the chain and the issuer at which
+  that ends: if that issuer isn't a root, its certificate is missing in the
+  file. A warning is logged from 60 days before
   the end; after it no envelope can be completed. Restart to read new files.
   The certificate's issuer answers for revocation.
 - **Timestamps.** `seal.tsa_url` names an RFC 3161 timestamp authority and
-  `seal.tsa_ca_file` the certificates (PEM) to trust for it. It gets a hash of
-  the signature and nothing else. This is recommended: without a timestamp a
+  `seal.tsa_ca_file` the certificates (PEM) to trust for it. Each of
+  them needs to be an authority's, or `serve` doesn't start. The timestamp
+  authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
 

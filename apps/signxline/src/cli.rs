@@ -242,6 +242,11 @@ pub enum KeysCommand {
         #[command(subcommand)]
         key: RotateKey,
     },
+    /// Lists keys with their state. Prints no secret.
+    List {
+        #[command(subcommand)]
+        key: ListKey,
+    },
     /// Prints the certificate (PEM) of the authority that certifies the seal
     /// keys, for those who want to trust it.
     ExportCa {
@@ -259,6 +264,17 @@ pub enum KeysCommand {
     /// Makes new revocation lists with the present time, after a clock that
     /// was ahead has been corrected. Check this server's clock first.
     ResetCrl,
+}
+
+/// The keys `keys list` lists.
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKey {
+    /// All keys that signxline made to seal an account's finished files: ID,
+    /// serial number of the certificate, dates and state.
+    Seal {
+        #[arg(long)]
+        account: AccountId,
+    },
 }
 
 /// The keys `keys rotate` rotates.
@@ -512,15 +528,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
                             },
                     },
             } => {
-                let out = crate::seal::rotate(&app, account, revoke, key)
-                    .await
-                    .map_err(Failure::other)?;
-                for note in out.notes {
-                    eprintln!("{note}");
-                }
-                if !out.result.is_empty() {
-                    println!("{}", out.result);
-                }
+                let out = crate::seal::rotate(&app, account, revoke, key).await;
+                print_output(out.map_err(Failure::other)?);
+                Ok(())
+            }
+            Command::Keys {
+                command:
+                    KeysCommand::List {
+                        key: ListKey::Seal { account },
+                    },
+            } => {
+                let out = crate::seal::list(&app, account).await;
+                print_output(out.map_err(Failure::other)?);
                 Ok(())
             }
             Command::Keys {
@@ -553,6 +572,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } => Ok(()),
         }
     })
+}
+
+fn print_output(out: crate::seal::Output) {
+    for note in out.notes {
+        eprintln!("{note}");
+    }
+    if !out.result.is_empty() {
+        println!("{}", out.result);
+    }
 }
 
 /// Runs an `integration-key` command.

@@ -1,15 +1,18 @@
 //! An operator's own certificate and key, in place of those that signxline makes.
 
-use der::Decode;
+use der::asn1::BitString;
+use der::{Any, Decode, Encode, Sequence};
 use p12_keystore::Pkcs12Archive;
 use p256::pkcs8::EncodePrivateKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use time::OffsetDateTime;
+use webpki::EndEntityCert;
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
 use zeroize::Zeroizing;
 
+use crate::tsa::ALGORITHMS;
 use crate::{PrivateKey, SealIdentity};
 
 /// Why an operator's certificate can't be used. None of these shows anything of the files.
@@ -33,6 +36,11 @@ pub enum OperatorError {
         "the certificate is not for signing: its key usage has neither digitalSignature nor nonRepudiation"
     )]
     NotForSigning,
+    #[error(
+        "the authority {0} in the file did not sign the certificate below it, or did so with an \
+         algorithm that isn't supported"
+    )]
+    WrongIssuer(String),
     #[error("the certificate is valid only from {}", crate::keys::shown(*.0))]
     NotYetValid(OffsetDateTime),
     #[error("the certificate expired at {}", crate::keys::shown(*.0))]
@@ -98,18 +106,38 @@ impl SealIdentity {
         let validity = leaf.validity();
         let (not_before, not_after) = (time(validity.not_before), time(validity.not_after));
         // The authorities above it, without the root: whoever checks a signature has that one
-        // or doesn't trust it.
+        // or doesn't trust it. A name alone says little: an authority that got a new key keeps
+        // its name.
         let mut path = vec![own];
-        while let Some(next) = parsed.iter().enumerate().position(|(i, c)| {
-            let (above, below) = (
-                c.tbs_certificate(),
-                parsed[path[path.len() - 1]].tbs_certificate(),
-            );
-            above.subject() == below.issuer()
-                && above.subject() != above.issuer()
-                && !path.contains(&i)
-        }) {
-            path.push(next);
+        loop {
+            let below = path[path.len() - 1];
+            let issuer = parsed[below].tbs_certificate().issuer();
+            if parsed[below].tbs_certificate().subject() == issuer {
+                break;
+            }
+            let named: Vec<usize> = (0..parsed.len())
+                .filter(|i| parsed[*i].tbs_certificate().subject() == issuer && !path.contains(i))
+                .collect();
+            let signers = named
+                .iter()
+                .copied()
+                .filter(|i| has_signed(&certificates[*i], &certificates[below]));
+            let (roots, others): (Vec<usize>, Vec<usize>) = signers.partition(|i| {
+                let c = parsed[*i].tbs_certificate();
+                c.subject() == c.issuer()
+            });
+            // Several for one key: the one that is valid for longest.
+            let end = |i: &usize| {
+                let validity = parsed[*i].tbs_certificate().validity();
+                validity.not_after.to_unix_duration()
+            };
+            match others.into_iter().max_by_key(end) {
+                Some(next) => path.push(next),
+                None if roots.is_empty() && !named.is_empty() => {
+                    return Err(OperatorError::WrongIssuer(issuer.to_string()));
+                }
+                None => break,
+            }
         }
         let chain = path.iter().map(|&i| certificates[i].clone()).collect();
         Ok(SealIdentity {
@@ -119,6 +147,27 @@ impl SealIdentity {
             not_before,
             not_after,
         })
+    }
+
+    /// The names of the certificates in [`chain`](SealIdentity::chain).
+    pub fn path(&self) -> Vec<String> {
+        let names = self
+            .chain
+            .iter()
+            .filter_map(|der| Certificate::from_der(der).ok());
+        names
+            .map(|c| c.tbs_certificate().subject().to_string())
+            .collect()
+    }
+
+    /// The name of the issuer that the chain ends at, which isn't part of it.
+    pub fn ends_at(&self) -> String {
+        let last = self
+            .chain
+            .last()
+            .and_then(|der| Certificate::from_der(der).ok());
+        last.map(|c| c.tbs_certificate().issuer().to_string())
+            .unwrap_or_default()
     }
 
     /// Checks an operator's certificate against the clock.
@@ -131,6 +180,31 @@ impl SealIdentity {
             Ok(())
         }
     }
+}
+
+/// The parts of a certificate (RFC 5280 section 4.1), the signed one as the bytes it came as.
+#[derive(Sequence)]
+struct Signed {
+    content: Any,
+    _algorithm: Any,
+    signature: BitString,
+}
+
+/// Whether the key of the certificate `above` signed the certificate `below`.
+fn has_signed(above: &[u8], below: &[u8]) -> bool {
+    let above = CertificateDer::from(above);
+    let (Ok(above), Ok(below)) = (EndEntityCert::try_from(&above), Signed::from_der(below)) else {
+        return false;
+    };
+    let Ok(content) = below.content.to_der() else {
+        return false;
+    };
+    ALGORITHMS.iter().any(|algorithm| {
+        let signature = below.signature.raw_bytes();
+        above
+            .verify_signature(*algorithm, &content, signature)
+            .is_ok()
+    })
 }
 
 fn from_pkcs8(der: &[u8]) -> Result<PrivateKey, OperatorError> {

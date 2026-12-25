@@ -98,6 +98,8 @@ pub trait SealTx: Send {
     async fn seal_key_current(&mut self, account: AccountId)
     -> Result<Option<SealKey>, StoreError>;
     async fn seal_key(&mut self, id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
+    /// All keys of the account, the oldest first.
+    async fn seal_keys(&mut self, account: AccountId) -> Result<Vec<SealKey>, StoreError>;
     /// Hold the key against revocation through the final completion commit.
     async fn lock_seal_key(&mut self, id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
     /// The authority's keys that are in use, one per account.

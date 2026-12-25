@@ -305,7 +305,9 @@ async fn run(
         );
     }
     app.fonts()?;
-    app.seal()?.keys.warn_of_expiry();
+    let seal = app.seal()?;
+    seal.keys.log_operator();
+    seal.keys.warn_of_expiry();
     // The checks of the API roles, mail's among them. They return the TLS
     // configuration.
     let tls = if role == ServeRole::Worker {

@@ -21,7 +21,7 @@ use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert, aws_lc_rs as alg
 use x509_cert::Certificate;
 use x509_cert::attr::Attribute;
 use x509_cert::ext::Extensions;
-use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectKeyIdentifier};
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, SubjectKeyIdentifier};
 
 use crate::cms::{IssuerSerial, SIGNING_CERTIFICATE, SIGNING_CERTIFICATE_V2};
 use crate::cms::{SignedData, SigningCertificateV2};
@@ -63,6 +63,11 @@ impl fmt::Debug for Tsa {
 /// Why there is no timestamp. None of these names the authority's address.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum TsaError {
+    #[error(
+        "the certificate {0} can't be used as a root: it is not a CA or uses an unsupported key or \
+         critical extension"
+    )]
+    BadRoot(String),
     #[error("the timestamp authority can't be reached")]
     Unreachable,
     #[error("the timestamp authority took longer than 15 seconds")]
@@ -101,8 +106,13 @@ impl From<der::Error> for TsaError {
 }
 
 impl Tsa {
-    /// An authority at `url`, with a client that follows no redirect.
+    /// An authority at `url`, with a client that follows no redirect. Each of `roots` needs to
+    /// be one that a timestamp can chain to.
     pub fn new(url: Url, roots: Vec<Certificate>) -> Result<Tsa, TsaError> {
+        if let Some(bad) = roots.iter().find(|root| !is_root(root)) {
+            let name = bad.tbs_certificate().subject().to_string();
+            return Err(TsaError::BadRoot(name));
+        }
         let mut client = reqwest::Client::builder()
             .user_agent(concat!("signxline-seal/", env!("CARGO_PKG_VERSION")))
             .redirect(Policy::none())
@@ -417,7 +427,7 @@ type Algorithm = &'static dyn SignatureVerificationAlgorithm;
 
 /// The algorithms that a certificate or a token may be signed with: ECDSA, and RSA from 2048
 /// bits, with SHA-2.
-static ALGORITHMS: &[Algorithm] = &[
+pub(crate) static ALGORITHMS: &[Algorithm] = &[
     algorithms::ECDSA_P256_SHA256,
     algorithms::ECDSA_P384_SHA256,
     algorithms::ECDSA_P521_SHA256,
@@ -529,6 +539,27 @@ fn check_usage(certificate: &Certificate) -> Result<(), TsaError> {
         Ok(Some((true, usage))) if usage.0 == [rfc5280::ID_KP_TIME_STAMPING] => Ok(()),
         _ => Err(TsaError::WrongUsage),
     }
+}
+
+/// Whether [`check_chain`] can use `root`: it is an authority's, and `webpki` knows all of its
+/// critical extensions. Version 1 has no extensions and can't say whose it is.
+fn is_root(root: &Certificate) -> bool {
+    let tbs = root.tbs_certificate();
+    let authority = tbs.version() == x509_cert::Version::V1
+        || matches!(tbs.get_extension::<BasicConstraints>(), Ok(Some((_, b))) if b.ca);
+    let Ok(der) = root.to_der() else {
+        return false;
+    };
+    let Ok(key) = Any::encode_from(&tbs.subject_public_key_info().algorithm) else {
+        return false;
+    };
+    authority
+        && ALGORITHMS
+            .iter()
+            .any(|alg| alg.public_key_alg_id().as_ref() == key.value())
+        && (tbs.version() == x509_cert::Version::V1
+            || EndEntityCert::try_from(&CertificateDer::from(der.as_slice())).is_ok())
+        && anchor_from_trusted_cert(&CertificateDer::from(der)).is_ok()
 }
 
 /// Checks that the certificate `der` chains to one of `roots` at the time `at`.

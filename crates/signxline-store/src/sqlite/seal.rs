@@ -200,6 +200,19 @@ impl SealTx for SqliteTx {
             .transpose()
     }
 
+    async fn seal_keys(&mut self, account: AccountId) -> Result<Vec<SealKey>, StoreError> {
+        let sql = format!(
+            "SELECT {KEY_COLUMNS} FROM seal_key WHERE account_id = ?1 ORDER BY not_before, id"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(account.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(key_row)
+            .collect()
+    }
+
     async fn lock_seal_key(&mut self, id: SealKeyId) -> Result<Option<SealKey>, StoreError> {
         // BEGIN IMMEDIATE already excludes writers.
         self.seal_key(id).await

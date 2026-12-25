@@ -209,6 +209,11 @@ pub(super) async fn seal_key_replaced_and_revoked(store: Arc<dyn Store>) {
     };
     let revoked = tx.revoked_seal_certificates(authority.id).await.unwrap();
     assert_eq!(revoked, [entry(&k, 7), entry(&new, 9)]);
+    let mut ids = [k.id, new.id];
+    ids.sort_by_key(|id| id.to_string());
+    let all = tx.seal_keys(a).await.unwrap();
+    assert_eq!(all.iter().map(|k| k.id).collect::<Vec<_>>(), ids);
+    assert_eq!(tx.seal_keys(AccountId::new()).await.unwrap(), []);
     assert!(tx.insert_seal_key(&key(authority.id, a)).await.unwrap());
 }
 
