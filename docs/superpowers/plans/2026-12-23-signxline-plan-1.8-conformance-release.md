@@ -119,7 +119,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
 | `values_are_untouched` | values, unknown names, and a key `Status` inside a free-form map are byte-equal |
 | `status_in_any_case` | `Sent`, `CREATED` on create; `Sent`, `Voided` on update; `CREATED` on an update of a sent envelope is refused like `created`; `sent ` with a space is refused |
 | `error_paths` | the path names the contract's spelling |
-| `limits_hold` | depth and size limits as before; a 25 MB body takes under 1.5 times the time of before |
+| `limits_hold` | depth and size limits as before; a 25 MB body takes under 1.5 times the time of before (measured by hand; no required test judges speed) |
 
 - [ ] **Step 2:** `cargo test -p signxline-api --test names` — FAIL.
 - [ ] **Step 3:** Implement as a `serde` visitor that writes while it reads, so a

@@ -8,21 +8,40 @@
 //!
 //! Each value is written again in one form: without white space, its strings
 //! escaped in one way, then the fields of each object sorted by name. The two
-//! are the same if these texts are. Work is `n log n` for values of `n` bytes,
-//! and memory a fixed multiple of `n`: nothing here calls itself, and no part
-//! of a value is written again for each level it is nested in.
+//! are the same if these texts are. For values of `n` bytes this looks at a
+//! fixed multiple of `n` bytes, and at up to `log n` times as many to sort the
+//! names: comparing two names looks at no more than the shorter one. Memory is
+//! a fixed multiple of `n`. Nothing here calls itself, and no part of a value
+//! is written again for each level it is nested in.
 
 use std::ops::Range;
 
 use serde::de::IgnoredAny;
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes this thread has looked at to compare values, each as
+    /// often as it was looked at.
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` as looked at, in a test.
+fn look_at(bytes: usize) {
+    #[cfg(test)]
+    LOOKED_AT.set(LOOKED_AT.get() + bytes);
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
 /// Whether the JSON texts `a` and `b` hold the same value. Neither has two
 /// fields of the same name in one object.
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    look_at(a.len().min(b.len()));
     if a == b {
         return true;
     }
     let (a, b) = (compact(a), compact(b));
+    look_at(a.len().min(b.len()));
     // Sorting doesn't change the length.
     a == b || (a.len() == b.len() && sorted(&a) == sorted(&b))
 }
@@ -40,6 +59,7 @@ pub(crate) fn value(rest: &[u8]) -> Option<(&[u8], usize)> {
     let mut values = serde_json::Deserializer::from_slice(text).into_iter::<IgnoredAny>();
     values.next()?.ok()?;
     let end = values.byte_offset();
+    look_at(end);
     Some((&text[..end], colon + 1 + end))
 }
 
@@ -50,6 +70,7 @@ pub(crate) fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
     loop {
         at += memchr::memchr2(b'"', b'\\', bytes.get(at..)?)?;
         if bytes[at] == b'"' {
+            look_at(at + 1 - start);
             return Some(at + 1);
         }
         // The backslash and what it escapes.
@@ -59,6 +80,7 @@ pub(crate) fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// `json` without white space, and with each string escaped in one way.
 fn compact(json: &[u8]) -> Vec<u8> {
+    look_at(json.len());
     let mut out = Vec::with_capacity(json.len());
     let mut at = 0;
     while let Some(&byte) = json.get(at) {
@@ -91,13 +113,23 @@ fn compact(json: &[u8]) -> Vec<u8> {
 struct Object {
     /// Its braces are the first and the last byte of this.
     place: Range<usize>,
-    /// Its fields in [`Index::fields`], sorted by name.
+    /// Which of the fields that [`index`] gives are its own.
     fields: Range<usize>,
+}
+
+/// A name with its value.
+struct Field {
+    start: usize,
+    /// Kept, because looking for it again in each comparison would look at the
+    /// whole name each time.
+    name_end: usize,
+    end: usize,
 }
 
 /// What [`compact`] gave, with the fields of each object sorted by name and
 /// the commas between them left out.
 fn sorted(json: &[u8]) -> Vec<u8> {
+    look_at(json.len());
     let (objects, fields) = index(json);
     let mut out = Vec::with_capacity(json.len());
     // The parts still to write, the next one last.
@@ -106,12 +138,16 @@ fn sorted(json: &[u8]) -> Vec<u8> {
         end: json.len(),
     }]);
     while let Some(part) = parts.pop() {
-        let next = objects.partition_point(|object| object.place.start < part.start);
+        let next = objects.partition_point(|object| {
+            look_at(1);
+            object.place.start < part.start
+        });
         match objects.get(next) {
             Some(object) if object.place.start < part.end => {
                 out.extend_from_slice(&json[part.start..=object.place.start]);
                 parts.push(object.place.end - 1..part.end);
-                parts.extend(fields[object.fields.clone()].iter().rev().cloned());
+                let fields = fields[object.fields.clone()].iter();
+                parts.extend(fields.rev().map(|field| field.start..field.end));
             }
             _ => out.extend_from_slice(&json[part]),
         }
@@ -119,22 +155,22 @@ fn sorted(json: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The objects of two fields or more in the order they start in, and the
-/// places of their fields, each a name with its value.
-fn index(json: &[u8]) -> (Vec<Object>, Vec<Range<usize>>) {
+/// The objects of two fields or more in the order they start in, and their
+/// fields, those of each object sorted by name.
+fn index(json: &[u8]) -> (Vec<Object>, Vec<Field>) {
     let mut objects = Vec::new();
     let mut fields = Vec::new();
     // The open objects: where each starts, and its first name in `names`.
     let mut open: Vec<(usize, usize)> = Vec::new();
-    // Where the names of the open objects start, the innermost object's last.
-    let mut names: Vec<usize> = Vec::new();
+    // The names of the open objects, the innermost object's last.
+    let mut names: Vec<Range<usize>> = Vec::new();
     let mut at = 0;
     while let Some(&byte) = json.get(at) {
         match byte {
             b'"' => {
                 let end = string_end(json, at).unwrap_or(json.len());
                 if json.get(end) == Some(&b':') {
-                    names.push(at);
+                    names.push(at..end);
                 }
                 at = end;
                 continue;
@@ -147,10 +183,18 @@ fn index(json: &[u8]) -> (Vec<Object>, Vec<Range<usize>>) {
                 let own = &names[first..];
                 if own.len() > 1 {
                     let from = fields.len();
-                    // A field ends at the comma before the next one.
-                    fields.extend(own.windows(2).map(|two| two[0]..two[1] - 1));
-                    fields.push(own[own.len() - 1]..at);
-                    fields[from..].sort_by(|a, b| name(json, a).cmp(name(json, b)));
+                    fields.extend(own.iter().enumerate().map(|(i, name)| Field {
+                        start: name.start,
+                        name_end: name.end,
+                        // The comma before the next one, or the brace.
+                        end: own.get(i + 1).map_or(at, |next| next.start - 1),
+                    }));
+                    let name = |field: &Field| &json[field.start..field.name_end];
+                    fields[from..].sort_by(|a, b| {
+                        let (a, b) = (name(a), name(b));
+                        look_at(a.len().min(b.len()));
+                        a.cmp(b)
+                    });
                     objects.push(Object {
                         place: start..at + 1,
                         fields: from..fields.len(),
@@ -162,11 +206,9 @@ fn index(json: &[u8]) -> (Vec<Object>, Vec<Range<usize>>) {
         }
         at += 1;
     }
-    objects.sort_unstable_by_key(|object| object.place.start);
+    objects.sort_unstable_by_key(|object| {
+        look_at(1);
+        object.place.start
+    });
     (objects, fields)
-}
-
-fn name<'a>(json: &'a [u8], field: &Range<usize>) -> &'a [u8] {
-    let end = string_end(json, field.start).unwrap_or(field.end);
-    &json[field.start..end]
 }

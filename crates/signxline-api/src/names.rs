@@ -19,25 +19,32 @@
 //!   only are the same. Elsewhere only equal ones are: there the caller chose
 //!   them, and no reader takes one for the other.
 //!
-//! What the readers get therefore has no name twice in one object.
+//! What the readers get therefore has no name twice in one object, with one
+//! exception: a name without a text, which has half of a surrogate pair or is
+//! no UTF-8. It is equal to no other, so it can stay repeated. Every reader
+//! refuses such a name, so only an object that nobody reads can have it.
+//!
+//! Between two values, names are compared as they stand after this pass. So
+//! names that the contract doesn't have must be spelled alike there, even in
+//! an object of the contract: two values that differ only in the case of such
+//! a name are not the same, and the body is refused.
 //!
 //! A body without a repeat is read in one pass. At the first repeat the pass
 //! starts again, once, and now also shortens white space and compares. A value
 //! is compared when it ends, after the repeats inside it are gone. If it is the
 //! same as the first one, it is dropped and never looked at again; if not,
-//! reading ends. So comparing costs no more than a multiple of the body's
-//! length `n` in all, times `log n` for sorting names, however often names are
-//! repeated and however deep they are nested. Memory is
-//! a fixed multiple of `n`: at most about 13 in the worst bodies tried, and 12
-//! in those without a repeat.
+//! reading ends. So all comparing of a body of `n` bytes looks at a fixed
+//! multiple of `n` bytes, and sorting the names in it at up to `log n` times as
+//! many, however often names are repeated, however long they are and however
+//! deep they are nested. Memory is a fixed multiple of `n` too.
 //!
 //! This is a pass over the text and not a serde visitor. A visitor gets
 //! values, not their text, so it would write a number like `1.50` back in
 //! another form. It also couldn't skip a deeply nested field that nobody
-//! reads, which serde does. The pass checks no syntax, except
-//! that of a field it drops. It changes only names, each into another name, and
-//! white space, and drops only whole fields. So what is no JSON stays no JSON,
-//! and the parser that runs after it refuses it.
+//! reads, which serde does. The pass checks no syntax, except that of a
+//! field it drops. It changes only names, each into another name, and white
+//! space, and drops only whole fields. So what is no JSON stays no JSON, and
+//! the parser that runs after it refuses it.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -533,7 +540,7 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use serde_json::Value;
 
@@ -546,6 +553,7 @@ mod tests {
         DocumentRefs, DocumentsDefinition, EnvelopeDefinition, EnvelopeIdsRequest, EnvelopeUpdate,
     };
     use crate::recipients::{RecipientRef, RecipientsInput};
+    use crate::same::LOOKED_AT;
 
     /// `body` as an envelope definition, or none if it has a double.
     fn read(body: &str) -> Option<String> {
@@ -951,85 +959,220 @@ mod tests {
         );
     }
 
-    /// Bodies made to take long. The work grows with a body's size times its
-    /// logarithm; if it grew with the square of the size, some of these would
-    /// take minutes. To measure, run this alone with `--release` and
-    /// `--nocapture`, and `SIGNXLINE_TEST_BODY_MB=35`, about the largest body a
-    /// server takes by default.
-    #[test]
-    fn hostile_repeats_end_soon() {
-        let megabytes = std::env::var("SIGNXLINE_TEST_BODY_MB");
-        let megabytes: usize = megabytes.map_or(1, |mb| mb.parse().unwrap());
-        let size = megabytes * 1_000_000;
+    /// Gives `each` bodies made to take long, of `size` bytes or a little less,
+    /// with what each is and whether it is accepted.
+    fn hostile(size: usize, mut each: impl FnMut(&str, &str, bool)) {
+        let mut each = |what: &str, body: String, is_kept: bool| {
+            assert!(
+                (size / 10 * 9..=size).contains(&body.len()),
+                "{what}: {}",
+                body.len()
+            );
+            each(what, &body, is_kept);
+        };
         let twice = |a: &str, b: &str| format!(r#"{{"x":{a},"x":{b}}}"#);
+        // The fields `names`, and the same in the other order.
+        let turned = |names: Vec<String>| {
+            let object = |names: &mut dyn Iterator<Item = &String>| {
+                let mut object = "{".to_owned();
+                for name in names {
+                    object += &format!(r#""{name}":1,"#);
+                }
+                object.pop();
+                object + "}"
+            };
+            let there = object(&mut names.iter());
+            twice(&there, &object(&mut names.iter().rev()))
+        };
+
         let spaces = " ".repeat(size / 2);
-        let names: Vec<String> = (0..size / 24).map(|i| format!(r#""{i:08}":1"#)).collect();
-        let reversed: Vec<String> = names.iter().rev().cloned().collect();
-        let levels = size / 26;
-        let deep = [
-            format!("{}1{}", r#"{"a":1,"b":"#.repeat(levels), "}".repeat(levels)),
-            format!(
+        let short = r#","x":[1]"#.repeat((size / 2 - 16) / 8);
+        each(
+            "a long value and many short ones",
+            format!(r#"{{"x":[1{spaces}]{short}}}"#),
+            true,
+        );
+        each(
+            "many equal ones",
+            format!(r#"{{"x":1{}}}"#, r#","X":1"#.repeat((size - 7) / 6)),
+            true,
+        );
+        // `twice` adds 11 bytes.
+        let levels = (size / 32).ilog2();
+        let mut nested = "1".repeat((size >> levels) - 11);
+        for _ in 0..levels {
+            nested = twice(&nested, &nested);
+        }
+        each("repeats in repeats", nested, true);
+        // Each level compares again what is left of the long value.
+        let mut long = format!("[1{spaces}]");
+        drop(spaces);
+        let mut short = "[1]".to_owned();
+        while long.len() + short.len() + 11 <= size {
+            long = twice(&long, &short);
+            short = format!(r#"{{"x":{short}}}"#);
+        }
+        each("a long value on many levels", long, true);
+        let levels = (size - 16) / 24;
+        let body = twice(
+            &format!("{}1{}", r#"{"a":1,"b":"#.repeat(levels), "}".repeat(levels)),
+            &format!(
                 "{}1{}",
                 r#"{"b":"#.repeat(levels),
                 r#","a":1}"#.repeat(levels)
             ),
-        ];
-        let mut nested = "1".to_owned();
-        while nested.len() < size {
-            nested = twice(&nested, &nested);
-        }
-        // Each level compares again what is left of the long value.
-        let mut long = format!("[1{spaces}]");
-        let mut short = "[1]".to_owned();
-        while long.len() < size {
-            long = twice(&long, &short);
-            short = format!(r#"{{"x":{short}}}"#);
-        }
-        let lists = |space| format!("{}{space}{}", "[".repeat(size / 4), "]".repeat(size / 4));
-        let documents = |a, b| {
-            let text = "QUJD".repeat(size / 8);
-            format!(
-                r#"{{"documents":[{{"documentBase64":"{text}{a}"}}],"Documents":[{{"DocumentBase64":"{text}{b}"}}]}}"#
-            )
+        );
+        each("another order on each level", body, true);
+        let lists = |space| {
+            let levels = (size - 16) / 4;
+            format!("{}{space}{}", "[".repeat(levels), "]".repeat(levels))
         };
-        for (what, body, is_kept) in [
-            (
-                "a long value and many short ones",
-                format!(r#"{{"x":[1{spaces}]{}}}"#, r#","x":[1]"#.repeat(size / 16)),
-                true,
-            ),
-            (
-                "many equal ones",
-                format!(r#"{{"x":1{}}}"#, r#","X":1"#.repeat(size / 6)),
-                true,
-            ),
-            ("repeats in repeats", nested, true),
-            ("a long value on many levels", long, true),
-            (
-                "another order on each level",
-                twice(&deep[0], &deep[1]),
-                true,
-            ),
-            (
-                "many names in another order",
-                twice(
-                    &format!("{{{}}}", names.join(",")),
-                    &format!("{{{}}}", reversed.join(",")),
-                ),
-                true,
-            ),
-            ("lists in lists", twice(&lists(""), &lists(" ")), true),
-            ("two equal documents", documents("A", "A"), true),
-            ("two documents", documents("A", "B"), false),
+        each("lists in lists", twice(&lists(""), &lists(" ")), true);
+        let small = |object: &str| {
+            let count = (size / 2 - 16) / (object.len() + 1);
+            format!("[{}1]", format!("{object},").repeat(count))
+        };
+        let body = twice(&small(r#"{"":1,"a":1}"#), &small(r#"{"a":1,"":1}"#));
+        each("many small objects", body, true);
+
+        let names = |count: usize, start: &str| -> Vec<String> {
+            (0..count).map(|i| format!("{start}{i:08}")).collect()
+        };
+        each(
+            "many names in another order",
+            turned(names((size - 20) / 26, "")),
+            true,
+        );
+        let start = "z".repeat(1000);
+        each(
+            "names that start alike",
+            turned(names((size - 20) / 2026, &start)),
+            true,
+        );
+        // A quarter of the body is one name, in each of the two values.
+        let mut some = names((size / 4 - 20) / 13, "");
+        some.insert(0, "z".repeat(size / 4));
+        each("a long name among short ones", turned(some), true);
+
+        let document = "QUJD".repeat((size - 100) / 8);
+        for (what, a, b) in [
+            ("two equal documents", "A", "A"),
+            ("two documents", "A", "B"),
         ] {
-            assert!(body.len() >= size / 10 * 9, "{what}: {}", body.len());
+            let body = format!(
+                r#"{{"documents":[{{"documentBase64":"{document}{a}"}}],"Documents":[{{"DocumentBase64":"{document}{b}"}}]}}"#
+            );
+            each(what, body, a == b);
+        }
+    }
+
+    /// Comparing looks at no more than a fixed multiple of a body's bytes, times
+    /// the logarithm of its length for sorting. This counts them, because a time
+    /// would depend on the machine.
+    #[test]
+    fn hostile_repeats_take_bounded_work() {
+        let mut over = Vec::new();
+        for size in [20_000, 200_000] {
+            hostile(size, |what, body, is_kept| {
+                LOOKED_AT.set(0);
+                let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition);
+                let looked_at = LOOKED_AT.get();
+                assert_eq!(read.is_ok(), is_kept, "{what}");
+                let times = looked_at / body.len();
+                println!("{what}: {} bytes, each {times} times", body.len());
+                if looked_at > body.len() * (12 + body.len().ilog2() as usize) {
+                    over.push(format!("{what}: {} bytes, each {times} times", body.len()));
+                }
+            });
+        }
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    /// How long the same bodies take. To measure, run this alone with
+    /// `--release`, `--ignored` and `--nocapture`. The size is that of the
+    /// largest body a server takes by default; `SIGNXLINE_TEST_BODY_BYTES`
+    /// gives another.
+    #[test]
+    #[ignore = "speed: run by hand"]
+    fn hostile_repeats_speed() {
+        let size = std::env::var("SIGNXLINE_TEST_BODY_BYTES");
+        let size = size.map_or(140_858_709, |size| size.parse().unwrap());
+        hostile(size, |what, body, _| {
             let start = Instant::now();
             let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition);
             let took = start.elapsed();
+            drop(read);
             println!("{what}: {} bytes, {took:?}", body.len());
-            assert_eq!(read.is_ok(), is_kept, "{what}");
-            let most = Duration::from_secs(10) * u32::try_from(megabytes).unwrap();
-            assert!(took < most, "{what}: {took:?}");
+        });
+    }
+
+    /// A name without a text, such as half of a surrogate pair, isn't compared
+    /// with others, so it can stay repeated. No reader gets such an object: only
+    /// one that nobody reads can have it.
+    #[test]
+    fn a_name_without_a_text_is_read_by_nobody() {
+        fn is_read<T: RequestBody>(body: &[u8]) -> bool {
+            crate::json::parse_json::<T>(body).is_ok()
         }
+        for name in [&br"\ud800"[..], br"a\uDC00", b"\xff", b"Status\xff"] {
+            let twice = [b"{\"", name, b"\": 1, \"", name, b"\": 2}"].concat();
+            let within =
+                |before: &str, after: &str| [before.as_bytes(), &twice, after.as_bytes()].concat();
+            // Read by the parser, by the check of the refused fields, or both.
+            for (before, after) in [
+                ("", ""),
+                (r#"{"documents": ["#, "]}"),
+                (r#"{"recipients": "#, "}"),
+                (r#"{"recipients": {"signers": ["#, "]}}"),
+                (
+                    r#"{"recipients": {"signers": [{"recipientSignatureProviders": ["#,
+                    "]}]}}",
+                ),
+                (r#"{"workflow": "#, "}"),
+                (r#"{"customFields": "#, "}"),
+                (r#"{"customFields": {"textCustomFields": ["#, "]}}"),
+                (r#"{"eventNotification": "#, "}"),
+                (r#"{"eventNotification": {"eventData": "#, "}}"),
+            ] {
+                let body = within(before, after);
+                assert!(
+                    crate::fields::check_fields(&body).is_err()
+                        || !is_read::<EnvelopeDefinition>(&body),
+                    "{}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            for body in [&twice[..], &within(r#"{"signers": ["#, "]}")] {
+                assert!(!is_read::<RecipientsInput>(body));
+                assert!(!is_read::<RecipientsInput<RecipientRef>>(body));
+            }
+            assert!(!is_read::<ConfigInput>(&twice));
+            assert!(!is_read::<ConfigInput>(&within(r#"{"eventData": "#, "}")));
+            assert!(!is_read::<DisclosureInput>(&twice));
+            assert!(!is_read::<CustomFieldsInput>(&twice));
+            assert!(!is_read::<DocumentsDefinition>(&twice));
+            assert!(!is_read::<DocumentRefs>(&twice));
+            assert!(!is_read::<EnvelopeUpdate>(&twice));
+            assert!(!is_read::<EnvelopeIdsRequest>(&twice));
+            assert!(!is_read::<FoldersRequest>(&twice));
+            // Nobody reads these: of the second, only that it is there.
+            for before in [r#"{"madeUp": "#, r#"{"brandId": "#] {
+                let body = within(before, "}");
+                assert!(crate::fields::check_fields(&body).is_ok());
+                assert!(is_read::<EnvelopeDefinition>(&body));
+            }
+        }
+    }
+
+    /// Between two values, names that the contract doesn't know are compared as
+    /// they are spelled, also in an object of the contract.
+    #[test]
+    fn unknown_names_differ_by_case_between_values() {
+        assert!(read(r#"{"documents": [{"MADEUP": 1, "madeUp": 1}]}"#).is_some());
+        let twice =
+            |a, b| format!(r#"{{"documents": [{{"{a}": 1}}], "Documents": [{{"{b}": 1}}]}}"#);
+        assert!(read(&twice("madeUp", "madeUp")).is_some());
+        assert!(read(&twice("madeUp", "MADEUP")).is_none());
+        assert!(read(&twice("name", "NAME")).is_some());
     }
 }

@@ -1269,14 +1269,23 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   has no such field. In a map whose keys the caller chooses, and below a
   field the contract doesn't have, only exactly equal names are. This holds
   in fields that nobody reads too. The error is that of a body that is no
-  valid JSON, and quotes no value.
+  valid JSON, and quotes no value. Two exceptions, decided by the maintainer
+  on 2026-12-24:
+  - Between two values, names that the contract doesn't know are compared as
+    they are spelled. So a request is refused if two values differ only in
+    the case of such a name, which is the safe side.
+  - A name without a text (half of a surrogate pair, or no valid UTF-8) can
+    stay repeated. Every reader refuses such a name, so only an object that
+    nobody reads can have one.
 - **Rationale:** The published how-to code only works if such names are
-  taken. What comes out of that one place has each name once, and every
-  reader reads that: the probe of refused fields, the log of ignored ones
-  and the parser. So a check and its use still can't see different values,
-  and which of the equal ones is kept doesn't matter. Comparing takes time
-  in proportion to `n log n` for a body of `n` bytes, and memory in
-  proportion to `n`, however often names repeat and however deep.
+  taken. What comes out of that one place has each name once, but for the
+  second exception, and every reader reads that: the probe of refused
+  fields, the log of ignored ones and the parser. So a check and its use
+  still can't see different values, and which of the equal ones is kept
+  doesn't matter. For a body of `n` bytes, comparing looks at a fixed
+  multiple of `n` bytes, and at up to `log n` times as many to sort names,
+  however often names repeat, however long they are and however deep. Memory
+  is a fixed multiple of `n`.
 
 ## D-0181: The envelope's status in a request matches in any case
 
