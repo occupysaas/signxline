@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-api"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-connect"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-convert"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-oauth"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -2015,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-store"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "object_store",
