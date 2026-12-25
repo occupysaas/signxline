@@ -480,6 +480,14 @@ fn added_flag(v: &Value, key: &str) -> Result<bool, StoreError> {
     }
 }
 
+/// A number that rows written before it was added do not have: none there.
+fn added_u32(v: &Value, key: &str) -> Result<Option<u32>, StoreError> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(_) => opt_u32(v, key),
+    }
+}
+
 fn opt_u32(v: &Value, key: &str) -> Result<Option<u32>, StoreError> {
     match field(v, key)? {
         Value::Null => Ok(None),
@@ -548,6 +556,8 @@ pub(crate) fn props_to_json(p: &TabProps) -> Result<Value, StoreError> {
         "maxLength": p.max_length,
         "numerical": p.numerical.as_ref().map(numerical_to_json),
         "fromField": p.from_field,
+        "unscaledWidth": p.unscaled.map(|(width, _)| width),
+        "unscaledHeight": p.unscaled.map(|(_, height)| height),
     }))
 }
 
@@ -592,6 +602,7 @@ pub(crate) fn props_from_json(v: &Value) -> Result<TabProps, StoreError> {
         max_length: opt_u32(v, "maxLength")?,
         numerical,
         from_field: added_flag(v, "fromField")?,
+        unscaled: added_u32(v, "unscaledWidth")?.zip(added_u32(v, "unscaledHeight")?),
     })
 }
 
@@ -771,6 +782,7 @@ mod tests {
                 negative_format: NEGATIVE_FORMATS[2],
             }),
             from_field: true,
+            unscaled: Some((80, 60)),
         }
     }
 
@@ -783,8 +795,10 @@ mod tests {
         let empty = TabProps::default();
         let mut stored = props_to_json(&empty).unwrap();
         assert!(props_from_json(&stored).unwrap() == empty);
-        // As rows were written before the flag was added.
-        stored.as_object_mut().unwrap().remove("fromField");
+        // As rows were written before these were added.
+        for key in ["fromField", "unscaledWidth", "unscaledHeight"] {
+            assert!(stored.as_object_mut().unwrap().remove(key).is_some());
+        }
         assert!(props_from_json(&stored).unwrap() == empty);
     }
 

@@ -2601,3 +2601,49 @@ async fn callers_value_outlives_a_fields() {
         assert_eq!(tabs_of(&e, id).await[0].value, kept);
     }
 }
+
+/// The size of an `initialHere` comes from its unscaled one: an echo
+/// changes nothing, and a dimension left out stays.
+#[tokio::test]
+async fn initial_here_size_stays() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut plain = fixed("10", "20");
+    plain["width"] = json!("80");
+    plain["height"] = json!("60");
+    let mut scaled = plain.clone();
+    scaled["scaleValue"] = json!("1.5");
+    let tabs = json!({"initialHereTabs": [plain, scaled]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    let sizes = async || -> Vec<(u32, u32)> {
+        let rows = tabs_of(&e, id).await;
+        let positions = rows.iter().map(|t| t.position.unwrap());
+        positions.map(|p| (p.width, p.height)).collect()
+    };
+    assert_eq!(sizes().await, [(80, 60), (120, 90)]);
+    for _ in 0..2 {
+        let read = get_tabs(&e, &token, id, "1").await;
+        let (_, got) = put_tabs(&e, &token, id, "1", &read).await;
+        assert_eq!(codes(&got, "initialHereTabs"), vec!["", ""]);
+        assert_eq!(sizes().await, [(80, 60), (120, 90)]);
+    }
+    let ids: Vec<_> = tabs_of(&e, id).await.iter().map(|t| t.tab_id).collect();
+    for (change, expected) in [
+        (json!({"width": "90"}), [(90, 60), (135, 90)]),
+        (json!({"height": "30"}), [(90, 30), (135, 45)]),
+        (json!({"scaleValue": "2"}), [(180, 60), (180, 60)]),
+        // The width it has, beside a new scale: the width is unchanged.
+        (
+            json!({"width": "180", "scaleValue": "1"}),
+            [(90, 30), (90, 30)],
+        ),
+    ] {
+        let items: Vec<Value> = ids.iter().map(|t| by_id(t, change.clone())).collect();
+        let (_, got) = put_tabs(&e, &token, id, "1", &json!({"initialHereTabs": items})).await;
+        assert_eq!(codes(&got, "initialHereTabs"), vec!["", ""]);
+        assert_eq!(sizes().await, expected, "{change}");
+    }
+}

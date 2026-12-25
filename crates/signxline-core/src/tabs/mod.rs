@@ -415,7 +415,7 @@ pub fn default_size(
     sent: (Option<u32>, Option<u32>),
 ) -> Option<(u32, u32)> {
     let scale = scale.unwrap_or(1.0);
-    let scaled = |v: u32| px(f64::from(v) * scale);
+    let scaled = |v: u32| scaled_px(v, scale);
     let line = line_height(size);
     let (w, h) = sent;
     match t {
@@ -426,6 +426,22 @@ pub fn default_size(
         TabType::Note => Some((w.unwrap_or(200), h.unwrap_or(3 * line))),
         _ => Some((w.unwrap_or(120), h.unwrap_or(line))),
     }
+}
+
+/// `v` times `scale`, rounded half away from zero. Computed on the decimal
+/// digits of the scale (the shortest that name the number, so those of a
+/// checked `scaleValue`): in binary, 50 × 0.57 is a little less than 28.5.
+fn scaled_px(v: u32, scale: f64) -> u32 {
+    let exact = || {
+        let text = scale.to_string();
+        let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+        let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
+        let unit = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+        let twice = digits.checked_mul(2 * u128::from(v))?.checked_add(unit)?;
+        u32::try_from(twice / unit.checked_mul(2)?).ok()
+    };
+    // A scale outside the checked range may not fit.
+    exact().unwrap_or_else(|| px(f64::from(v) * scale))
 }
 
 /// A computed size rounded to whole pixels, kept within `u32`.
@@ -753,6 +769,9 @@ pub struct TabProps {
     pub tooltip: String,
     /// Kept for `signHere` and `initialHere` only.
     pub scale_value: Option<f64>,
+    /// `initialHere`: its size before `scaleValue`, which a change of
+    /// either is computed from.
+    pub unscaled: Option<(u32, u32)>,
     /// `signHere`, `initialHere`.
     pub optional: Option<bool>,
     /// `checkbox`.
@@ -782,6 +801,7 @@ impl fmt::Debug for TabProps {
             .field("name", &Len(&self.name))
             .field("tooltip", &Len(&self.tooltip))
             .field("scale_value", &self.scale_value)
+            .field("unscaled", &self.unscaled)
             .field("optional", &self.optional)
             .field("selected", &self.selected)
             .field("group_name", &Len(&self.group_name))
@@ -954,6 +974,9 @@ pub fn check_tab(
         SizeRule::ScaleOnly | SizeRule::NoSize => (None, None),
     };
     let size = default_size(tab_type, props.font_size, props.scale_value, sent);
+    if tab_type == TabType::InitialHere {
+        props.unscaled = default_size(tab_type, None, None, sent);
+    }
 
     let value = if tab_type == TabType::List {
         props.list_items = list_items(&input.list_items, &at)?;

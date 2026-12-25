@@ -109,7 +109,13 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or at completion, `numerical` and `list`): 120 × one line height.
   - The line height is `ceil(1.5 × fontSize)`, with a `fontSize` of 11 when
     none is sent, so 17 pixels by default.
-  - A size times `scaleValue` is rounded once, half away from zero. A tab
+  - A size times `scaleValue` is rounded once, half away from zero, on
+    their exact decimal values: 50 at 0.57 is 28.5 and so 29. The unscaled
+    size of an `initialHere` is kept beside the scaled one, which is what
+    reads answer. A `PUT` that changes one of `width`, `height` and
+    `scaleValue` starts from the unscaled size and keeps what it does not
+    send; a `width` or `height` equal to the answered one counts as
+    unchanged, so a read sent back leaves the size as it is. A tab
     made from a form field keeps the size of its widget (D-0147).
 - **Rationale:** The public pages give no sizes, so these are signxline's:
   room for a signature or a line of text at the default font. They live in

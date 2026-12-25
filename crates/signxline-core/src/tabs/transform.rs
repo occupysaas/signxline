@@ -540,6 +540,9 @@ fn one_tab(
         check_tab(tab_type, &input, &ctx).map_err(|e| field_error(e, tab_type, index, &[]))?;
     tab.width = Some(width);
     tab.height = Some(height);
+    if tab_type == TabType::InitialHere {
+        tab.props.unscaled = Some((width, height));
+    }
     Ok(tab)
 }
 

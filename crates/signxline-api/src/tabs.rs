@@ -3430,10 +3430,22 @@ impl Put<'_> {
             input.y_position = None;
         }
         if t == TabType::InitialHere {
-            // Its stored size is scaled already: sized again from what is
-            // sent only.
-            input.width = item.input.width.clone();
-            input.height = item.input.height.clone();
+            // Its stored size is scaled already: sized again from the one
+            // before the scale.
+            // READING: a dimension sent as it is answered is unchanged, so
+            // that an echo of a read keeps the size.
+            let unscaled = shown.props.unscaled;
+            let side = |sent: &Option<String>, shown: Option<u32>, unscaled: Option<u32>| {
+                let echo = sent.as_deref().and_then(|s| s.parse().ok()) == shown;
+                match sent {
+                    Some(s) if !s.is_empty() && !(echo && unscaled.is_some()) => sent.clone(),
+                    _ => unscaled.map(|n| n.to_string()),
+                }
+            };
+            let (width, height) = shown.size.unzip();
+            let (old_width, old_height) = unscaled.unzip();
+            input.width = side(&item.input.width, width, old_width);
+            input.height = side(&item.input.height, height, old_height);
         }
         let tab = self.check_raw(t, &input, item.index).map_err(tab_error)?;
         let (width, height) = new_size(t, &tab, &item.input, shown.size)?;
