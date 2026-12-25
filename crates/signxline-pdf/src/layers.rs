@@ -180,6 +180,7 @@ fn has_automatic_states(source: Source<'_>, view: &Dictionary, off: &HashSet<Obj
     let rules = list(source, view, b"AS").iter();
     rules.filter_map(|rule| as_dict(file, rule)).any(|rule| {
         let categories = names(source, rule, b"Category");
+        // ISO 32000-1, Table 103 defaults to an empty list.
         ids(source, rule, b"OCGs").any(|id| {
             if !work.spend(categories.len().saturating_mul(ENTRY)) {
                 return false;

@@ -56,7 +56,7 @@ const MAX_CONTENT: usize = 128 * 1024 * 1024;
 
 /// How many nodes of the page tree are looked at for inherited resources. lopdf
 /// doesn't find pages that are deeper.
-const MAX_TREE_DEPTH: usize = 257;
+pub(crate) const MAX_TREE_DEPTH: usize = 257;
 
 /// References above this number don't push up the numbers of new objects, which
 /// other viewers may not load then.
@@ -131,15 +131,15 @@ pub(crate) struct Flat {
 /// objects, and can find other versions of them than before. A comparison would
 /// be with a document that nobody has seen. So an object that the file's own list
 /// lacks is written after its end: hayro has it only after a repair.
-struct Watched {
-    pdf: Pdf,
+pub(crate) struct Watched {
+    pub(crate) pdf: Pdf,
     mark: ObjectIdentifier,
     /// Whether the file was repaired to open it. hayro does it only once.
     was_repaired: bool,
 }
 
 impl Watched {
-    fn open(bytes: &[u8]) -> Result<Watched, PdfError> {
+    pub(crate) fn open(bytes: &[u8]) -> Result<Watched, PdfError> {
         // Each `RandomState` has other keys. A file that knew the number could
         // have it in its own list.
         let random = RandomState::new().hash_one(0);
@@ -163,7 +163,7 @@ impl Watched {
     }
 
     /// An error if the file was repaired after it was opened.
-    fn check(&self) -> Result<(), PdfError> {
+    pub(crate) fn check(&self) -> Result<(), PdfError> {
         require(self.has_mark() == self.was_repaired)
     }
 }
@@ -390,16 +390,16 @@ impl PageStreams {
 }
 
 /// Finds the whole resource dictionary of a page, which hayro doesn't give.
-struct ResourceFinder<'a> {
-    xref: &'a XRef,
+pub(crate) struct ResourceFinder<'a> {
+    pub(crate) xref: &'a XRef,
     /// Many pages can share a parent with a long list of kids.
-    nodes: HashMap<ObjRef, Option<Dict<'a>>>,
+    pub(crate) nodes: HashMap<ObjRef, Option<Dict<'a>>>,
 }
 
 impl<'a> ResourceFinder<'a> {
     /// Follows `/Parent`, and then makes sure that it led to the resources that
     /// hayro inherited on its way down.
-    fn find(&mut self, page: &Page<'a>) -> Result<Dict<'a>, PdfError> {
+    pub(crate) fn find(&mut self, page: &Page<'a>) -> Result<Dict<'a>, PdfError> {
         let mut found = Dict::empty();
         let mut node = page.raw().clone();
         for _ in 0..MAX_TREE_DEPTH {

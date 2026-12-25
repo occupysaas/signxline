@@ -16,7 +16,7 @@ use crate::{
 
 /// An open PDF with at least one page.
 pub struct Document {
-    data: PdfData,
+    pub(crate) data: PdfData,
     pages: Vec<PageInfo>,
 }
 

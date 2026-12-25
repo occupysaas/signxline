@@ -238,6 +238,7 @@ is included when `certificate=true` and that the default is `false`.
   direct target), and layers with the states of the document's default view.
 - **What is not:** page labels, further layer views and automatic layer states,
   and tags for screen readers. Each document's own sealed file keeps its tags.
+  The combined file does not keep output intents from the catalog or pages.
 - A document whose visible layers depend on more than its default view is
   refused at the send, since a reader could show something else than was
   signed.
