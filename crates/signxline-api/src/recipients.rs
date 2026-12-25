@@ -1535,6 +1535,11 @@ fn update_one(
                     }
                     Err(e) => Some(e),
                 },
+                // One who has acted (Plan 1.5 spec §4.3); any other refusal keeps
+                // its code.
+                Err(ApiError::EnvelopeInvalidStatus) if !row.status.is_unacted() => {
+                    Some(ApiError::RecipientUpdateFailed)
+                }
                 Err(e) => Some(e),
             }
         }

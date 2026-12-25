@@ -237,7 +237,7 @@ async fn sent(e: &Rest) -> EnvelopeId {
         "documents": [{
             "documentId": "1",
             "name": "a.pdf",
-            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+            "documentBase64": STANDARD.encode(common::pdf_noting("x")),
         }],
         "recipients": {"signers": [signer("1"), signer("2")]},
     });

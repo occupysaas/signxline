@@ -33,7 +33,7 @@ async fn the_clean_up_covers_signing() {
         "documents": [{
             "documentId": "1",
             "name": "a.pdf",
-            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+            "documentBase64": STANDARD.encode(common::pdf_noting("x")),
         }],
         "recipients": {"signers": [{
             "recipientId": "1", "name": "Ben", "email": "ben@example.test",
@@ -93,7 +93,7 @@ async fn a_worker_finds_a_lost_lock() {
         "documents": [{
             "documentId": "1",
             "name": "a.pdf",
-            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+            "documentBase64": STANDARD.encode(common::pdf_noting("x")),
         }],
         "recipients": {"signers": [{
             "recipientId": "1", "name": "Ben", "email": "ben@example.test",
@@ -165,7 +165,7 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
         "documents": [{
             "documentId": "1",
             "name": "a.pdf",
-            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+            "documentBase64": STANDARD.encode(common::pdf_noting("x")),
         }],
         "recipients": {"signers": [{
             "recipientId": "1", "name": "Ben", "email": "ben@example.test",

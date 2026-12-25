@@ -70,7 +70,7 @@ async fn send(e: &Rest, code: &str, client_user: Option<&str>) -> String {
         "documents": [{
             "documentId": "1",
             "name": "a.pdf",
-            "documentBase64": STANDARD.encode("%PDF-1.7 x"),
+            "documentBase64": STANDARD.encode(common::pdf_noting("x")),
         }],
         "recipients": {"signers": [{
             "recipientId": "1", "name": NAME, "email": ADDRESS, "accessCode": code,
