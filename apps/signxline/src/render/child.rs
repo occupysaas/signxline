@@ -3,8 +3,8 @@
 //! It reads no configuration and opens no store. Before it reads its
 //! request it sets a panic hook that prints nothing, blocks the signals that
 //! ask a process to stop, asks to be killed when
-//! its parent dies, checks that its parent is still the one that started
-//! it, forbids new privileges and sets its resource limits. Then it reads
+//! its parent dies, closes what it inherited beside its pipes, checks that
+//! its parent is still the one that started it, forbids new privileges and sets its resource limits. Then it reads
 //! one request from stdin, runs its calls in order on one document, stops
 //! at the first error, writes `{"done": true}` and exits 0. It starts no
 //! thread, runs no async runtime and installs no signal handler, so
@@ -77,6 +77,9 @@ fn setup(args: &ChildArgs) -> Result<(), u8> {
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
         .map_err(|_| EXIT_SETUP)?;
 
+    #[cfg(target_os = "linux")]
+    close_inherited().map_err(|_| EXIT_SETUP)?;
+
     #[cfg(unix)]
     if !parent_is(args.parent) {
         return Err(EXIT_ORPHANED);
@@ -108,6 +111,27 @@ fn block_stop_signals() -> nix::Result<()> {
         .thread_block()
 }
 
+/// Closes every descriptor but stdin, stdout and stderr. The server's own
+/// close by themselves (`O_CLOEXEC`), but one that whoever started the
+/// server left open passes on. It runs before the child opens anything.
+#[cfg(target_os = "linux")]
+fn close_inherited() -> io::Result<()> {
+    let mut open = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let name = entry?.file_name();
+        let fd = name.to_str().and_then(|n| n.parse::<i32>().ok());
+        open.push(fd.ok_or(io::ErrorKind::InvalidData)?);
+    }
+    for fd in open.into_iter().filter(|fd| *fd > 2) {
+        match nix::unistd::close(fd) {
+            // The directory just read is among them, and closed already.
+            Ok(()) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Whether the parent is still the process the arguments name.
 #[cfg(unix)]
 fn parent_is(parent: u32) -> bool {
@@ -135,8 +159,11 @@ fn set_limits(args: &ChildArgs) -> rustix::io::Result<()> {
         },
     )?;
     setrlimit(Resource::Fsize, both(0))?;
+    // It holds three pipes, and opens no file or socket and starts no
+    // process or thread, also if a document takes the parser over.
+    setrlimit(Resource::Nofile, both(3))?;
+    setrlimit(Resource::Nproc, both(0))?;
     setrlimit(Resource::Core, both(0))?;
-    setrlimit(Resource::Nofile, both(16))?;
     Ok(())
 }
 

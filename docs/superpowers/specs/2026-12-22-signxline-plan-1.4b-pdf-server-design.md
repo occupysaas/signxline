@@ -1191,11 +1191,14 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
   its children too (Ctrl-C, systemd); on Linux, asks to
   be killed when its parent dies (`PR_SET_PDEATHSIG`), then checks that
   `getppid()` is still the process ID the parent passed as an argument and
-  exits at once if not (the parent died before the `prctl`), and sets
+  exits at once if not (the parent died before the `prctl`), closes every
+  descriptor it inherited beside stdin, stdout and stderr, and sets
   `PR_SET_NO_NEW_PRIVS`; sets its resource limits, soft and hard alike so
   they cannot be raised: `RLIMIT_AS` (memory), `RLIMIT_CPU` (CPU time,
   hard one second above soft), `RLIMIT_FSIZE` 0 (it writes no file),
-  `RLIMIT_CORE` 0 and `RLIMIT_NOFILE` 16. The limits come as arguments
+  `RLIMIT_CORE` 0, `RLIMIT_NOFILE` 3 (it opens no file or socket) and
+  `RLIMIT_NPROC` 0 (it starts no process; the kernel does not hold root to
+  it). The limits come as arguments
   from the parent. It starts no threads and runs no async runtime.
 - **Parent:** a `RenderPool` in `apps/signxline` implements the
   `signxline-api` trait `Renderer` (§11). `PR_SET_PDEATHSIG` fires when the
