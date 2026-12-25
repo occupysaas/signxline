@@ -470,7 +470,7 @@ async fn run(state: &ApiState, request: RenderRequest) -> Result<RenderOutput, F
         Ok(output) => Ok(output),
         Err(RenderError { failure, .. }) => Err(match failure {
             RenderFailure::Busy => Failed::Busy,
-            RenderFailure::Protocol | RenderFailure::Unavailable => {
+            RenderFailure::Pdf(_) | RenderFailure::Protocol | RenderFailure::Unavailable => {
                 Failed::Api(ApiError::internal("pages", &"the render worker failed"))
             }
             RenderFailure::Cpu

@@ -1,10 +1,10 @@
 //! File exchange. The header lists the parts. Binary frames follow in
-//! order: fonts, then each source and its PNGs, then the candidate if any.
+//! order: fonts, then each source, its items and its PNGs, then the candidate if any.
 use super::protocol::{
     Frame, REQUEST_CAP, TAG_BYTES, TAG_JSON, read_frame_sync, read_frame_tagged, write_frame,
     write_frame_async,
 };
-use signxline_api::render::{Drawn, FileJob, Meta, Part, Space};
+use signxline_api::render::{Drawn, FileJob, Meta, Part, PdfFailure, Space};
 use signxline_fonts::Fonts;
 use signxline_pdf::{Document, RenderSize, merge};
 use std::io::{Read, Write};
@@ -16,11 +16,10 @@ const CAP: u64 = 256 << 20;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Header<T> {
+struct Header {
     verify: bool,
     fonts: usize,
-    // None denotes the certificate, which is already drawn.
-    parts: Vec<Option<T>>,
+    documents: Vec<bool>,
     meta: Meta,
     seconds: i64,
     space: usize,
@@ -30,33 +29,39 @@ pub(super) async fn exchange(
     child: &mut Child,
     job: &FileJob,
     candidate: Option<&[u8]>,
-) -> Option<(Vec<u8>, Space)> {
+) -> Option<Result<(Vec<u8>, Space), PdfFailure>> {
     let mut input = child.stdin.take()?;
     let mut output = child.stdout.take()?;
-    let mut frames: Vec<&[u8]> = job.fonts.iter().map(Vec::as_slice).collect();
+    use std::borrow::Cow;
+    let mut frames: Vec<Cow<'_, [u8]>> = job
+        .fonts
+        .iter()
+        .map(|f| Cow::Borrowed(f.as_slice()))
+        .collect();
     let mut parts = vec![];
     for part in &job.parts {
         match part {
             Part::Certificate(pdf) => {
-                frames.push(pdf);
-                parts.push(None);
+                frames.push(Cow::Borrowed(pdf));
+                parts.push(false);
             }
             Part::Document { source, items } => {
-                frames.push(source);
+                frames.push(Cow::Borrowed(source));
+                frames.push(Cow::Owned(serde_json::to_vec(items).ok()?));
                 for item in items {
                     if let Drawn::Image { png, .. } = item {
-                        frames.push(png);
+                        frames.push(Cow::Borrowed(png));
                     }
                 }
-                parts.push(Some(items));
+                parts.push(true);
             }
         }
     }
-    frames.extend(candidate);
+    frames.extend(candidate.map(Cow::Borrowed));
     let header = Header {
         verify: candidate.is_some(),
         fonts: job.fonts.len(),
-        parts,
+        documents: parts,
         meta: job.meta.clone(),
         seconds: job.at.unix_timestamp(),
         space: job.space,
@@ -68,16 +73,39 @@ pub(super) async fn exchange(
     for body in [START, &json] {
         write_frame_async(&mut input, TAG_JSON, body).await.ok()?;
     }
+    let mut sent = true;
     for frame in frames {
         if frame.len() as u64 > CAP {
             return None;
         }
-        write_frame_async(&mut input, TAG_BYTES, frame).await.ok()?;
+        // An earlier part may already have failed. Only accept an
+        // explicit refusal and clean exit after a short write.
+        if write_frame_async(&mut input, TAG_BYTES, &frame)
+            .await
+            .is_err()
+        {
+            sent = false;
+            break;
+        }
     }
     drop(input);
     let Frame::Json(json) = read_frame_tagged(&mut output, 512, TAG_JSON).await.ok()? else {
         return None;
     };
+    if let Ok(failure) = serde_json::from_slice::<PdfFailure>(&json) {
+        if tokio::io::AsyncReadExt::read(&mut output, &mut [0])
+            .await
+            .ok()?
+            != 0
+            || !child.wait().await.ok()?.success()
+        {
+            return None;
+        }
+        return Some(Err(failure));
+    }
+    if !sent {
+        return None;
+    }
     let space: Space = serde_json::from_slice(&json).ok()?;
     let bytes = if candidate.is_none() {
         let Frame::Bytes(pdf) = read_frame_tagged(&mut output, CAP, TAG_BYTES).await.ok()? else {
@@ -113,14 +141,29 @@ pub(super) async fn exchange(
     {
         return None;
     }
-    Some((bytes, space))
+    Some(Ok((bytes, space)))
+}
+
+// Only explicit library failures travel as refusals. A truncated reply or
+// a failed exit remains a worker failure.
+macro_rules! pdf {
+    ($out:expr,$result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => {
+                let failure = super::convert::pdf_failure(&error);
+                write_frame($out, TAG_JSON, &serde_json::to_vec(&failure).ok()?).ok()?;
+                return $out.flush().ok();
+            }
+        }
+    };
 }
 
 pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()> {
     let Frame::Json(json) = read_frame_sync(input, REQUEST_CAP).ok()? else {
         return None;
     };
-    let header: Header<Vec<Drawn>> = serde_json::from_slice(&json).ok()?;
+    let header: Header = serde_json::from_slice(&json).ok()?;
     let mut binary = || match read_frame_sync(input, CAP).ok()? {
         Frame::Bytes(b) => Some(b),
         _ => None,
@@ -130,22 +173,23 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
         .collect::<Option<Vec<_>>>()?;
     let fonts = Fonts::load(None).ok()?.with(files).ok()?;
     let mut parts = vec![];
-    for part in header.parts {
+    for document in header.documents {
         let source = binary()?;
-        let pdf = if let Some(mut items) = part {
+        let pdf = if document {
+            let mut items: Vec<Drawn> = serde_json::from_slice(&binary()?).ok()?;
             for item in &mut items {
                 if let Drawn::Image { png, .. } = item {
                     *png = binary()?;
                 }
             }
-            Document::open(source)
-                .ok()?
-                .draw(&items, &fonts, &header.meta)
-                .ok()?
+            pdf!(
+                output,
+                pdf!(output, Document::open(source)).draw(&items, &fonts, &header.meta)
+            )
         } else {
             source
         };
-        parts.push(Document::open(pdf).ok()?);
+        parts.push(pdf!(output, Document::open(pdf)));
     }
     let combined;
     let document = match parts.as_slice() {
@@ -154,30 +198,33 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
         _ => {
             // Merge drops the parts' metadata. Restore the envelope and audit
             // hash without stamping the pages a second time.
-            let merged = Document::open(merge(&parts).ok()?).ok()?;
+            let merged = pdf!(output, Document::open(pdf!(output, merge(&parts))));
             let meta = Meta {
                 stamp: false,
                 ..header.meta
             };
-            combined = Document::open(merged.draw(&[], &fonts, &meta).ok()?).ok()?;
+            combined = pdf!(
+                output,
+                Document::open(pdf!(output, merged.draw(&[], &fonts, &meta)))
+            );
             &combined
         }
     };
     let at = OffsetDateTime::from_unix_timestamp(header.seconds).ok()?;
-    let (bytes, space) = document.with_space(header.space, at).ok()?;
+    let (bytes, space) = pdf!(output, document.with_space(header.space, at));
     let space = if header.verify {
         let candidate = binary()?;
         if candidate != bytes {
             return None;
         }
-        let finished = Document::open(candidate).ok()?;
+        let finished = pdf!(output, Document::open(candidate));
         if parts.len() > 1 {
             let mut pages = finished.pages().iter();
             for part in &parts {
                 for page in part.pages() {
                     let size = RenderSize::Width(256);
-                    if part.render(page.number, size).ok()?
-                        != finished.render(pages.next()?.number, size).ok()?
+                    if pdf!(output, part.render(page.number, size))
+                        != pdf!(output, finished.render(pages.next()?.number, size))
                     {
                         return None;
                     }
@@ -187,7 +234,7 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
                 return None;
             }
         }
-        finished.find_space().ok()?
+        pdf!(output, finished.find_space())
     } else {
         space
     };
@@ -198,21 +245,23 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
     output.flush().ok()
 }
 
-// Temporary exchange until Task 12 flattens the working copy during send.
 pub(super) const FLATTEN: &[u8] = br#"{"flatten":1}"#;
 
 pub(super) fn serve_flatten(input: &mut impl Read, output: &mut impl Write) -> Option<()> {
     let Frame::Bytes(source) = read_frame_sync(input, CAP).ok()? else {
         return None;
     };
-    let flat = Document::open(source).ok()?.flatten().ok()?;
+    let flat = pdf!(output, pdf!(output, Document::open(source)).flatten());
     let info = serde_json::to_vec(&(flat.attachments_removed, flat.claim_removed)).ok()?;
     write_frame(output, TAG_JSON, &info).ok()?;
     write_frame(output, TAG_BYTES, &flat.bytes).ok()?;
     output.flush().ok()
 }
 
-pub(super) async fn flatten(child: &mut Child, source: &[u8]) -> Option<signxline_pdf::Flattened> {
+pub(super) async fn flatten(
+    child: &mut Child,
+    source: &[u8],
+) -> Option<Result<signxline_pdf::Flattened, PdfFailure>> {
     let mut input = child.stdin.take()?;
     let mut output = child.stdout.take()?;
     write_frame_async(&mut input, TAG_JSON, FLATTEN)
@@ -225,6 +274,17 @@ pub(super) async fn flatten(child: &mut Child, source: &[u8]) -> Option<signxlin
     let Frame::Json(info) = read_frame_tagged(&mut output, 128, TAG_JSON).await.ok()? else {
         return None;
     };
+    if let Ok(failure) = serde_json::from_slice::<PdfFailure>(&info) {
+        if tokio::io::AsyncReadExt::read(&mut output, &mut [0])
+            .await
+            .ok()?
+            != 0
+            || !child.wait().await.ok()?.success()
+        {
+            return None;
+        }
+        return Some(Err(failure));
+    }
     let (attachments_removed, claim_removed) = serde_json::from_slice(&info).ok()?;
     let Frame::Bytes(bytes) = read_frame_tagged(&mut output, CAP, TAG_BYTES).await.ok()? else {
         return None;
@@ -237,9 +297,9 @@ pub(super) async fn flatten(child: &mut Child, source: &[u8]) -> Option<signxlin
     {
         return None;
     }
-    Some(signxline_pdf::Flattened {
+    Some(Ok(signxline_pdf::Flattened {
         bytes,
         attachments_removed,
         claim_removed,
-    })
+    }))
 }

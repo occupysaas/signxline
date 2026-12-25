@@ -120,6 +120,14 @@ pub enum EnvelopeCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    Set {
+        #[arg(long, alias = "id")]
+        account: AccountId,
+        #[arg(long)]
+        date_format: Option<String>,
+        #[arg(long)]
+        time_zone: Option<String>,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -465,6 +473,30 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .await
                     .map_err(Failure::other)?;
                 println!("{report}");
+                Ok(())
+            }
+            Command::Account {
+                command:
+                    AccountCommand::Set {
+                        account,
+                        date_format,
+                        time_zone,
+                    },
+            } => {
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let mut dates = tx.account_dates(account).await.map_err(Failure::other)?;
+                if let Some(value) = date_format {
+                    dates.date_format = value;
+                }
+                if let Some(value) = time_zone {
+                    dates.time_zone = value;
+                }
+                signxline_api::complete::date(&dates, time::OffsetDateTime::now_utc())
+                    .map_err(Failure::other)?;
+                tx.set_account_dates(account, &dates)
+                    .await
+                    .map_err(Failure::other)?;
+                tx.commit().await.map_err(Failure::other)?;
                 Ok(())
             }
             Command::Account {

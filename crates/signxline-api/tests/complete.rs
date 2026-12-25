@@ -1,8 +1,13 @@
 //! Completion races are arranged at the last verification, without sleeps.
+#[path = "../../signxline-pdf/tests/common/mod.rs"]
 mod common;
+#[path = "../../signxline-pdf/tests/corpus_support/mod.rs"]
+mod corpus_support;
+#[path = "common/mod.rs"]
+mod rest;
 #[path = "../../signxline-seal/tests/support/mod.rs"]
 mod support;
-use common::*;
+use rest::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use signxline_api::{complete::*, render::*};
@@ -27,6 +32,10 @@ use time::Duration;
 on_both_databases! {
     certificate_names_the_final_files,
     completes_once,
+    working_bytes,
+    built_corpus_completes,
+    #[ignore = "needs the fetched files, run make test-corpus"]
+    fetched_corpus_completes,
     certificate_holds_the_final_hash,
     starts_again_when_a_name_changed,
     starts_again_when_an_event_was_added,
@@ -48,6 +57,7 @@ on_both_databases! {
 type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Default)]
 struct Worker {
+    sources: Mutex<Vec<Vec<u8>>>,
     hook: Mutex<Option<Hook>>,
     sizes: Mutex<Vec<usize>>,
     wrong: AtomicBool,
@@ -61,6 +71,7 @@ struct Worker {
 #[async_trait::async_trait]
 impl Renderer for Worker {
     async fn run(&self, r: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.sources.lock().unwrap().push(r.document.to_vec());
         Ok(renderer::run_local(&r))
     }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
@@ -72,6 +83,9 @@ impl Renderer for Worker {
             hook.await
         }
         for part in &j.parts {
+            if let Part::Document { source, .. } = part {
+                self.sources.lock().unwrap().push(source.clone());
+            }
             if let Part::Document { items, .. } = part
                 && items.iter().any(|item| matches!(item, Drawn::Image { .. }))
             {
@@ -172,6 +186,12 @@ impl Case {
             "recipients":{"signers":[person(1,1)],"carbonCopies":[person(2,1)]}
         });
         let id = e.create_envelope(&token, &definition).await;
+        // The trial already built the complete set. Count only the job below.
+        assert_eq!(
+            w.sizes.lock().unwrap().len(),
+            n as usize + if n > 1 { 3 } else { 2 }
+        );
+        w.sizes.lock().unwrap().clear();
         let keys = Arc::new(Keys::new(
             e.store.clone(),
             e.ring.clone(),
@@ -836,4 +856,117 @@ async fn a_later_view_changes_no_evidence() {
     let text = c.certificate().await;
     assert!(text.contains("method=Passport"), "{text}");
     assert!(!text.contains("method=Nothing"), "{text}");
+}
+
+async fn working_bytes() {
+    let c = Case::new(1).await;
+    let e = &c.e;
+    let prep = e
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .document_preps(e.a.id, &e.admin_viewer(), c.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let meta = e
+        .read_blob_meta(prep.working_blob_id.unwrap())
+        .await
+        .unwrap();
+    let working = e.api.blobs.get(&e.a, &meta).await.unwrap();
+    let original = pdf::letter_hello();
+    assert_ne!(working, original);
+    assert_eq!(
+        working,
+        Document::open(original).unwrap().flatten().unwrap().bytes
+    );
+    c.w.sources.lock().unwrap().clear();
+    let token = e.token_a(&e.sender_a).await;
+    let path = account_path(
+        e.a.id,
+        &format!("/envelopes/{}/documents/1/pages/1/page_image", c.id),
+    );
+    let (status, _, _) = e
+        .send_bytes(
+            REST_HOST,
+            axum::http::Method::GET,
+            &path,
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        c.w.sources.lock().unwrap().as_slice(),
+        std::slice::from_ref(&working)
+    );
+    c.w.sources.lock().unwrap().clear();
+    c.run().await.unwrap();
+    c.done().await;
+    let sources = c.w.sources.lock().unwrap();
+    assert!(!sources.is_empty());
+    assert!(sources.iter().all(|s| s == &working));
+}
+
+async fn built_corpus_completes() {
+    use corpus_support::built::{built_files, mutated_files};
+    corpus_completes(built_files().into_iter().chain(mutated_files())).await;
+}
+async fn fetched_corpus_completes() {
+    let lines = corpus_support::read_manifest().unwrap();
+    corpus_completes(
+        lines
+            .into_iter()
+            .filter(corpus_support::Line::is_fetched)
+            .map(|line| {
+                let bytes = corpus_support::load_fetched(&line).unwrap();
+                (line.path, bytes)
+            }),
+    )
+    .await;
+}
+async fn corpus_completes(files: impl Iterator<Item = (String, Vec<u8>)>) {
+    let e = Arc::new(env_pdf().await);
+    let token = e.token_a(&e.sender_a).await;
+    let keys = Arc::new(Keys::new(
+        e.store.clone(),
+        e.ring.clone(),
+        e.clock.clone(),
+        None,
+        None,
+    ));
+    let mut accepted = 0;
+    for (path, bytes) in files {
+        let definition = json!({"status":"sent","documents":[inline_doc(1,&bytes)],"recipients":{"signers":[person(1,1)]}});
+        let (status, _, body) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                axum::http::Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&definition),
+            )
+            .await;
+        e.renderer.clear();
+        if status.is_client_error() {
+            continue;
+        }
+        assert_eq!(status, 201, "{path}: {body}");
+        let id = body["envelopeId"].as_str().unwrap().parse().unwrap();
+        let c = Case {
+            e: e.clone(),
+            id,
+            w: Arc::new(Worker::default()),
+            keys: keys.clone(),
+            fonts: Fonts::load(None).unwrap(),
+        };
+        c.finish().await;
+        c.run()
+            .await
+            .unwrap_or_else(|err| panic!("{path}: {err:#}"));
+        c.done().await;
+        accepted += 1;
+    }
+    assert!(accepted > 0);
 }

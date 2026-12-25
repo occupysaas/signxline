@@ -194,7 +194,8 @@ pub async fn create_envelope(
     let received = intake::receive(&state.config, documents, parts.as_mut()).await?;
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
-    let new = NewEnvelope {
+    let mut new = NewEnvelope {
+        deadline: None,
         envelope_id,
         now,
         client_ip,
@@ -223,6 +224,7 @@ pub async fn create_envelope(
             })
             .collect();
         let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
+        new.deadline = Some(deadline);
         let work = create_work(&new, inputs);
         let preparation = prepare(&state, &work, deadline).await?;
         (pdfs, Some((work, preparation)))
@@ -375,6 +377,7 @@ fn document_preps(
             transform_pdf_fields: doc.transform_pdf_fields,
             assign_tabs_to_recipient_id: *assigned,
             working_blob_id: None,
+            omitted_files: None,
             prepared_build: None,
             page_count: None,
         })
@@ -479,6 +482,7 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    deadline: Option<Instant>,
     /// Its new ID, which its tab rows name already.
     envelope_id: EnvelopeId,
     /// When it is created: the time of the request, and for a send the time
@@ -664,7 +668,7 @@ async fn commit_new(
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
+    let mut taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
     if let Some(settings) = &new.notification {
         connect::store_notification(&mut *tx, &target, settings).await?;
     }
@@ -681,6 +685,15 @@ async fn commit_new(
         })
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
+    if new.sent.is_some() && state.preparer.trial() {
+        let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+        tx = state.store.begin().await.map_err(store_error)?;
+        taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
+        if let Some(settings) = &new.notification {
+            connect::store_notification(&mut *tx, &target, settings).await?;
+        }
+        crate::complete::save_budget(&mut *tx, &target, &prep).await?;
+    }
     if after.all_acted() {
         crate::jobs::schedule_completion(&mut *tx, envelope_id, rows.envelope.version)
             .await
@@ -1643,12 +1656,14 @@ impl Gathered {
             let prepared = pdf
                 && prep.is_some_and(|p| {
                     p.prepared_build.as_deref() == Some(build)
+                        && p.omitted_files.is_some()
+                        && p.working_blob_id.is_some()
                         && !stored.is_empty()
                         && p.page_count == u32::try_from(stored.len()).ok()
                 });
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
-                Some(_) if !pdf || (transform && !prepared) => meta.clone(),
+                Some(_) if !prepared => meta.clone(),
                 Some(Some(copy)) => Some(copy.clone()),
                 Some(None) => None,
             };
@@ -1803,6 +1818,7 @@ async fn send_once(
                 });
             }
         }
+        change.deadline = Some(deadline);
         change.add_preparation(preparation.clone(), fresh.envelope.status);
         Ok(change)
     })

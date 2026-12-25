@@ -12,6 +12,11 @@ on_both_databases! {
     foreign_cookie,
     tab_race,
     invalid_fields,
+    unprintable_fields,
+    text_reserve,
+    retained_font,
+    wire_budget,
+    tokyo_date,
     signed_view,
     omitted_default,
     omitted_save,
@@ -1058,5 +1063,274 @@ async fn required_radio() {
     assert_eq!(
         call(&s, &b, "/finish", Some(body)).await.body,
         json!({"error":"missing_values","fields":[c["fields"][0]["id"]]})
+    );
+}
+
+async fn unprintable_fields() {
+    let (s, envelope, b, c) = setup(text()).await;
+    assert_eq!(c["fields"][0]["area"]["one_line"], true);
+    assert_eq!(c["fields"][0]["area"]["width"].as_f64(), Some(602.0));
+    let id = c["fields"][0]["id"].as_str().unwrap();
+    for value in ["\u{10ffff}".to_owned(), "W".repeat(240)] {
+        let r = call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{(id):value}})),
+        )
+        .await;
+        assert_eq!(r.status, 422, "{r:?}");
+        assert_eq!(r.body, json!({"error":"invalid_value","fields":[id]}));
+        assert!(s.recipients(envelope).await[0].signed_hash.is_none());
+    }
+}
+
+async fn tokyo_date() {
+    let s = signing().await;
+    let mut tx = s.env.store.begin().await.unwrap();
+    tx.set_account_dates(
+        s.env.a.id,
+        &signxline_store::DateSettings {
+            date_format: "yyyy-MM-dd".into(),
+            time_zone: "Asia/Tokyo".into(),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut one = signer(1, 1);
+    one["tabs"] = json!({"dateSignedTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let id = s.sent(vec![one]).await;
+    s.advance(time::Duration::minutes(930));
+    let b = s.enter("link", &s.invitation().await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    let c = call(&s, &b, "/content", None).await.body;
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(c["values"][field]["value"], "2027-01-16");
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{}}))
+        )
+        .await
+        .body["step"],
+        "done"
+    );
+    let mut tx = s.env.store.begin().await.unwrap();
+    tx.set_account_dates(
+        s.env.a.id,
+        &signxline_store::DateSettings {
+            date_format: "MM/dd/yyyy".into(),
+            time_zone: "UTC".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), "2027-01-16");
+    tx.commit().await.unwrap();
+    let view = s.enter("view", &s.view(id, &[]).await).await;
+    assert_eq!(
+        call(&s, &view, "/content", None).await.body["values"][field]["value"],
+        "2027-01-16"
+    );
+}
+
+async fn text_reserve() {
+    let s = signing().await;
+    let mut one = signer(1, 1);
+    one["tabs"] = text();
+    let later = |i| {
+        let mut person = signer(i, i);
+        person["tabs"] = json!({"signHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"100"}],"initialHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"200","yPosition":"100"}]});
+        person
+    };
+    let id = s.sent(vec![one, later(2), later(3)]).await;
+    let b = s.enter("link", &s.invitation().await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    let c = call(&s, &b, "/content", None).await.body;
+    let key = c["fields"][0]["id"].as_str().unwrap();
+    let mut tx = s.env.store.begin().await.unwrap();
+    let a = s.env.a.id;
+    let v = s.env.admin_viewer();
+    let mut prep = tx.envelope_prep(a, &v, id).await.unwrap().unwrap();
+    assert!(prep.completion_budget.unwrap() > 0);
+    prep.completion_budget = Some(1);
+    assert!(tx.set_envelope_prep(a, &v, id, &prep).await.unwrap());
+    tx.commit().await.unwrap();
+    let reply = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{(key):"a"}})),
+    )
+    .await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.body, json!({"error":"invalid_value","fields":[key]}));
+    assert!(s.recipients(id).await[0].signed_hash.is_none());
+    let mut tx = s.env.store.begin().await.unwrap();
+    assert!(tx.laid_values(id).await.unwrap().is_empty());
+    assert_eq!(tx.envelope_prep(a, &v, id).await.unwrap(), Some(prep));
+    tx.rollback().await.unwrap();
+    let result = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{(key):null}})),
+    )
+    .await;
+    assert_eq!(result.body["step"], "done", "{result:?}");
+    for _ in 0..2 {
+        let b = s.enter("link", &s.invitation().await).await;
+        call(&s, &b, "/continue", Some(json!({}))).await;
+        let c = call(&s, &b, "/content", None).await.body;
+        let mut values = json!({});
+        for field in c["fields"].as_array().unwrap() {
+            let kind = if field["kind"] == "signHere" {
+                "signature"
+            } else {
+                "initials"
+            };
+            let mut bytes = vec![];
+            let mut encoder = png::Encoder::new(&mut bytes, 1600, 600);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![42; 1600 * 600 * 4])
+                .unwrap();
+            let reply = upload(&s, &b, kind, bytes).await;
+            assert_eq!(reply.status, 201, "{reply:?}");
+            values[field["id"].as_str().unwrap()] = json!({"adopted":reply.body["id"]});
+        }
+        let result = call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":values})),
+        )
+        .await;
+        assert_eq!(result.body["step"], "done", "{result:?} {c}");
+    }
+    let e = &s.env;
+    let keys =
+        signxline_seal::Keys::new(e.store.clone(), e.ring.clone(), e.clock.clone(), None, None);
+    signxline_api::complete::complete(&e.api, id, &keys, &e.api.fonts, &LocalSeal)
+        .await
+        .unwrap();
+    assert_eq!(
+        e.store
+            .begin()
+            .await
+            .unwrap()
+            .sealed_files(id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+struct LocalSeal;
+#[async_trait::async_trait]
+impl signxline_api::complete::Sign for LocalSeal {
+    async fn sign(
+        &self,
+        key: &signxline_seal::SealIdentity,
+        b: &mut [u8],
+        space: &signxline_seal::Space,
+    ) -> Result<(), signxline_seal::SealError> {
+        key.sealer(None)?.seal(b, space).await?;
+        Ok(())
+    }
+}
+async fn retained_font() {
+    use signxline_api::render::Fonts;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extra.otf");
+    let han = include_bytes!("../../signxline-fonts/tests/fixtures/han.otf");
+    std::fs::write(&path, han).unwrap();
+    let s = common::signing_with(common::URL, |api| {
+        api.fonts = Fonts::load(Some(dir.path())).unwrap()
+    })
+    .await;
+    let mut one = signer(1, 1);
+    one["tabs"] = text();
+    let id = s.sent(vec![one]).await;
+    let b = s.enter("link", &s.invitation().await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    let c = call(&s, &b, "/content", None).await.body;
+    let key = c["fields"][0]["id"].as_str().unwrap();
+    let result = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{(key):"李"}})),
+    )
+    .await;
+    assert_eq!(result.body["step"], "done", "{result:?}");
+    std::fs::remove_file(&path).unwrap();
+    let fonts = Fonts::load(Some(dir.path())).unwrap();
+    let e = &s.env;
+    let keys =
+        signxline_seal::Keys::new(e.store.clone(), e.ring.clone(), e.clock.clone(), None, None);
+    signxline_api::complete::complete(&e.api, id, &keys, &fonts, &LocalSeal)
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(tx.sealed_files(id).await.unwrap().len(), 3);
+}
+
+async fn wire_budget() {
+    let (s, id, b, c) = setup(text()).await;
+    let key = c["fields"][0]["id"].as_str().unwrap();
+    let e = &s.env;
+    let left = || async {
+        e.store
+            .begin()
+            .await
+            .unwrap()
+            .envelope_prep(e.a.id, &e.admin_viewer(), id)
+            .await
+            .unwrap()
+            .unwrap()
+            .completion_budget
+            .unwrap()
+    };
+    let before = left().await;
+    let result = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{(key):"new"}})),
+    )
+    .await;
+    assert_eq!(result.body["step"], "done");
+    let charged = before - left().await;
+    let value = e
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .laid_values(id)
+        .await
+        .unwrap()
+        .remove(0);
+    let fonts = value
+        .laid
+        .fonts
+        .iter()
+        .map(|f| e.api.fonts.bytes(f).len())
+        .sum::<usize>();
+    let items = [signxline_pdf::Drawn::Text {
+        page: 1,
+        area: value.area,
+        laid: value.laid,
+    }];
+    assert_eq!(
+        charged as usize,
+        fonts + serde_json::to_vec(&items).unwrap().len() - 1
     );
 }

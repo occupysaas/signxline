@@ -1606,6 +1606,23 @@ async fn finished_files() {
         at: time::OffsetDateTime::UNIX_EPOCH,
         space: 16384,
     };
+    // A refusal of the first document can arrive while the parent is
+    // still writing the rest of the request.
+    let valid = std::mem::replace(
+        &mut job.parts,
+        vec![
+            Part::Document {
+                source: b"invalid".to_vec(),
+                items: vec![],
+            },
+            Part::Certificate(vec![0; 1024 * 1024]),
+        ],
+    );
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+    job.parts = valid;
     let (bytes, s) = pool.make_file(&job).await.unwrap();
     assert_eq!(
         pool.make_file(&job).await.unwrap(),
@@ -1692,5 +1709,227 @@ async fn completion_flattens_in_the_worker() {
     assert_eq!(flat.bytes, expected.bytes);
     assert_eq!(flat.attachments_removed, expected.attachments_removed);
     assert_eq!(flat.claim_removed, expected.claim_removed);
-    assert!(pool.flatten(b"not a PDF").await.is_err());
+    assert!(matches!(
+        pool.flatten(b"not a PDF").await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+    assert_eq!(
+        pool.flatten(&pdf::signed_form()).await.unwrap_err().failure,
+        RenderFailure::Pdf(PdfFailure::Signed)
+    );
+    assert!(!matches!(
+        fake_pool("sigkill")
+            .flatten(&pdf::letter())
+            .await
+            .unwrap_err()
+            .failure,
+        RenderFailure::Pdf(_)
+    ));
+}
+
+#[tokio::test]
+async fn large_layout_reaches_worker() {
+    use signxline_api::render::{FileJob, Part};
+    use signxline_core::layout::{Area, Laid, Line};
+    let pool = real_pool(RenderConfig::default());
+    // Reject the first source before reading the second. A header containing
+    // the layouts would fail in the parent before the worker could answer.
+    let item = signxline_pdf::Drawn::Text {
+        page: 1,
+        area: Area {
+            x: 1.,
+            y: 1.,
+            width: 400.,
+            height: 600.,
+            one_line: false,
+        },
+        laid: Laid {
+            fonts: vec![],
+            size: 10.,
+            lines: vec![
+                Line {
+                    x: 1.,
+                    baseline: 10.,
+                    runs: vec![]
+                };
+                60
+            ],
+        },
+    };
+    let items = vec![item; 10000];
+    assert!(serde_json::to_vec(&items).unwrap().len() > 16 << 20);
+    let job = FileJob {
+        parts: vec![
+            Part::Document {
+                source: b"invalid".to_vec(),
+                items: vec![],
+            },
+            Part::Document {
+                source: pdf::letter(),
+                items,
+            },
+        ],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "large completion through the real worker, run make test-completion-limits"]
+async fn completion_at_every_limit() {
+    use signxline_api::render::{Drawn, FileJob, Part};
+    use signxline_core::layout::{Area, lay_out};
+    let pool = real_pool(RenderConfig::default());
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let chain = fonts.chain("Arial", false);
+    let value = "W".repeat(signxline_core::tabs::MAX_VALUE_BYTES);
+    let mut png = vec![];
+    let mut encoder = png::Encoder::new(&mut png, 1600, 600);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&vec![42; 1600 * 600 * 4])
+        .unwrap();
+    let at = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let key = signxline_seal::SealIdentity::trial(at).unwrap();
+    let mut job = FileJob {
+        parts: vec![],
+        fonts: vec![fonts.bytes(&chain[0]).to_vec()],
+        meta: signxline_pdf::Meta {
+            envelope_id: "00000000-0000-4000-8000-000000000001".into(),
+            audit_hash: Some([7; 32]),
+            stamp: true,
+        },
+        at,
+        space: 32768,
+    };
+    // Five non-overlapping fields per page. Lay out the same value once
+    // for each position, then reuse it on every page.
+    let mut fields = vec![];
+    for row in 0..5 {
+        let area = Area {
+            x: 40.,
+            y: 40. + row as f32 * 300.,
+            width: 1800.,
+            height: 280.,
+            one_line: false,
+        };
+        let laid = lay_out(&value, &chain, 6., area, &fonts).unwrap();
+        assert_eq!(
+            laid.lines.iter().map(|l| l.text().len()).sum::<usize>(),
+            value.len()
+        );
+        fields.push((area, laid));
+    }
+    use sha2::{Digest, Sha256};
+    use signxline_certificate as cert;
+    let finish = async |job: &FileJob| {
+        let (mut bytes, space) = pool.make_file(job).await.unwrap();
+        eprintln!("{} parts, {} bytes output", job.parts.len(), bytes.len());
+        assert_eq!(pool.verify_file(job, &bytes).await.unwrap(), space);
+        key.sealer(None)
+            .unwrap()
+            .seal(
+                &mut bytes,
+                &signxline_seal::Space {
+                    contents: space.contents,
+                    byte_range: space.byte_range,
+                },
+            )
+            .await
+            .unwrap();
+        <[u8; 32]>::from(Sha256::digest(bytes))
+    };
+    let mut facts = cert::Facts {
+        envelope_id: job.meta.envelope_id.clone(),
+        subject: "Maximum envelope".into(),
+        sender: "Sender".into(),
+        account: "Test".into(),
+        status: "completed".into(),
+        completed: true,
+        issued_at: at,
+        times: vec![format!("Completed {at}")],
+        audit_hash: [7; 32],
+        documents: vec![],
+        recipients: vec![],
+    };
+    let mut documents = vec![];
+    let mut tabs = 0;
+    for i in 0..4 {
+        // Fill page streams with PDF comments. Keep the last few bytes of
+        // padding in the trailer so xref offsets remain valid.
+        let page = pdf::Page::empty([0., 0., 1900., 1600.])
+            .append(&format!("%{i}{}\n", "x".repeat(51_800)));
+        let mut bytes = pdf::pdf(&vec![page; 500]);
+        let offset = bytes.windows(9).rposition(|b| b == b"startxref").unwrap();
+        let padding = (25 << 20) - bytes.len();
+        bytes.splice(offset..offset, std::iter::repeat_n(b' ', padding));
+        assert_eq!(bytes.len(), 25 << 20);
+        let source = pool.flatten(&bytes).await.unwrap().bytes;
+        let mut items = vec![];
+        for page in 1..=500 {
+            for (row, (area, laid)) in fields.iter().enumerate() {
+                items.push(if page == 1 && row < 2 {
+                    Drawn::Image {
+                        page,
+                        area: *area,
+                        png: png.clone(),
+                    }
+                } else {
+                    Drawn::Text {
+                        page,
+                        area: *area,
+                        laid: laid.clone(),
+                    }
+                });
+            }
+        }
+        tabs += items.len();
+        job.parts.push(Part::Document { source, items });
+        let sealed = finish(&job).await;
+        documents.append(&mut job.parts);
+        facts.documents.push(cert::DocumentFacts {
+            name: format!("file-{i}.pdf"),
+            pages: 500,
+            original: Sha256::digest(&bytes).into(),
+            sealed: Some(sealed),
+            omitted: 0,
+        });
+        facts.recipients.push(cert::Recipient {
+            name: format!("Signer {i}"),
+            email: format!("signer{i}@example.test"),
+            role: "signer".into(),
+            identification: vec![cert::Identification::Application("W".repeat(256))],
+            addresses: vec!["192.0.2.1".into()],
+            browser: "W".repeat(256),
+            disclosure: String::new(),
+            times: vec![format!("Completed {at}")],
+            signature: Some(cert::Signature {
+                width: 1600,
+                height: 600,
+                rgba: vec![42; 1600 * 600 * 4],
+            }),
+        });
+    }
+    assert_eq!(tabs, 10000);
+    let fonts_for_text = std::mem::take(&mut job.fonts);
+    job.parts
+        .push(Part::Certificate(cert::render(&facts, &fonts).unwrap()));
+    finish(&job).await;
+    std::mem::swap(&mut documents, &mut job.parts);
+    job.fonts = fonts_for_text;
+    finish(&job).await;
+    job.parts.append(&mut documents);
+    finish(&job).await;
 }

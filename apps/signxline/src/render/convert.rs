@@ -138,6 +138,11 @@ pub fn pdf_failure(error: &PdfError) -> PdfFailure {
         },
         PdfError::TooComplex => PdfFailure::TooComplex,
         PdfError::UnsupportedText => PdfFailure::UnsupportedText,
+        PdfError::Signed => PdfFailure::Signed,
+        PdfError::FieldWithoutAppearance => PdfFailure::FieldWithoutAppearance,
+        PdfError::AnnotationWithoutAppearance => PdfFailure::AnnotationWithoutAppearance,
+        PdfError::LayersNotSupported => PdfFailure::LayersNotSupported,
+        PdfError::UnusableValue => PdfFailure::UnusableValue,
         PdfError::CannotRewrite => PdfFailure::CannotRewrite,
         // `Internal`, and whatever the library adds later.
         _ => PdfFailure::Internal,

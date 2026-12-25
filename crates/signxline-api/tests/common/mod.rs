@@ -189,9 +189,10 @@ async fn unwound(test: impl Future<Output = ()>) -> std::thread::Result<()> {
 /// argument. A file that uses it has [`on_postgres`] in scope.
 #[allow(unused_macros)]
 macro_rules! on_both_databases {
-    ($($name:ident,)*) => {
+    ($($(#[$attr:meta])* $name:ident,)*) => {
         mod sqlite {
             $(#[tokio::test]
+            $(#[$attr])*
             async fn $name() {
                 super::$name().await;
             })*
@@ -199,6 +200,7 @@ macro_rules! on_both_databases {
 
         mod postgres {
             $(#[tokio::test]
+            $(#[$attr])*
             async fn $name() {
                 super::on_postgres(super::$name()).await;
             })*

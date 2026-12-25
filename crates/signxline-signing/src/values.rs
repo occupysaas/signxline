@@ -16,7 +16,7 @@ use signxline_store::{RecipientRow, Save};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) fn fields_of(f: &Fresh, r: &RecipientRow, date: time::Date) -> ([u8; 32], Vec<Field>) {
+pub(crate) fn fields_of(f: &Fresh, r: &RecipientRow) -> ([u8; 32], Vec<Field>) {
     let mut docs = f.documents.iter().collect::<Vec<_>>();
     docs.sort_by_key(|d| (d.order, d.document_id));
     let hashes = docs
@@ -28,7 +28,7 @@ pub(crate) fn fields_of(f: &Fresh, r: &RecipientRow, date: time::Date) -> ([u8; 
             )
         })
         .collect::<Vec<_>>();
-    let placed = project(f, r, Some(date), &hashes);
+    let placed = project(f, r, &hashes);
     (
         fields::content_revision(&hashes, &placed),
         placed.into_iter().map(|p| p.field).collect(),
@@ -69,7 +69,7 @@ pub(crate) async fn save(
     }
     let Json(body) = body.map_err(|_| Error::InvalidValue)?;
     let now = state.api.oauth.clock.now();
-    let (_, fields) = fields_of(&s.fresh, &s.recipient, now.date());
+    let (_, fields) = fields_of(&s.fresh, &s.recipient);
     let invalid = || Error::InvalidFields(vec![path.field]);
     let field = fields
         .iter()

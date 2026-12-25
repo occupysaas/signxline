@@ -53,6 +53,7 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+signxline-certificate.workspace = true
 assert_cmd.workspace = true
 # To see that nothing takes the log crate's lines (tests/logs_signing.rs).
 log = "0.4"

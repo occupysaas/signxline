@@ -423,6 +423,7 @@ async fn migration_blocks_transform_drafts() {
             envelope_id_stamping: false,
             preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 2)),
             preparation_blocked: true,
+            completion_budget: None,
         })
     );
     for e in [empty, plain, sent] {

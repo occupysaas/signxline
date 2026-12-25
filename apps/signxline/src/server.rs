@@ -108,6 +108,9 @@ fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiSta
         state.session_idle = signing.session_idle();
         state.signing_url = Some(signing.url.clone());
     }
+    if let Ok(fonts) = app.fonts() {
+        state.fonts = fonts.clone();
+    }
     state.dev = app.config.server.mode == Mode::Dev;
     state
 }

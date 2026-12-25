@@ -408,7 +408,7 @@ impl RenderPool {
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
         match tokio::time::timeout_at(deadline, super::finished::exchange(child, job, bytes)).await
         {
-            Ok(Some(result)) => Ok(result),
+            Ok(Some(result)) => result.map_err(|e| error(RenderFailure::Pdf(e))),
             failure => {
                 end(child).await;
                 Err(error(if failure.is_err() {
@@ -678,6 +678,9 @@ impl RenderPool {
 
 #[async_trait]
 impl Renderer for RenderPool {
+    fn completion_enabled(&self) -> bool {
+        true
+    }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         let (mut running, deadline) = self.file_worker().await?;
@@ -685,7 +688,7 @@ impl Renderer for RenderPool {
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
         match tokio::time::timeout_at(deadline, super::finished::flatten(child, source)).await {
-            Ok(Some(flat)) => Ok(flat),
+            Ok(Some(flat)) => flat.map_err(|e| error(RenderFailure::Pdf(e))),
             failure => {
                 end(child).await;
                 Err(error(if failure.is_err() {
@@ -932,7 +935,7 @@ fn note_failure(kind: &'static str, slot: Slot, failed: &Failed) {
                 "a render worker's replies do not fit the request"
             );
         }
-        RenderFailure::Unavailable | RenderFailure::Busy => {}
+        RenderFailure::Pdf(_) | RenderFailure::Unavailable | RenderFailure::Busy => {}
     }
 }
 

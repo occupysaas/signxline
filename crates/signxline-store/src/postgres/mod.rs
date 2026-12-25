@@ -974,7 +974,7 @@ fn push_in(
 // ------------------------------------------------- preparation, pages, tabs
 
 const DOCUMENT_PREP_COLUMNS: &str = "d.document_id, d.transform_pdf_fields,
-     d.assign_tabs_to_recipient_id, d.working_blob_id, d.prepared_build, d.page_count";
+     d.assign_tabs_to_recipient_id, d.working_blob_id, d.prepared_build, d.omitted_files, d.page_count";
 
 const PAGE_COLUMNS: &str = "p.document_id, p.page, p.page_id, p.width, p.height, p.rotation";
 
@@ -1066,6 +1066,7 @@ fn envelope_prep_row(r: &PgRow) -> Result<EnvelopePrepRow, StoreError> {
             r.try_get("preparation_error_code")?,
             opt_u32(r, "preparation_error_document_id")?,
         )?,
+        completion_budget: r.try_get("completion_budget")?,
         preparation_blocked: r.try_get("preparation_blocked")?,
     })
 }
@@ -1076,6 +1077,9 @@ fn document_prep_row(r: &PgRow) -> Result<DocumentPrepRow, StoreError> {
         transform_pdf_fields: r.try_get("transform_pdf_fields")?,
         assign_tabs_to_recipient_id: opt_u32(r, "assign_tabs_to_recipient_id")?,
         working_blob_id: opt_id(r, "working_blob_id")?,
+        omitted_files: r
+            .try_get::<Option<i32>, _>("omitted_files")?
+            .map(|v| v as u32),
         prepared_build: r.try_get("prepared_build")?,
         page_count: opt_u32(r, "page_count")?,
     })
@@ -2749,7 +2753,7 @@ impl Tx for PgTx {
         visible_query(
             format!(
                 "SELECT e.envelope_id_stamping, e.preparation_error_code,
-                        e.preparation_error_document_id, e.preparation_blocked
+                        e.preparation_error_document_id, e.preparation_blocked, e.completion_budget
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2778,7 +2782,7 @@ impl Tx for PgTx {
             format!(
                 "UPDATE envelope e SET
                     envelope_id_stamping = $5, preparation_error_code = $6,
-                    preparation_error_document_id = $7, preparation_blocked = $8
+                    preparation_error_document_id = $7, preparation_blocked = $8, completion_budget = $9
                  WHERE {VISIBLE}"
             ),
             account,
@@ -2788,7 +2792,7 @@ impl Tx for PgTx {
         .bind(prep.envelope_id_stamping)
         .bind(code.map(str::to_owned))
         .bind(document)
-        .bind(prep.preparation_blocked)
+        .bind(prep.preparation_blocked).bind(prep.completion_budget)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -2829,7 +2833,7 @@ impl Tx for PgTx {
             format!(
                 "UPDATE document SET
                     transform_pdf_fields = $5, assign_tabs_to_recipient_id = $6,
-                    working_blob_id = $7, prepared_build = $8, page_count = $9
+                    working_blob_id = $7, prepared_build = $8, page_count = $9, omitted_files = $11
                  WHERE envelope_id = $2 AND document_id = $10
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
@@ -2848,6 +2852,7 @@ impl Tx for PgTx {
         .bind(prep.prepared_build.clone())
         .bind(opt_i32(prep.page_count)?)
         .bind(u32_to_i32(prep.document_id)?)
+        .bind(opt_i32(prep.omitted_files)?)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)

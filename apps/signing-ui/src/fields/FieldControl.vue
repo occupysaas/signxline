@@ -146,7 +146,9 @@ function input(event: Event) {
 </script>
 
 <template>
-  <output ref="control" v-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
+  <output v-if="field.lines" ref="control" :aria-label="name" tabindex="0"
+    :style="{ whiteSpace: 'pre', fontSize: field.size + 'pt' }" dir="auto">{{ field.lines.join("\n") }}</output>
+  <output ref="control" v-else-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
     display || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"

@@ -365,6 +365,9 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            signing_date: String::new(),
+            areas: Default::default(),
+            laid: vec![],
             working_hashes: Default::default(),
             envelope: row.clone(),
             recipients,

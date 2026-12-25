@@ -20,6 +20,7 @@ use signxline_core::tabs::anchor::{AnchorQueryKey, MatchBoxes};
 use signxline_core::tabs::transform::FieldRecord;
 use tokio::time::{Instant, timeout_at};
 
+pub use signxline_fonts::Fonts;
 pub use signxline_pdf::{Drawn, Meta, Space};
 
 /// All inputs for one file, including a trial at send time.
@@ -43,10 +44,14 @@ pub enum Part {
 /// Runs requests on documents, each in a fresh worker.
 #[async_trait]
 pub trait Renderer: Send + Sync {
-    /// Runs the calls of one request in order, stopping at the first error.
+    /// Scripted renderers for earlier protocols have no file worker.
+    fn completion_enabled(&self) -> bool {
+        false
+    }
+    /// Runs the calls in order, stopping at the first error.
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError>;
 
-    /// Flatten a legacy working copy inside a render child.
+    /// Flatten a document inside a render child.
     async fn flatten(&self, _source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         Err(RenderError {
             at: 0,
@@ -327,8 +332,13 @@ impl fmt::Debug for Reply {
 /// Why the library refused a call: its variants by name, with their
 /// numbers only, and the worker's own two caps. A variant the library adds
 /// later arrives as `Internal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PdfFailure {
+    Signed,
+    FieldWithoutAppearance,
+    AnnotationWithoutAppearance,
+    LayersNotSupported,
+    UnusableValue,
     PasswordRequired,
     UnsupportedEncryption,
     Malformed,
@@ -384,6 +394,7 @@ pub struct RenderError {
 /// How a worker failed (spec §10.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderFailure {
+    Pdf(PdfFailure),
     /// Killed by `SIGXCPU`.
     Cpu,
     /// Past the wall clock, killed by the parent.
@@ -395,7 +406,9 @@ pub enum RenderFailure {
     TooLarge,
     /// Any other end before `done`; `detail` names the signal or the exit
     /// code, never output of the child.
-    Crashed { detail: String },
+    Crashed {
+        detail: String,
+    },
     /// Replies that do not fit the calls, after a normal exit.
     Protocol,
     /// The worker cannot be started in time, its executable changed, or it

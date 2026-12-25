@@ -67,6 +67,7 @@ pub struct ApiState {
     pub dev: bool,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
+    pub fonts: signxline_fonts::Fonts,
     /// The render worker (Plan 1.4b spec §10, §11.1).
     pub renderer: Arc<dyn Renderer>,
     /// This binary's build (Plan 1.4b spec §9.2).
@@ -98,6 +99,7 @@ impl ApiState {
             signing_url: None,
             dev: false,
             ignored: IgnoredFieldLog::default(),
+            fonts: signxline_fonts::Fonts::load(None).expect("bundled fonts"),
             renderer,
             build,
         }
