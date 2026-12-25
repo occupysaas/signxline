@@ -721,8 +721,8 @@ changed and deleted under its new ID, and a `PUT` or `DELETE` of the
 detached tab's ID touches only that tab. A source is `pending` (not placed yet), `placed`,
 `absent` (not found, with `anchorIgnoreIfNotPresent`) or `deleted`: it
 becomes `deleted` when the caller deletes the last tab still placed from
-it, or deletes it while it is pending (§5.7); detaching a tab does not
-delete its source. A `deleted` source is never placed again.
+it, moves it (which detaches it), or deletes the source while it is pending
+(§5.7). A `deleted` source is never placed again.
 
 When a draft's documents change (a document added, replaced or deleted),
 every tab placed by an anchor is deleted and every source that is not
@@ -826,8 +826,9 @@ choice's options.
 - **A field whose name equals the `tabLabel` of a tab the sender gave**
   (case-sensitive, as the spec file's `transformPdfFields` and the public
   page say; the label as stored, so a tab sent without one matches by its
-  type's name, §5.6; transformed tabs are not the sender's) makes no tab
-  of its own. Its value is document text, untrusted, so it gets the
+  type's name, §5.6; an anchor source counts once, by its own label while
+  it is pending and by those of its tabs once placed; transformed tabs are
+  not the sender's) makes no tab of its own. Its value is document text, untrusted, so it gets the
   checks a value sent by the caller gets, and is never stored without
   them (D-0147). The first of these that applies decides:
   - two or more of the sender's tabs carry the label: the document fails

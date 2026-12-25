@@ -2430,3 +2430,93 @@ async fn form_data_unknown_envelope() {
     assert_code(&by_form, "ENVELOPE_DOES_NOT_EXIST");
     assert_eq!(by_form, call("Envelopes_GetEnvelope", "").await);
 }
+
+// ------------------------------------------- changes that must not be lost
+
+/// One transformed document with a text field X of this value.
+fn form_x(id: u32, value: &str) -> Value {
+    let bytes = Doc::new(vec![Page::with_text("Hello")])
+        .field(text_field("X", 1, [72.0, 600.0, 272.0, 620.0], Some(value)))
+        .build();
+    let mut doc = inline_doc(id, &bytes);
+    doc["transformPdfFields"] = json!("true");
+    doc
+}
+
+/// The only match of an anchor, moved: its source is `deleted`, so it is
+/// not placed again and its label counts once.
+#[tokio::test]
+async fn moved_only_match_ends_its_source() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "X"}]});
+    let documents = vec![inline_doc(1, &bytes), form_x(2, "Ada")];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = tabs_of(&e, id).await;
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    let tab_id = placed[0].tab_id;
+    let body = json!({"textTabs": [by_id(tab_id, json!({"xPosition": "100"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    assert_eq!(sources_of(&e, id).await[0].state, SourceState::Deleted);
+
+    // The document of its text replaced, and another tab added: one tab X
+    // still, moved, and the field finds it.
+    replace_document(&e, &token, id, 1, &bytes).await;
+    all_ok(&e.run_jobs().await);
+    let more = json!({"signHereTabs": [fixed("10", "20")]});
+    let (_, got) = post_tabs(&e, &token, id, "1", &more).await;
+    assert_eq!(codes(&got, "signHereTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    put_envelope(&e, &token, id, &json!({"status": "sent"})).await;
+    let rows = tabs_of(&e, id).await;
+    let texts: Vec<_> = rows.iter().filter(|t| t.label == "X").collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert_eq!(texts[0].tab_id, tab_id);
+    assert_eq!(texts[0].position.unwrap().x, 100);
+    assert_eq!(texts[0].value, "Ada");
+}
+
+/// The label of a placed anchor tab is the one its tab has now: a new
+/// label gives the old one's field its own tab.
+#[tokio::test]
+async fn relabelled_anchor_tab_frees_the_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "X"}]});
+    // Two matches: the label counts once all the same.
+    let documents = vec![
+        form_x(1, "Ada"),
+        inline_doc(2, &bytes),
+        inline_doc(3, &bytes),
+    ];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = anchored(&tabs_of(&e, id).await);
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    let more = json!({"signHereTabs": [fixed("10", "20")]});
+    post_tabs(&e, &token, id, "1", &more).await;
+    all_ok(&e.run_jobs().await);
+    let again = anchored(&tabs_of(&e, id).await);
+    assert!(again.iter().all(|t| t.value == "Ada"), "{again:?}");
+    assert!(made(&tabs_of(&e, id).await).is_empty());
+
+    let items: Vec<Value> = placed
+        .iter()
+        .map(|t| by_id(t.tab_id, json!({"tabLabel": "Y"})))
+        .collect();
+    let (_, got) = put_tabs(&e, &token, id, "1", &json!({"textTabs": items})).await;
+    assert_eq!(codes(&got, "textTabs"), vec!["", ""]);
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let of_field = made(&rows);
+    assert_eq!(of_field.len(), 1, "{rows:?}");
+    assert_eq!(of_field[0].value, "Ada");
+}

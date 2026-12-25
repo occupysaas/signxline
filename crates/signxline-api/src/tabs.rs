@@ -1414,6 +1414,7 @@ pub(crate) async fn place_after_send(
             sources,
             // Checked below, once the pages this call opened are kept.
             fixed: Vec::new(),
+            placed_labels: Vec::new(),
             sender_labels: BTreeMap::new(),
             recipients: Vec::new(),
             stored_tab_count: others,

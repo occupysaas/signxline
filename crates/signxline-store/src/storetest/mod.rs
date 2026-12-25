@@ -6508,11 +6508,25 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
         })
     );
 
-    // A placed source whose two tabs are deleted one by one.
-    let placed = source_row(e, None, sign_here(), SourceState::Placed);
+    // A placed source, updated, whose two tabs are deleted one by one.
+    let mut placed = source_row(e, None, sign_here(), SourceState::Placed);
     let (t1, t2) = (anchored(&placed, 1), anchored(&placed, 2));
     put_sources(&store, ids, &[&placed]).await;
     put_tabs(&store, ids, &[&t1, &t2]).await;
+    let before = read_tabs(&store, ids).await;
+    placed.fields.label = "Changed".to_owned();
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_anchor_source(a, &v, e, placed.source_id, &placed)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        find_source(&store, ids, placed.source_id).await,
+        Some(placed.clone())
+    );
+    assert_eq!(read_tabs(&store, ids).await, before);
     let mut tx = store.begin().await.unwrap();
     assert!(tx.delete_tab(a, &v, e, t1.tab_id).await.unwrap());
     tx.commit().await.unwrap();
@@ -6554,6 +6568,35 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
         state_of(&store, ids, third.source_id).await,
         Some(SourceState::Deleted)
     );
+
+    // The only tab detached, with its source's ID or another: the source
+    // ends, under its new ID if the tab had its old one.
+    let kept = source_row(e, None, sign_here(), SourceState::Placed);
+    let renamed = source_row(e, None, sign_here(), SourceState::Placed);
+    let t6 = anchored(&kept, 1);
+    let t7 = TabRow {
+        tab_id: renamed.source_id,
+        ..anchored(&renamed, 1)
+    };
+    put_sources(&store, ids, &[&kept, &renamed]).await;
+    put_tabs(&store, ids, &[&t6, &t7]).await;
+    let new_source_id = TabId::new();
+    let mut tx = store.begin().await.unwrap();
+    for tab in [&t6, &t7] {
+        assert!(
+            tx.update_tab(a, &v, e, tab, Detach::Yes { new_source_id })
+                .await
+                .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(state_of(&store, ids, renamed.source_id).await, None);
+    for source in [kept.source_id, new_source_id] {
+        assert_eq!(
+            state_of(&store, ids, source).await,
+            Some(SourceState::Deleted)
+        );
+    }
 
     // Through `delete_placed_tabs(Anchors)` a deleted source stays deleted
     // and a placed one becomes pending.

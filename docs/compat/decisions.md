@@ -1369,9 +1369,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     fixed tab. When that tab holds its source's `tabId`, the source takes a
     new one in the same write, and its other placed tabs follow it, so no
     detached tab shares an ID with a source.
-  - **A source whose last placed tab the caller deleted**, or that the
-    caller deleted while it was pending, is `deleted` and never placed
-    again. Detaching a tab deletes no source.
+  - **A source whose last placed tab the caller deleted or moved**, or that
+    the caller deleted while it was pending, is `deleted` and never placed
+    again: a moved tab replaces its match. While other matches of the
+    source are placed it stays, and a later document change searches the
+    anchor again, the moved tab's match included.
   - **When a draft's documents change** (a document added, replaced or
     deleted), every tab an anchor placed is deleted and every source that
     is not `deleted` is pending again, so the next preparation searches the
@@ -1429,8 +1431,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     default value; a check box or radio sets `selected`. A radio group's
     tooltip is dropped (D-0145).
   - **`tabLabel` matching.** A field whose name equals, in its exact case,
-    the `tabLabel` of one of the sender's tabs (fixed tabs and anchor
-    sources; transformed tabs are not the sender's) makes no tab. Its value
+    the `tabLabel` of one of the sender's tabs (fixed tabs, anchor sources
+    not placed yet, and the tabs placed from the others, where the tabs of
+    one source with the same label count as one; transformed tabs are not
+    the sender's) makes no tab. Its value
     is untrusted document text and is never stored without the check a
     sent value gets. The first rule that applies decides:
     - two or more of the sender's tabs carry the label: the document fails

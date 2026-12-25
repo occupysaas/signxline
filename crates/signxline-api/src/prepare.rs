@@ -221,9 +221,12 @@ pub struct PrepareWork {
     pub sources: Vec<AnchorSourceWork>,
     /// The fixed tabs to check against their pages.
     pub fixed: Vec<FixedTabWork>,
-    /// The sender's tabs by `tabLabel`, as stored: the fixed tabs and the
-    /// anchor sources, not the transformed tabs nor radios (review round
-    /// 8, S1).
+    /// The tabs of anchors placed before that carry a `tabLabel`: one for
+    /// each source and label, whose value every such tab takes.
+    pub placed_labels: Vec<(TabId, String)>,
+    /// The sender's tabs by `tabLabel`, as stored: the fixed tabs, the
+    /// pending sources and the tabs of the placed ones (once a source), not
+    /// the transformed tabs nor radios (review round 8, S1).
     pub sender_labels: BTreeMap<String, SenderLabel>,
     pub recipients: Vec<RecipientRef>,
     /// The envelope's tabs that stay, other than the pending sources and
@@ -252,6 +255,7 @@ impl PrepareWork {
                 .collect(),
             sources: Vec::new(),
             fixed: Vec::new(),
+            placed_labels: Vec::new(),
             sender_labels: BTreeMap::new(),
             recipients: Vec::new(),
             stored_tab_count: 0,
@@ -278,6 +282,7 @@ impl fmt::Debug for PrepareWork {
             .field("documents", &self.documents)
             .field("sources", &self.sources)
             .field("fixed", &self.fixed)
+            .field("placed_labels", &self.placed_labels.len())
             .field("sender_labels", &self.sender_labels.len())
             .field("recipients", &self.recipients)
             .field("stored_tab_count", &self.stored_tab_count)
@@ -674,7 +679,7 @@ fn anchor_error(e: AnchorError, first: u32) -> (ApiError, u32) {
 }
 
 /// The sender tab that carries `label`, if exactly one does: a fixed tab
-/// (not a radio) or a source.
+/// (not a radio), a pending source, or a tab of a source placed before.
 fn label_owner(work: &PrepareWork, label: &str) -> Option<TabId> {
     let mut owners = work
         .fixed
@@ -686,6 +691,12 @@ fn label_owner(work: &PrepareWork, label: &str) -> Option<TabId> {
                 .iter()
                 .filter(|s| s.label == label)
                 .map(|s| s.source_id),
+        )
+        .chain(
+            work.placed_labels
+                .iter()
+                .filter(|(_, l)| l == label)
+                .map(|(tab_id, _)| *tab_id),
         );
     let owner = owners.next()?;
     owners.next().is_none().then_some(owner)
@@ -830,17 +841,21 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
 
 // --------------------------------------------------------- building work
 
+/// Whether a tab has a value: for a `list`, a selected item.
+fn has_value(tab_type: TabKind, value: &str, props: &TabProps) -> bool {
+    if tab_type == TabKind::Tab(TabType::List) {
+        props.list_items.iter().any(|i| i.selected)
+    } else {
+        !value.is_empty()
+    }
+}
+
 /// The sender's tab a stored row or source is, for `tabLabel` matching.
 fn sender_tab(tab_type: TabType, value: &str, props: &TabProps) -> SenderTab {
-    let list = tab_type == TabType::List;
     SenderTab {
         tab_type,
-        has_value: if list {
-            props.list_items.iter().any(|i| i.selected)
-        } else {
-            !value.is_empty()
-        },
-        list_values: if list {
+        has_value: has_value(TabKind::Tab(tab_type), value, props),
+        list_values: if tab_type == TabType::List {
             props.list_items.iter().map(|i| i.value.clone()).collect()
         } else {
             Vec::new()
@@ -880,6 +895,8 @@ pub(crate) fn build_work(
     let group = TabKind::Tab(TabType::RadioGroup);
     let mut fixed = Vec::new();
     let mut labels = BTreeMap::new();
+    // The tabs of the placed sources, the first of each source and label.
+    let mut placed: BTreeMap<(TabId, &str), (TabId, SenderTab)> = BTreeMap::new();
     let mut stored = 0;
     for t in tabs {
         let stays = match t.origin {
@@ -889,6 +906,17 @@ pub(crate) fn build_work(
         };
         if stays && t.tab_type != group {
             stored += 1;
+        }
+        if let TabOrigin::Anchor { source_id } = t.origin
+            && let TabKind::Tab(tab_type) = t.tab_type
+            && stays
+        {
+            let tab = sender_tab(tab_type, &t.value, &t.props);
+            let has_value = tab.has_value;
+            let (_, first) = placed
+                .entry((source_id, &t.label))
+                .or_insert((t.tab_id, tab));
+            first.has_value &= has_value;
         }
         if t.origin != TabOrigin::Fixed {
             continue;
@@ -912,11 +940,13 @@ pub(crate) fn build_work(
             );
         }
     }
+    let mut placed_labels = Vec::new();
+    for ((_, label), (tab_id, tab)) in placed {
+        placed_labels.push((tab_id, label.to_owned()));
+        add_label(&mut labels, label, tab);
+    }
     let mut work_sources = Vec::new();
-    for s in sources {
-        if s.state == SourceState::Deleted {
-            continue;
-        }
+    for s in sources.iter().filter(|s| s.state == SourceState::Pending) {
         if let TabKind::Tab(tab_type) = s.tab_type {
             add_label(
                 &mut labels,
@@ -924,24 +954,23 @@ pub(crate) fn build_work(
                 sender_tab(tab_type, &s.fields.value, &s.fields.props),
             );
         }
-        if s.state == SourceState::Pending {
-            work_sources.push(AnchorSourceWork {
-                source_id: s.source_id,
-                recipient_id: s.recipient_id,
-                label: if matches!(s.tab_type, TabKind::Tab(_)) {
-                    s.fields.label.clone()
-                } else {
-                    String::new()
-                },
-                spec: s.anchor.clone(),
-            });
-        }
+        work_sources.push(AnchorSourceWork {
+            source_id: s.source_id,
+            recipient_id: s.recipient_id,
+            label: if matches!(s.tab_type, TabKind::Tab(_)) {
+                s.fields.label.clone()
+            } else {
+                String::new()
+            },
+            spec: s.anchor.clone(),
+        });
     }
     PrepareWork {
         mode,
         documents,
         sources: work_sources,
         fixed,
+        placed_labels,
         sender_labels: labels,
         recipients,
         stored_tab_count: stored,
@@ -1371,15 +1400,43 @@ pub(crate) fn plan_write(
         out.documents.push(write);
     }
 
-    // The sender values (spec §7.3): on a fixed tab's row, or on a source,
-    // whose placed tabs take it below.
+    // The sender values (spec §7.3): on a fixed tab's row; on a source,
+    // whose placed tabs take it below; or on every tab of a source placed
+    // before that has the label and no value, and on that source.
     let mut source_rows: BTreeMap<TabId, AnchorSourceRow> = BTreeMap::new();
     for (tab_id, value) in &prep.sender_values {
-        if let Some(row) = input.tabs.iter().find(|t| t.tab_id == *tab_id) {
-            let mut row = row.clone();
-            set_value(row.tab_type, value, &mut row.value, &mut row.props)
-                .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
-            out.tab_updates.push(row);
+        if let Some(named) = input.tabs.iter().find(|t| t.tab_id == *tab_id) {
+            let label = &named.label;
+            let of_source = match named.origin {
+                TabOrigin::Anchor { source_id } => Some(source_id),
+                TabOrigin::Fixed | TabOrigin::Transform { .. } => None,
+            };
+            let rows = input.tabs.iter().filter(|t| match of_source {
+                None => t.tab_id == *tab_id,
+                Some(_) => {
+                    t.origin == named.origin
+                        && t.label == *label
+                        && !has_value(t.tab_type, &t.value, &t.props)
+                }
+            });
+            for row in rows {
+                let mut row = row.clone();
+                set_value(row.tab_type, value, &mut row.value, &mut row.props)
+                    .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
+                out.tab_updates.push(row);
+            }
+            let source = input.sources.iter().find(|s| {
+                Some(s.source_id) == of_source
+                    && s.fields.label == *label
+                    && !has_value(s.tab_type, &s.fields.value, &s.fields.props)
+            });
+            if let Some(source) = source {
+                let mut source = source.clone();
+                let fields = &mut source.fields;
+                set_value(source.tab_type, value, &mut fields.value, &mut fields.props)
+                    .map_err(|e| (e, named.document_id.unwrap_or(0)))?;
+                out.source_updates.push(source);
+            }
         } else if let Some(source) = input.sources.iter().find(|s| s.source_id == *tab_id) {
             let mut source = source.clone();
             set_value(
