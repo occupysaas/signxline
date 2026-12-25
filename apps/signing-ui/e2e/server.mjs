@@ -3,16 +3,14 @@ import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
-import { createServer as createSocket } from "node:net";
 import { join, resolve } from "node:path";
 import { request } from "playwright-core";
 
-// Free ports, so that several workers can run side by side.
-const sockets = Array.from({ length: 3 }, () => createSocket().listen(0, "127.0.0.1"));
-await Promise.all(sockets.map(socket => once(socket, "listening")));
-const [port, parentPort, metricsPort] = sockets.map(socket =>
-  /** @type {import("node:net").AddressInfo} */ (socket.address()).port);
-await Promise.all(sockets.map(socket => new Promise(resolve => socket.close(resolve))));
+// Ports of its own for each worker, below those that systems give out by
+// themselves: a port that was only looked up as free can be taken meanwhile.
+const port = 18080 + 10 * Number(process.env.TEST_PARALLEL_INDEX ?? 0);
+const parentPort = port + 1;
+const metricsPort = port + 2;
 export const origin = "https://localhost:" + port;
 const parent = `https://127.0.0.1:${parentPort}/`;
 const key = "7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05";
