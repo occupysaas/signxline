@@ -220,3 +220,14 @@ test("waiting blocks edits and disposal stops a queued save", async () => {
   await finishing;
   expect(calls).toHaveLength(1);
 });
+
+test("editing again dismisses the old failure before saving", async () => {
+  vi.useFakeTimers();
+  serve("offline");
+  const f = useFields(pages());
+  f.set("Town", "a");
+  await f.save("Town");
+  expect(f.failed.has("Town")).toBe(true);
+  f.set("Town", "b");
+  expect(f.failed.has("Town")).toBe(false);
+});

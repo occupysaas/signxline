@@ -3,14 +3,17 @@
 export function clearBackground(image: ImageData): ImageData {
   const { data } = image;
   const histogram = new Uint32Array(256);
+  let transparent = 0;
   let samples = 0;
   for (let i = 0; i < data.length; i += 4) {
     const light = Math.min(data[i], data[i + 1], data[i + 2]);
-    if (data[i + 3] && light >= 150) {
+    if (!data[i + 3]) transparent++;
+    else if (light >= 150) {
       histogram[light]++;
       samples++;
     }
   }
+  if (!samples || transparent > data.length / 8) return image;
   let paper = 150;
   let remaining = samples * 0.02;
   while (paper < 255 && remaining > histogram[paper]) remaining -= histogram[paper++];
@@ -53,7 +56,15 @@ export async function toPng(source: HTMLCanvasElement | ImageBitmap, background 
   const ctx = original.getContext("2d")!;
   ctx.drawImage(source, 0, 0);
   const image = ctx.getImageData(0, 0, original.width, original.height);
-  if (background) clearBackground(image);
+  if (background) {
+    clearBackground(image);
+    // A few isolated specks can survive even when all the strokes have faded.
+    let strong = 0;
+    for (let i = 3; i < image.data.length && strong < 4; i += 4) {
+      if (image.data[i] > 100) strong++;
+    }
+    if (strong < 4) throw new Error("faint");
+  }
   const { left, top, width, height } = crop(image);
   if (background) ctx.putImageData(image, 0, 0, left, top, width, height);
   const [w, h] = scale(width, height);

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { clipped } from "./layout.ts";
+import { computed, ref, watchPostEffect } from "vue";
 import { signatureImage, type Field, type Place, type Value } from "../api.ts";
 import { t } from "../strings.ts";
 import { choices, fixed, label, pageName, toISO, valid } from "./order.ts";
@@ -10,8 +11,6 @@ const props = defineProps<{
   placement: "page" | "card";
   place?: Place;
   focused?: boolean;
-  markWidth?: number;
-  markHeight?: number;
   documentName?: string;
   optionDocument?: (id: number) => string | undefined;
   readonly?: boolean;
@@ -37,16 +36,58 @@ const selection = computed(() => options.value.findIndex(option => option.value 
 const asOutput = computed(() => kind.value === "note" || kind.value === "dateSigned" ||
   (locked.value && (kind.value === "list" || !valid(props.field, props.modelValue))));
 const display = computed(() => options.value[selection.value]?.text ?? props.modelValue);
-const preview = computed(() => {
-  const text = display.value;
-  if (typeof text !== "string" || !text || (kind.value === "radioGroup" && !asOutput.value)) return false;
-  // Allow a full em per character and room for native picker buttons.
-  const picker = kind.value === "list" || kind.value === "date";
-  return multiline || (props.markHeight ?? 48) < 20 ||
-    [...text].length * 18 + (picker ? 48 : 0) > (props.markWidth ?? 240);
+const control = ref<HTMLElement>();
+// Native selects can clip without scrolling. Measure just the selected
+// option with the same font and the browser's own picker arrow.
+function listClipped(element: HTMLSelectElement) {
+  const option = element.selectedOptions[0];
+  if (!option) return false;
+  const probe = element.cloneNode(false) as HTMLSelectElement;
+  probe.append(option.cloneNode(true));
+  probe.style.position = "absolute";
+  probe.style.visibility = "hidden";
+  probe.style.width = "max-content";
+  probe.style.maxWidth = "none";
+  element.after(probe);
+  const overflow = probe.offsetWidth > element.offsetWidth;
+  probe.remove();
+  return overflow;
+}
+
+const preview = ref(false);
+watchPostEffect(onCleanup => {
+  const element = control.value;
+  const value = display.value;
+  if (!element || props.focused) return;
+  const measure = () => {
+    if (props.focused) return;
+    preview.value = (value !== null || kind.value === "dateSigned") &&
+      (clipped(element.clientWidth, element.clientHeight, element.scrollWidth, element.scrollHeight) ||
+        (element instanceof HTMLSelectElement && listClipped(element)));
+  };
+  measure();
+  const observer = new ResizeObserver(measure);
+  observer.observe(element);
+  onCleanup(() => observer.disconnect());
+});
+
+const hint = computed(() => {
+  const bounds = props.field.numerical;
+  if (!bounds) return "";
+  const format = (locale: string) => new Intl.NumberFormat(locale, { minimumFractionDigits: 2 });
+  let numbers;
+  try {
+    numbers = format(bounds.locale || "en");
+  } catch {
+    numbers = format("en");
+  }
+  return t("pages.amount", {
+    currency: bounds.currency, min: numbers.format(Number(bounds.min)), max: numbers.format(Number(bounds.max)),
+  });
 });
 const attributes = computed(() => ({
   "aria-label": name.value,
+  "aria-description": hint.value || undefined,
   "aria-invalid": props.invalid || undefined,
   required: props.field.required && !locked.value,
 }));
@@ -91,7 +132,7 @@ function input(event: Event) {
 </script>
 
 <template>
-  <output v-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
+  <output ref="control" v-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
     display || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
@@ -110,17 +151,18 @@ function input(event: Event) {
       <template v-if="placement === 'card'">{{ radio.option }}</template>
     </component>
   </template>
-  <select v-else-if="kind === 'list'" v-bind="attributes" autocomplete="off" :disabled="locked"
+  <select ref="control" v-else-if="kind === 'list'" v-bind="attributes" autocomplete="off" :disabled="locked"
     :value="String(selection)" @blur="emit('save')"
     @change="choose(options[($event.target as HTMLSelectElement).selectedIndex - 1]?.value ?? null)">
     <option value="-1">{{ t("pages.choose") }}</option>
     <option v-for="(option, index) in options" :key="index" :value="String(index)">{{ option.text }}</option>
   </select>
-  <textarea v-else-if="multiline && type !== 'date'" v-bind="attributes" :readonly="locked"
+  <textarea ref="control" v-else-if="multiline && type !== 'date'" v-bind="attributes" :readonly="locked"
     :value="String(modelValue ?? '')" @input="input" @blur="blur" />
-  <input v-else v-bind="attributes" :type="type" :inputmode="mode" :autocomplete="auto[kind] ?? 'off'"
+  <input ref="control" v-else v-bind="attributes" :type="type" :inputmode="mode" :autocomplete="auto[kind] ?? 'off'"
     :readonly="locked" :value="type === 'date' ? toISO(String(modelValue ?? '')) : modelValue ?? ''"
     @input="input" @blur="blur" />
+  <div v-if="hint && (placement === 'card' || focused)" class="full">{{ hint }}</div>
   <template v-if="preview">
     <b v-if="placement === 'page'" class="more" aria-hidden="true">…</b>
     <bdi v-if="!asOutput && (placement === 'card' || focused)" class="full" aria-hidden="true">{{ display }}</bdi>

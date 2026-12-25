@@ -9,7 +9,7 @@ function canvas() {
     moveTo: vi.fn(), lineTo: vi.fn(), quadraticCurveTo: vi.fn(), drawImage: vi.fn(),
     fillText: vi.fn((text: string) => { mark = text; }), measureText: (text: string) => ({ width: text.length * 120 }),
     getImageData: (_x: number, _y: number, w: number, h: number) =>
-      ({ data: new Uint8ClampedArray(w * h * 4).fill(mark === "☃" || /\p{Cn}/u.test(mark) ? 90 : 80), width: w, height: h }),
+      ({ data: new Uint8ClampedArray(w * h * 4).fill(mark === "☃" || mark === "\u{10fffd}" || /\p{Cn}/u.test(mark) ? 90 : 120), width: w, height: h }),
     putImageData: vi.fn(),
   };
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as never);
@@ -248,14 +248,16 @@ test("an older decode cannot replace the latest typed preview", async () => {
 test("the pad scales both coordinates by width and repaints on resize", async () => {
   const { place, context } = await start();
   let resize!: () => void;
+  const observe = vi.fn();
   vi.stubGlobal("ResizeObserver", class {
     constructor(callback: () => void) { resize = callback; }
-    observe() {}
+    observe = observe;
     disconnect() {}
   });
   vi.stubGlobal("devicePixelRatio", 1);
   await press(place, "Draw");
   const pad = place.querySelector("canvas")!;
+  expect(observe).toHaveBeenCalledWith(pad);
   let width = 320;
   Object.defineProperty(pad, "clientWidth", { get: () => width });
   vi.spyOn(pad, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 20, width, 179.2));
@@ -272,10 +274,58 @@ test("a small mark on a large sheet is cut from the original at full resolution"
   const { toPng } = await import("./image.ts");
   context.getImageData = vi.fn((_x: number, _y: number, width: number, height: number) => {
     const data = new Uint8ClampedArray(width * height * 4).fill(255);
-    for (const x of [450, 649]) data.set([0,0,0,255], (width * 12 + x) * 4);
+    for (const x of [450, 451, 648, 649]) data.set([0,0,0,255], (width * 12 + x) * 4);
     return { data, width, height };
   });
   await toPng({ width: 2400, height: 1000 } as ImageBitmap, true);
   expect(context.getImageData).toHaveBeenCalledWith(0, 0, 2400, 1000);
   expect(context.drawImage.mock.lastCall?.slice(1)).toEqual([450,12,200,1,0,0,200,1]);
+});
+
+test.each(["serif", "sans-serif"])("blank and alternate missing boxes in %s", async face => {
+  const context = canvas();
+  const { missingGlyph } = await import("./fonts.ts");
+  context.getImageData = () => {
+    const char = context.fillText.mock.lastCall![0];
+    const alpha = char === "\u0378" ? 1 : ["\u{10fffd}", "\ue123"].includes(char) ? 2 : char === "A" ? 3 : 0;
+    return { width: 1, height: 1, data: new Uint8ClampedArray([0,0,0,alpha]) };
+  };
+  expect.soft(missingGlyph("A\ue123", face)).toBe(true);
+  expect.soft(missingGlyph("AB", face)).toBe(true);
+  expect(missingGlyph("A\u0301\u200d\ufe0f ", face)).toBe(false);
+});
+
+test("faint pencil cannot become a nearly invisible upload", async () => {
+  const context = canvas();
+  const { toPng } = await import("./image.ts");
+  const data = new Uint8ClampedArray(400).fill(230);
+  for (let i = 0; i < 100; i++) data[i*4+3] = 255;
+  data.set([200,200,200,255]);
+  context.getImageData = () => ({ width: 10, height: 10, data });
+  await expect(toPng({ width: 10, height: 10 } as ImageBitmap, true)).rejects.toThrow();
+});
+
+test("transparent ink retains its opacity with and without paper samples", async () => {
+  const { clearBackground } = await import("./image.ts");
+  for (const light of [0, 255]) {
+    const data = new Uint8ClampedArray(40);
+    data.set([128,128,128,255,110,160,235,255,light,light,light,255]);
+    const before = data.slice();
+    expect(clearBackground({ data } as ImageData).data).toEqual(before);
+  }
+});
+
+test("a long name fits on two lines in the preview", async () => {
+  const { place, context } = await start();
+  const name = "María del Carmen Fernández de la Vega Rodríguez";
+  await fill(place.querySelector("dialog input")!, name);
+  await settle();
+  expect(context.fillText.mock.calls.slice(-2).map(([line]) => line).join(" ")).toBe(name);
+  expect(place.querySelector("[data-preview]:not([hidden])")).toBeTruthy();
+});
+
+test("Upload always reminds the signer to check the whole image", async () => {
+  const { place } = await start();
+  await press(place, "Upload");
+  expect(place.textContent).toContain("Check that your whole signature is here.");
 });

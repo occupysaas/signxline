@@ -87,6 +87,7 @@ async function submit() {
       <component :is="methods[method]" @preview="show" />
       <div :class="{ drawing: method === 'drawn' }">
         <canvas ref="preview" data-preview :hidden="!ready" :aria-label="t('ink.preview')" />
+        <p v-if="method === 'uploaded'">{{ t("ink.check") }}</p>
       </div>
       <button type="button" class="main" :disabled="!ready" @click="submit">{{ t("ink.adopt") }}</button>
     </fieldset>

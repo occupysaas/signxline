@@ -93,6 +93,7 @@ export interface Field {
   options?: string[] | { text: string; value: string }[];
   maxLength?: number;
   locale?: string;
+  numerical?: { min: string; max: string; currency: string; locale: string | null };
 }
 
 export interface Content {
@@ -273,7 +274,7 @@ export async function putSignature(
   return (await post(`/signatures/${which}?${query}`, png)).id;
 }
 
-export const finish = (revision: string, values: Record<string, Value>): Promise<State> =>
+export const finish = (revision: string, values: Record<string, Value | null>): Promise<State> =>
   post("/finish", { revision, values });
 export const later = (): Promise<State> => post("/later");
 export const decline = (reason: string): Promise<State> => post("/decline", { reason });

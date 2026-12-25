@@ -121,6 +121,7 @@ test("keyboard focus scrolls the field clear of the bar", async () => {
 test.each([320, 390, 1280])("multiline values signal more and show every line on focus at %i", async width => {
   vi.stubGlobal("innerWidth", width);
   const body = pages();
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(60);
   const value = "first\nsecond\nthird";
   Object.values(body.values)[0].value = value;
   const { place } = await openApp("/s/t", opened(at("fields")), { body });
@@ -147,4 +148,35 @@ test("the visible radio mark carries the invalid colour", async () => {
   const { readFileSync } = await import("node:fs");
   const source = readFileSync("src/screens/PageView.vue", "utf8");
   expect(source.match(/input\[type=radio\]\[aria-invalid=true\]::before\)\s*\{[^}]+/u)?.[0]).toContain("var(--danger)");
+});
+
+test("focused outputs and selects can exceed the mark width", async () => {
+  const { default: source } = await import("./PageView.vue?raw");
+  expect(source.match(/:is\(input:not[^{}]*select, output[^{}]*\{[^}]+/)?.[0]).toContain("max-width: none");
+});
+
+test("fields near the sheet foot open upwards", async () => {
+  vi.stubGlobal("innerWidth", 390);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(300);
+  const body = pages();
+  body.fields[0].places[0].y = 735;
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  place.querySelector("input")!.focus();
+  await settle();
+  expect(place.querySelector(".target.up")).toBeTruthy();
+});
+
+test("expanded text lets a tap reach the control underneath", async () => {
+  const { default: source } = await import("./PageView.vue?raw");
+  expect(source.match(/\.target :deep\(\.full\)\s*\{[^}]+/)?.[0]).toContain("pointer-events: none");
+});
+
+test("a lower field that still fits expands down", async () => {
+  const body = pages();
+  body.fields[0].places[0].y = 600;
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(50);
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  place.querySelector("input")!.focus();
+  await settle();
+  expect(place.querySelector(".target.up")).toBeNull();
 });

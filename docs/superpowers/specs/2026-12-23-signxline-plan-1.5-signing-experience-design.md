@@ -316,6 +316,9 @@ signing when the envelope was voided doesn't have it, and ends with
   jumps.
 - Each field is a real HTML control over the page, at the tab's position. The
   page never scrolls sideways at the default zoom; pinch zoom works.
+- A clipped value or date hint shows an ellipsis. Focus expands the field,
+  upwards if it would run off the bottom of the sheet. A tap outside the
+  control reaches the field underneath the extra text.
 - A bar at the bottom shows "Field 3 of 12" and one main button. It goes to
   the next required field that is empty, zooms to it and focuses it. It
   becomes **Finish** when none is left.
@@ -357,7 +360,8 @@ page view.
 Locked fields are read-only. A label comes from the tab's label, else from its
 type, with the document and page. The rules for a value live in
 `signxline-core`, are run by the server, and are repeated in the app only to
-help while typing.
+help while typing. For numerical fields the app checks the supplied bounds
+and shows them in the supplied locale with the currency and input format.
 
 ### 6.5 Adopting a signature
 
@@ -369,9 +373,12 @@ help while typing.
   worker's child process **(1.4b)**, never in the server process. The method
   and font are stored too.
 - Each editor previews the PNG it will send. For uploads the app clears the
-  paper relative to its brightness and crops to the ink before shrinking.
-  Typing needs no pointer. If a name is invisible, lacks a glyph or would
-  be too small to read, the app explains why and offers Draw and Upload.
+  paper relative to its brightness unless the image is mostly transparent
+  or no paper was sampled. It rejects faint marks, crops before shrinking
+  and asks the signer to check that the whole signature is visible.
+  Typing needs no pointer. Long names can use two lines. If a name is
+  invisible, lacks a glyph or would be too small to read, the app explains
+  why and offers Draw and Upload.
 - Signature and initials buttons announce whether the field is signed.
   Change says how many fields it affects and moves focus to the editor.
 - The first adoption is reused in this envelope and can be changed until the
@@ -391,7 +398,8 @@ help while typing.
   Without a connection the app says what isn't saved and keeps it while the
   page is open. If the session ends meanwhile, a page opened by email link opens
   a new one and saves then. An embedded view can't, and says so.
-- **Finish** sends all values and the **content revision** the app was given: a
+- **Finish** sends all values, including `null` for cleared fields, and the
+  **content revision** the app was given: a
   SHA-256 over the documents' hashes and this recipient's fields. If it no
   longer matches, nothing is signed and the app shows the new content. §4.3
   already forbids such a change; this makes sure of it.

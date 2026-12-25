@@ -72,3 +72,7 @@ export function imageWidth(width: number, ratio: number) {
   const pixels = width * ratio;
   return pixels <= 480 ? 480 : pixels <= 960 ? 960 : 1600;
 }
+
+export function clipped(width: number, height: number, scrollWidth: number, scrollHeight: number) {
+  return scrollWidth > width || scrollHeight > height;
+}

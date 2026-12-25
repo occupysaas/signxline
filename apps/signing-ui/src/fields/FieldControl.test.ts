@@ -189,6 +189,7 @@ test.each([false, true])("failed checkbox save is visible while focused, simple 
 
 test("a small locked list shows its full label once in each view", async () => {
   vi.stubGlobal("innerWidth", 320);
+  vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(200);
   const text = "Paying yearly in advance";
   const body = pages([{ ...field("Plan", "list"), locked: true, options: [{ text, value: "year" }] }]);
   body.values.Plan.value = "year";
@@ -200,4 +201,76 @@ test("a small locked list shows its full label once in each view", async () => {
   await press(place, "Simple mode");
   await vi.dynamicImportSettled();
   expect(place.querySelector(".card")?.textContent?.split(text)).toHaveLength(2);
+});
+
+test("blur alone preserves an unreadable stored date", async () => {
+  const body = pages([field("Day", "date")]);
+  body.values.Day.value = "next Tuesday";
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body });
+  place.querySelector("input")!.dispatchEvent(new Event("blur"));
+  await settle();
+  expect(calls).toHaveLength(2);
+  expect(place.textContent).toContain("next Tuesday");
+});
+
+test("overflow uses both measured dimensions", async () => {
+  const { clipped } = await import("./layout.ts");
+  expect(clipped(100, 10, 100, 10)).toBe(false);
+  expect(clipped(100, 10, 101, 10)).toBe(true);
+  expect(clipped(100, 10, 100, 11)).toBe(true);
+});
+
+test("a clipped date hint gets a marker", async () => {
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(60);
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([field("When", "dateSigned")]) });
+  expect(place.querySelector(".target .more")).toBeTruthy();
+});
+
+test("finish names cleared answers", async () => {
+  const body = pages([{ ...field("Town"), required: false }]);
+  body.values.Town.value = "old";
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body }, { status: 204 }, { body: at("done") });
+  await fill(place.querySelector("input")!, "");
+  await press(place, "Finish");
+  expect(calls.at(-1)?.body).toMatchObject({ values: { Town: null } });
+});
+
+test("numerical fields show the currency and localized range and check inclusive bounds", async () => {
+  const { default: amount } = await import("./examples/numerical.json");
+  const one = { ...amount, numerical: { ...amount.numerical, min: "1.25", max: "2.50", locale: "fr" } };
+  const body = pages([one]);
+  body.documents[0].id = 1;
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  const input = place.querySelector("input")!;
+  input.focus();
+  await settle();
+  expect.soft(place.textContent).toMatch(/USD.*1,25.*2,50/);
+  for (const value of ["1.24", "2.51", "1.25", "2.50"]) {
+    await fill(input, value);
+    expect.soft(input.hasAttribute("aria-invalid")).toBe(Number(value) < 1.25 || Number(value) > 2.5);
+  }
+});
+
+test("a native list can hide its selected label without reporting scroll overflow", async () => {
+  const one = field("Plan", "list");
+  one.options = [{ text: "Paying yearly in advance", value: "year" }];
+  const body = pages([one]);
+  body.values.Plan.value = "year";
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function(this: HTMLElement) {
+    return this.tagName === "SELECT" && this.style.width === "max-content" ? 220 : 40;
+  });
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  expect(place.querySelector(".target .more")).toBeTruthy();
+});
+
+test("the server examples render every place in the document", async () => {
+  const examples = import.meta.glob<import("../api.ts").Field>("./examples/*.json", { eager: true, import: "default" });
+  const fields = Object.values(examples);
+  expect(fields).toHaveLength(18);
+  const body = pages(fields);
+  body.documents[0].id = 1;
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  for (const one of fields) {
+    expect(place.querySelectorAll(`[data-field="${one.id}"]`)).toHaveLength(one.places.length);
+  }
 });

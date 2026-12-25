@@ -37,9 +37,12 @@ export function valid(field: Field, value: Value | null) {
   switch (field.kind) {
     case "number":
       return /^-?\d+(\.\d+)?$/.test(value);
-    case "numerical":
+    case "numerical": {
+      const amount = Number(value.replaceAll(",", ""));
+      const bounds = field.numerical;
       return /^-?(\d+|\d{1,3}(,\d{3})+)(\.\d{1,2})?$/.test(value)
-        && Math.abs(Number(value.replaceAll(",", ""))) <= 999999999.99;
+        && amount >= Number(bounds?.min ?? -999999999.99) && amount <= Number(bounds?.max ?? 999999999.99);
+    }
     case "email":
       return new TextEncoder().encode(value).length <= 254 && !/[\s\p{Cc}]/u.test(value)
         && /^[^@]+@[^@.]+(\.[^@.]+)+$/.test(value);

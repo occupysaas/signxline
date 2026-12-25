@@ -32,8 +32,25 @@ watch([text, font], ([value, face]) => {
   canvas.height = 600;
   const ctx = canvas.getContext("2d")!;
   ctx.font = "240px " + font.value;
-  const width = ctx.measureText(text.value).width;
-  const size = Math.min(240, 1400 * 240 / width);
+  const sizeFor = (line: string) => Math.min(240, 1400 * 240 / ctx.measureText(line).width);
+  let lines = [value];
+  let size = sizeFor(value);
+  if (size < 70) {
+    // Prefer a word boundary, then try between graphemes for unspaced names.
+    const segments = new Intl.Segmenter().segment(value);
+    for (const wordsOnly of [true, false]) {
+      for (const { index, segment } of segments) {
+        if (!index || (wordsOnly && !/\s/u.test(segment))) continue;
+        const pair = [value.slice(0, index).trimEnd(), value.slice(index).trimStart()];
+        const fit = Math.min(...pair.map(sizeFor));
+        if (fit > size) {
+          lines = pair;
+          size = fit;
+        }
+      }
+      if (size >= 70) break;
+    }
+  }
   // Leave at least a 12px em when a full line is shown at 240px wide.
   if (size < 70) {
     error.value = t("ink.shorter");
@@ -42,7 +59,7 @@ watch([text, font], ([value, face]) => {
   ctx.font = size + "px " + face;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(text.value, 800, 300);
+  lines.forEach((line, i) => ctx.fillText(line, 800, lines.length === 1 ? 300 : 150 + 300 * i));
   emit("preview", toPng(canvas), face);
 }, { flush: "sync" });
 </script>

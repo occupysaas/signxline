@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type ObjectDirective } from "vue";
 
-import { ApiError, finish, imageLoaded, pageImage, type Content, type Field, type Value } from "../api.ts";
+import { ApiError, finish, imageLoaded, pageImage, type Content, type Field } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
 import { imageWidth, layout, sheets } from "../fields/layout.ts";
 import { label, pageName } from "../fields/order.ts";
@@ -173,6 +173,17 @@ async function focus(field: Field) {
 function onFocus(event: FocusEvent, field: Field) {
   current.value = field.id;
   const target = event.currentTarget as HTMLElement;
+  // Measure after the full text has appeared, while it still opens down.
+  nextTick(() => {
+    if (event.target !== document.activeElement || event.target instanceof HTMLButtonElement) return;
+    const sheet = target.parentElement!;
+    const top = parseFloat(target.style.top);
+    const below = parseFloat(sheet.style.height) - top;
+    if (top > below && target.scrollHeight > below) {
+      target.classList.add("up");
+      target.addEventListener("focusout", () => target.classList.remove("up"), { once: true });
+    }
+  });
   // Moving a button between pointer down and up can cancel its click.
   const center = () => target.scrollIntoView({ block: "center" });
   if (target.matches(":active")) target.addEventListener("pointerup", center, { once: true });
@@ -224,12 +235,8 @@ function existing(field: Field) {
 
 async function complete() {
   await fields.proceed(async () => {
-    const values: Record<string, Value> = {};
-    for (const [id, value] of Object.entries(fields.values)) {
-      if (value !== null) values[id] = value;
-    }
     try {
-      await run(() => finish(props.content.revision, values));
+      await run(() => finish(props.content.revision, fields.values));
     } catch (e) {
       if (e instanceof ApiError && e.code === "conflict") {
         simple.value = false;
@@ -254,7 +261,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 </script>
 
 <template>
-  <div ref="root" @focusin="editing = ($event.target as HTMLElement).closest<HTMLElement>('[data-field]')?.dataset.field"
+  <div ref="root" @focusin.capture="editing = ($event.target as HTMLElement).closest<HTMLElement>('[data-field]')?.dataset.field"
     @focusout="editing = undefined">
     <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked || loading" @switch="switchMode" />
     <SimpleMode v-if="simple" ref="card" :field="selected" :fields="fields" :content="content" :readonly="readonly"
@@ -273,7 +280,6 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
           <label v-for="({ field, place, style }, index) in page.targets" :key="index"
             class="target" :style="style" :data-field="field.id" @focusin="onFocus($event, field)">
             <FieldControl placement="page" :focused="editing === field.id"
-              :mark-width="parseFloat(style.width)" :mark-height="parseFloat(style.height)"
               :field="field" :place="place" :document-name="page.name"
               :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
               :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
@@ -377,6 +383,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
   display: none;
 }
 .target :deep(.full) {
+  pointer-events: none;
   position: relative;
   width: var(--expanded);
   left: min(0px, var(--room) - var(--expanded));
@@ -390,9 +397,17 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
   position: relative;
   width: var(--expanded);
   left: min(0px, var(--room) - var(--expanded));
+  max-width: none;
   min-height: max(100%, 3rem);
   font-size: 1.125rem;
   outline: 3px solid var(--accent);
+}
+.target.up:focus-within {
+  display: flex;
+  flex-direction: column-reverse;
+}
+.target.up:focus-within :deep(*) {
+  flex-shrink: 0;
 }
 .target :deep(output:focus) {
   height: auto;

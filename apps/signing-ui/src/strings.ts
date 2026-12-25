@@ -127,6 +127,8 @@ const texts = {
   "ink.preview": "Preview of the mark to save",
   "ink.failed": "We couldn’t prepare this mark. Try again or choose another method.",
   "ink.change": "Change",
+  "ink.check": "Check that your whole signature is here.",
+  "pages.amount": "{currency} {min} to {max}. Use a decimal point and up to two decimal places.",
   "ink.error": "We couldn’t read the mark. Try again with dark ink on white. Upload a PNG or JPEG up to 20 MB and 50 megapixels.",
   "field.signHere": "Sign",
   "field.initialHere": "Initial",

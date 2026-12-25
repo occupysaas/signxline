@@ -23,7 +23,7 @@ export async function scripts() {
   return loaded;
 }
 
-// Use an unassigned character. Some browsers leave noncharacters blank.
+// Fallback fonts can use different boxes or leave noncharacters blank.
 export function missingGlyph(text: string, face: string) {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 80;
@@ -34,10 +34,17 @@ export function missingGlyph(text: string, face: string) {
     ctx.fillText(character, 8, 56);
     return ctx.getImageData(0, 0, 80, 80).data;
   }
-  const missing = pixels("\u0378");
+  const boxes = ["\u0378", "\uffff", "\u{10fffd}"].map(pixels).filter(data => data.some(Boolean));
+  let visible = false;
   for (const character of new Set(text)) {
-    if (/[\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(character)) continue;
-    if (/\p{Cn}/u.test(character) || pixels(character).every((v, i) => v === missing[i])) return true;
+    if (/\s/u.test(character)) continue;
+    const data = pixels(character);
+    if (!data.some(Boolean)) {
+      if (/[\p{M}\p{Join_Control}\p{Variation_Selector}]/u.test(character)) continue;
+      return true;
+    }
+    if (/\p{Cn}/u.test(character) || boxes.some(box => data.every((v, i) => v === box[i]))) return true;
+    visible = true;
   }
-  return false;
+  return !visible;
 }
