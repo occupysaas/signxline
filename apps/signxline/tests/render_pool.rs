@@ -1694,3 +1694,38 @@ async fn completion_flattens_in_the_worker() {
     assert_eq!(flat.claim_removed, expected.claim_removed);
     assert!(pool.flatten(b"not a PDF").await.is_err());
 }
+
+#[tokio::test]
+async fn download_uses_image_slots() {
+    use signxline_api::render::{FileJob, Part};
+    let pool = real_pool(RenderConfig::default());
+    let job = FileJob {
+        parts: vec![Part::Document {
+            source: pdf::letter(),
+            items: vec![],
+        }],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 0,
+    };
+    {
+        let _one = pool.hold_slot(Slot::Image);
+        let _two = pool.hold_slot(Slot::Image);
+        assert_eq!(
+            pool.make_file(&job).await.err().unwrap().failure,
+            RenderFailure::Busy
+        );
+    }
+    let (bytes, _) = pool.make_file(&job).await.unwrap();
+    assert!(
+        signxline_pdf::Document::open(bytes)
+            .unwrap()
+            .find_space()
+            .is_err()
+    );
+}

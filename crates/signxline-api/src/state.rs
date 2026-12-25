@@ -47,6 +47,8 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 /// shows the configuration and the build ID only, nothing of the store,
 /// blobs, keys or renderer.
 pub struct ApiState {
+    /// The completion worker’s fonts, when previews are enabled.
+    pub fonts: Option<signxline_fonts::Fonts>,
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
@@ -87,6 +89,7 @@ impl ApiState {
         build: BuildId,
     ) -> ApiState {
         ApiState {
+            fonts: None,
             oauth,
             store,
             blobs,

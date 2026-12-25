@@ -1257,7 +1257,9 @@ pub(crate) async fn embedded_response(
         let pages =
             crate::documents::read_pages(&mut *tx, account, &viewer, envelope_id, &rows).await?;
         let error = crate::documents::shown_error(row, &prep);
-        Some(crate::documents::response_with_error(&rows, &pages, error))
+        let mut documents = crate::documents::response_with_error(&rows, &pages, error);
+        crate::documents::add_certificate(&mut *tx, row, &mut documents).await?;
+        Some(documents)
     } else {
         None
     };

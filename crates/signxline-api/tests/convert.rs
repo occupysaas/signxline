@@ -108,7 +108,7 @@ async fn download(e: &Env, token: &str, id: EnvelopeId, document: u32) -> (Strin
         .await;
     assert_eq!(status, StatusCode::OK);
     let text = |name| HeaderMap::get(&headers, name).unwrap().to_str().unwrap();
-    assert_eq!(text(header::CONTENT_DISPOSITION), "attachment");
+    assert!(text(header::CONTENT_DISPOSITION).starts_with("attachment; filename="));
     assert_eq!(text(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
     (text(header::CONTENT_TYPE).to_owned(), bytes.to_vec())
 }
@@ -124,6 +124,18 @@ async fn a_draft_keeps_its_originals() {
     let id = e
         .create_envelope(&token, &definition("created", documents))
         .await;
+    for name in ["combined", "archive", "certificate"] {
+        let got = e
+            .on_envelope(
+                ("Documents_GetDocument", Method::GET),
+                id,
+                &format!("/documents/{name}"),
+                &token,
+                None,
+            )
+            .await;
+        assert_code(&got, "ENVELOPE_IS_INCOMPLETE");
+    }
     let word = (OTHER.to_owned(), b"word".to_vec());
     assert_eq!(download(&e, &token, id, 1).await, word);
     let as_pdf = ("application/pdf".to_owned(), pdf(50));

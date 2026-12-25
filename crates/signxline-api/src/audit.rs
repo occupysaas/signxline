@@ -83,6 +83,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "delivered" => "Recipient delivered",
         // The core's `Finalize` completes the envelope, and names nobody.
         "files_sealed" => "Files sealed",
+        "downloaded" => "Files downloaded",
         "completed" if !details.contains_key("recipient_id") => "Envelope completed",
         "completed" => "Recipient completed",
         "declined" => "Recipient declined",
@@ -406,4 +407,9 @@ mod tests {
             Err(ApiError::Internal)
         );
     }
+}
+
+#[test]
+fn download_message() {
+    assert_eq!(message("downloaded", &BTreeMap::new()), "Files downloaded");
 }

@@ -25,6 +25,7 @@ pub mod contract_names;
 pub mod custom_fields;
 pub mod disclosure;
 pub mod documents;
+mod download;
 pub mod entry;
 pub mod envelopes;
 pub mod error;

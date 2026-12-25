@@ -87,23 +87,33 @@ pub(super) async fn exchange(
     } else {
         vec![]
     };
-    let pdf = candidate.unwrap_or(&bytes);
-    let gap = pdf
-        .get(space.contents.clone())?
-        .strip_prefix(b"<")?
-        .strip_suffix(b">")?;
-    let expected = format!(
-        "[0 {:10} {:10} {:10}]",
-        space.contents.start,
-        space.contents.end,
-        pdf.len() - space.contents.end
-    );
-    if gap.is_empty()
-        || gap.len() != job.space.checked_mul(2)?
-        || gap.iter().any(|b| *b != b'0')
-        || pdf.get(space.byte_range.clone())? != expected.as_bytes()
-    {
-        return None;
+    if job.space == 0 {
+        if candidate.is_some()
+            || !bytes.starts_with(b"%PDF-")
+            || !space.contents.is_empty()
+            || !space.byte_range.is_empty()
+        {
+            return None;
+        }
+    } else {
+        let pdf = candidate.unwrap_or(&bytes);
+        let gap = pdf
+            .get(space.contents.clone())?
+            .strip_prefix(b"<")?
+            .strip_suffix(b">")?;
+        let expected = format!(
+            "[0 {:10} {:10} {:10}]",
+            space.contents.start,
+            space.contents.end,
+            pdf.len() - space.contents.end
+        );
+        if gap.is_empty()
+            || gap.len() != job.space.checked_mul(2)?
+            || gap.iter().any(|b| *b != b'0')
+            || pdf.get(space.byte_range.clone())? != expected.as_bytes()
+        {
+            return None;
+        }
     }
     if tokio::io::AsyncReadExt::read(&mut output, &mut [0])
         .await
@@ -130,6 +140,7 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
         .collect::<Option<Vec<_>>>()?;
     let fonts = Fonts::load(None).ok()?.with(files).ok()?;
     let mut parts = vec![];
+    let single = header.parts.len() == 1;
     for part in header.parts {
         let source = binary()?;
         let pdf = if let Some(mut items) = part {
@@ -145,6 +156,9 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
         } else {
             source
         };
+        if header.space == 0 && single {
+            return unsigned(output, &pdf);
+        }
         parts.push(Document::open(pdf).ok()?);
     }
     let combined;
@@ -159,7 +173,11 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
                 stamp: false,
                 ..header.meta
             };
-            combined = Document::open(merged.draw(&[], &fonts, &meta).ok()?).ok()?;
+            let bytes = merged.draw(&[], &fonts, &meta).ok()?;
+            if header.space == 0 {
+                return unsigned(output, &bytes);
+            }
+            combined = Document::open(bytes).ok()?;
             &combined
         }
     };
@@ -242,4 +260,14 @@ pub(super) async fn flatten(child: &mut Child, source: &[u8]) -> Option<signxlin
         attachments_removed,
         claim_removed,
     })
+}
+
+fn unsigned(output: &mut impl Write, bytes: &[u8]) -> Option<()> {
+    let space = Space {
+        contents: 0..0,
+        byte_range: 0..0,
+    };
+    write_frame(output, TAG_JSON, &serde_json::to_vec(&space).ok()?).ok()?;
+    write_frame(output, TAG_BYTES, bytes).ok()?;
+    output.flush().ok()
 }

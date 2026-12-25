@@ -37,7 +37,10 @@ impl Settings {
     /// Whether messages carry an `envelopeSummary`: when any part of it is
     /// asked for, the void reason included.
     pub fn wants_summary(&self) -> bool {
-        !self.include_data.is_empty() || self.include_documents || self.include_void_reason
+        !self.include_data.is_empty()
+            || self.include_documents
+            || self.include_certificate
+            || self.include_void_reason
     }
 }
 

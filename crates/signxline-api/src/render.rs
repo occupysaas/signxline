@@ -22,12 +22,20 @@ use tokio::time::{Instant, timeout_at};
 
 pub use signxline_pdf::{Drawn, Meta, Space};
 
+// Legacy working_copy calls flatten without a FileJob. Scope the slot to
+// this future so concurrent completions keep their own worker allocation.
+tokio::task_local! {pub(crate) static DOWNLOADING: ();}
+pub fn downloading() -> bool {
+    DOWNLOADING.try_with(|_| ()).is_ok()
+}
+
 /// All inputs for one file, including a trial at send time.
 pub struct FileJob {
     pub parts: Vec<Part>,
     pub fonts: Vec<Vec<u8>>,
     pub meta: Meta,
     pub at: time::OffsetDateTime,
+    /// Zero requests an unsigned download without a signature placeholder.
     pub space: usize,
 }
 

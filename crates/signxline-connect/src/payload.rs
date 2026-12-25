@@ -66,8 +66,11 @@ impl Message<'_> {
         max: u64,
     ) -> Result<Vec<u8>, PayloadError> {
         let summary = self.snapshot.filter(|_| self.settings.wants_summary());
-        let wanted = self.settings.wants_documents();
-        let listed = summary.is_some_and(|s| s.get("envelopeDocuments").is_some());
+        let certificate = self.settings.include_certificate
+            && summary.is_some_and(|v| v["status"] == "completed");
+        let wanted = self.settings.wants_documents() || certificate;
+        let listed = (certificate && !self.settings.wants_documents())
+            || summary.is_some_and(|s| s.get("envelopeDocuments").is_some());
         let fits = |body: &Vec<u8>| body.len() as u64 <= max;
         let tabs_omitted: &[&str] =
             if self.settings.wants("tabs") && summary.is_some_and(lacks_tabs) {
@@ -171,6 +174,22 @@ impl Message<'_> {
                     item["PDFBytes"] = json!(STANDARD.encode(bytes));
                 }
             }
+        }
+        if settings.include_certificate
+            && summary.get("status").and_then(Value::as_str) == Some("completed")
+            && let Some(bytes) = documents.and_then(|m| m.get(&0))
+            && let Some(items) = summary
+                .entry("envelopeDocuments")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        {
+            items.push(json!({
+                "documentId":"certificate",
+                "name":"certificate.pdf",
+                "type":"summary",
+                "sizeBytes":bytes.len().to_string(),
+                "PDFBytes":STANDARD.encode(bytes)
+            }));
         }
         summary
     }

@@ -25,6 +25,8 @@ use std::{
 use time::Duration;
 
 on_both_databases! {
+    download_table,
+    download_during_completion,
     certificate_names_the_final_files,
     completes_once,
     certificate_holds_the_final_hash,
@@ -112,6 +114,23 @@ impl Renderer for Worker {
             )
             .unwrap()
         };
+        if j.space == 0 {
+            return Ok((
+                doc.draw(
+                    &[],
+                    &f,
+                    &Meta {
+                        stamp: false,
+                        ..j.meta.clone()
+                    },
+                )
+                .unwrap(),
+                Space {
+                    contents: 0..0,
+                    byte_range: 0..0,
+                },
+            ));
+        }
         Ok(doc.with_space(j.space, j.at).unwrap())
     }
     async fn verify_file(&self, j: &FileJob, b: &[u8]) -> Result<Space, RenderError> {
@@ -162,7 +181,14 @@ struct Case {
 impl Case {
     async fn new(n: u32) -> Self {
         let w = Arc::new(Worker::default());
-        let e = Arc::new(env_pdf_with(|s| s.renderer = w.clone()).await);
+        let fonts = Fonts::load(None).unwrap();
+        let e = Arc::new(
+            env_pdf_with(|s| {
+                s.renderer = w.clone();
+                s.fonts = Some(fonts.clone());
+            })
+            .await,
+        );
         let token = e.token_a(&e.sender_a).await;
         let docs: Vec<_> = (1..=n)
             .map(|i| inline_doc(i, &pdf::letter_hello()))
@@ -184,7 +210,7 @@ impl Case {
             id,
             w,
             keys,
-            fonts: Fonts::load(None).unwrap(),
+            fonts,
         };
         c.finish().await;
         c
@@ -836,4 +862,168 @@ async fn a_later_view_changes_no_evidence() {
     let text = c.certificate().await;
     assert!(text.contains("method=Passport"), "{text}");
     assert!(!text.contains("method=Nothing"), "{text}");
+}
+
+async fn download_table() {
+    use axum::http::Method;
+    let c = Case::new(1).await;
+    let e = &c.e;
+    let token = e.token_a(&e.sender_a).await;
+    for (status, sealed) in [
+        (Status::Delivered, false),
+        (Status::Declined, false),
+        (Status::Voided, false),
+        (Status::Completed, false),
+        (Status::Completed, true),
+    ] {
+        if sealed {
+            c.finish().await;
+            c.run().await.unwrap()
+        } else {
+            e.set_row(c.id, move |r| r.status = status).await;
+        }
+        let path = account_path(e.a.id, &format!("/envelopes/{}/documents", c.id));
+        let (code, _, list) = e
+            .send(REST_HOST, Method::GET, &path, Some(&token), None)
+            .await;
+        assert_eq!(code, 200, "list {status:?}, sealed={sealed}");
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        assert_eq!(
+            list["envelopeDocuments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["documentId"] == "certificate"),
+            sealed
+        );
+        for (name, kind) in [
+            ("1", SealedKind::Document),
+            ("combined", SealedKind::Document),
+            ("combined?certificate=FaLsE", SealedKind::Document),
+            ("combined?certificate=TrUe", SealedKind::CombinedCertificate),
+            ("certificate", SealedKind::Certificate),
+            ("archive", SealedKind::Certificate),
+            ("portfolio", SealedKind::Document),
+        ] {
+            let (code, _, bytes) = e
+                .send(
+                    REST_HOST,
+                    Method::GET,
+                    &format!("{path}/{name}"),
+                    Some(&token),
+                    None,
+                )
+                .await;
+            if name == "portfolio" {
+                assert!(
+                    String::from_utf8_lossy(&bytes).contains("NOT_IMPLEMENTED_IN_THIS_RELEASE")
+                );
+                continue;
+            }
+            assert_eq!(code, 200, "{name} {status:?}");
+            if name == "archive" {
+                assert!(bytes.starts_with(b"PK"));
+                assert!(memchr::memmem::find(&bytes, b"certificate.pdf").is_some());
+            } else if sealed {
+                let file = c
+                    .files()
+                    .await
+                    .into_iter()
+                    .find(|f| f.kind == kind)
+                    .unwrap();
+                assert!(bytes == c.bytes(&file).await);
+            } else if name == "1" {
+                assert_eq!(bytes, pdf::letter_hello());
+            } else {
+                let d = Document::open(bytes).unwrap();
+                assert!(d.find_space().is_err());
+                if name.starts_with("combined") {
+                    assert_eq!(d.pages().len() > 1, name.ends_with("TrUe"));
+                } else {
+                    let text: String = d
+                        .text()
+                        .unwrap()
+                        .into_iter()
+                        .flat_map(|p| p.glyphs)
+                        .map(|g| g.text)
+                        .collect();
+                    assert!(
+                        text.split_whitespace()
+                            .collect::<String>()
+                            .contains("Notcompleted")
+                    );
+                }
+            }
+        }
+        let events = e.audit_records(c.id).await;
+        let downloads: Vec<_> = events.iter().filter(|r| r.action == "downloaded").collect();
+        assert_eq!(downloads.len(), if sealed { 6 } else { 0 });
+        assert!(downloads.iter().all(
+            |r| matches!(r.actor,signxline_core::audit::Actor::User{id,..} if id==e.sender_a.id)
+        ));
+    }
+}
+
+async fn download_during_completion() {
+    use axum::http::Method;
+    let c = Case::new(2).await;
+    let e = c.e.clone();
+    let id = c.id;
+    let token = e.token_a(&e.sender_a).await;
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/documents"));
+    let preview = format!("{path}/combined");
+    c.hook(async move {
+        let before = e.audit_records(id).await;
+        let (status, _, bytes) = e
+            .send(REST_HOST, Method::GET, &preview, Some(&token), None)
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(Document::open(bytes).unwrap().pages().len(), 2);
+        assert_eq!(before, e.audit_records(id).await);
+    });
+    c.run().await.unwrap();
+    c.done().await;
+    let e = &c.e;
+    let token = e.token_a(&e.sender_a).await;
+    let files = c.files().await;
+    let (_, _, bytes) = e
+        .send(
+            REST_HOST,
+            Method::GET,
+            &format!("{path}/combined"),
+            Some(&token),
+            None,
+        )
+        .await;
+    let combined = files
+        .iter()
+        .find(|f| f.kind == SealedKind::Combined)
+        .unwrap();
+    assert!(bytes == c.bytes(combined).await);
+    let (_, _, archive) = e
+        .send(
+            REST_HOST,
+            Method::GET,
+            &format!("{path}/archive"),
+            Some(&token),
+            None,
+        )
+        .await;
+    let mut rest = &archive[..];
+    for (name, id) in [("doc1.pdf", 1), ("doc2.pdf", 2), ("certificate.pdf", 0)] {
+        assert!(rest.starts_with(b"PK\x03\x04"));
+        let len = u32::from_le_bytes(rest[18..22].try_into().unwrap()) as usize;
+        let start = 30 + name.len();
+        assert_eq!(&rest[30..start], name.as_bytes());
+        let file = files
+            .iter()
+            .find(|f| {
+                f.document == id && matches!(f.kind, SealedKind::Document | SealedKind::Certificate)
+            })
+            .unwrap();
+        assert!(rest[start..start + len] == c.bytes(file).await);
+        rest = &rest[start + len..];
+    }
+    assert!(rest.starts_with(b"PK\x01\x02"));
+    assert_eq!(&archive[archive.len() - 22..][..4], b"PK\x05\x06");
 }

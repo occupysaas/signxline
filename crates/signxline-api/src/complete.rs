@@ -59,7 +59,7 @@ pub async fn rescue(store: &dyn Store) -> Result<()> {
     }
 }
 
-struct Input {
+pub(crate) struct Input {
     fresh: Fresh,
     head: AuditEventRow,
     sender: User,
@@ -76,10 +76,15 @@ async fn owner(tx: &mut dyn Tx, id: EnvelopeId) -> Result<Account> {
 async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>) -> Result<Option<Input>> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
-    let mut fresh = Fresh::read(tx, t).await?;
+    let fresh = Fresh::read(tx, t).await?;
     if !fresh.state().all_acted() {
         return Ok(None);
     }
+    Ok(Some(inputs(tx, t, fresh).await?))
+}
+
+pub(crate) async fn inputs(tx: &mut dyn Tx, t: &Target<'_>, mut fresh: Fresh) -> Result<Input> {
+    let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     let sender = tx
         .get_user(fresh.envelope.sender_user_id)
         .await?
@@ -113,6 +118,12 @@ async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>) -> Result<Option<Input>> {
         .next_back()
         .context("empty audit chain")?;
     fresh.tabs = tx.tabs(a, &v, id, &Default::default()).await?;
+    fresh.tabs.retain(|tab| {
+        fresh
+            .recipients
+            .iter()
+            .any(|r| r.recipient_id == tab.recipient_id && r.completed_at.is_some())
+    });
     ensure!(
         fresh.tabs.iter().all(|tab| {
             tab.tab_type == TabKind::Tab(TabType::RadioGroup)
@@ -137,7 +148,11 @@ async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>) -> Result<Option<Input>> {
             .await?
             .context("missing working copy")?;
         let pages = tx.pages(a, &v, id, d.document_id).await?;
-        ensure!(!pages.is_empty(), "document {} has no pages", d.document_id);
+        ensure!(
+            fresh.envelope.status == EnvelopeStatus::Created || !pages.is_empty(),
+            "document {} has no pages",
+            d.document_id
+        );
         let original = if let Some(s) = &d.source {
             tx.get_blob_meta(a, s.blob_id)
                 .await?
@@ -175,14 +190,14 @@ async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>) -> Result<Option<Input>> {
             }
         }
     }
-    Ok(Some(Input {
+    Ok(Input {
         fresh,
         head,
         sender,
         documents,
         adoptions,
         views,
-    }))
+    })
 }
 
 /// A fresh snapshot on a race. Keep the objects once commit has been attempted:
@@ -374,10 +389,12 @@ pub async fn verify(store: &dyn Store, blobs: &Blobs, id: EnvelopeId) -> Result<
     let audit_hash = hex(&sealed[0].hash);
     for (f, m) in files.iter().zip(metas) {
         let bytes = blobs.get(&account, &m).await?;
+        let (size, sha256, audit_hash) = (f.size, f.sha256, audit_hash.clone());
         ensure!(
-            bytes.len() as u64 == f.size
-                && Sha256::digest(&bytes)[..] == f.sha256
-                && memchr::memmem::find(&bytes, audit_hash.as_bytes()).is_some(),
+            cpu(move || bytes.len() as u64 == size
+                && Sha256::digest(&bytes)[..] == sha256
+                && memchr::memmem::find(&bytes, audit_hash.as_bytes()).is_some())
+            .await?,
             "sealed file changed"
         );
     }
@@ -461,6 +478,242 @@ fn times(entries: &[(&str, Option<OffsetDateTime>)]) -> Vec<String> {
 
 type Images = BTreeMap<(u32, Uuid), Vec<u8>>;
 
+async fn prepare(
+    t: &Target<'_>,
+    input: &Input,
+    projected: &EnvelopeState,
+    hash: [u8; 32],
+    fonts: &Fonts,
+) -> Result<(cert::Facts, Vec<Part>)> {
+    let f = &input.fresh;
+    let e = &f.envelope;
+    let mut facts = cert::Facts {
+        envelope_id: e.id.to_string(),
+        subject: e.email_subject.clone(),
+        sender: format!("{} <{}>", input.sender.name, input.sender.email),
+        account: t.account().name.clone(),
+        status: projected.status.as_str().into(),
+        completed: projected.status == EnvelopeStatus::Completed,
+        issued_at: t.now,
+        times: times(&[
+            ("Created", Some(e.created_at)),
+            ("Sent", e.sent_at),
+            ("Delivered", e.delivered_at),
+            ("Completed", projected.status_times.completed),
+        ]),
+        audit_hash: hash,
+        documents: vec![],
+        recipients: vec![],
+    };
+    let mut images = Images::new();
+    for (id, r, _, meta) in &input.adoptions {
+        images.insert((*r, *id), t.state.blobs.get(t.account(), meta).await?);
+    }
+    let images = std::sync::Arc::new(images);
+    let tabs = std::sync::Arc::new(f.tabs.clone());
+    for r in recipients(f, projected)? {
+        let mut identification = vec![if r.client_user_id.is_some() {
+            cert::Identification::Application(
+                input
+                    .views
+                    .get(&r.recipient_id.to_string())
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else {
+            cert::Identification::EmailLink
+        }];
+        if r.access_code_hash.is_some() {
+            identification.push(cert::Identification::AccessCode)
+        }
+        let mut signature = None;
+        if let Some((id, recipient, _, _)) = input
+            .adoptions
+            .iter()
+            .find(|(_, recipient, initials, _)| *recipient == r.recipient_id && !initials)
+        {
+            let source = images.clone();
+            let key = (*recipient, *id);
+            let (width, height, rgba) = cpu(move || signxline_pdf::signature_pixels(&source[&key]))
+                .await?
+                .context("invalid signature")?;
+            signature = Some(cert::Signature {
+                width,
+                height,
+                rgba,
+            });
+        }
+        facts.recipients.push(cert::Recipient {
+            name: r.name,
+            email: r.email,
+            role: r.kind.as_str().into(),
+            identification,
+            addresses: [r.delivery_ip, r.signing_ip]
+                .into_iter()
+                .flatten()
+                .collect(),
+            browser: r.user_agent.unwrap_or_default(),
+            disclosure: r.disclosure.map(|d| d.to_string()).unwrap_or_default(),
+            times: times(&[
+                ("Sent", r.sent_at),
+                ("Delivered", r.delivered_at),
+                ("Completed", r.completed_at),
+            ]),
+            signature,
+        });
+    }
+    let mut parts = vec![];
+
+    for (d, (meta, pages, original)) in f.documents.iter().zip(&input.documents) {
+        let result = async {
+            let source = t.state.blobs.get(t.account(), meta).await?;
+            let flat = working_copy(t, source).await?;
+            if flat.claim_removed {
+                tracing::info!(document = d.document_id, "removed PDF conformance claim")
+            }
+            let items = {
+                let (tabs, images, fonts, pages, id) = (
+                    tabs.clone(),
+                    images.clone(),
+                    fonts.clone(),
+                    pages.clone(),
+                    d.document_id,
+                );
+                cpu(move || layout_values(&tabs, id, &pages, &images, &fonts)).await??
+            };
+            let count = if pages.is_empty() {
+                use crate::render::{Call, RenderKind, RenderRequest, Reply, Slot};
+                let output = t
+                    .state
+                    .renderer
+                    .run(RenderRequest {
+                        kind: RenderKind::Pages,
+                        slot: Slot::Image,
+                        document: flat.bytes.clone().into(),
+                        page_sizes: None,
+                        calls: vec![Call::Open],
+                        window_budget: None,
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("open: {e:?}"))?;
+                let [Reply::Pages(rows)] = output.replies.as_slice() else {
+                    anyhow::bail!("missing draft pages")
+                };
+                rows.len()
+            } else {
+                pages.len()
+            };
+            parts.push(Part::Document {
+                source: flat.bytes,
+                items,
+            });
+            facts.documents.push(cert::DocumentFacts {
+                name: d.name.clone(),
+                pages: count.try_into()?,
+                original: *original,
+                sealed: None,
+                omitted: flat.attachments_removed,
+            });
+
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        result.with_context(|| format!("document {}", d.document_id))?;
+    }
+    Ok((facts, parts))
+}
+
+fn preview_fonts(configured: Option<&Fonts>) -> Result<&Fonts> {
+    configured.context("missing preview fonts")
+}
+async fn cpu<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    Ok(tokio::task::spawn_blocking(work).await?)
+}
+
+async fn with_fonts(parts: Vec<Part>, source: &Fonts) -> Result<(Vec<Part>, Vec<Vec<u8>>)> {
+    let source = source.clone();
+    cpu(move || {
+        let fonts = file_fonts(&parts, &source);
+        (parts, fonts)
+    })
+    .await
+}
+
+fn file_fonts(parts: &[Part], source: &Fonts) -> Vec<Vec<u8>> {
+    let mut fonts = BTreeMap::new();
+    for part in parts.iter() {
+        if let Part::Document { items, .. } = part {
+            for item in items {
+                if let Drawn::Text { laid, .. } = item {
+                    for font in &laid.fonts {
+                        fonts
+                            .entry(font.sha256)
+                            .or_insert_with(|| source.bytes(font).to_vec());
+                    }
+                }
+            }
+        }
+    }
+    fonts.into_values().collect()
+}
+
+async fn certificate(facts: cert::Facts, fonts: &Fonts) -> Result<Vec<u8>> {
+    let fonts = fonts.clone();
+    Ok(cpu(move || cert::render(&facts, &fonts)).await??)
+}
+
+pub(crate) async fn unsealed(
+    t: &Target<'_>,
+    input: Input,
+    kind: Option<SealedKind>,
+) -> Result<Vec<Vec<u8>>> {
+    let fonts = preview_fonts(t.state.fonts.as_ref())?;
+    let (mut facts, mut parts) =
+        prepare(t, &input, &input.fresh.state(), input.head.hash, fonts).await?;
+    // A preview is unsigned even when a legacy envelope has completed.
+    facts.completed = false;
+    let make = async |parts: Vec<Part>| {
+        let (parts, fonts) = with_fonts(parts, fonts).await?;
+        let job = FileJob {
+            fonts,
+            parts,
+            meta: Meta {
+                envelope_id: t.envelope_id.to_string(),
+                audit_hash: None,
+                stamp: input.fresh.prep.envelope_id_stamping,
+            },
+            at: t.now,
+            space: 0,
+        };
+        t.state
+            .renderer
+            .make_file(&job)
+            .await
+            .map(|p| p.0)
+            .map_err(|e| anyhow::anyhow!("download: {e:?}"))
+    };
+    if kind == Some(SealedKind::Combined) {
+        return Ok(vec![make(parts).await?]);
+    }
+    let certificate = certificate(facts, fonts).await?;
+    match kind {
+        Some(SealedKind::Certificate) => Ok(vec![certificate]),
+        Some(SealedKind::CombinedCertificate) => {
+            parts.push(Part::Certificate(certificate));
+            Ok(vec![make(parts).await?])
+        }
+        None => {
+            let mut files = vec![];
+            for part in parts {
+                files.push(make(vec![part]).await?)
+            }
+            files.push(certificate);
+            Ok(files)
+        }
+        _ => anyhow::bail!("unexpected collection"),
+    }
+}
+
 impl Build<'_> {
     async fn files(
         &self,
@@ -468,114 +721,27 @@ impl Build<'_> {
         projected: &EnvelopeState,
         blobs: &mut Vec<BlobMeta>,
     ) -> Result<Vec<SealedFile>> {
-        let f = &input.fresh;
-        let e = &f.envelope;
-        let mut facts = cert::Facts {
-            envelope_id: e.id.to_string(),
-            subject: e.email_subject.clone(),
-            sender: format!("{} <{}>", input.sender.name, input.sender.email),
-            account: self.t.account().name.clone(),
-            status: projected.status.as_str().into(),
-            completed: true,
-            issued_at: self.t.now,
-            times: times(&[
-                ("Created", Some(e.created_at)),
-                ("Sent", e.sent_at),
-                ("Delivered", e.delivered_at),
-                ("Completed", projected.status_times.completed),
-            ]),
-            audit_hash: self.hash,
-            documents: vec![],
-            recipients: vec![],
-        };
-        let mut images = Images::new();
-        for (id, r, _, meta) in &input.adoptions {
-            images.insert(
-                (*r, *id),
-                self.t.state.blobs.get(self.t.account(), meta).await?,
-            );
-        }
-        for r in recipients(f, projected)? {
-            let mut identification = vec![if r.client_user_id.is_some() {
-                cert::Identification::Application(
-                    input
-                        .views
-                        .get(&r.recipient_id.to_string())
-                        .cloned()
-                        .unwrap_or_default(),
-                )
-            } else {
-                cert::Identification::EmailLink
-            }];
-            if r.access_code_hash.is_some() {
-                identification.push(cert::Identification::AccessCode)
-            }
-            let mut signature = None;
-            if let Some((id, recipient, _, _)) = input
-                .adoptions
-                .iter()
-                .find(|(_, recipient, initials, _)| *recipient == r.recipient_id && !initials)
-            {
-                let (width, height, rgba) =
-                    signxline_pdf::signature_pixels(&images[&(*recipient, *id)])
-                        .context("invalid signature")?;
-                signature = Some(cert::Signature {
-                    width,
-                    height,
-                    rgba,
-                });
-            }
-            facts.recipients.push(cert::Recipient {
-                name: r.name,
-                email: r.email,
-                role: r.kind.as_str().into(),
-                identification,
-                addresses: [r.delivery_ip, r.signing_ip]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-                browser: r.user_agent.unwrap_or_default(),
-                disclosure: r.disclosure.map(|d| d.to_string()).unwrap_or_default(),
-                times: times(&[
-                    ("Sent", r.sent_at),
-                    ("Delivered", r.delivered_at),
-                    ("Completed", r.completed_at),
-                ]),
-                signature,
-            });
-        }
-        let mut parts = vec![];
+        let (mut facts, prepared) =
+            prepare(self.t, input, projected, self.hash, self.fonts).await?;
         let mut files = vec![];
-        for (d, (meta, pages, original)) in f.documents.iter().zip(&input.documents) {
-            let result = async {
-                let source = self.t.state.blobs.get(self.t.account(), meta).await?;
-                let flat = working_copy(self.t, source).await?;
-                if flat.claim_removed {
-                    tracing::info!(document = d.document_id, "removed PDF conformance claim")
-                }
-                let items = layout_values(&f.tabs, d.document_id, pages, &images, self.fonts)?;
-                let mut part = vec![Part::Document {
-                    source: flat.bytes,
-                    items,
-                }];
-                let file = self
-                    .store(&mut part, SealedKind::Document, d.document_id, blobs)
-                    .await?;
-                facts.documents.push(cert::DocumentFacts {
-                    name: d.name.clone(),
-                    pages: pages.len().try_into()?,
-                    original: *original,
-                    sealed: Some(file.sha256),
-                    omitted: flat.attachments_removed,
-                });
-                parts.append(&mut part);
-                files.push(file);
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            result.with_context(|| format!("document {}", d.document_id))?;
+        let mut parts = Vec::with_capacity(prepared.len());
+        for ((doc, fact), part) in input
+            .fresh
+            .documents
+            .iter()
+            .zip(&mut facts.documents)
+            .zip(prepared)
+        {
+            let mut single = vec![part];
+            let file = self
+                .store(&mut single, SealedKind::Document, doc.document_id, blobs)
+                .await
+                .with_context(|| format!("document {}", doc.document_id))?;
+            parts.append(&mut single);
+            fact.sealed = Some(file.sha256);
+            files.push(file);
         }
-        let mut certificate = vec![Part::Certificate(cert::render(&facts, self.fonts)?)];
+        let mut certificate = vec![Part::Certificate(certificate(facts, self.fonts).await?)];
         files.push(
             self.store(&mut certificate, SealedKind::Certificate, 0, blobs)
                 .await?,
@@ -603,24 +769,11 @@ impl Build<'_> {
     ) -> Result<SealedFile> {
         const MAX: usize = 128 * 1024;
         let envelope = self.t.envelope_id;
-        let mut fonts = BTreeMap::new();
-        for part in parts.iter() {
-            if let Part::Document { items, .. } = part {
-                for item in items {
-                    if let Drawn::Text { laid, .. } = item {
-                        for font in &laid.fonts {
-                            fonts
-                                .entry(font.sha256)
-                                .or_insert_with(|| self.fonts.bytes(font).to_vec());
-                        }
-                    }
-                }
-            }
-        }
+        // Reuse these same unsealed parts for the combined files.
+        let (prepared, fonts) = with_fonts(std::mem::take(parts), self.fonts).await?;
         let mut job = FileJob {
-            // Reuse these same unsealed parts for the combined files.
-            parts: std::mem::take(parts),
-            fonts: fonts.into_values().collect(),
+            fonts,
+            parts: prepared,
             meta: Meta {
                 envelope_id: envelope.to_string(),
                 audit_hash: Some(self.hash),
@@ -764,4 +917,24 @@ fn layout_values(
         });
     }
     Ok(items)
+}
+
+#[test]
+fn download_shares_configured_fonts() {
+    let fonts = Fonts::load(Some(std::path::Path::new(
+        "../signxline-fonts/tests/fixtures",
+    )))
+    .unwrap();
+    let preview = preview_fonts(Some(&fonts)).unwrap();
+    assert_eq!(
+        fonts.chain("Arial", false).len(),
+        preview.chain("Arial", false).len()
+    );
+}
+#[tokio::test]
+async fn download_cpu_runs_off_runtime() {
+    assert_ne!(
+        std::thread::current().id(),
+        cpu(|| std::thread::current().id()).await.unwrap()
+    );
 }

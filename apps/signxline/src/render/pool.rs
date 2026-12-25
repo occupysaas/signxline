@@ -375,13 +375,15 @@ pub struct RenderPool {
 }
 
 impl RenderPool {
-    async fn file_worker(&self) -> Result<(Running, Instant), RenderError> {
+    async fn file_worker(&self, download: bool) -> Result<(Running, Instant), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         // A wall deadline alone cannot bound the memory used by a file.
         if !cfg!(unix) {
             return Err(error(RenderFailure::Unavailable));
         }
-        let slot = if self.job.is_some() {
+        let slot = if download {
+            Slot::Image
+        } else if self.job.is_some() {
             Slot::Job
         } else {
             Slot::Send
@@ -402,7 +404,7 @@ impl RenderPool {
         bytes: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Space), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline) = self.file_worker().await?;
+        let (mut running, deadline) = self.file_worker(job.space == 0).await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -680,7 +682,9 @@ impl RenderPool {
 impl Renderer for RenderPool {
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline) = self.file_worker().await?;
+        let (mut running, deadline) = self
+            .file_worker(signxline_api::render::downloading())
+            .await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
