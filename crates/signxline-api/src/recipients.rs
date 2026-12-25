@@ -314,8 +314,9 @@ pub struct RecipientsResponse<R = RecipientResponse> {
 
 /// One recipient as the contract's `signer`, `carbonCopy` and
 /// `certifiedDelivery` share it. `accessCode` is `"[omitted]"` when a code
-/// is set, and absent otherwise.
-#[derive(Debug, Serialize)]
+/// is set, and absent otherwise. `Debug` shows of `tabs`, which hold labels
+/// and values, only whether they are there.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientResponse {
     pub recipient_id: String,
@@ -346,6 +347,29 @@ pub struct RecipientResponse {
     /// absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Value>,
+}
+
+impl fmt::Debug for RecipientResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecipientResponse")
+            .field("recipient_id", &self.recipient_id)
+            .field("recipient_id_guid", &self.recipient_id_guid)
+            .field("recipient_type", &self.recipient_type)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("routing_order", &self.routing_order)
+            .field("status", &self.status)
+            .field("client_user_id", &self.client_user_id)
+            .field("access_code", &self.access_code)
+            .field("note", &self.note)
+            .field("email_notification", &self.email_notification)
+            .field("sent_date_time", &self.sent_date_time)
+            .field("delivered_date_time", &self.delivered_date_time)
+            .field("signed_date_time", &self.signed_date_time)
+            .field("declined_date_time", &self.declined_date_time)
+            .field("tabs", &self.tabs.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 /// A recipient of a request: as stored, or why it was not applied.
@@ -1611,6 +1635,31 @@ mod tests {
 
     fn signer(id: serde_json::Value) -> RecipientInput {
         input(json!({"recipientId": id, "name": "A", "email": "a@example.test"}))
+    }
+
+    #[test]
+    fn recipient_response_debug_hides_tabs() {
+        let recipient = RecipientResponse {
+            recipient_id: "1".to_owned(),
+            recipient_id_guid: String::new(),
+            recipient_type: "signer".to_owned(),
+            name: "A".to_owned(),
+            email: "a@example.test".to_owned(),
+            routing_order: "1".to_owned(),
+            status: "created".to_owned(),
+            client_user_id: None,
+            access_code: None,
+            note: None,
+            email_notification: None,
+            sent_date_time: None,
+            delivered_date_time: None,
+            signed_date_time: None,
+            declined_date_time: None,
+            tabs: Some(json!({"textTabs": [{"tabLabel": "MARKER", "value": "MARKER"}]})),
+        };
+        let shown = format!("{recipient:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(shown.contains("tabs: Some("), "{shown}");
     }
 
     #[test]

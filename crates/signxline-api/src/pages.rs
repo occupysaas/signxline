@@ -884,7 +884,12 @@ async fn page_images(
     let target = Target::new(state, caller, envelope_id, None);
     for _ in 0..ATTEMPTS {
         if let Some(found) = page_images_once(&target, caller, raw_document, window, &rule).await? {
-            return Ok(Json(found).into_response());
+            // The images' own headers, as on the single image.
+            let headers = [
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ];
+            return Ok((headers, Json(found)).into_response());
         }
     }
     Err(ApiError::PageImageNotFound.into())
