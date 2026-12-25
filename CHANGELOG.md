@@ -9,6 +9,8 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+## [0.1.0-rc.1]
+
 signxline is a server that programs written for the DocuSign eSignature REST
 API v2.1 can use with their SDK unchanged. This is a preview for trying out
 that API. **Nobody can sign with it yet**, and it is not ready for production.
@@ -20,7 +22,8 @@ that API. **Nobody can sign with it yet**, and it is not ready for production.
   one-time codes (TOTP).
 - **Envelopes.** Create, send, list and void envelopes with their documents,
   recipients, custom fields, folders and audit events. DocuSign's SDKs for Node,
-  Python, Java and C# were tried with these calls.
+  Python, Java and C# were tried with the main ones: get a token, create a
+  draft, send it and read it back.
 - **Fields.** 18 types of tab, placed by position or by the text they
   belong to (anchors), and the form fields of a PDF as tabs. Pages, pictures of
   pages and form data can be read.
