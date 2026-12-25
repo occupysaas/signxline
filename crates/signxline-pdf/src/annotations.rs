@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 
 use hayro_interpret::kurbo::{Affine, Rect as Box, Shape};
-use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{self as syntax, Dict, Name, ObjectIdentifier};
 use lopdf::{Object, ObjectId};
 
@@ -12,9 +11,8 @@ use crate::PdfError;
 use crate::active::{Look, Work, length};
 use crate::flatten::lopdf_id;
 use crate::layers::Off;
+use crate::nested::Nested;
 
-/// How many bytes all appearances may have when they are decoded, each counted once.
-const MAX_APPEARANCES: usize = 1024 * 1024 * 1024;
 /// The flags of an annotation that no viewer shows on the screen.
 const HIDDEN: u32 = 1 << 1;
 const NO_VIEW: u32 = 1 << 5;
@@ -40,12 +38,11 @@ pub(crate) fn is_hidden(annotation: &Dict<'_>) -> bool {
 /// Forms that annotations are shown with, each looked at once.
 pub(crate) struct Appearances {
     off: Off,
+    nested: Nested,
     /// `None` if a form can't be drawn.
     forms: HashMap<ObjectId, Option<Appearance>>,
     /// Whether one of the states of a button can be drawn, by where they are written.
     states: HashMap<*const u8, bool>,
-    /// How many bytes were decoded.
-    size: usize,
     /// The objects that annotations refer to. Each is free once, and then costs work.
     shared: HashSet<ObjectIdentifier>,
     work: Work,
@@ -59,15 +56,21 @@ struct Appearance {
 }
 
 impl Appearances {
-    pub(crate) fn new(off: Off) -> Self {
+    pub(crate) fn new(off: Off, nested: Nested) -> Self {
         Appearances {
             off,
+            nested,
             forms: HashMap::new(),
             states: HashMap::new(),
-            size: 0,
             shared: HashSet::new(),
             work: Work::new(),
         }
+    }
+
+    /// Refuses a file with content that can't be decoded. This comes after all annotations,
+    /// so that a field with such an appearance is told as what it is.
+    pub(crate) fn check_complete(&self) -> Result<(), PdfError> {
+        self.nested.check_complete()
     }
 
     /// All forms that were looked at.
@@ -230,9 +233,8 @@ impl Appearances {
         let mut is_usable = false;
         for state in states.keys() {
             if let Some(form) = states.get::<syntax::Stream<'_>>(&*state) {
-                let content = form.decoded_data().ok();
-                self.count(content.as_ref().map_or(0, |content| content.len()))?;
-                if content.is_some_and(|content| measure(form.dict(), &content).is_some()) {
+                self.count_read(form.obj_id(), form.dict().data().len())?;
+                if self.measure(&form)?.is_some() {
                     is_usable = true;
                     break;
                 }
@@ -305,9 +307,13 @@ impl Appearances {
         let width = width.min(rect.width().min(rect.height()) / 2.0);
         let is_dash = |dash: &f64| dash.is_finite() && *dash >= 0.0;
         let is_dashed = style == b"D" && dashes.len() <= MAX_DASHES && dashes.iter().all(is_dash);
-        let mut dashes: Vec<String> = dashes.iter().map(|dash| format!("{dash:.3}")).collect();
-        // A list of zeros isn't valid. Very short dashes can be written as zeros too.
-        if !is_dashed || dashes.iter().all(|dash| dash == "0.000") {
+        // A list of zeros isn't valid. Very short dashes would be written as zeros too.
+        let is_solid = dashes.iter().all(|dash| *dash < 0.0005);
+        let mut dashes: Vec<String> = dashes
+            .iter()
+            .map(|dash| format!("{:.3}", dash + 0.0))
+            .collect();
+        if !is_dashed || is_solid {
             dashes.clear();
         }
         let inner = rect.inset(-width / 2.0);
@@ -323,14 +329,6 @@ impl Appearances {
         ))))
     }
 
-    fn count(&mut self, size: usize) -> Result<(), PdfError> {
-        self.size = self.size.saturating_add(size);
-        if self.size > MAX_APPEARANCES {
-            return Err(PdfError::TooComplex);
-        }
-        Ok(())
-    }
-
     fn form(
         &mut self,
         file: &mut lopdf::Document,
@@ -340,10 +338,7 @@ impl Appearances {
         if let Some(known) = self.forms.get(&id) {
             return Ok(*known);
         }
-        let dict = form.dict();
-        let content = form.decoded_data().ok();
-        self.count(content.as_ref().map_or(0, |content| content.len()))?;
-        let look = content.and_then(|content| measure(dict, &content));
+        let look = self.measure(form)?;
         if look.is_some() {
             let Some(Object::Stream(stream)) = file.objects.get_mut(&id) else {
                 return Err(PdfError::CannotRewrite);
@@ -360,35 +355,25 @@ impl Appearances {
         self.forms.insert(id, look);
         Ok(look)
     }
-}
 
-/// `None` if a form can't be drawn.
-fn measure(form: &Dict<'_>, content: &[u8]) -> Option<Appearance> {
-    let [x0, y0, x1, y1] = form.get::<[f32; 4]>("BBox")?.map(f64::from);
-    let matrix = form.get::<[f64; 6]>("Matrix");
-    let matrix = matrix.map_or(Affine::IDENTITY, Affine::new);
-    let bounds = (matrix * Box::new(x0, y0, x1, y1).to_path(0.1)).bounding_box();
-    let paints = paints(content);
-    let has_area = bounds.width() > 0.0 && bounds.height() > 0.0;
-    // One without a size is fine if there is nothing to see anyway.
-    let is_usable = bounds.is_finite() && (has_area || !paints);
-    is_usable.then_some(Appearance { bounds, paints })
-}
-
-/// Whether there is an operator that can leave a mark.
-fn paints(content: &[u8]) -> bool {
-    const PAINTING: [&[u8]; 17] = [
-        b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"S", b"s", b"sh", b"Do", b"Tj", b"TJ", b"'",
-        b"\"", b"BI", b"EI",
-    ];
-    let mut operators = UntypedIter::new(content);
-    while let Some(instruction) = operators.next() {
-        let operator: &[u8] = instruction.operator;
-        if PAINTING.contains(&operator) {
-            return true;
-        }
+    /// `None` if a form can't be drawn.
+    fn measure(&self, form: &syntax::Stream<'_>) -> Result<Option<Appearance>, PdfError> {
+        let Some(paints) = self.nested.paints(lopdf_id(form.obj_id())?) else {
+            return Ok(None);
+        };
+        let form = form.dict();
+        let Some([x0, y0, x1, y1]) = form.get::<[f32; 4]>("BBox") else {
+            return Ok(None);
+        };
+        let area = Box::new(x0.into(), y0.into(), x1.into(), y1.into());
+        let matrix = form.get::<[f64; 6]>("Matrix");
+        let matrix = matrix.map_or(Affine::IDENTITY, Affine::new);
+        let bounds = (matrix * area.to_path(0.1)).bounding_box();
+        let has_area = bounds.width() > 0.0 && bounds.height() > 0.0;
+        // One without a size is fine if there is nothing to see anyway.
+        let is_usable = bounds.is_finite() && (has_area || !paints);
+        Ok(is_usable.then_some(Appearance { bounds, paints }))
     }
-    false
 }
 
 fn numbers(items: &[syntax::Object<'_>]) -> Vec<f64> {

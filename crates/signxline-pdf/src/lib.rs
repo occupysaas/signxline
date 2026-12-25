@@ -27,6 +27,7 @@ mod page_tree;
 mod render;
 mod rewrite;
 mod text;
+mod tokens;
 mod xmp;
 
 /// The PDF builder of the integration tests, for the unit tests.

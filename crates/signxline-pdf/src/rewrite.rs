@@ -5,7 +5,6 @@
 //! everything it finds is compared with what it finds in the original. A
 //! difference that the operation didn't ask for is `CannotRewrite`.
 
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -28,8 +27,9 @@ use crate::document::{Document, has_name};
 use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
 use crate::form;
 use crate::geometry::Frame;
-use crate::nested::Nested;
+use crate::nested;
 use crate::text::{self, RawGlyph};
+use crate::tokens::Tokens;
 use crate::{PdfError, Point};
 
 /// The font size of the stamp.
@@ -740,6 +740,11 @@ impl<'a> Comparison<'a> {
                 return Ok(None);
             }
             (MaybeRef::NotRef(before), MaybeRef::NotRef(after)) => (before, after),
+            // `flatten` takes out resources that lead nowhere.
+            (before @ MaybeRef::Ref(_), MaybeRef::NotRef(Object::Null(_))) => {
+                require(is_null(self.before.xref(), before))?;
+                return Ok(None);
+            }
             _ => return Err(PdfError::CannotRewrite),
         };
         let is_same = match (before, after) {
@@ -1140,12 +1145,13 @@ pub(crate) fn add(
     file.try_add_object(object).map_err(damaged)
 }
 
-fn stamp<'a>(
+fn stamp(
     file: &mut lopdf::Document,
-    pdf: &'a Pdf,
-    mut layer: Layer<'a>,
+    pdf: &Pdf,
+    mut layer: Layer,
     text: &str,
 ) -> Result<Changes, PdfError> {
+    nested::check(file, pdf.xref())?.check_complete()?;
     let font = add_stamp_font(file)?;
     let mut wrappers = Vec::new();
     let mut added = HashSet::from([hayro_id(font)]);
@@ -1211,15 +1217,14 @@ const DEFAULTS: [(&str, &str); 3] = [
 ];
 
 /// Draws over the pages of one file.
-pub(crate) struct Layer<'a> {
+pub(crate) struct Layer {
     names: Additions,
-    nested: Nested<'a>,
     /// How many operators, and how much content of pages, may still be read.
     operators: usize,
     content: usize,
 }
 
-impl<'a> Layer<'a> {
+impl Layer {
     /// `file` is the original, which the names of what is added depend on.
     pub(crate) fn new(file: &PdfData) -> Self {
         let names = Additions {
@@ -1228,23 +1233,9 @@ impl<'a> Layer<'a> {
         };
         Layer {
             names,
-            nested: Nested::new(),
             operators: MAX_ADDED,
             content: MAX_CONTENT,
         }
-    }
-
-    /// Refuses a form that is about to be drawn on a page if it can change how the next
-    /// one is drawn.
-    pub(crate) fn check_form(
-        &mut self,
-        pdf: &'a Pdf,
-        page: &Page<'a>,
-        form: ObjectId,
-    ) -> Result<(), PdfError> {
-        let form = pdf.xref().get::<syntax::Stream<'_>>(hayro_id(form));
-        let form = form.ok_or(PdfError::CannotRewrite)?;
-        self.nested.check_form(form, page.resources())
     }
 
     /// Adds an object to the resources of a page and returns its name there.
@@ -1260,32 +1251,6 @@ impl<'a> Layer<'a> {
             .add_to_page(file, id, page.resources(), kind, object)
     }
 
-    /// Puts operators into a form in which the colours of the device are what they are, and
-    /// returns the operators that draw it. The form has these resources.
-    pub(crate) fn shield(
-        &mut self,
-        file: &mut lopdf::Document,
-        id: ObjectId,
-        page: &Page<'_>,
-        content: String,
-        mut resources: Dictionary,
-        added: &mut HashSet<ObjectIdentifier>,
-    ) -> Result<String, PdfError> {
-        resources.set("ColorSpace", plain_colors());
-        let area = page.media_box();
-        let area = [area.x0, area.y0, area.x1, area.y1].map(Object::from);
-        let form = dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Form",
-            "BBox" => area.to_vec(),
-            "Resources" => resources,
-        };
-        let form = add(file, Stream::new(form, content.into_bytes()))?;
-        added.insert(hayro_id(form));
-        let name = self.name(file, id, page, "XObject", form)?;
-        Ok(format!("q\n/{name} Do\nQ\n"))
-    }
-
     /// The operators that draw the stamp on a page.
     pub(crate) fn stamp(
         &mut self,
@@ -1298,9 +1263,22 @@ impl<'a> Layer<'a> {
     ) -> Result<String, PdfError> {
         let frame = Frame::new(page)?;
         if replaces_colors(page) {
-            let resources = dictionary! { "Font" => dictionary! { "F" => font } };
-            let content = stamp_content(frame, "F", text);
-            return self.shield(file, id, page, content, resources, added);
+            let area = page.media_box();
+            let area = [area.x0, area.y0, area.x1, area.y1].map(Object::from);
+            let form = dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => area.to_vec(),
+                "Resources" => dictionary! {
+                    "ColorSpace" => plain_colors(),
+                    "Font" => dictionary! { "F" => font },
+                },
+            };
+            let content = stamp_content(frame, "F", text).into_bytes();
+            let form = add(file, Stream::new(form, content))?;
+            added.insert(hayro_id(form));
+            let name = self.name(file, id, page, "XObject", form)?;
+            return Ok(format!("q\n/{name} Do\nQ\n"));
         }
         let name = self.name(file, id, page, "Font", font)?;
         Ok(stamp_content(frame, &name, text))
@@ -1308,22 +1286,20 @@ impl<'a> Layer<'a> {
 
     /// Draws `drawing` after the content of a page, with the state that the page
     /// starts with. Returns the streams around the old content. Once for each page. A page
-    /// that leaves more than it may, or draws other content that leaves something, is
-    /// `CannotRewrite`.
+    /// that leaves more than it may is `CannotRewrite`. `nested::check` has to come first.
     pub(crate) fn draw(
         &mut self,
         file: &mut lopdf::Document,
         pdf: &Pdf,
         id: ObjectId,
-        page: &Page<'a>,
+        page: &Page<'_>,
         drawing: String,
         leaves: Leaves,
     ) -> Result<[ObjectIdentifier; 2], PdfError> {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
         let without_streams = self.operators.checked_sub(streams.len());
         self.operators = without_streams.ok_or(PdfError::TooComplex)?;
-        let (wrapper, content) = wrapper_for(pdf.xref(), &streams, &mut self.content)?;
-        self.nested.check_page(&content, page.resources())?;
+        let wrapper = wrapper_for(file, pdf.xref(), &streams, &mut self.content)?;
         let leaves_nothing = wrapper.before == 1 && wrapper.marks == 0;
         require(leaves == Leaves::Anything || leaves_nothing)?;
         let without_wrapper = self.operators.checked_sub(wrapper.operators());
@@ -1382,29 +1358,32 @@ fn listed_streams<'a>(
 
 /// Counts in the content of a page. hayro leaves out a stream that it can't
 /// decode. Another viewer may show a part of it, with operators that weren't
-/// counted, so that is an error here. Returns the content too.
+/// counted, so that is an error here.
 fn wrapper_for(
+    file: &lopdf::Document,
     xref: &XRef,
     streams: &[ObjectId],
     content_left: &mut usize,
-) -> Result<(Wrapper, Vec<u8>), PdfError> {
-    let mut decoded: HashMap<ObjectId, Cow<'_, [u8]>> = HashMap::new();
+) -> Result<Wrapper, PdfError> {
+    let mut decoded: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+    // Of this page, to decode it. A stream that is used again isn't decoded again.
+    let most = MAX_PAGE_CONTENT.min(*content_left);
+    let mut left = most;
     let mut size = 0_usize;
     for id in streams {
         let data = match decoded.entry(*id) {
             Entry::Occupied(data) => data.into_mut(),
             Entry::Vacant(place) => {
-                let stream = xref.get::<syntax::Stream<'_>>(hayro_id(*id));
-                let data = stream.and_then(|stream| stream.decoded_data().ok());
+                let data = nested::decode(file, xref, *id, &mut left)?;
                 place.insert(data.ok_or(PdfError::CannotRewrite)?)
             }
         };
         size = size.saturating_add(data.len() + 1);
-        if size > MAX_PAGE_CONTENT.min(*content_left) {
+        if size > most {
             return Err(PdfError::TooComplex);
         }
     }
-    *content_left -= size;
+    *content_left -= size.max(most - left);
 
     let mut content = Vec::with_capacity(size + Wrapper::MARK.len() + 1);
     let mut gaps = Vec::with_capacity(streams.len());
@@ -1414,8 +1393,7 @@ fn wrapper_for(
         content.push(b' ');
     }
     drop(decoded);
-    let wrapper = Wrapper::new(content.clone(), &gaps)?;
-    Ok((wrapper, content))
+    Wrapper::new(content, &gaps, content_left)
 }
 
 /// What is written around the content of a page, so that what is drawn after it starts with
@@ -1437,6 +1415,31 @@ struct Wrapper {
     in_path: bool,
 }
 
+/// Whether content that other content draws ends as it began. Viewers don't agree on what
+/// happens if it takes back a state that its user saved, or leaves something open. An error
+/// if hayro doesn't get to its end. Decoding its images counts towards what is `left`.
+pub(crate) fn ends_as_it_began(content: Vec<u8>, left: &mut usize) -> Result<bool, PdfError> {
+    let end = Wrapper::new(content, &[], left)?;
+    // States that it saves and leaves end with it.
+    Ok(end.before == 1 && end.marks == 0 && !end.in_text && !end.in_path)
+}
+
+/// Whether there is an operator that can leave a mark.
+pub(crate) fn paints(content: &[u8]) -> bool {
+    const PAINTING: [&[u8]; 17] = [
+        b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"S", b"s", b"sh", b"Do", b"Tj", b"TJ", b"'",
+        b"\"", b"BI", b"EI",
+    ];
+    let mut operators = UntypedIter::new(content);
+    while let Some(instruction) = operators.next() {
+        let operator: &[u8] = instruction.operator;
+        if PAINTING.contains(&operator) {
+            return true;
+        }
+    }
+    false
+}
+
 /// What the content of a page may leave behind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leaves {
@@ -1456,15 +1459,15 @@ impl Wrapper {
     /// the `gaps`, as hayro does it. Other viewers use a line break. That ends a
     /// comment, so they can see other operators. No wrapper is right for both
     /// then.
-    fn new(mut content: Vec<u8>, gaps: &[usize]) -> Result<Wrapper, PdfError> {
+    fn new(mut content: Vec<u8>, gaps: &[usize], left: &mut usize) -> Result<Wrapper, PdfError> {
         content.push(b'\n');
         content.extend_from_slice(Wrapper::MARK);
-        let wrapper = Wrapper::count(&content)?;
+        let wrapper = Wrapper::count(&content, left)?;
         if gaps.len() > 1 {
             for gap in gaps {
                 content[*gap] = b'\n';
             }
-            require(Wrapper::count(&content)? == wrapper)?;
+            require(Wrapper::count(&content, left)? == wrapper)?;
         }
         Ok(wrapper)
     }
@@ -1473,15 +1476,18 @@ impl Wrapper {
     /// that shows the page, it goes on after damage, where lopdf's stops
     /// without an error, and it finds the end of compressed inline images the
     /// same way. It also stops without an error, but only when it is lost.
-    fn count(content: &[u8]) -> Result<Wrapper, PdfError> {
+    fn count(content: &[u8], left: &mut usize) -> Result<Wrapper, PdfError> {
         // The depth is counted from the lowest point so far, which is `below`
         // the start.
         let (mut below, mut depth) = (0, 0);
         let (mut in_text, mut marks, mut in_path) = (false, 0_usize, false);
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
+        // Other viewers have to find the same operators.
+        let mut tokens = Tokens::new(content, Wrapper::MARK);
         while let Some(instruction) = operators.next() {
             let operator: &[u8] = instruction.operator;
+            tokens.expect(operator)?;
             at_end = operator == Wrapper::MARK;
             match operator {
                 // Without an `EI`, hayro gives no image and goes on inside its
@@ -1489,7 +1495,10 @@ impl Wrapper {
                 // the stamp with it.
                 b"BI" => {
                     let image = instruction.operands().last();
-                    require(matches!(image, Some(syntax::Object::Stream(_))))?;
+                    let Some(syntax::Object::Stream(image)) = image else {
+                        return Err(PdfError::CannotRewrite);
+                    };
+                    tokens.skip_image(image, left)?;
                 }
                 b"q" => depth += 1,
                 b"Q" if depth == 0 => below += 1,
@@ -1505,9 +1514,7 @@ impl Wrapper {
                 _ => {}
             }
         }
-        if !at_end {
-            return Err(PdfError::CannotRewrite);
-        }
+        require(at_end && tokens.is_at_end()?)?;
         Ok(Wrapper {
             before: below + 1,
             after: depth + 1,
@@ -2062,7 +2069,7 @@ mod tests {
     }
 
     fn wrapper(content: &[u8]) -> Result<Wrapper, PdfError> {
-        Wrapper::new(content.to_vec(), &[])
+        Wrapper::new(content.to_vec(), &[], &mut MAX_PAGE_CONTENT.clone())
     }
 
     #[test]
@@ -2074,11 +2081,64 @@ mod tests {
         }
     }
 
+    /// Some viewers read as much as an image needs, and others look for the `EI`.
+    #[test]
+    fn inline_images_that_end_in_several_places_are_refused() {
+        let image = |entries: &str, data: &[u8]| {
+            let start = format!("BI /W 8 /H 2 {entries} ID ");
+            wrapper(&[start.as_bytes(), data, b" EI Q"].concat()).is_ok()
+        };
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut encoder, &[7; 16]).expect("the data");
+        let flate = encoder.finish().expect("the data");
+        let gray = |filter: &str| format!("/BPC 8 /CS /G /F {filter}");
+        assert!(image(&gray("/Fl"), &flate));
+        assert!(image(&gray("/Fl"), &[&flate[..], b"\n"].concat()));
+        assert!(!image(&gray("/Fl"), &flate[..flate.len() - 5]));
+        assert!(!image(&gray("/Fl"), &[&flate[..], b"EIx"].concat()));
+        assert!(image(&gray("[/AHx /Fl]"), b"00 11>"));
+        assert!(!image(&gray("/AHx"), b"00 11"));
+        assert!(!image(&gray("/AHx"), b"00>11>"));
+        assert!(image(&gray("/A85"), b"abcde~>"));
+        assert!(!image(&gray("/A85"), b"abcde"));
+        assert!(image(&gray("/RL"), &[241, 7, 128]));
+        // The last byte is one of the data.
+        assert!(!image(&gray("/RL"), &[1, 7, 128]));
+        // Not one that is compressed in a way that isn't looked at.
+        assert!(!image(&gray("/LZW"), &[0x80, 0x0b, 0x60, 0x50]));
+        assert!(!image(&gray("/DCT"), &[0xff, 0xd8, 0xff, 0xd9]));
+
+        // Two white rows, and then the end of the block.
+        let fax = "/IM true /F /CCF /DP << /K -1 /Columns 8 >>";
+        assert!(image(fax, &[0b1100_0000, 0x00, 0x40, 0x04]));
+        assert!(!image(fax, &[0b0010_0000]));
+
+        assert!(image("/BPC 8 /CS /G", &[7; 16]));
+        assert!(!image("/BPC 8 /CS /G", &[7; 14]));
+        assert!(!image("/BPC 8 /CS /G", &[7; 17]));
+        assert!(!image("/BPC 8 /CS /Named", &[7; 16]));
+    }
+
+    /// What is decompressed is counted, and stops at the limit.
+    #[test]
+    fn inline_images_are_limited() {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut encoder, &[0; 100_000]).expect("the data");
+        let data = encoder.finish().expect("the data");
+        let start = b"BI /W 1000 /H 100 /BPC 8 /CS /G /F /Fl ID ";
+        let content = [&start[..], &data, b" EI"].concat();
+        for (mut left, expected) in [(100_000, Ok(0)), (99_999, Err(PdfError::TooComplex))] {
+            let result = Wrapper::new(content.clone(), &[], &mut left);
+            assert_eq!(result.map(|_| left), expected);
+        }
+    }
+
     #[test]
     fn streams_are_joined_in_both_ways() {
         let join = |first: &str, second: &str| {
             let gaps = [first.len(), first.len() + 1 + second.len()];
-            Wrapper::new(format!("{first} {second} ").into_bytes(), &gaps)
+            let content = format!("{first} {second} ").into_bytes();
+            Wrapper::new(content, &gaps, &mut MAX_PAGE_CONTENT.clone())
         };
         assert!(join("q 0 g", "Q 1 g").is_ok());
         // The comment hides nothing that counts.

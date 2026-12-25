@@ -32,7 +32,7 @@ use crate::rewrite::{
     Changes, Edits, Layer, Leaves, add, add_stamp_font, check_stamp, damaged, dictionary_of,
     hayro_id, plain_colors, replaces_colors, require, rewrite, unique_name,
 };
-use crate::{PdfError, Point, form, text, xmp};
+use crate::{PdfError, Point, form, nested, text, xmp};
 
 /// The largest image that is read, in pixels. A signature is far smaller.
 const MAX_PIXELS: u64 = 16_000_000;
@@ -129,6 +129,7 @@ pub(crate) fn draw(
     let tag = unique_name(data.as_ref());
     let edit = |file: &mut lopdf::Document, pdf: &Pdf| {
         check_annotations(pdf)?;
+        nested::check(file, pdf.xref())?.check_complete()?;
         let values = (&values, &*tag);
         edit(
             file,
@@ -450,10 +451,10 @@ fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         .then_some((width, height, pixels))
 }
 
-fn edit<'a>(
+fn edit(
     file: &mut lopdf::Document,
-    pdf: &'a Pdf,
-    mut layer: Layer<'a>,
+    pdf: &Pdf,
+    mut layer: Layer,
     (values, tag): (&Pdf, &str),
     by_page: &ByPage<'_>,
     stamp: Option<&str>,

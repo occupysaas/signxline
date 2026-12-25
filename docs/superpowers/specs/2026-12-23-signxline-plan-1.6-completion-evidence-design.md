@@ -174,7 +174,10 @@ only those two run.
    places in the document stay, relative addresses only if the document names a
    web address as their base. A claim to conform to PDF/A or PDF/UA is removed.
    Because nobody saw an embedded file while signing, the certificate says how
-   many were left out.
+   many were left out. `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are removed from
+   all resources too: some viewers use them and the page images don't, so a page could
+   show other people a different text. The colours of a colour-managed document may
+   shift slightly against the original. Signers see and sign the result.
 3. **Values are drawn** (§5.2), and the envelope ID if `envelopeIdStamping` is
    set.
 4. Metadata gets the envelope ID and the audit hash (§6.4).

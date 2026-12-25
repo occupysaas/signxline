@@ -173,12 +173,14 @@ impl Document {
     /// - Nothing in the file acts any more but links to web addresses and to places in
     ///   the document. Scripts, automatic actions, media and embedded files are gone.
     /// - It doesn't say any more that it conforms to PDF/A or PDF/UA.
+    /// - Colours of the device are only that. What the file has as a default for them,
+    ///   which `render` doesn't use, is gone.
     ///
     /// A document with a digital signature is `Signed`. One whose layers can be shown
     /// in another way than by default, without anybody choosing that, is
     /// `LayersNotSupported`. The file isn't encrypted. A file that opens can still be
     /// impossible to write again, which is `CannotRewrite`. So is one with a page that
-    /// leaves a state behind in which its annotations would look different, or draws a form,
+    /// leaves a state behind in which its annotations would look different, or with a form,
     /// a pattern or the like that could change what is drawn after it.
     ///
     /// Borders of links are drawn too, which page images of the original don't show. So

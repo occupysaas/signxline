@@ -57,14 +57,23 @@ applied. Page numbers start at 1.
   address as their base, since otherwise it leads to a file beside the document.
 - A claim to conform to PDF/A or PDF/UA is removed, since it isn't true any more.
   The tags of the document stay.
+- `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are removed from all resources. Page
+  images don't use them, but other viewers do, and could show something else. Colours of
+  a colour-managed document may shift slightly.
 - Page images show an annotation with whatever state the content of the page leaves,
   such as a clip or an open layer. A page that leaves one, and has annotations with
   an appearance, is `CannotRewrite`.
 - Forms, glyphs of Type 3 fonts, patterns, soft masks and appearances have to end as
   they began. Viewers don't agree on what one does to the content after it if it takes
-  back a state that it didn't save, or leaves a layer, a text or a clip open. So a
-  page that uses such a one is `CannotRewrite` if anything is drawn into it. That holds
-  for `draw` and `stamp_all_pages` too.
+  back a state that it didn't save, or leaves a layer, a text or a clip open. A file
+  that has such a one anywhere is `CannotRewrite`, whether a page uses it or not, since
+  viewers don't agree on that either. That holds for `draw` and `stamp_all_pages` too.
+  All of this content together may take 128 MB when it is decoded (`TooComplex`).
+- All content, that of pages too, has to be written by the letter of the standard where
+  viewers would find different operators otherwise: `-EMC` or `5f` is `CannotRewrite`,
+  and so is an operator that the standard doesn't have. An inline image has to be
+  complete, and one that starts with JPEG or LZW compression is refused. So is
+  content whose compressed data stops before its end.
 
 So flatten a document before anybody looks at it, and render the page images from the
 result. Then `draw` completes the very file that signers saw.

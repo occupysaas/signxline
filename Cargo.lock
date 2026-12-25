@@ -3455,7 +3455,9 @@ dependencies = [
 name = "signxline-pdf"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hayro",
+ "hayro-ccitt",
  "hayro-font",
  "hayro-interpret",
  "hayro-syntax",

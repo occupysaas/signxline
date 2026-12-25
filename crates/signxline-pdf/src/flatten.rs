@@ -7,7 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write};
 use std::rc::Rc;
 
 use hayro_syntax::object::{self as syntax, Dict, MaybeRef, Name, ObjectIdentifier};
@@ -20,11 +20,10 @@ use crate::active::{self, ENTRY, Kind, LINK_ACTION, Look, Rules, Seen, Work};
 use crate::annotations::{Appearances, Shown, is_hidden};
 use crate::layers::Off;
 use crate::rewrite::{
-    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, replaces_colors,
-    require, rewrite,
+    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, require, rewrite,
 };
 use crate::xmp::{self, Claim};
-use crate::{PdfError, form, layers};
+use crate::{PdfError, form, layers, nested};
 
 /// How many annotations are drawn into all pages. Pages can share a long list.
 const MAX_DRAWN: usize = 100_000;
@@ -246,10 +245,10 @@ fn acts(rules: &Rules, object: syntax::Object<'_>) -> bool {
     false
 }
 
-fn edit<'a>(
+fn edit(
     file: &mut lopdf::Document,
-    pdf: &'a Pdf,
-    layer: Layer<'a>,
+    pdf: &Pdf,
+    layer: Layer,
     off: Off,
     rules: &Rules,
 ) -> Result<Edits, PdfError> {
@@ -311,8 +310,8 @@ fn edit<'a>(
     Ok(edits)
 }
 
-/// Takes out everything that acts and is written directly inside an object. lopdf limits
-/// how deep that can be.
+/// Takes out everything that acts and is written directly inside an object, and resources
+/// without a value. lopdf limits how deep that can be.
 fn clean(file: &lopdf::Document, rules: &Rules, object: &mut Object) {
     let is_removed = |object: &Object| match object {
         Object::Dictionary(dict) => rules.kind_of(&Seen { file, dict }).is_removed(),
@@ -340,8 +339,16 @@ fn clean(file: &lopdf::Document, rules: &Rules, object: &mut Object) {
         _ => return,
     };
     let seen = Seen { file, dict };
+    // To hayro and the standard, `/Resources` that are `null` or lead nowhere aren't there,
+    // so a form has those of its page. To Ghostscript, it has none.
+    let has_no_value = |value: &Object| match file.dereference(value) {
+        Ok((_, value)) => value.is_null(),
+        Err(_) => true,
+    };
     let is_gone = |(key, value): &(&Vec<u8>, &Object)| {
-        is_removed(value) || rules.is_removed_entry(&seen, key)
+        is_removed(value)
+            || (*key == b"Resources" && has_no_value(value))
+            || rules.is_removed_entry(&seen, key)
     };
     let gone: Vec<Vec<u8>> = dict
         .iter()
@@ -487,15 +494,16 @@ struct Plan {
 }
 
 /// Draws the annotations of all pages into them, and leaves only bare links in the lists.
-fn draw_annotations<'a>(
+fn draw_annotations(
     file: &mut lopdf::Document,
-    pdf: &'a Pdf,
-    mut layer: Layer<'a>,
+    pdf: &Pdf,
+    mut layer: Layer,
     (off, rules): (Off, &Rules),
     edits: &mut Edits,
     flat: &mut Flat,
 ) -> Result<(), PdfError> {
-    let mut looks = Appearances::new(off);
+    let nested = nested::check(file, pdf.xref())?;
+    let mut looks = Appearances::new(off, nested);
     // Pages can share a list.
     let mut plans: HashMap<*const u8, Rc<Plan>> = HashMap::new();
     let mut left = MAX_DRAWN;
@@ -551,56 +559,35 @@ fn draw_annotations<'a>(
             } else {
                 Leaves::Anything
             };
-            let drawing = drawing(
-                file,
-                pdf,
-                &mut layer,
-                (id, page),
-                &plan.drawn,
-                &mut edits.added,
-            )?;
+            let drawing = drawing(file, &mut layer, id, page, &plan.drawn)?;
             edits.wrappers.pop();
             let wrapper = layer.draw(file, pdf, id, page, drawing, leaves)?;
             edits.wrappers.push(Some(wrapper));
         }
     }
+    looks.check_complete()?;
     edits.forms = looks.into_forms().map(hayro_id).collect();
     Ok(())
 }
 
 /// The operators that draw all this on a page.
-fn drawing<'a>(
+fn drawing(
     file: &mut lopdf::Document,
-    pdf: &'a Pdf,
-    layer: &mut Layer<'a>,
-    (id, page): (ObjectId, &Page<'a>),
+    layer: &mut Layer,
+    id: ObjectId,
+    page: &Page<'_>,
     drawn: &[Shown],
-    added: &mut HashSet<ObjectIdentifier>,
 ) -> Result<String, PdfError> {
     let mut content = String::new();
-    let replaces_colors = replaces_colors(page);
     for look in drawn {
         match look {
             Shown::Form(form, matrix) => {
-                layer.check_form(pdf, page, *form)?;
                 let name = layer.name(file, id, page, "XObject", *form)?;
                 let [a, b, c, d, e, f] = matrix.as_coeffs();
-                let operators =
-                    format!("q\n{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm\n/{name} Do\nQ\n");
-                // One without resources has those of the page, with its colours.
-                let own = file.get_object(*form).and_then(Object::as_stream);
-                let has_own = own.is_ok_and(|form| form.dict.has(b"Resources"));
-                if replaces_colors && has_own {
-                    let form = dictionary! { name.as_str() => *form };
-                    let resources = dictionary! { "XObject" => form };
-                    content += &layer.shield(file, id, page, operators, resources, added)?;
-                } else {
-                    content += &operators;
-                }
-            }
-            Shown::Operators(operators) if replaces_colors => {
-                let resources = Dictionary::new();
-                content += &layer.shield(file, id, page, operators.clone(), resources, added)?;
+                let _ = writeln!(
+                    content,
+                    "q\n{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm\n/{name} Do\nQ"
+                );
             }
             Shown::Operators(operators) => content.push_str(operators),
         }

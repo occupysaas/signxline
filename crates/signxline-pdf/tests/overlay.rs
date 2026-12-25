@@ -468,7 +468,6 @@ fn nested_content_that_leaves_something() {
                         common::page_mut(&mut doc, 1).set("Contents", stream);
                     }
                     let bytes = common::save_classic(doc);
-                    let expected = if is_used { expected.clone() } else { Ok(()) };
                     let case = format!("{content}, {way}, used: {is_used}");
                     let value = [text(1, "Ada", place)];
                     let drawn = try_draw(bytes.clone(), &value, &nothing);
@@ -483,8 +482,8 @@ fn nested_content_that_leaves_something() {
                     assert_eq!(drawn.map(|_| ()), expected, "{case}");
                     let stamped = try_draw(bytes.clone(), &[], &stamp).map(|_| ());
                     assert_eq!(stamped, expected, "stamp, {case}");
-                    // There is nothing to hide.
-                    assert!(try_draw(bytes, &[], &nothing).is_ok(), "{case}");
+                    let same = try_draw(bytes, &[], &nothing).map(|_| ());
+                    assert_eq!(same, expected, "nothing, {case}");
                 }
             }
         }
@@ -529,6 +528,21 @@ fn colors_of_the_page_are_not_used() {
         // The values and the stamp.
         assert_eq!(common::plain_defaults(&drawn), count);
     }
+}
+
+/// What only some viewers find is refused, whatever leads to it.
+#[test]
+fn hidden_ways_to_content() {
+    let place = area(100.0, 100.0, 80.0, 40.0);
+    for (way, doc) in common::hidden_ways() {
+        let bytes = common::save_classic(doc);
+        let result = try_draw(bytes.clone(), &[text(1, "Ada", place)], &meta());
+        assert_eq!(result.map(|_| ()), Err(PdfError::CannotRewrite), "{way}");
+        let result = open(bytes).stamp_all_pages("Ada").map(|_| ());
+        assert_eq!(result, Err(PdfError::CannotRewrite), "{way}");
+    }
+    let bytes = common::save_classic(common::other_streams());
+    assert!(try_draw(bytes, &[text(1, "Ada", place)], &meta()).is_ok());
 }
 
 /// Glyphs that draw glyphs, also in a circle, are looked at without running out of stack.

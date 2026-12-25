@@ -362,6 +362,7 @@ alone, on that copy.
 | `only_that_changed` | the object comparison of `rewrite.rs`, with exactly the pages, form, names and metadata excepted |
 | `signed_input` | `Signed` |
 | `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `claim_removed` set, and the same for PDF/UA; the preparation at the send then logs it with envelope and document ID (asserted in Task 12's tests) |
+| `colors_of_the_device_stay` | `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are gone from all resources, and pages look the same as before in the page images |
 | `tags_stay` | a tagged input keeps its structure tree and its references |
 | `golden_per_tab_type` | one golden render for each tab type of spec §5.2, with bold, a fallback font, a list's `text` and a formatted number |
 | `text_is_searchable` | `Document::text` finds the drawn value |

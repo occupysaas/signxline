@@ -52,6 +52,9 @@ pub(crate) trait Look: Sized {
     fn is_stream(&self, key: &str, work: &Work) -> bool;
     /// The dictionaries in a list, or the one that is there without a list.
     fn dicts(&self, key: &str, work: &Work) -> Vec<Self>;
+    /// Whether it is a name or a list, as a colour space is. Something else can be called
+    /// like one.
+    fn is_color_space(&self, key: &str, work: &Work) -> bool;
     /// The dictionaries among the values.
     fn values(&self, work: &Work) -> Vec<Self>;
     /// Whether a value is a stream.
@@ -104,6 +107,10 @@ impl Look for Seen<'_> {
 
     fn is_stream(&self, key: &str, work: &Work) -> bool {
         work.spend(ENTRY) && matches!(self.get(key), Some(Object::Stream(_)))
+    }
+
+    fn is_color_space(&self, key: &str, work: &Work) -> bool {
+        work.spend(ENTRY) && matches!(self.get(key), Some(Object::Name(_) | Object::Array(_)))
     }
 
     fn dicts(&self, key: &str, work: &Work) -> Vec<Self> {
@@ -180,6 +187,14 @@ impl Look for Dict<'_> {
             syntax::Object::Dict(dict) => Some(dict),
             _ => None,
         }
+    }
+
+    fn is_color_space(&self, key: &str, work: &Work) -> bool {
+        let value = read(self, key.as_bytes(), work);
+        matches!(
+            value,
+            Some(syntax::Object::Name(_) | syntax::Object::Array(_))
+        )
     }
 
     fn is_stream(&self, key: &str, work: &Work) -> bool {
@@ -396,7 +411,8 @@ impl Rules {
     }
 
     /// Whether an entry is taken out of any dictionary: the actions that a viewer does on
-    /// its own, files that belong to a part of the document, and PostScript for printers.
+    /// its own, files that belong to a part of the document, PostScript for printers, and
+    /// other colours for those of the device.
     /// Resources can have these names too, so it depends on the value.
     pub(crate) fn is_removed_entry(&self, dict: &impl Look, key: &[u8]) -> bool {
         let work = &self.work;
@@ -412,6 +428,12 @@ impl Rules {
                     || file.name("Type").as_deref() == Some(b"Filespec")
             }),
             b"PS" => is_form() && dict.is_stream("PS", work),
+            // The colours of the device mean something else then, but not in hayro. So a page
+            // image could show what nobody else sees.
+            b"DefaultGray" | b"DefaultRGB" | b"DefaultCMYK" => {
+                let key = std::str::from_utf8(key).unwrap_or_default();
+                dict.is_color_space(key, work)
+            }
             b"Subtype2" => is_form() && dict.name("Subtype2").as_deref() == Some(b"PS"),
             _ => false,
         }

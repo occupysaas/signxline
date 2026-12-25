@@ -847,6 +847,7 @@ fn fields_look_the_same() {
 #[test]
 fn fields_look_the_same_whatever_the_page_leaves() {
     let refused = Err(PdfError::CannotRewrite);
+    let refused_too = refused.clone();
     // What the page does, and the result.
     let table = [
         ("Q 1 0 0 rg", refused.clone()),
@@ -863,6 +864,10 @@ fn fields_look_the_same_whatever_the_page_leaves() {
         ("q 1 0 0 rg /Clear gs 0 0 50 50 re W n", Ok(())),
         ("1 0 0 rg 0 0 50 50 re W", Ok(())),
         ("0 0 50 50 re W*", Ok(())),
+        // Viewers don't agree on what these are.
+        ("/OC /Hidden BDC E#4dC", refused_too.clone()),
+        ("/OC /Hidden BDC -EMC", refused_too.clone()),
+        ("/OC /Hidden BDC endstream EMC", refused_too),
     ];
     for (content, expected) in table {
         for has_field in [true, false] {
@@ -893,8 +898,11 @@ fn fields_look_the_same_whatever_the_page_leaves() {
                 common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
             }
             let result = open(&doc).flatten().map(|_| ());
-            // But a form can leave something that reaches even a border.
-            let is_checked = has_field || content.contains("Do");
+            // But the form is there, and could reach even a border.
+            let is_unclear = content.contains("E#")
+                || content.ends_with("-EMC")
+                || content.contains("endstream");
+            let is_checked = has_field || content.contains("Do") || is_unclear;
             let expected = if is_checked { expected.clone() } else { Ok(()) };
             assert_eq!(result, expected, "{content}, field: {has_field}");
             if has_field && expected.is_ok() {
@@ -910,7 +918,8 @@ fn fields_look_the_same_whatever_the_page_leaves() {
     }
 }
 
-/// Nothing that a page draws may reach what is drawn into it, not even a border.
+/// Nothing that a page draws may reach what is drawn into it, not even a border. Whether
+/// something uses it is not for us to say, since viewers differ.
 #[test]
 fn nested_content_that_leaves_something() {
     let refused = Err(PdfError::CannotRewrite);
@@ -939,11 +948,9 @@ fn nested_content_that_leaves_something() {
                         add_annotation(&mut doc, 1, link(style));
                     }
                     let result = open(&doc).flatten().map(|_| ());
-                    let is_checked = is_used && drawn != "nothing";
-                    let expected = if is_checked { expected.clone() } else { Ok(()) };
                     let case = format!("{content}, {way}, {drawn}, used: {is_used}");
                     assert_eq!(result, expected, "{case}");
-                    if is_checked && drawn == "field" && expected.is_ok() {
+                    if drawn == "field" && expected.is_ok() {
                         assert_same_look(&doc, &case);
                     }
                 }
@@ -1024,54 +1031,108 @@ fn names_that_only_other_viewers_find() {
     }
 }
 
-/// A page can replace the colours of the device, also where only other viewers do it.
+/// A page can replace the colours of the device, but not in hayro. All viewers show what
+/// the page images show, so also of what the page has itself.
 #[test]
-fn colors_of_the_page_are_not_used() {
-    for has_defaults in [false, true] {
+fn colors_of_the_device_stay() {
+    for has_resources in [true, false] {
         let mut doc = one_page();
-        if has_defaults {
-            common::add_white_defaults(&mut doc);
-        }
+        common::add_white_defaults(&mut doc);
+        let image = common::add_image(&mut doc, 1, 1, vec![0, 0, 0]);
+        common::add_resource(&mut doc, 1, "XObject", "Image", image);
+        let content = "q 50 0 0 50 400 100 cm /Image Do Q 0 g 400 200 50 50 re f";
+        let content = doc.add_object(Stream::new(Dictionary::new(), content.into()));
+        common::page_mut(&mut doc, 1).set("Contents", content);
+        // Something that is only called like a colour space stays.
+        let form = add_form(&mut doc, UPRIGHT, "0 1 0 rg 0 0 50 50 re f");
+        common::add_resource(&mut doc, 1, "XObject", "DefaultRGB", form);
         let look = look(&mut doc, UPRIGHT, "0 1 0");
+        let spaces = dictionary! { "DefaultGray" => "DeviceGray", "Other" => "DeviceGray" };
+        let stream = doc.get_object_mut(look).and_then(Object::as_stream_mut);
+        let dict = &mut stream.expect("the form").dict;
+        dict.remove(b"Resources");
+        if has_resources {
+            dict.set("Resources", dictionary! { "ColorSpace" => spaces });
+        }
         common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
-        let style = dictionary! { "BS" => dictionary! { "W" => 2 } };
-        add_annotation(&mut doc, 1, link(style));
+        assert_same_look(&doc, "colours");
         let flat = flat(&doc);
-        let page = flat.get_pages()[&1];
-        let content = String::from_utf8(flat.get_page_content(page)).expect("the content");
-        // The colours are set in forms, and those say what they mean.
-        assert_eq!(content.contains("0 G"), !has_defaults, "{content}");
-        assert_eq!(
-            common::plain_defaults(&flat),
-            if has_defaults { 2 } else { 0 }
-        );
+        let bytes = flatten(&doc).bytes;
+        let count = |name: &[u8]| {
+            bytes
+                .windows(name.len())
+                .filter(|part| *part == name)
+                .count()
+        };
+        assert_eq!(count(b"/DefaultGray"), 0);
+        assert_eq!(count(b"/DefaultCMYK"), 0);
+        // The form.
+        assert_eq!(count(b"/DefaultRGB"), 1);
+        assert_eq!(count(b"/Other"), usize::from(has_resources));
+        assert!(!flat.objects.is_empty());
     }
 }
 
-/// A form without resources means something else on each page.
+/// Some viewers take `null` for resources that are empty, and show nothing of the form.
 #[test]
-fn borrowed_names_are_looked_up_on_each_page() {
-    for bad_page in [1, 2, 3] {
-        let mut doc = common::document(&[page("/F Do"), page("/F Do")]);
-        let shared = add_form(&mut doc, UPRIGHT, "/X Do");
-        let stream = doc.get_object_mut(shared).and_then(Object::as_stream_mut);
-        stream.expect("the form").dict.remove(b"Resources");
-        for page in [1, 2] {
-            let content = if page == bad_page { "Q Q Q" } else { "q" };
-            let inner = add_form(&mut doc, UPRIGHT, content);
-            common::add_resource(&mut doc, page, "XObject", "F", shared);
-            common::add_resource(&mut doc, page, "XObject", "X", inner);
-            let look = look(&mut doc, UPRIGHT, "0 1 0");
-            common::add_widget(&mut doc, page, [100.0, 100.0, 300.0, 200.0], look);
-        }
-        let result = open(&doc).flatten().map(|_| ());
-        let expected = if bad_page == 3 {
-            Ok(())
-        } else {
-            Err(PdfError::CannotRewrite)
-        };
-        assert_eq!(result, expected, "{bad_page}");
+fn resources_without_a_value_are_gone() {
+    for value in [Object::Null, Object::Reference((9999, 0))] {
+        let mut doc = one_page();
+        let image = common::add_image(&mut doc, 1, 1, vec![0, 0, 0]);
+        common::add_resource(&mut doc, 1, "XObject", "Image", image);
+        let look = add_form(&mut doc, UPRIGHT, "200 0 0 100 0 0 cm /Image Do");
+        let stream = doc.get_object_mut(look).and_then(Object::as_stream_mut);
+        let dict = &mut stream.expect("the form").dict;
+        dict.set("Resources", value);
+        common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+        assert_same_look(&doc, "null");
+        let flat = flat(&doc);
+        let form = flat.get_object(look).and_then(Object::as_stream);
+        let form = &form.expect("the form").dict;
+        assert!(!form.has(b"Resources"), "{form:?}");
     }
+}
+
+/// What only some viewers find is refused, whatever leads to it.
+#[test]
+fn hidden_ways_to_content() {
+    for (way, mut doc) in common::hidden_ways() {
+        let look = look(&mut doc, UPRIGHT, "0 1 0");
+        common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+        for _ in 0..3 {
+            let result = open(&doc).flatten().map(|_| ());
+            assert_eq!(result, Err(PdfError::CannotRewrite), "{way}");
+        }
+    }
+    let result = open(&common::other_streams()).flatten().map(|_| ());
+    assert_eq!(result, Ok(()));
+}
+
+/// Many ways to the same content cost no more than one.
+#[test]
+fn shared_content_is_read_once() {
+    let mut doc = one_page();
+    let content = "q Q ".repeat(1_000_000);
+    let shared = add_form(&mut doc, UPRIGHT, &content);
+    for at in 0..2_000 {
+        let names = dictionary! { "XObject" => dictionary! { "X" => shared } };
+        let form = add_form(&mut doc, UPRIGHT, "/X Do");
+        let stream = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+        stream.expect("the form").dict.set("Resources", names);
+        common::add_resource(&mut doc, 1, "XObject", &format!("F{at}"), form);
+    }
+    assert_eq!(open(&doc).flatten().map(|_| ()), Ok(()));
+
+    // More than the limit, in a few bytes. The second step leaves nothing of it.
+    let mut doc = one_page();
+    let mut bomb = Stream::new(Dictionary::new(), vec![b' '; 200_000_000]);
+    bomb.compress().expect("the data");
+    let filters: Vec<Object> = vec!["FlateDecode".into(), "ASCIIHexDecode".into()];
+    bomb.dict.set("Filter", filters);
+    let bomb = doc.add_object(bomb);
+    common::add_resource(&mut doc, 1, "XObject", "X", bomb);
+    let result = open(&doc).flatten().map(|_| ());
+    assert_eq!(result, Err(PdfError::TooComplex));
 }
 
 /// A page can't draw a flattened field a second time, by guessing its name.
@@ -1177,7 +1238,11 @@ fn field_without_appearance() {
     // A button that is off, if there is something to see when it is on.
     let table: [(&[(&str, &str)], _); 7] = [
         (&[("Yes", "usable")], Ok(0)),
-        (&[("Yes", "usable"), ("No", "broken")], Ok(0)),
+        // The other one could show something in another viewer.
+        (
+            &[("Yes", "usable"), ("No", "broken")],
+            Err(PdfError::CannotRewrite),
+        ),
         (&[("Yes", "usable"), ("Off", "null")], Ok(0)),
         (&[], refused.clone()),
         (&[("Yes", "null")], refused.clone()),
@@ -1382,7 +1447,7 @@ fn a_dashed_border_has_gaps() {
 /// Very short dashes would all be written as 0, which is no valid list of dashes.
 #[test]
 fn dashes_that_are_too_short_are_a_line() {
-    for (dash, is_solid) in [(0.0004, true), (0.0006, false)] {
+    for (dash, is_solid) in [(0.0004, true), (0.0006, false), (-0.0, true)] {
         let mut doc = one_page();
         let style = dictionary! { "S" => "D", "D" => vec![Object::Real(dash), 0.into()] };
         add_annotation(&mut doc, 1, link(dictionary! { "BS" => style }));

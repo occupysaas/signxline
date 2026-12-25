@@ -8,7 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2.workspace = true
 hayro.workspace = true
+hayro-ccitt.workspace = true
 hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true

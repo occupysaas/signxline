@@ -453,7 +453,7 @@ fn older_encryption_dict_of_a_stream_is_deleted() {
 fn object_that_cannot_be_decrypted_is_refused() {
     let encrypted = |change: &dyn Fn(&mut lopdf::Document, ObjectId, ObjectId)| {
         let mut doc = common::document(&[Page::default()]);
-        let stream = doc.add_object(Stream::new(Dictionary::new(), vec![b'x'; 40]));
+        let stream = doc.add_object(Stream::new(Dictionary::new(), b"q Q ".repeat(10)));
         // The contents of a signature are never encrypted.
         let dict = doc.add_object(dictionary! {
             "Text" => string("some text"),
@@ -470,7 +470,7 @@ fn object_that_cannot_be_decrypted_is_refused() {
     let intact = encrypted(&|_, _, _| {});
     let stamped = intact.stamp_all_pages(STAMP).expect("a stamped file");
     assert!(contains(&stamped, "some text") && contains(&stamped, "more text"));
-    assert!(contains(&stamped, &"x".repeat(40)));
+    assert!(contains(&stamped, &"q Q ".repeat(10)));
     assert!(intact.remove_form_fields().is_ok());
 
     // The length must be a multiple of 16.
