@@ -525,9 +525,7 @@ fn read_run(
                 RenderFailure::Protocol | RenderFailure::Unavailable => {
                     ApiError::internal("prepare", &"the render worker failed")
                 }
-                // READING: no free slot within the send is a server fault
-                // here, as `Unavailable` is (fail closed).
-                RenderFailure::Busy => ApiError::internal("prepare", &"no render worker was free"),
+                RenderFailure::Busy => ApiError::Busy,
                 RenderFailure::Cpu
                 | RenderFailure::Wall
                 | RenderFailure::Aborted

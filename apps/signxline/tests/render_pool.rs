@@ -28,14 +28,15 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use signxline::ServeRole;
 use signxline::config::RenderConfig;
+use signxline::render::child::EXIT_SETUP;
 use signxline::render::pool::{RenderPool, WorkerExe};
 use signxline::render::protocol::{
     FIELDS_CAP, IMAGE_CAP, JSON_CAP, PNG_SIGNATURE, REQUEST_CAP, TAG_BYTES, TAG_JSON,
     WINDOW_IMAGE_CAP, WireReply, done_reply, ok_reply, png_size, rewrite_cap,
 };
 use signxline_api::render::{
-    Call, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
-    Renderer, Reply, Slot,
+    Call, OutOfTime, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput,
+    RenderRequest, Renderer, Reply, Slot, run_until,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
@@ -177,6 +178,11 @@ fn script_texts() -> Vec<(&'static str, String)> {
     vec![
         // Reads nothing and stays.
         ("sleeper", fake(STAY.to_owned())),
+        // Reads the request, says so in a file beside the script, and stays.
+        (
+            "reader",
+            fake(format!("/bin/cat > /dev/null\n: > \"$0.read\"\n{STAY}")),
+        ),
         // A `J` header one byte over `JSON_CAP`, and no body.
         (
             "over_json",
@@ -192,6 +198,17 @@ fn script_texts() -> Vec<(&'static str, String)> {
         ),
         ("open_then_9", fake(printf(&pages_reply()) + "exit 9\n")),
         ("sigkill", fake("kill -9 $$\n".to_owned())),
+        // The real child, told of a parent that is not its own.
+        (
+            "orphaned",
+            fake(format!(
+                "exec '{EXE}' render-worker --parent 4000000000 --memory-mib 2048 --cpu-secs 7\n"
+            )),
+        ),
+        ("setup_failed", fake(format!("exit {EXIT_SETUP}\n"))),
+        ("sigterm", fake("kill -TERM $$\n".to_owned())),
+        ("sigint", fake("kill -INT $$\n".to_owned())),
+        ("sighup", fake("kill -HUP $$\n".to_owned())),
         ("png_open", fake(png_of(true))),
         ("png_given", fake(png_of(false))),
         (
@@ -439,22 +456,45 @@ fn is_gone(pid: u32) -> bool {
     }
 }
 
-fn assert_gone_within(pid: u32, limit: Duration) {
+/// How long a test waits for what must happen at some point: only there to
+/// end a test that hangs, so generous.
+const HANG: Duration = Duration::from_secs(300);
+
+fn assert_goes(pid: u32) {
     let started = Instant::now();
     while !is_gone(pid) {
-        assert!(
-            started.elapsed() <= limit,
-            "process {pid} still runs after {limit:?}"
-        );
+        assert!(started.elapsed() <= HANG, "process {pid} still runs");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn assert_within(elapsed: Duration, low_secs: u64, high_secs: u64) {
+/// The limit under test was not cut short. That it ended the request at all
+/// is what the outcome says; how soon after is not judged (CONTRIBUTING.md,
+/// "Tests that depend on speed").
+fn assert_not_before(elapsed: Duration, limit_secs: u64) {
     assert!(
-        elapsed >= Duration::from_secs(low_secs) && elapsed <= Duration::from_secs(high_secs),
-        "{elapsed:?} is not within [{low_secs} s, {high_secs} s]"
+        elapsed >= Duration::from_secs(limit_secs),
+        "{elapsed:?} is less than {limit_secs} s"
     );
+}
+
+/// Runs what `wanted` gives until a child was started in time to be judged
+/// (a slow start is `Unavailable`), so that a slow machine fails no test of
+/// a short wall clock. The time is that of the last run.
+async fn run_started(
+    pool: &RenderPool,
+    wanted: impl Fn() -> RenderRequest,
+) -> (Result<RenderOutput, RenderError>, Duration) {
+    let first = Instant::now();
+    loop {
+        let started = Instant::now();
+        let result = pool.run(wanted()).await;
+        let slow = matches!(&result, Err(e) if e.failure == RenderFailure::Unavailable);
+        if !slow {
+            return (result, started.elapsed());
+        }
+        assert!(first.elapsed() <= HANG, "no child starts in time");
+    }
 }
 
 fn failure(result: Result<RenderOutput, RenderError>) -> RenderError {
@@ -565,15 +605,17 @@ async fn cpu_limit_kills_and_pool_recovers() {
         .await;
     let elapsed = started.elapsed();
     match result {
+        // The reply to `open` was read, so the render was in flight: the
+        // child does not keep a reply back until its last one.
         Err(RenderError {
             failure: RenderFailure::Cpu,
-            ..
+            at: 1,
         }) => {}
         other => panic!(
             "expected Cpu: {other:?}; a render that finished needs higher counts, never a higher limit"
         ),
     }
-    assert_within(elapsed, 1, 11);
+    assert_not_before(elapsed, 1);
     // Another slot kind, with its default limits.
     assert_normal(&pool).await;
 }
@@ -589,12 +631,12 @@ async fn wall_limit_kills_and_pool_recovers() {
         WorkerExe::given(script("sleeper")),
     );
     let pids = spawns(&pool);
-    let started = Instant::now();
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert_within(started.elapsed(), 2, 12);
+    let (result, elapsed) = run_started(&pool, || fake_request(vec![Call::Open])).await;
+    let error = failure(result);
+    assert_not_before(elapsed, 2);
     assert_eq!(error.failure, RenderFailure::Wall);
     assert_eq!(error.at, 0);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -611,16 +653,15 @@ async fn wall_limit_on_the_real_binary() {
         ..RenderConfig::default()
     });
     let pids = spawns(&pool);
-    let started = Instant::now();
-    let result = pool
-        .run(request(
+    let (result, elapsed) = run_started(&pool, || {
+        request(
             RenderKind::Prepare,
             Slot::Send,
             nested_forms(&[1000, 1000, 1000]),
             open_and_render(at_72()),
-        ))
-        .await;
-    let elapsed = started.elapsed();
+        )
+    })
+    .await;
     match result {
         Err(RenderError {
             failure: RenderFailure::Wall,
@@ -632,8 +673,8 @@ async fn wall_limit_on_the_real_binary() {
         ),
         other => panic!("expected Wall: {other:?}"),
     }
-    assert_within(elapsed, 2, 12);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_not_before(elapsed, 2);
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -652,11 +693,11 @@ async fn stdin_not_read_is_wall() {
     let pids = spawns(&pool);
     let mut big = fake_request(vec![Call::Open]);
     big.document = Bytes::from(vec![b'%'; 4 << 20]);
-    let started = Instant::now();
-    let error = failure(pool.run(big).await);
-    assert_within(started.elapsed(), 2, 12);
+    let (result, elapsed) = run_started(&pool, || big.clone()).await;
+    let error = failure(result);
+    assert_not_before(elapsed, 2);
     assert_eq!(error.failure, RenderFailure::Wall);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
 }
 
 /// A page of 4000 × 8000 points at scale 1 (32,000,000 pixels) that draws
@@ -767,12 +808,10 @@ async fn reply_over_cap_kills_child() {
     scripts();
     let pool = fake_pool("over_json");
     let pids = spawns(&pool);
-    let started = Instant::now();
     let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     assert_eq!(error.failure, RenderFailure::TooLarge);
     assert_eq!(error.at, 0);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -873,11 +912,9 @@ async fn caps_through_the_pool() {
 
         let pool = make(over);
         let pids = spawns(&pool);
-        let started = Instant::now();
         let error = failure(pool.run(wanted).await);
-        assert!(started.elapsed() <= Duration::from_secs(10), "{over}");
         assert_eq!(error.failure, RenderFailure::TooLarge, "{over}");
-        assert_gone_within(last(&pids), Duration::from_secs(10));
+        assert_goes(last(&pids));
         assert_normal(&pool).await;
     }
 }
@@ -899,12 +936,10 @@ async fn wrong_tag_in_a_window_is_protocol() {
     wanted.page_sizes = Some(vec![letter_box()]);
     // The first image's 24 bytes and one more.
     wanted.window_budget = Some(25);
-    let started = Instant::now();
     let error = failure(pool.run(wanted).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 1);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -1039,14 +1074,35 @@ async fn failure_index_is_the_call_in_flight() {
     }
 }
 
+/// A signal that asks a process to stop comes from whoever stops the server
+/// (Ctrl-C, or systemd, which signals the unit's every process): it says
+/// nothing of the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_are_not_the_documents_fault() {
+    scripts();
+    for name in ["sigterm", "sigint", "sighup"] {
+        let error = failure(fake_pool(name).run(fake_request(vec![Call::Open])).await);
+        assert_eq!(error.failure, RenderFailure::Unavailable, "{name}");
+    }
+}
+
+/// The background job can try again, so a kill from outside (the kernel out
+/// of memory, an operator) is not held against its document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigkill_of_a_jobs_child_is_unavailable() {
+    scripts();
+    let mut wanted = fake_request(vec![Call::Open]);
+    wanted.slot = Slot::Job;
+    let error = failure(fake_pool("sigkill").run(wanted).await);
+    assert_eq!(error.failure, RenderFailure::Unavailable);
+}
+
 /// A `SIGKILL` the parent did not send is a crash, not a CPU limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigkill_not_sent_is_crashed() {
     scripts();
     let pool = fake_pool("sigkill");
-    let started = Instant::now();
     let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     match error.failure {
         RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
         other => panic!("expected Crashed: {other:?}"),
@@ -1088,7 +1144,7 @@ async fn window_ends_in_the_pool() {
         [Reply::Image { png, .. }] => assert_eq!(png.len() as u64, len),
         other => panic!("{other:?}"),
     }
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -1173,7 +1229,7 @@ fn child_dies_with_its_parent() {
     assert!(!is_gone(pid), "the child runs while its parent does");
     helper.kill().expect("kill the helper");
     helper.wait().expect("reap the helper");
-    assert_gone_within(pid, Duration::from_secs(10));
+    assert_goes(pid);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1188,11 +1244,14 @@ async fn image_slot_wait_is_busy() {
     let held = pool.hold_slot(Slot::Image);
     let started = Instant::now();
     let error = failure(pool.run(normal()).await);
-    assert_within(started.elapsed(), 1, 11);
+    assert_not_before(started.elapsed(), 1);
     assert_eq!(error.failure, RenderFailure::Busy);
     assert!(pids.lock().unwrap().is_empty());
     drop(held);
-    assert_normal(&pool).await;
+    // On the same slot, with the longer limits of a preparation.
+    let mut wanted = normal();
+    wanted.kind = RenderKind::Prepare;
+    assert_letter_480(&pool.run(wanted).await.expect("the slot is free again"));
 }
 
 /// The identity check of `WorkerExe::running()` outside Linux, run here
@@ -1388,5 +1447,142 @@ async fn metrics_labels_hold_no_ids() {
     assert!(
         text.contains("signxline_page_image_cache_total{result=\"miss\"}"),
         "{text}"
+    );
+}
+
+/// The start of a child counts against the wall clock, and one that takes
+/// too long is the server's fault. The orders that waited behind it, whose
+/// requests are gone, start no child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_start_ends_in_time() {
+    scripts();
+    let pool = real_pool(RenderConfig {
+        prepare_wall_secs: 1,
+        image_wall_secs: 1,
+        ..RenderConfig::default()
+    });
+    let started = Arc::new(Mutex::new(0));
+    // The hook runs on the spawner's thread: the first start is stuck until
+    // `release` is dropped, by a failed assertion too.
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let stuck = Mutex::new(stuck);
+    let count = started.clone();
+    pool.on_spawn(Box::new(move |_| {
+        *count.lock().unwrap() += 1;
+        let _ = stuck.lock().unwrap().recv();
+    }));
+    let prepare = |slot| {
+        let mut wanted = fake_request(vec![Call::Open]);
+        wanted.slot = slot;
+        wanted
+    };
+    for wanted in [prepare(Slot::Send), prepare(Slot::Job), normal()] {
+        let ended = tokio::time::timeout(HANG, pool.run(wanted)).await;
+        let error = failure(ended.expect("the request ends by itself"));
+        assert_eq!(error.failure, RenderFailure::Unavailable);
+        assert_eq!(error.at, 0);
+    }
+    drop(release);
+    // The spawner takes the orders in turn, so the two before this one were
+    // passed over once it is served.
+    let mut tries = 1;
+    let served = async {
+        while pool.run(prepare(Slot::Job)).await.is_err() {
+            tries += 1;
+        }
+    };
+    tokio::time::timeout(HANG, served).await.expect("served");
+    assert!(
+        *started.lock().unwrap() <= 1 + tries,
+        "{started:?} children"
+    );
+}
+
+/// A child that had less than half of the wall clock, because its start
+/// took the rest, is not held against the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_start_is_not_the_documents_fault() {
+    scripts();
+    let pool = pool_over(
+        RenderConfig {
+            prepare_wall_secs: 3,
+            ..fake_config()
+        },
+        WorkerExe::given(script("sleeper")),
+    );
+    pool.on_spawn(Box::new(|_| std::thread::sleep(Duration::from_secs(2))));
+    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    assert_eq!(error.failure, RenderFailure::Unavailable);
+}
+
+/// A cancelled request gives its slot back only once its child is gone and
+/// reaped, so the slots bound the children that run. On this runtime of one
+/// thread nothing reaps the child before the test awaits again.
+#[tokio::test]
+async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
+    scripts();
+    let config = RenderConfig {
+        send_workers: 1,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("reader")));
+    let pids = spawns(&pool);
+    let mut request = Box::pin(pool.run(fake_request(vec![Call::Open])));
+    let started = Instant::now();
+    // A child that read the request is the request's own: the spawner has
+    // handed it over.
+    let read = scripts().join("reader.read");
+    while !read.exists() {
+        assert!(started.elapsed() <= HANG, "no child read the request");
+        let polled = tokio::time::timeout(Duration::from_millis(50), &mut request).await;
+        assert!(polled.is_err(), "{polled:?}");
+    }
+    drop(request);
+    assert_eq!(pool.free_slots(Slot::Send), 0);
+
+    let started = Instant::now();
+    while pool.free_slots(Slot::Send) == 0 {
+        assert!(started.elapsed() <= HANG, "the slot is not free again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let left = PathBuf::from(format!("/proc/{}", last(&pids)));
+    assert!(
+        !left.exists(),
+        "the slot is free before its child was reaped"
+    );
+}
+
+/// A child that finds no parent, or cannot set a limit or guard, has not
+/// read its document yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_setup_is_not_the_documents_fault() {
+    scripts();
+    for name in ["orphaned", "setup_failed"] {
+        let error = failure(fake_pool(name).run(fake_request(vec![Call::Open])).await);
+        assert_eq!(error.failure, RenderFailure::Unavailable, "{name}");
+    }
+}
+
+/// A send that waits for a slot when its time runs out says so, and one
+/// whose child runs then does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_time_tells_a_wait_for_a_slot() {
+    scripts();
+    let config = RenderConfig {
+        send_workers: 1,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("sleeper")));
+    let soon = || tokio::time::Instant::now() + Duration::from_secs(1);
+    let run = || pool.run(fake_request(vec![Call::Open]));
+    let held = pool.hold_slot(Slot::Send);
+    assert_eq!(
+        run_until(soon(), run()).await.err(),
+        Some(OutOfTime::NoSlot)
+    );
+    drop(held);
+    assert_eq!(
+        run_until(soon(), run()).await.err(),
+        Some(OutOfTime::Working)
     );
 }

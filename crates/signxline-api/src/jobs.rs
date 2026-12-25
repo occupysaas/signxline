@@ -37,14 +37,15 @@
 //! ends at once, writing nothing, when the envelope is gone, no longer a
 //! draft, in the recycle bin, of another version than the payload's,
 //! blocked, holding a stored error, or holding a document that is not a
-//! PDF; otherwise it runs the preparer on the `Job` slot within the budget
-//! of a send that converts nothing, and writes the result at the payload's
+//! PDF; otherwise it runs the preparer on the `Job` slot within
+//! [`PREPARE_BUDGET`], and writes the result at the payload's
 //! version with a compare-and-set, audited as `Actor::System`. An error that
 //! is the document's is stored instead, by a write at that version with
 //! its own `prepare` event (`error_code`, `document_id`). A write that
 //! loses ends the job: a newer job exists. A server fault (a store or blob
-//! error, the worker unavailable or out of protocol, the budget run out)
-//! is tried again and never stored. Neither write enqueues a job.
+//! error, the worker unavailable or out of protocol) is tried again and
+//! never stored; a budget run out is neither, unless the job was waiting for
+//! a worker then, which is tried again. Neither write enqueues a job.
 //!
 //! The purge, the sweep and the preparation may run more than once and do
 //! the same. A store error, a deadlock PostgreSQL broke included, is tried
@@ -63,16 +64,17 @@ use signxline_core::{AccountId, EnvelopeId, UserId};
 use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx, Viewer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 use crate::config::ApiConfig;
-use crate::envelopes::{Gathered, send_budget};
+use crate::envelopes::Gathered;
 use crate::error::ApiError;
 use crate::intake::PDF;
 use crate::prepare::{
     PREPARE_ACTION, PrepareMode, WriteInput, build_work, check_complete, plan_write,
     put_working_copies,
 };
+use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
 use crate::write::{Fresh, Retry, Target, WriteError, audit_effect, write_envelope};
 
@@ -153,11 +155,20 @@ pub(crate) async fn schedule_purge(
 /// body and handler are Task 10's.
 pub const PREPARE_KIND: &str = "prepare_envelope";
 
+/// How long the prepare job may take for one draft. Each of its documents
+/// ends at the worker's own limits, `render.prepare_wall_secs` (600 at most)
+/// among them, with an error that is stored; this only keeps a draft of
+/// very many slow documents from holding the slot. It is no send's budget:
+/// a draft too slow for one is what the job is for. The job waits for no
+/// slot, as `serve` runs as many of these jobs at once as there are slots.
+pub const PREPARE_BUDGET: Duration = Duration::from_secs(15 * 60);
+
 /// Enqueues in `tx` the preparation of the draft `envelope` of `account` at
 /// `version`, the envelope's version once `tx` commits: the payload
 /// `{accountId, envelopeId, senderUserId, version}`, so that the job writes
 /// as the system with a `Viewer` of the sender, and the dedupe key
-/// `prepare:<envelopeId>:<version>` (spec §9.2, reading 3). The caller runs
+/// `prepare:<envelopeId>:<version>` (spec §9.2, reading 3). The drafts of
+/// one account share a lane (`WorkerPool::per_lane`). The caller runs
 /// it in the write that leaves the work unprepared.
 pub(crate) async fn schedule_prepare(
     tx: &mut (dyn Tx + '_),
@@ -175,6 +186,7 @@ pub(crate) async fn schedule_prepare(
             "version": version,
         }),
         dedupe_key: Some(format!("prepare:{envelope}:{version}")),
+        lane: Some(format!("prepare:{account}")),
         ..NewJob::default()
     })
     .await?;
@@ -208,8 +220,18 @@ async fn discard_copies(state: &ApiState, copies: &[(u32, BlobMeta)]) {
 /// Runs the prepare job with `payload` (module documentation; Plan 1.4b
 /// spec §9.1, §9.2). Success when the draft was prepared, its error stored,
 /// or there was nothing to do; `Retry` on a server fault; `Permanent` for a
-/// payload that does not parse.
+/// payload that does not parse and for a draft that takes longer than
+/// [`PREPARE_BUDGET`] at work, which its send prepares.
 pub async fn prepare_job(state: &ApiState, payload: &Value) -> Result<(), JobFailure> {
+    prepare_job_within(state, payload, PREPARE_BUDGET).await
+}
+
+/// [`prepare_job`], given up when the preparer takes longer than `budget`.
+pub async fn prepare_job_within(
+    state: &ApiState,
+    payload: &Value,
+    budget: Duration,
+) -> Result<(), JobFailure> {
     let job = PreparePayload::deserialize(payload)
         .map_err(|_| JobFailure::Permanent("the prepare job's payload is not valid".to_owned()))?;
     let envelope_id = job.envelope_id;
@@ -280,14 +302,19 @@ pub async fn prepare_job(state: &ApiState, payload: &Value) -> Result<(), JobFai
         gathered.recipients(),
         None,
     );
-    let deadline = Instant::now() + send_budget(&state.config, 0);
-    let prepared = match timeout_at(deadline, state.preparer.prepare(&work)).await {
+    let deadline = Instant::now() + budget;
+    let prepared = match run_until(deadline, state.preparer.prepare(&work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, document_id))) => {
             target.stamp();
             return store_failed(&target, version, &err, document_id).await;
         }
-        Err(_elapsed) => return Err(prepare_retry(envelope_id, "ran out of time")),
+        Err(OutOfTime::NoSlot) => return Err(prepare_retry(envelope_id, "got no worker in time")),
+        // Again would take as long, and hold the slot as long.
+        Err(OutOfTime::Working) => {
+            let what = format!("the preparation of envelope {envelope_id} ran out of time");
+            return Err(JobFailure::Permanent(what));
+        }
     };
     // It answers server faults only (`500`): tried again.
     if check_complete(&work, &prepared).is_err() {

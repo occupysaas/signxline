@@ -1645,7 +1645,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     checked, and for a worker limit, an abort, an oversized reply or a
     crash while opening or checking it; `UNABLE_TO_LOAD_DOCUMENT` for a
     signed document with `transformPdfFields` (D-0147) and, as in Plan 1.3,
-    a preparation past the send budget; `ANCHOR_TAG_PROCESSING_FAILURE` when
+    a preparation past the send budget, unless it was waiting for a free
+    worker slot: that is the server's state and not the document's, so the
+    send answers `503` with `Retry-After: 5` and no body, as a page image
+    does (D-0148), and may be tried again. For tabs added after a send, the
+    item still fails with `UNABLE_TO_LOAD_DOCUMENT`.
+    `ANCHOR_TAG_PROCESSING_FAILURE` when
     a document's anchor search fails or passes a limit; too many matches
     or form fields are `INVALID_REQUEST_PARAMETER`, as the tab limit is;
     `PAGE_IMAGE_NOT_FOUND` for page images (D-0148). Oversized replies and
@@ -1667,7 +1672,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     not send is a crash, also the kernel's at the hard CPU limit, which a
     child that inherited `SIGXCPU` ignored or blocked runs on to; the
     parent does not read the child's CPU time to tell them apart. A crash
-    is the document's fault too.
+    is the document's fault too. Three ends are not: the exit of a child
+    that could not set itself up, which has read nothing yet; `SIGTERM`,
+    `SIGINT` and `SIGHUP`, which stopping the server can send to its
+    children (they block them); and, for the job of a draft, a `SIGKILL`
+    from outside, as the kernel out of memory sends one. The job tries
+    again and stores nothing. A send answers `500` for the first two, and
+    counts the `SIGKILL` as a crash, since it cannot tell whose fault it
+    was.
   - **Stored errors.** A preparation error is stored only when it names a
     document (its code and `documentId` are both set, a `CHECK` of the
     migration), and is answered in that document's `errorDetails` only, as
@@ -1681,9 +1693,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     the job's version, which raises the version like any write and adds one
     `prepare` audit event naming only the code and the document ID. A
     server fault is retried by the queue and stores nothing: an error of
-    the store, a document whose bytes cannot be read, a preparation that
-    passes the send budget, a worker that cannot start, an incomplete
-    result, or a write that is refused or whose commit is uncertain. The
+    the store, a document whose bytes cannot be read, a worker that cannot
+    start or was stopped from outside, an incomplete result, or a write
+    that is refused or whose commit is uncertain. The send budget does not
+    bound the job: each document ends at its worker's limits, with an error
+    that is stored, and a draft that takes more than 15 minutes in all is
+    given up, not retried and without an error, since its send prepares it.
+    These jobs run apart from the others, one for each job slot, and one
+    account's drafts take at most half of the slots, rounded up. The
     job does nothing for a draft that is blocked, already holds an error,
     has no document, or has a document that is not a PDF yet, which its
     send converts and prepares.

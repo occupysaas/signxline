@@ -566,10 +566,11 @@ mod child {
             if let Some(status) = child.try_wait().expect("the child's state") {
                 break status;
             }
-            if started.elapsed() > Duration::from_secs(10) {
+            // Only there to end a test that hangs.
+            if started.elapsed() > Duration::from_secs(300) {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("the orphaned child did not exit within 10 seconds");
+                panic!("the orphaned child did not exit");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -583,5 +584,79 @@ mod child {
             .expect("read stdout");
         assert!(out.is_empty(), "{} bytes on stdout", out.len());
         drop(child.stdin.take());
+    }
+
+    /// A line of `/proc/<pid>/<file>` that starts with `name`.
+    fn proc_line(pid: u32, file: &str, name: &str) -> String {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+        text.lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Waits until the child has set its last limit, so all its guards.
+    fn wait_for_setup(child: &Child) {
+        let started = Instant::now();
+        while !proc_line(child.id(), "limits", "Max core file size").contains(" 0  ") {
+            assert!(started.elapsed() < Duration::from_secs(300), "no setup");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Stopping the server signals its children too (Ctrl-C, systemd): the
+    /// request in flight goes on, and the parent decides when it ends.
+    #[test]
+    fn stop_signals_do_not_end_the_child() {
+        let mut child = start(std::process::id());
+        wait_for_setup(&child);
+        for signal in ["-TERM", "-INT", "-HUP"] {
+            let sent = Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .expect("run kill");
+            assert!(sent.success());
+        }
+        send(&mut child, &[Call::Open], &pdf::letter());
+        let status = child.wait().expect("the exit");
+        assert!(status.success(), "{status:?}");
+    }
+
+    /// A child holds its three pipes only, also when the server was itself
+    /// started with a descriptor that passes on to its children, and can
+    /// open no file or socket and start no process.
+    #[test]
+    fn child_can_open_and_start_nothing() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec 7</dev/null; exec \"$@\"", "sh", EXE])
+            .args(["render-worker", "--parent", &std::process::id().to_string()])
+            .args(["--memory-mib", "2048", "--cpu-secs", "120"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the worker");
+        wait_for_setup(&child);
+        let pid = child.id();
+        let mut open: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("the child's descriptors")
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        open.sort();
+        let numbers = |name: &str| {
+            let line = proc_line(pid, "limits", name);
+            line[name.len()..]
+                .split_whitespace()
+                .take(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let files = numbers("Max open files");
+        let processes = numbers("Max processes");
+        child.kill().expect("stop the child");
+        child.wait().expect("reap the child");
+        assert_eq!(open, ["0", "1", "2"]);
+        assert_eq!(files, ["3", "3"]);
+        assert_eq!(processes, ["0", "0"]);
     }
 }

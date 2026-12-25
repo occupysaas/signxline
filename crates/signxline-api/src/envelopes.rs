@@ -115,6 +115,7 @@ use crate::prepare::{
     build_work, check_complete, invalid_on, plan_write,
 };
 use crate::recipients::NewRecipient;
+use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
@@ -697,8 +698,7 @@ const MAX_SEND_BUDGET: u64 = 120;
 const CONVERT_BUDGET: u64 = 20;
 
 /// How long a send may convert and prepare: `api.send_budget_secs`, more for
-/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2). The
-/// prepare job keeps to the budget of a send that converts nothing.
+/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2).
 pub(crate) fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
     let more = CONVERT_BUDGET.saturating_mul(to_convert as u64);
     Duration::from_secs(
@@ -778,7 +778,8 @@ async fn convert(
 
 /// Runs the preparer on the work by `deadline`, the end of the send's
 /// budget ([`convert`]); running out of time is `UNABLE_TO_LOAD_DOCUMENT`
-/// with the first document's ID (D-0006), a refusal is the preparer's error.
+/// with the first document's ID (D-0006), unless no worker slot was free
+/// then, which is [`ApiError::Busy`]; a refusal is the preparer's error.
 /// A block (spec §9.2) fails at once, before the preparer runs. What it
 /// gives must answer the whole work ([`check_complete`]), else `500`.
 async fn prepare(
@@ -789,10 +790,14 @@ async fn prepare(
     if let Some((err, _document_id)) = &work.blocked {
         return Err(err.clone());
     }
-    let prepared = match timeout_at(deadline, state.preparer.prepare(work)).await {
+    let prepared = match run_until(deadline, state.preparer.prepare(work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, _document_id))) => return Err(err),
-        Err(_elapsed) => {
+        Err(OutOfTime::NoSlot) => {
+            tracing::warn!("no render slot came free within a send's budget");
+            return Err(ApiError::Busy);
+        }
+        Err(OutOfTime::Working) => {
             let document_id = work
                 .documents
                 .first()
