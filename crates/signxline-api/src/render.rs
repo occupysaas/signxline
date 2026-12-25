@@ -34,7 +34,8 @@ pub trait Renderer: Send + Sync {
 /// Why work with the render worker did not end by its deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutOfTime {
-    /// It was waiting for a slot: the server was busy.
+    /// It was waiting for a slot, or for a worker to start in one: the server
+    /// was busy.
     NoSlot,
     /// A worker, or anything else, was at work.
     Working,
@@ -63,7 +64,7 @@ pub async fn run_until<F: Future>(deadline: Instant, work: F) -> Result<F::Outpu
         })
 }
 
-/// Awaits a slot, marked as such for [`run_until`]. A wait that is cancelled
+/// Awaits a slot, or the start of a worker in it, marked as such for [`run_until`]. A wait that is cancelled
 /// leaves its mark, which is what `run_until` then reads.
 pub async fn waiting_for_slot<F: Future>(wait: F) -> F::Output {
     let mark = |waits: bool| {

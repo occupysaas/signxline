@@ -44,7 +44,8 @@
 //! its own `prepare` event (`error_code`, `document_id`). A write that
 //! loses ends the job: a newer job exists. A server fault (a store or blob
 //! error, the worker unavailable or out of protocol) is tried again and
-//! never stored; a budget run out is neither. Neither write enqueues a job.
+//! never stored; a budget run out is neither, unless the job was waiting for
+//! a worker then, which is tried again. Neither write enqueues a job.
 //!
 //! The purge, the sweep and the preparation may run more than once and do
 //! the same. A store error, a deadlock PostgreSQL broke included, is tried
@@ -63,7 +64,7 @@ use signxline_core::{AccountId, EnvelopeId, UserId};
 use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx, Viewer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 use crate::config::ApiConfig;
 use crate::envelopes::Gathered;
@@ -73,6 +74,7 @@ use crate::prepare::{
     PREPARE_ACTION, PrepareMode, WriteInput, build_work, check_complete, plan_write,
     put_working_copies,
 };
+use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
 use crate::write::{Fresh, Retry, Target, WriteError, audit_effect, write_envelope};
 
@@ -219,7 +221,7 @@ async fn discard_copies(state: &ApiState, copies: &[(u32, BlobMeta)]) {
 /// spec §9.1, §9.2). Success when the draft was prepared, its error stored,
 /// or there was nothing to do; `Retry` on a server fault; `Permanent` for a
 /// payload that does not parse and for a draft that takes longer than
-/// [`PREPARE_BUDGET`], which its send prepares.
+/// [`PREPARE_BUDGET`] at work, which its send prepares.
 pub async fn prepare_job(state: &ApiState, payload: &Value) -> Result<(), JobFailure> {
     prepare_job_within(state, payload, PREPARE_BUDGET).await
 }
@@ -301,14 +303,15 @@ pub async fn prepare_job_within(
         None,
     );
     let deadline = Instant::now() + budget;
-    let prepared = match timeout_at(deadline, state.preparer.prepare(&work)).await {
+    let prepared = match run_until(deadline, state.preparer.prepare(&work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, document_id))) => {
             target.stamp();
             return store_failed(&target, version, &err, document_id).await;
         }
+        Err(OutOfTime::NoSlot) => return Err(prepare_retry(envelope_id, "got no worker in time")),
         // Again would take as long, and hold the slot as long.
-        Err(_elapsed) => {
+        Err(OutOfTime::Working) => {
             let what = format!("the preparation of envelope {envelope_id} ran out of time");
             return Err(JobFailure::Permanent(what));
         }

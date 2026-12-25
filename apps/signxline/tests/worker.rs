@@ -730,6 +730,19 @@ async fn tried(app: &App, job: JobId) -> Job {
     panic!("the job was not tried");
 }
 
+/// Waits until a child has made the file `path`, up to five minutes: only
+/// there to end a test that hangs.
+#[cfg(target_os = "linux")]
+async fn appears(path: &std::path::Path) {
+    for _ in 0..3000 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no child was started");
+}
+
 /// An app whose render worker is a script that runs `line` first and then,
 /// if it gets there, is the real one.
 #[cfg(target_os = "linux")]
@@ -817,7 +830,14 @@ async fn a_preparation_past_the_wall_limit_is_stored() {
     let (id, job_id) = draft(&owner, &app).await;
     let token = CancellationToken::new();
     let run = serve_jobs(&app, &token);
-    let job = tried(&app, job_id).await;
+    // On a slow machine a start may take most of the two seconds; that is
+    // the server's fault, and the job is then tried again.
+    let mut job = tried(&app, job_id).await;
+    let started = std::time::Instant::now();
+    while job.status != JobStatus::Done && started.elapsed() < Duration::from_secs(300) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        job = app.store.get_job(job_id).await.unwrap().unwrap();
+    }
     token.cancel();
     run.await.unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
@@ -832,22 +852,40 @@ async fn a_preparation_past_the_wall_limit_is_stored() {
     assert_eq!(error, Some(("PDF_VALIDATION_FAILED".to_owned(), 1)));
 }
 
-/// Jobs that wait for the one job slot use up neither their time nor an
-/// attempt.
+/// `serve` claims no more prepare jobs than there are job slots, so none
+/// uses up its time or an attempt while it waits for one.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_prepare_jobs_do_not_run_out_of_time() {
+async fn prepare_jobs_are_claimed_only_with_a_free_slot() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut config = common::config(dir.path());
-    config.api.send_budget_secs = 3;
-    let app = app_with_worker(config, dir.path(), "/bin/sleep 2").await;
-    let owner = account(&app).await;
+    config.render.job_workers = 1;
+    config.render.prepare_wall_secs = 600;
+    // A child says that it started, then waits until `open` is there.
+    let (first, open) = (dir.path().join("first"), dir.path().join("open"));
+    let line = format!(
+        ": > '{}'\nwhile ! [ -e '{}' ]; do /bin/sleep 0.1; done",
+        first.display(),
+        open.display()
+    );
+    let app = app_with_worker(config, dir.path(), &line).await;
+    // An account each, so that no lane keeps them apart.
     let mut jobs = Vec::new();
     for _ in 0..4 {
-        jobs.push(draft(&owner, &app).await.1);
+        jobs.push(draft(&account(&app).await, &app).await.1);
     }
     let token = CancellationToken::new();
     let run = serve_jobs(&app, &token);
+    appears(&first).await;
+    // A worker pool claims for all its free workers at once, so a second
+    // worker would have claimed a job before the first child started.
+    let mut attempts = Vec::new();
+    for id in &jobs {
+        attempts.push(app.store.get_job(*id).await.unwrap().unwrap().attempts);
+    }
+    attempts.sort_unstable();
+    assert_eq!(attempts, [0, 0, 0, 1]);
+    std::fs::write(&open, "").unwrap();
     for id in jobs {
         let job = tried(&app, id).await;
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
@@ -881,12 +919,7 @@ async fn slow_preparations_hold_up_no_one_else() {
     }
     let token = CancellationToken::new();
     let run = serve_jobs(&app, &token);
-    let mut waited = 0;
-    while !first.exists() {
-        waited += 1;
-        assert!(waited < 3000, "no child was started");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    appears(&first).await;
     std::fs::write(&open, "").unwrap();
     let (_, other) = draft(&account(&app).await, &app).await;
     let mut tx = app.store.begin().await.unwrap();

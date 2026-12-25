@@ -44,6 +44,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
+use super::child::{EXIT_ORPHANED, EXIT_SETUP};
 use super::config::RenderConfig;
 use super::protocol::{
     Decoder, FIELDS_CAP, Frame, FrameError, IMAGE_CAP, JSON_CAP, Next, ProtocolError, REQUEST_CAP,
@@ -412,6 +413,12 @@ impl RenderPool {
         }
     }
 
+    /// For tests only: how many slots of this kind are free.
+    #[doc(hidden)]
+    pub fn free_slots(&self, slot: Slot) -> usize {
+        self.semaphore(slot).map_or(0, |s| s.available_permits())
+    }
+
     /// For tests only: calls `f` with each child's process ID right after
     /// the spawner starts it.
     #[doc(hidden)]
@@ -488,7 +495,7 @@ impl RenderPool {
                 reply,
             })
             .map_err(|_| SpawnFailure::NoSpawner)?;
-        match tokio::time::timeout_at(deadline, answer).await {
+        match waiting_for_slot(tokio::time::timeout_at(deadline, answer)).await {
             Ok(started) => started.map_err(|_| SpawnFailure::NoSpawner)?,
             Err(_) => Err(SpawnFailure::TooSlow),
         }
@@ -741,7 +748,7 @@ fn killed(_status: &ExitStatus) -> bool {
 
 /// The outcome of an exit the parent did not cause (spec §10.3):
 /// `SIGXCPU` is `Cpu`, `SIGABRT` `Aborted`, a signal that asks a process to
-/// stop `Unavailable`, any other signal or a code other than 0 `Crashed`; a
+/// stop, or an exit before the child was set up, `Unavailable`, any other signal or a code other than 0 `Crashed`; a
 /// normal exit without its replies `Protocol`. A `SIGKILL` is `Unavailable`
 /// for a job, which tries again, so that a kill from outside (the kernel
 /// out of memory, an operator) is not stored as its document's error.
@@ -772,6 +779,11 @@ fn exit_failure(status: &ExitStatus, slot: Slot) -> RenderFailure {
     }
     match status.code() {
         Some(0) => RenderFailure::Protocol,
+        // It has not read its request yet.
+        Some(code) if [EXIT_ORPHANED, EXIT_SETUP].map(i32::from).contains(&code) => {
+            tracing::error!(code, "a render worker could not set itself up");
+            RenderFailure::Unavailable
+        }
         Some(code) => RenderFailure::Crashed {
             detail: format!("exit code {code}"),
         },
@@ -779,10 +791,11 @@ fn exit_failure(status: &ExitStatus, slot: Slot) -> RenderFailure {
     }
 }
 
+/// How the child ended cannot be read, so nothing says that it was the
+/// document.
 fn unknown_exit() -> RenderFailure {
-    RenderFailure::Crashed {
-        detail: "an unknown exit".to_owned(),
-    }
+    tracing::error!("a render worker's exit could not be read");
+    RenderFailure::Unavailable
 }
 
 fn count_failure(reason: &'static str) {

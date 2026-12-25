@@ -25,7 +25,10 @@ use signxline_api::jobs::{
     sweep,
 };
 use signxline_api::prepare::WorkerPreparer;
-use signxline_api::render::{Call, PdfFailure, RenderError, RenderFailure, Renderer, Reply};
+use signxline_api::render::{
+    Call, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer, Reply,
+    waiting_for_slot,
+};
 use signxline_api::{ApiConfig, BuildId};
 use signxline_core::envelope::Folder;
 use signxline_core::geometry::PageBox;
@@ -533,6 +536,28 @@ async fn preparation_past_the_jobs_budget_is_not_retried() {
     assert!(matches!(got, Err(JobFailure::Permanent(_))), "{got:?}");
     assert_eq!(stored_error(&e, id).await, None);
     assert_eq!(e.read_envelope(id).await.version, 1);
+}
+
+/// Out of time while still waiting for a slot, nothing was parsed: the job
+/// is tried again.
+#[tokio::test]
+async fn preparation_without_a_slot_is_retried() {
+    struct NoSlot;
+    #[async_trait::async_trait]
+    impl Renderer for NoSlot {
+        async fn run(&self, _: RenderRequest) -> Result<RenderOutput, RenderError> {
+            waiting_for_slot(std::future::pending()).await
+        }
+    }
+    let preparer = WorkerPreparer::new(Arc::new(NoSlot), BuildId::new(TEST_BUILD));
+    let e = env_full(ApiConfig::default(), Some(Arc::new(preparer))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &prepare_draft(json!({}))).await;
+    let payload = prepare_payloads(&e).remove(0);
+    let budget = StdDuration::from_millis(100);
+    let got = prepare_job_within(&e.api, &payload, budget).await;
+    assert!(matches!(got, Err(JobFailure::Retry(_))), "{got:?}");
+    assert_eq!(stored_error(&e, id).await, None);
 }
 
 /// The jobs of one account's drafts share a lane, so that they cannot take
