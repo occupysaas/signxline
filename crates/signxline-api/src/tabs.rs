@@ -3360,6 +3360,9 @@ impl Put<'_> {
             if !self.written.contains(&(row.tab_id, row.tab_type)) {
                 self.written.push((row.tab_id, row.tab_type));
             }
+            if detach == Detach::No {
+                self.edits.sources_updated.extend(self.first_match(&row));
+            }
             self.edits.updated.push((row, detach));
         }
         for source in staged.sources {
@@ -3372,6 +3375,36 @@ impl Put<'_> {
         for (document, corner) in staged.corners {
             self.corners.entry(document).or_default().push(corner);
         }
+    }
+
+    /// The source of `row`, when the row is its first match (it has the
+    /// source's ID), with the row's fields: a document change places the
+    /// tab again from them (D-0146).
+    fn first_match(&self, row: &TabRow) -> Option<AnchorSourceRow> {
+        let TabOrigin::Anchor { source_id } = row.origin else {
+            return None;
+        };
+        if source_id != row.tab_id {
+            return None;
+        }
+        let source = self
+            .held
+            .sources
+            .iter()
+            .find(|s| s.source_id == source_id)?;
+        Some(AnchorSourceRow {
+            fields: SourceFields {
+                width: row.position.map(|p| p.width),
+                height: row.position.map(|p| p.height),
+                label: row.label.clone(),
+                value: row.value.clone(),
+                locked: row.locked,
+                required: row.required,
+                tab_order: row.tab_order,
+                props: row.props.clone(),
+            },
+            ..source.clone()
+        })
     }
 
     /// A non-group item: the tab it names, changed and checked again.

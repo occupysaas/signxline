@@ -729,8 +729,9 @@ every tab placed by an anchor is deleted and every source that is not
 `deleted` becomes unplaced (`pending`) again, so that the next
 preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
-`tabId`s; the first match takes the source's `tabId`, which no detached tab
-holds (above). Once the envelope is sent, documents cannot change, and no
+`tabId`s. The first match takes the source's `tabId`, which no detached tab
+holds (above); changes made to it are written to the source as well, so
+they stay, on every match placed again. Once the envelope is sent, documents cannot change, and no
 preparation moves a placed tab again. D-0146 records this.
 
 ## 7. `transformPdfFields`

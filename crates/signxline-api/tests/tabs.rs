@@ -2520,3 +2520,54 @@ async fn relabelled_anchor_tab_frees_the_field() {
     assert_eq!(of_field.len(), 1, "{rows:?}");
     assert_eq!(of_field[0].value, "Ada");
 }
+
+/// What a `PUT` changed on an anchor's first match, a radio included, is
+/// still there when a document change places the anchor again.
+#[tokio::test]
+async fn first_match_edit_outlives_a_document_change() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ or /sn2/ here")]);
+    let radios = json!([
+        {"anchorString": "/sn1/", "value": "a", "selected": "true"},
+        {"anchorString": "/sn2/", "value": "b"},
+    ]);
+    let tabs = json!({
+        "textTabs": [{"anchorString": "/sn1/", "tabLabel": "X", "value": "one"}],
+        "radioGroupTabs": [group("G", "1", radios)],
+    });
+    let documents = vec![inline_doc(1, &bytes), inline_doc(2, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let text = rows.iter().find(|t| t.label == "X").unwrap().tab_id;
+    let radio = rows.iter().find(|t| t.value == "b").unwrap().tab_id;
+    let change = json!({"value": "two", "required": "false", "width": "77", "tabLabel": "Z"});
+    let body = json!({
+        "textTabs": [by_id(text, change)],
+        "radioGroupTabs": [group("G", "1", json!([
+            by_id(radio, json!({"selected": "true", "value": "c"})),
+        ]))],
+    });
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    assert_eq!(radio_codes(&got, 0), vec![""]);
+
+    replace_document(&e, &token, id, 2, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let text = row_of(&rows, text).unwrap();
+    assert_eq!((text.label.as_str(), text.value.as_str()), ("Z", "two"));
+    assert_eq!(text.required, Some(false));
+    assert_eq!(text.position.unwrap().width, 77);
+    let radios: Vec<_> = rows
+        .iter()
+        .filter(|t| t.tab_type == TabKind::Radio)
+        .map(|t| (t.value.as_str(), t.props.selected))
+        .collect();
+    assert_eq!(radios.len(), 2, "{radios:?}");
+    assert!(radios.contains(&("a", Some(false))), "{radios:?}");
+    assert!(radios.contains(&("c", Some(true))), "{radios:?}");
+}

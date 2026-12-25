@@ -1550,19 +1550,20 @@ async fn write_tab_edits(
     let account = target.account().id;
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
-    for (tab, detach) in &edits.updated {
-        let written = tx
-            .update_tab(account, &viewer, envelope_id, tab, *detach)
-            .await
-            .map_err(store_error)?;
-        done(written, "a tab was not changed")?;
-    }
+    // The sources first: a detached tab may give its source a new ID.
     for source in &edits.sources_updated {
         let written = tx
             .update_anchor_source(account, &viewer, envelope_id, source.source_id, source)
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not changed")?;
+    }
+    for (tab, detach) in &edits.updated {
+        let written = tx
+            .update_tab(account, &viewer, envelope_id, tab, *detach)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not changed")?;
     }
     for tab_id in &edits.deleted {
         let written = tx

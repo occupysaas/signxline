@@ -1378,7 +1378,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     deleted), every tab an anchor placed is deleted and every source that
     is not `deleted` is pending again, so the next preparation searches the
     new documents. Changes to the second and later matches are lost, and
-    they get new `tabId`s; the first match takes its source's `tabId`. Once
+    they get new `tabId`s. The first match takes its source's `tabId`, and
+    changes to it are kept: they are stored on the source too, so the
+    matches placed again all take them. Once
     the envelope is sent, documents cannot change and no preparation moves
     a placed tab.
 - **Rationale:** The auto-place page is followed where it speaks: every
