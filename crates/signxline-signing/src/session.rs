@@ -74,6 +74,7 @@ fn secret_hash(config: &SigningConfig, headers: &HeaderMap) -> Option<[u8; 32]> 
 pub(crate) struct Visit {
     pub(crate) writer: Writer,
     view: SignerView,
+    disclosure: Option<disclosure::ConsumerDisclosure>,
 }
 
 impl Visit {
@@ -85,16 +86,31 @@ impl Visit {
     ) -> Result<Visit, SigningError> {
         let secret = secret_hash(&state.config, headers).ok_or(SigningError::NoCookie)?;
         let writer = entry::resume(&state.api, id, secret).await?;
-        Visit::of(state, writer).await
+        Visit::of(state, writer, headers).await
     }
 
     /// The visit of `writer`, read anew.
-    pub(crate) async fn of(state: &SigningState, writer: Writer) -> Result<Visit, SigningError> {
-        let envelope = writer.signer.as_ref().map(|grant| grant.at.envelope);
+    pub(crate) async fn of(
+        state: &SigningState,
+        writer: Writer,
+        headers: &HeaderMap,
+    ) -> Result<Visit, SigningError> {
+        let envelope = writer.signer().as_ref().map(|grant| grant.at.envelope);
         let envelope = envelope.ok_or_else(|| ApiError::internal("signing", &"no session"))?;
         let target = Target::new(&state.api, &writer, envelope, None);
         let view = Fresh::load_for_signer(&target).await?;
-        Ok(Visit { writer, view })
+        let disclosure = if matches!(&view, SignerView::Envelope(fresh) if signer(&writer,fresh)?.disclosure.is_none())
+        {
+            let lang = preferred_language(headers);
+            Some(disclosure::read(&state.api, writer.account().id, &lang).await?)
+        } else {
+            None
+        };
+        Ok(Visit {
+            writer,
+            view,
+            disclosure,
+        })
     }
 
     /// The step they are at, by the table of the spec (§6), and what belongs to
@@ -128,8 +144,10 @@ impl Visit {
             Step::Voided
         } else if recipient.status == RecipientStatus::Completed {
             Step::Done
-        } else if recipient.disclosure.is_none()
-            && disclosure::is_required(&state.api, self.writer.account.id, disclosure::EN).await?
+        } else if self
+            .disclosure
+            .as_ref()
+            .is_some_and(disclosure::is_required)
         {
             Step::Disclosure
         } else if recipient.status == RecipientStatus::Delivered {
@@ -170,13 +188,16 @@ impl Visit {
 
     async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
-        let user = tx.get_user(self.writer.viewer.user).await.map_err(fault)?;
+        let user = tx
+            .get_user(self.writer.viewer().user)
+            .await
+            .map_err(fault)?;
         tx.rollback().await.map_err(fault)?;
         let user = user.ok_or_else(|| ApiError::internal("signing", &"no sender"))?;
         Ok(Sender {
             name: user.name,
             email: user.email,
-            company: self.writer.account.name.clone(),
+            company: self.writer.account().name.clone(),
         })
     }
 
@@ -186,7 +207,7 @@ impl Visit {
         state: &SigningState,
         event: &str,
     ) -> Result<Option<String>, SigningError> {
-        let Some(grant) = self.writer.signer else {
+        let Some(grant) = self.writer.signer() else {
             return Ok(None);
         };
         let (id, secret) = (grant.session, grant.secret_hash);
@@ -201,7 +222,7 @@ pub(crate) fn own_or(own: &Option<String>, common: &str) -> String {
 }
 
 fn signer<'a>(writer: &Writer, fresh: &'a Fresh) -> Result<&'a RecipientRow, ApiError> {
-    let guid = writer.signer.map(|grant| grant.at.guid);
+    let guid = writer.signer().map(|grant| grant.at.guid);
     fresh
         .recipients
         .iter()
@@ -286,4 +307,31 @@ impl FromRequestParts<Arc<SigningState>> for Visit {
         };
         Visit::enter(state, &parts.headers, id).await
     }
+}
+
+fn preferred_language(headers: &HeaderMap) -> String {
+    let mut best = disclosure::EN.to_owned();
+    let mut weight = 0.0;
+    for entry in headers
+        .get_all(header::ACCEPT_LANGUAGE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+    {
+        let mut parts = entry.split(';');
+        let Ok(lang) = disclosure::canonical_lang(parts.next().unwrap_or_default().trim()) else {
+            continue;
+        };
+        let q = parts.next().map_or(1.0, |v| {
+            v.trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        });
+        if q > weight && q <= 1.0 {
+            best = lang;
+            weight = q;
+        }
+    }
+    best
 }

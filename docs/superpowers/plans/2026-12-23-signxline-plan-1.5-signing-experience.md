@@ -588,6 +588,14 @@ with `invalid_value`.
 
 ### Task 7: Values, adoption, finish and decline
 
+**Rulings**
+
+- A JSON `null` clears a value. Represent a clear explicitly in the final map and in `signed_tabs.rs`. An empty string can select a real option.
+- Void after finish succeeds only while another signer remains open. After the last signer the usual completed-envelope error applies.
+- Return `done` for an already completed recipient before writing. Keep the session until it expires naturally so repeated finishes can read that answer.
+- Add a worker operation to rewrite PNGs and test malformed replies.
+
+
 **Files:**
 - Create: `crates/signxline-signing/src/{values,finish}.rs`; Test: `tests/finish.rs`
 - Modify: `src/routes.rs`; the render worker's requests (Task 0)

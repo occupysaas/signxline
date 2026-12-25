@@ -10,8 +10,8 @@ use uuid::Uuid;
 /// The hashes of `hashes_pinned`, in lower-case hex. Computed once outside
 /// Rust, from the encoding as `fields.rs` describes it, so that any change of
 /// it is a visible change.
-const PINNED_REVISION: &str = "e55dcc1a5e611eb27b9364602b5bacf3ebc670163ac07fddc427d705a0d10e55";
-const PINNED_SIGNED: &str = "fc713319ff6e37a478aba5f52e7755f28688837aed57834fd62daf9dc25a155a";
+const PINNED_REVISION: &str = "8a5eccadd0761c5c542310d959cce183ec37a99283244c8393d8cf107bfedc3f";
+const PINNED_SIGNED: &str = "3e80ea188aba69b24d2d0aeef1dd1cbbdf36c03883276f16b6bf11e63ad06dc3";
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -369,6 +369,8 @@ fn place() -> Place {
 
 fn placed(field: Field) -> PlacedField {
     PlacedField {
+        label: String::new(),
+        option_texts: vec![],
         field,
         places: vec![place()],
     }
@@ -438,6 +440,8 @@ fn content_revision_covers_everything_shown() {
 #[test]
 fn hashes_pinned() {
     let radio = PlacedField {
+        label: String::new(),
+        option_texts: vec![],
         field: Field {
             max_length: Some(5),
             ..with_options(FieldKind::RadioGroup)
@@ -539,4 +543,22 @@ fn the_revision_holds_the_amounts_rules() {
         revision(Some(numerical("0", "10", "USD"))),
     ];
     assert_eq!(BTreeSet::from(all).len(), all.len());
+}
+
+#[test]
+fn nul_is_invalid() {
+    assert!(check(&field(FieldKind::Text), &text("a\0b")).is_err());
+}
+
+#[test]
+fn revision_includes_only_display_changes() {
+    let mut list = placed(with_options(FieldKind::List));
+    list.option_texts = list.field.options.clone();
+    let hash = |f: &PlacedField| content_revision(&[], std::slice::from_ref(f));
+    let original = hash(&list);
+    list.option_texts[0].push('!');
+    assert_ne!(original, hash(&list));
+    let renamed = hash(&list);
+    list.label.push('!');
+    assert_ne!(renamed, hash(&list));
 }

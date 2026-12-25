@@ -39,6 +39,7 @@ enum Kind {
 pub(crate) async fn open(
     Shared(state): Shared<Arc<SigningState>>,
     Peer(peer): Peer,
+    headers: axum::http::HeaderMap,
     body: Result<Json<Open>, JsonRejection>,
 ) -> Result<Response, SigningError> {
     let Ok(Json(Open { kind, token })) = body else {
@@ -70,7 +71,10 @@ pub(crate) async fn open(
     } = opened;
     let framed = view.is_some_and(|view| !view.frame_ancestors.is_empty());
     let cookie = session::cookie(&state.config, session.id, &secret, framed);
-    let now = Visit::of(&state, writer).await?.state(&state).await?;
+    let now = Visit::of(&state, writer, &headers)
+        .await?
+        .state(&state)
+        .await?;
     let body = Json(json!({ "id": session.id, "state": now }));
     Ok((StatusCode::CREATED, [(header::SET_COOKIE, cookie)], body).into_response())
 }

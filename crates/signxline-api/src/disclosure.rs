@@ -397,7 +397,7 @@ fn query_lang(query: Result<Query<LangQuery>, QueryRejection>) -> Result<String,
 
 /// The account's disclosure in `lang`, read in a transaction of its own that
 /// ends before this returns.
-async fn read(
+pub async fn read(
     state: &ApiState,
     account: AccountId,
     lang: &str,
@@ -446,19 +446,14 @@ async fn for_recipient(
 /// Whether a signer must accept the disclosure in `lang` first: not if the
 /// account has turned it off with `enableEsign` or `mustAgreeToEsign` (Plan 1.5
 /// spec §6.1).
-pub async fn is_required(
-    state: &ApiState,
-    account: AccountId,
-    lang: &str,
-) -> Result<bool, ApiError> {
-    let disclosure = read(state, account, lang).await?;
+pub fn is_required(disclosure: &ConsumerDisclosure) -> bool {
     let off = |flag: &Option<String>| flag.as_deref() == Some("false");
-    Ok(!off(&disclosure.enable_esign) && !off(&disclosure.must_agree_to_esign))
+    !off(&disclosure.enable_esign) && !off(&disclosure.must_agree_to_esign)
 }
 
 /// The account's disclosure in `lang` (canonical), else its `en` one, else
 /// the placeholder.
-async fn in_language(
+pub async fn in_language(
     tx: &mut (dyn Tx + '_),
     account: AccountId,
     lang: &str,

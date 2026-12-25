@@ -489,7 +489,7 @@ async fn a_handler_gets_no_signer_before_the_code() {
             "/{id}",
             axum::routing::get(|signer: Signer| async move {
                 assert!(signer.session.access_ok && signer.fresh.session.is_some());
-                assert_eq!(signer.writer.signer.unwrap().session, signer.session.id);
+                assert_eq!(signer.writer.signer().unwrap().session, signer.session.id);
                 signer.recipient.name
             }),
         )
@@ -504,4 +504,25 @@ async fn a_handler_gets_no_signer_before_the_code() {
     assert_eq!(ask().await, StatusCode::CONFLICT);
     s.code(&browser, "x").await;
     assert_eq!(ask().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disclosure_gate_uses_browser_language() {
+    let s = signing().await;
+    let (_, token) = invited(&s).await;
+    s.rest(
+        Method::PUT,
+        "/consumer_disclosure/es",
+        &json!({"esignAgreement":"Texto"}),
+    )
+    .await;
+    let browser = s.enter("link", &token).await;
+    let req = Request::builder()
+        .uri(format!("/signing/api/sessions/{}", browser.id))
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, browser.cookie)
+        .header(header::ACCEPT_LANGUAGE, "es, en;q=0.5")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(s.request(req).await.body["step"], "disclosure");
 }

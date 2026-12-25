@@ -140,8 +140,10 @@ impl fmt::Debug for Place {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PlacedField {
+    pub label: String,
+    pub option_texts: Vec<String>,
     pub field: Field,
     pub places: Vec<Place>,
 }
@@ -181,6 +183,9 @@ pub enum ValueError {
 /// it may stay empty is for [`missing`] to say. That an adoption exists and
 /// is the recipient's own is for the caller to check.
 pub fn check(field: &Field, value: &Value) -> Result<(), ValueError> {
+    if matches!(value,Value::Text(s) if s.contains(char::from(0))) {
+        return Err(ValueError::WrongType);
+    }
     if field.is_read_only() {
         return if field.initial.as_ref() == Some(value) {
             Ok(())
@@ -300,8 +305,19 @@ pub fn content_revision(documents: &[(u32, [u8; 32])], placed: &[PlacedField]) -
     let mut placed: Vec<&PlacedField> = placed.iter().collect();
     placed.sort_by_key(|p| p.field.id);
     hash.count(placed.len());
-    for PlacedField { field, places } in placed {
+    for PlacedField {
+        field,
+        places,
+        label,
+        option_texts,
+    } in placed
+    {
         hash.field(field);
+        hash.bytes(label.as_bytes());
+        hash.count(option_texts.len());
+        for text in option_texts {
+            hash.bytes(text.as_bytes());
+        }
         hash.count(places.len());
         for place in places {
             hash.place(place);
@@ -458,5 +474,14 @@ impl Encoder {
 
     fn finish(self) -> [u8; 32] {
         self.0.finalize().into()
+    }
+}
+
+impl fmt::Debug for PlacedField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlacedField")
+            .field("field", &self.field)
+            .field("places", &self.places)
+            .finish_non_exhaustive()
     }
 }

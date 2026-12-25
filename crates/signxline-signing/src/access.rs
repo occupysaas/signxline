@@ -26,6 +26,7 @@ pub(crate) struct Code {
 pub(crate) async fn access_code(
     Shared(state): Shared<Arc<SigningState>>,
     Peer(peer): Peer,
+    headers: axum::http::HeaderMap,
     visit: Visit,
     body: Result<Json<Code>, JsonRejection>,
 ) -> Result<Json<State>, SigningError> {
@@ -43,7 +44,10 @@ pub(crate) async fn access_code(
     let client_ip = peer.map(|peer| peer.ip().to_string());
     let writer = visit.writer;
     let entry = enter_code(state.api.clone(), writer.clone(), client_ip, code).await?;
-    let now = Visit::of(&state, writer).await?.state(&state).await?;
+    let now = Visit::of(&state, writer, &headers)
+        .await?
+        .state(&state)
+        .await?;
     // The one that locks is told of the lock, not of the wrong code.
     if entry == CodeEntry::Wrong && now.step == Step::AccessCode {
         return Err(SigningError::WrongCode);

@@ -2990,7 +2990,7 @@ async fn sign(
 ) -> Result<usize, WriteError> {
     let target = Target::new(&e.api, writer, id, Some("192.0.2.7".to_owned()));
     let now = target.now;
-    let recipient_id = writer.signer.unwrap().at.recipient;
+    let recipient_id = writer.signer().unwrap().at.recipient;
     write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         assert!(fresh.session.is_some());
         let action = action(recipient_id);
@@ -3028,7 +3028,20 @@ async fn a_signer_writes_with_their_session() {
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "sent").await;
     let writer = signer_writer(&e, id, 1).await;
-    let grant = writer.signer.unwrap();
+    let grant = writer.signer().unwrap();
+    assert!(
+        sign(
+            &e,
+            &writer,
+            id,
+            |_| Action::Void {
+                reason: "no".into()
+            },
+            SessionChange::Keep
+        )
+        .await
+        .is_err()
+    );
     let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
     assert_eq!(opened.unwrap(), 0);
     let row = read_recipients(&e, id).await.remove(0);
@@ -3080,13 +3093,17 @@ async fn a_signer_without_a_session_writes_nothing() {
         async |writer: &Writer, id| sign(&e, writer, id, delivered, SessionChange::Keep).await;
 
     let mut wrong = signer_writer(&e, id, 1).await;
-    wrong.signer.as_mut().unwrap().secret_hash = [8; 32];
+    let mut changed = wrong.signer().unwrap();
+    changed.secret_hash = [8; 32];
+    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
     let mut another = signer_writer(&e, id, 1).await;
-    another.signer.as_mut().unwrap().at.recipient = 2;
+    let mut changed = another.signer().unwrap();
+    changed.at.recipient = 2;
+    another = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
     let elsewhere = signer_writer(&e, other, 1).await;
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
-    let grant = ended.signer.unwrap();
+    let grant = ended.signer().unwrap();
     let done = tx.end_signing_session(&grant, SESSION_IDLE, t0());
     assert_eq!(done.await.unwrap(), Checked::Done);
     tx.commit().await.unwrap();
@@ -3106,8 +3123,7 @@ async fn a_signer_without_a_session_writes_nothing() {
     assert!(open(&idle, id).await.is_ok());
 }
 
-/// A signing change is the signer's own, never another recipient's or a
-/// user's.
+/// A signing change is the signer's own, never another recipient's or a correction.
 #[tokio::test]
 async fn a_signing_change_is_the_signers_own() {
     let e = env().await;
@@ -3115,19 +3131,21 @@ async fn a_signing_change_is_the_signers_own() {
     let id = create_one(&e, &token, "sent").await;
     let before = (read_envelope(&e, id).await, read_recipients(&e, id).await);
     let signer = signer_writer(&e, id, 1).await;
-    let user = Writer {
-        signer: None,
-        ..signer_writer(&e, id, 1).await
-    };
-    for (writer, recipient) in [(&signer, 1), (&user, 0)] {
-        let target = Target::new(&e.api, writer, id, None);
+    for recipient in [1, 0] {
+        let target = Target::new(&e.api, &signer, id, None);
         let now = target.now;
         let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
             let next = apply(&fresh.state(), &delivered(1), now)
                 .map_err(|_| ApiError::EnvelopeInvalidStatus)?;
             let mut change = Change::new(next, ());
             change.signing = Some(SigningChange {
-                recipient: fresh.recipients[recipient].clone(),
+                recipient: {
+                    let mut row = fresh.recipients[recipient].clone();
+                    if recipient == 0 {
+                        row.name.push_str("changed");
+                    }
+                    row
+                },
                 values: None,
                 session: SessionChange::End,
             });
@@ -3207,15 +3225,16 @@ async fn final_values_go_into_the_signers_tabs() {
         (BTreeMap::from([(uuid::Uuid::new_v4(), text("x"))]), false),
         (BTreeMap::from([(own, fields::Value::Checked(true))]), false),
         // As they continue, and as they finish.
-        (BTreeMap::new(), true),
+        (BTreeMap::new(), false),
         (BTreeMap::from([(own, text("signed"))]), true),
     ];
     for (values, accepted) in values {
-        let action = if accepted && !values.is_empty() {
-            completed(1)
-        } else {
-            delivered(1)
-        };
+        if accepted {
+            sign(&e, &writer, id, delivered, SessionChange::Keep)
+                .await
+                .unwrap();
+        }
+        let action = if accepted { completed(1) } else { delivered(1) };
         let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
             let seen: Vec<_> = fresh.tabs.iter().map(|t| t.tab_id.0).collect();
             assert_eq!(seen, [own], "only the signer's own");
@@ -3248,7 +3267,7 @@ async fn final_values_go_into_the_signers_tabs() {
 
 /// Stores an image and the signer's adoption of it, and what they typed.
 async fn fill_in(e: &Env, writer: &Writer) -> BlobMeta {
-    let grant = writer.signer.unwrap();
+    let grant = writer.signer().unwrap();
     let image = e.api.blobs.put(&e.a, "image/png", b"image").await.unwrap();
     let adopted = AdoptedSignatureRow {
         id: uuid::Uuid::new_v4(),
@@ -3289,7 +3308,7 @@ async fn nothing_signed_is_lost() {
     let opened = sign(&e, &writer, id, delivered, SessionChange::Keep).await;
     assert_eq!(opened.unwrap(), 0);
     let image = fill_in(&e, &writer).await;
-    let grant = writer.signer.unwrap();
+    let grant = writer.signer().unwrap();
     let object = e.blob_dir.join(&image.storage_key);
     for values in [1, 0] {
         let before = read_recipients(&e, id).await;
@@ -3395,7 +3414,7 @@ async fn a_signer_reads_with_their_session() {
     assert_eq!((fresh.signing_values.len(), fresh.adopted.len()), (1, 1));
     assert_eq!(
         fresh.session.unwrap().id,
-        writer.signer.as_ref().unwrap().session
+        writer.signer().as_ref().unwrap().session
     );
     // What reads for a user reads nothing for a signer.
     let target = Target::new(&e.api, &writer, id, None);
@@ -3407,14 +3426,20 @@ async fn a_signer_reads_with_their_session() {
 
     let foreign = signer_writer(&e, other, 1).await;
     let mut disguised = signer_writer(&e, other, 1).await;
-    disguised.signer.as_mut().unwrap().at.envelope = id;
+    let mut changed = disguised.signer().unwrap();
+    changed.at.envelope = id;
+    disguised = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
     let mut wrong = signer_writer(&e, id, 1).await;
-    wrong.signer.as_mut().unwrap().secret_hash = [8; 32];
+    let mut changed = wrong.signer().unwrap();
+    changed.secret_hash = [8; 32];
+    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
     let mut second = signer_writer(&e, id, 1).await;
-    second.signer.as_mut().unwrap().at.guid = read_recipients(&e, id).await[1].recipient_id_guid;
+    let mut changed = second.signer().unwrap();
+    changed.at.guid = read_recipients(&e, id).await[1].recipient_id_guid;
+    second = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
-    let grant = ended.signer.unwrap();
+    let grant = ended.signer().unwrap();
     let done = tx.end_signing_session(&grant, SESSION_IDLE, t0());
     assert_eq!(done.await.unwrap(), Checked::Done);
     tx.commit().await.unwrap();
@@ -3439,7 +3464,7 @@ async fn a_signer_reads_with_their_session() {
     let got = read(&writer, id).await;
     assert!(matches!(got, Err(WriteError::SessionOver)));
     let writer = signer_writer(&e, id, 1).await;
-    let grant = writer.signer.unwrap();
+    let grant = writer.signer().unwrap();
     let got = read(&writer, id).await;
     assert!(matches!(
         got,
@@ -3768,4 +3793,40 @@ async fn leaving_ends_the_session() {
         assert!(matches!(entry, Err(WriteError::SessionOver)), "{entry:?}");
     }
     assert_eq!(signers_trail(&e, id).await, ["link_opened"]);
+}
+
+#[tokio::test]
+async fn replacing_a_recipient_discards_their_image() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let writer = signer_writer(&e, id, 1).await;
+    // Seed an adoption, then restore the unacted recipient so a correction is legal.
+    let original = read_recipients(&e, id).await.remove(0);
+    sign(&e, &writer, id, delivered, SessionChange::Keep)
+        .await
+        .unwrap();
+    let image = fill_in(&e, &writer).await;
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.update_recipient(e.a.id, &e.admin_viewer(), id, &original)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let path = e.blob_dir.join(&image.storage_key);
+    assert!(path.exists());
+    let body = json!({"signers":[{"recipientId":"1","email":"new@example.test"}]});
+    let (status, answer) = e
+        .on_envelope(
+            ("Recipients_PutRecipients", Method::PUT),
+            id,
+            "/recipients",
+            &token,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(read_recipients(&e, id).await[0].email, "new@example.test");
+    assert!(!path.exists());
 }

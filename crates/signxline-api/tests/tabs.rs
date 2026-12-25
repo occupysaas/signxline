@@ -2320,6 +2320,14 @@ async fn form_data_keeps_the_senders_values() {
     let writer = signer_writer(&e, id, 1).await;
     let target = Target::new(&e.api, &writer, id, None);
     let (now, adoption) = (target.now, uuid::Uuid::new_v4());
+    write_envelope(&target, Retry::Fresh, |fresh| {
+        Ok(Change::new(
+            apply(&fresh.state(), &Action::Delivered { recipient_id: 1 }, now).unwrap(),
+            (),
+        ))
+    })
+    .await
+    .unwrap();
     let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         let of = |label: &str| {
             let named = |t: &&TabRow| t.label == label || t.props.group_name == label;
@@ -2337,7 +2345,7 @@ async fn form_data_keeps_the_senders_values() {
             (of("amount"), text("1234.5")),
             (of("none"), text("-1")),
         ]);
-        let opened = Action::Delivered { recipient_id: 1 };
+        let opened = Action::Completed { recipient_id: 1 };
         let next = apply(&fresh.state(), &opened, now).unwrap();
         let mut change = Change::new(next, ());
         change.signing = Some(SigningChange {

@@ -538,7 +538,7 @@ pub trait SigningTx: Send {
     ) -> Result<Checked, StoreError>;
 
     /// Writes what the signer finished with into their `tabs`: the `value`,
-    /// the `props` and, if there is none yet, the `original_value` of each.
+    /// the `props` and the `original_value` of each. Missing originals and repeated fills are faults.
     /// Nothing else of a row is written. A row that is no tab of the signer,
     /// or of another type than the stored one, is a fault. Asks only that the
     /// session holds, not that the recipient is `delivered`: a finish writes

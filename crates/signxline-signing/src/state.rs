@@ -128,7 +128,7 @@ pub enum Step {
 
 /// What the page is told. Before the access code it has `step`, `idleSeconds`
 /// and, when locked, `lockedUntil` and where an embedded page goes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub step: Step,
@@ -146,7 +146,7 @@ pub struct State {
     pub envelope: Option<Envelope>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Sender {
     pub name: String,
     pub email: String,
@@ -154,14 +154,14 @@ pub struct Sender {
     pub company: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Envelope {
     pub subject: String,
     pub message: String,
     pub documents: Vec<Document>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Document {
     pub id: u32,
     pub name: String,
@@ -234,5 +234,52 @@ mod tests {
             };
             assert_eq!(config.check(false).is_ok(), ok, "{config:?}");
         }
+    }
+}
+
+#[test]
+fn debug_omits_private_data() {
+    let mut state = State::only(Step::Done, Duration::ZERO);
+    state.redirect = Some("private".into());
+    let sender = Sender {
+        name: "private".into(),
+        email: "private".into(),
+        company: "private".into(),
+    };
+    let doc = Document {
+        id: 1,
+        name: "private".into(),
+    };
+    let envelope = Envelope {
+        subject: "private".into(),
+        message: "private".into(),
+        documents: vec![doc.clone()],
+    };
+    assert!(!format!("{state:?}{sender:?}{doc:?}{envelope:?}").contains("private"));
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("step", &self.step)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Sender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sender").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope").finish_non_exhaustive()
     }
 }

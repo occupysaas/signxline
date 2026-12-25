@@ -198,16 +198,45 @@ impl From<WriteError> for ApiError {
 /// Who writes: a user, the system, or a recipient who signs.
 #[derive(Clone)]
 pub struct Writer {
-    pub account: Account,
+    pub(crate) account: Account,
     /// What SQL limits every read and write to.
-    pub viewer: Viewer,
+    pub(crate) viewer: Viewer,
     /// Who the audit events name.
-    pub actor: Actor,
+    actor: Actor,
     /// The session of a recipient who signs, checked in every write.
-    pub signer: Option<SessionGrant>,
+    signer: Option<SessionGrant>,
 }
 
 impl Writer {
+    pub(crate) fn user(account: Account, viewer: Viewer, name: String) -> Self {
+        Self {
+            account,
+            viewer,
+            actor: Actor::User {
+                id: viewer.user,
+                name,
+            },
+            signer: None,
+        }
+    }
+
+    pub(crate) fn for_audit(&self, actor: Actor) -> Self {
+        Self {
+            actor,
+            ..self.clone()
+        }
+    }
+
+    pub fn signer(&self) -> Option<SessionGrant> {
+        self.signer
+    }
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+    pub fn viewer(&self) -> Viewer {
+        self.viewer
+    }
+
     /// The recipient `name` who signs in the session of `grant` an envelope
     /// that `sender` sent.
     pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
@@ -966,6 +995,93 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
+    /// Replay the permitted actions against this snapshot. A closure can
+    /// supply both a state and arbitrary events, so check both before CAS.
+    fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
+        use signxline_core::envelope::{Action, apply};
+        if target.is_caller() {
+            return self.signing.is_none();
+        }
+        if self.email_subject.is_some()
+            || self.email_blurb.is_some()
+            || self.transform_pdf_fields
+            || self.envelope_id_stamping.is_some()
+            || !self.recipients_added.is_empty()
+            || !self.recipients_changed.is_empty()
+            || !self.recipients_removed.is_empty()
+            || !self.documents.is_empty()
+            || !self.custom_fields.is_empty()
+            || !self.tabs.is_empty()
+            || !self.pages.is_empty()
+            || !self.tab_edits.is_empty()
+            || self.resend
+        {
+            return false;
+        }
+        let old = fresh.state();
+        if self.events.is_empty() {
+            return self.state == old && self.signing.is_none();
+        }
+        let Some(grant) = target.writer.signer else {
+            return self.signing.is_none()
+                && self.state == old
+                && old.status == EnvelopeStatus::Created
+                && (self.preparation.is_some() ^ self.store_error.is_some())
+                && matches!(
+                    self.events.as_slice(),
+                    [(
+                        Effect::Audit {
+                            action: crate::prepare::PREPARE_ACTION,
+                            ..
+                        },
+                        EnvelopeStatus::Created
+                    )]
+                );
+        };
+        if self.preparation.is_some() || self.store_error.is_some() {
+            return false;
+        }
+        let recipient_id = grant.at.recipient;
+        let Some(row) = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == recipient_id)
+        else {
+            return false;
+        };
+        if let Some(signing) = &self.signing {
+            let r = &signing.recipient;
+            let allowed = RecipientRow {
+                delivery_ip: r.delivery_ip.clone(),
+                signing_ip: r.signing_ip.clone(),
+                user_agent: r.user_agent.clone(),
+                disclosure: r.disclosure.clone(),
+                decline_reason: r.decline_reason.clone(),
+                signed_hash: r.signed_hash,
+                ..row.clone()
+            };
+            if &allowed != r {
+                return false;
+            }
+        }
+        let filling = self.signing.as_ref().is_some_and(|s| s.values.is_some());
+        [
+            Action::Delivered { recipient_id },
+            Action::Completed { recipient_id },
+            Action::Declined { recipient_id },
+        ]
+        .iter()
+        .any(|action| {
+            if filling && !matches!(action, Action::Completed { .. }) {
+                return false;
+            }
+            apply(&old, action, target.now).is_ok_and(|next| {
+                let expected = Change::new(next, ());
+                self.state == expected.state && self.events == expected.events
+            })
+        })
+    }
+
     /// Whether anything of the envelope's documents, custom fields, tabs or
     /// preparation is written.
     fn writes_items(&self) -> bool {
@@ -1178,6 +1294,9 @@ where
         Held::default()
     };
     let change = f(&fresh, &held)?;
+    if !change.authorized(target, &fresh) {
+        return Err(ApiError::internal("write", &"change outside writer authority").into());
+    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     // Spec §9.2: only a caller's change of a draft, one that stays a draft,
@@ -1228,8 +1347,18 @@ where
             .map_err(store_error)?;
         done(written, "the preparation state was not written")?;
     }
+    // Keep the storage keys while the adoption rows still exist. After
+    // the write, discard only objects whose metadata the store removed.
+    let mut images = Vec::new();
     for row in &fresh.recipients {
-        if change.recipients_removed.contains(&row.recipient_id) {
+        let removed = change.recipients_removed.contains(&row.recipient_id);
+        let replaced = recipients.updated.iter().any(|new| {
+            new.recipient_id == row.recipient_id
+                && (new.name != row.name
+                    || new.email != row.email
+                    || new.client_user_id != row.client_user_id)
+        });
+        if removed || replaced {
             let at = RecipientAt {
                 account,
                 envelope: envelope_id,
@@ -1237,6 +1366,18 @@ where
                 guid: row.recipient_id_guid,
                 auth_version: row.auth_version,
             };
+            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
+                if let Some(meta) = tx
+                    .get_blob_meta(account, adoption.blob)
+                    .await
+                    .map_err(store_error)?
+                {
+                    images.push(meta);
+                }
+            }
+            if !removed {
+                continue;
+            }
             entry::settle_removed(&mut *tx, target, &at).await?;
             mails::settle_removed(&mut *tx, target, &envelope, row).await?;
         }
@@ -1246,6 +1387,16 @@ where
     // deleted, and every meta `take_derived_blobs` took.
     let mut discard =
         write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
+    for meta in images {
+        if tx
+            .get_blob_meta(account, meta.id)
+            .await
+            .map_err(store_error)?
+            .is_none()
+        {
+            discard.push(meta);
+        }
+    }
     if clearing {
         // A tab added, and (Plan 1.4b Task 11) a tab that is not
         // transformed deleted or its label or value changed, clear the

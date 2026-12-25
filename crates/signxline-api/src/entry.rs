@@ -437,7 +437,7 @@ pub async fn leave(target: &Target<'_>) -> Result<(), WriteError> {
 
 fn grant(writer: &Writer) -> Result<SessionGrant, ApiError> {
     writer
-        .signer
+        .signer()
         .ok_or_else(|| ApiError::internal("entry", &"a signer without a session"))
 }
 
@@ -509,10 +509,7 @@ async fn record_as<const N: usize>(
     action: &'static str,
     more: [(&str, String); N],
 ) -> Result<(), ApiError> {
-    let writer = Writer {
-        actor: by,
-        ..target.writer.clone()
-    };
+    let writer = target.writer.for_audit(by);
     let target = Target {
         state: target.state,
         writer: &writer,

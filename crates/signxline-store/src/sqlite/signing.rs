@@ -898,10 +898,13 @@ impl SigningTx for SqliteTx {
             return Ok(Checked::Refused);
         }
         for t in tabs {
+            if t.original_value.is_none() {
+                return Err(missing("original value"));
+            }
             let done = sqlx::query(
                 "UPDATE tab SET value = ?1, props = ?2,
-                                original_value = coalesce(original_value, ?3)
-                 WHERE envelope_id = ?4 AND recipient_id = ?5 AND tab_id = ?6 AND tab_type = ?7",
+                                original_value = ?3
+                 WHERE envelope_id = ?4 AND recipient_id = ?5 AND tab_id = ?6 AND tab_type = ?7 AND original_value IS NULL",
             )
             .bind(&t.value)
             .bind(to_json(&props_to_json(&t.props)?))

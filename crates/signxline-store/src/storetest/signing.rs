@@ -1622,12 +1622,10 @@ pub(super) async fn filled_tabs_keep_the_original(store: Arc<dyn Store>) {
         original_value: Some("signed".to_owned()),
         ..filled.clone()
     };
-    assert_eq!(fill(&again).await, Checked::Done);
-    let kept = TabRow {
-        original_value: Some("sent".to_owned()),
-        ..again
-    };
-    assert_eq!(s.tab(sent.tab_id).await, kept);
+    let mut tx = s.store.begin().await.unwrap();
+    assert!(tx.fill_tabs(&grant, IDLE, at(1), &[again]).await.is_err());
+    tx.rollback().await.unwrap();
+    assert_eq!(s.tab(sent.tab_id).await, filled);
 
     // Another's tab, or one of another type, is a fault.
     let of_another_type = TabRow {
