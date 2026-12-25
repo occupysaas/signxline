@@ -1917,14 +1917,24 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `Secure; HttpOnly; SameSite=None; Partitioned`. Other sessions use
   `SameSite=Lax`, including plain HTTP in development. Each cookie's
   path covers only its session under `/signing/api/sessions/`.
-- **Rationale:** A cross-site frame needs the cookie. Partitioning keeps
-  it separate for each top-level site in browsers that support it.
-- **Known limit (2026-12-25):** A browser that supports no partitioned cookies
-  and blocks those of other sites can't sign in a frame. The page then says
-  that cookies are blocked. Our tests see this in Playwright's WebKit on Linux.
-  Per [Can I use](https://caniuse.com/mdn-http_headers_set-cookie_partitioned),
-  Safari on iOS lacks them from 18.5 to 26.1; no real Safari was tested. A view
-  opened as a page of its own works.
+  Only a session opened from a view with nonempty `frameAncestors` also
+  gets its secret in the opening JSON response (`Cache-Control: no-store`).
+  The page sends it as a bearer token, including when fetching images.
+  The server checks the stored view and never falls back to the cookie
+  when an Authorization header is present.
+- **Rationale:** Playwright's WebKit on Linux drops the cross-site cookie
+  when partitioned cookies are unavailable. The header lets the frame sign
+  anyway. The page keeps the secret in `sessionStorage` by session ID for
+  reloads and removes it when signing ends. With storage blocked it uses
+  memory alone, so a reload then depends on the cookie.
+- **Cost:** An injected script could read the framed session's secret.
+  The page's content security policy guards against script injection.
+  Other sessions keep the secret solely in an HttpOnly cookie.
+  The view decides, so its page also gets the secret when it is opened
+  outside a frame.
+- **Not tested:** a real Safari. Per
+  [Can I use](https://caniuse.com/mdn-http_headers_set-cookie_partitioned),
+  Safari on iOS lacks partitioned cookies from 18.5 to 26.1.
 
 ## D-0156: Completion waits for the sealed PDF
 
