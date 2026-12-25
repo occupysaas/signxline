@@ -70,6 +70,20 @@ pub enum Command {
     },
     /// Prints the version.
     Version,
+    /// Runs one render request from standard input under resource limits.
+    /// Started by the server only; reads no configuration.
+    #[command(hide = true)]
+    RenderWorker {
+        /// The process ID of the parent.
+        #[arg(long)]
+        parent: u32,
+        /// The address-space limit, in MiB.
+        #[arg(long)]
+        memory_mib: u64,
+        /// The soft CPU-time limit, in seconds.
+        #[arg(long)]
+        cpu_secs: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -271,6 +285,20 @@ impl Failure {
 
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The render worker's child returns its own exit code and reads no
+    // configuration, so `run` never sees it.
+    if let Command::RenderWorker {
+        parent,
+        memory_mib,
+        cpu_secs,
+    } = cli.command
+    {
+        return crate::render::child::run(crate::render::child::ChildArgs {
+            parent,
+            memory_mib,
+            cpu_secs,
+        });
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
@@ -336,7 +364,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Command::Serve { role } => {
                 // A start-up refusal (exit 2); `serve` checks it again. The
                 // `api` ranges for every role: the worker's jobs read them.
+                // The `render` ranges for every role: the worker role
+                // starts render children too.
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
+                crate::config::check_render(&app.config.render).map_err(Failure::startup)?;
                 crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
@@ -440,6 +471,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Command::Version
             | Command::Healthcheck
             | Command::Dev { .. }
+            | Command::RenderWorker { .. }
             | Command::Keys {
                 command: KeysCommand::GenerateMaster,
             } => Ok(()),

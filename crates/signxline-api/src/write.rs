@@ -1,13 +1,17 @@
 //! The one way an existing envelope is written (spec §8.1, §8.6, D-0137).
 //!
 //! [`write_envelope`] runs one transaction: it reads the envelope, its
-//! recipients, its documents and its custom fields as the caller may see them
-//! (spec §7.3, D-0130), lets a pure function decide on a [`Change`], and
-//! writes the envelope's row with a compare-and-set on its `version`, then
-//! what changes of its recipients, its documents and its custom fields, then
+//! recipients, its documents, its custom fields and its preparation state as
+//! the caller may see them (spec §7.3, D-0130), lets a pure function decide on
+//! a [`Change`], and writes the envelope's row with a compare-and-set on its
+//! `version`, then its `envelopeIdStamping` if it changes, then what changes
+//! of its recipients, its documents and its custom fields, then
 //! one audit event per effect and the deliveries of its Connect events, and
-//! commits. So two concurrent writes cannot
-//! both win, and the audit chain cannot fork.
+//! commits. So two concurrent writes cannot both win, and the audit chain
+//! cannot fork. [`write_envelope_with`] also
+//! reads, in the same transaction, the envelope's tabs, anchor sources and
+//! stored pages ([`Held`], Plan 1.4b Task 9b), and writes the tabs and
+//! sources a change adds after its custom fields.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
 //! locks the envelope's row ahead of its children's, the order the purge
@@ -26,19 +30,82 @@
 //! never tried again, and no blob is deleted for it. The objects of the
 //! documents a write replaces or deletes go only after its commit succeeded,
 //! as a best effort; the sweep (`jobs::sweep`), where it is on, removes what is left.
+//!
+//! **Preparation** (Plan 1.4b Task 9c). A change may carry the rows of a
+//! preparation ([`PreparationWrite`], made by `prepare::plan_write`), which
+//! [`write_preparation`] writes after its tabs, in the change's one
+//! transaction: for each document `take_derived_blobs`, the new working
+//! copy's `blob` row, the `UPDATE` of its preparation state, its pages and
+//! its transformed tabs (Task 6's lock order), then the sources' values,
+//! the placed anchor tabs, the sources' states and the sender tabs' values.
+//! The metas it takes are deleted after the commit, best effort. No
+//! preparation row is written outside such a write (brief point 2).
+//!
+//! **After the send** (spec §9.4, Plan 1.4b Task 9d). A change may carry
+//! the tabs `tabs::place_after_send` placed inline ([`Change::add_placed`]):
+//! the pages it opened ([`PagesWrite`]), written with
+//! `insert_pages_if_none` after the custom fields and before the tabs, then
+//! the tabs and pending sources, then the placed anchor tabs and the
+//! sources' states through [`write_preparation`], all in the change's one
+//! transaction, with no `prepare` event: the call's `add_tabs` event names
+//! them. Such a write runs with [`Retry::Never`], so a call that loses
+//! stores neither its pages nor its tabs.
+//!
+//! **Who writes** ([`Writer`], Plan 1.4b Task 10). A [`Target`] holds a
+//! caller's request, or the system: the `prepare_envelope` job, which reads
+//! and writes with the account and a `Viewer` of the envelope's sender
+//! (never an admin's) and is audited as `Actor::System`.
+//!
+//! **What a change of a draft clears** (spec §9.2, its table). Only a
+//! caller's write of a draft (status `created` before and after the change)
+//! clears or enqueues anything; the system's own writes (the preparation's
+//! rows, a stored error) go around the table, and so do a send and every
+//! write after it. The rows a change matches, as their union, in its one
+//! transaction after its documents and before its tabs:
+//! - a document added, replaced or deleted: for a replace or a delete,
+//!   `take_derived_blobs` (`All`) before `replace_document` or
+//!   `delete_document` (Task 6's lock order); then, after the document's
+//!   `UPDATE`, its mark and page count cleared, its pages deleted and its
+//!   transformed tabs deleted; and once for the change every anchor
+//!   placement (`Placed::Anchors`, which sets every source not `deleted`
+//!   back to `pending`). A document changes only in such a write: anywhere
+//!   else it is a fault (fail closed);
+//! - a tab added while a document has `transformPdfFields`: the mark of
+//!   every such document, nothing else;
+//! - (Task 11, `PUT` and `DELETE …/tabs`, [`TabEdits`]) a tab or anchor
+//!   source that is not transformed deleted, or its `tabLabel` or `value`
+//!   changed: the same. A transformed tab changed or deleted clears
+//!   nothing (a moved one keeps origin `transform`, and the next row that
+//!   remakes transformed tabs remakes it);
+//! - a recipient added or removed, or a `routingOrder` changed: for every
+//!   document with `transformPdfFields`, `take_derived_blobs` (`All`), its
+//!   transformed tabs deleted and its mark cleared (its pages stay).
+//!
+//! The metas taken are deleted after the commit, best effort. Every such
+//! change clears a stored preparation error, unless the envelope is
+//! blocked; a change of documents clears the block and its error.
+//!
+//! **The prepare job** (spec §9.2, reading 3). After those writes, in the
+//! same transaction, a caller's write of a draft that is not in the recycle
+//! bin, holds no stored error and no block, and has work left unprepared (a
+//! document not marked by this build, or a `pending` source) enqueues the
+//! `prepare_envelope` job at the envelope's new version.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use signxline_core::EnvelopeId;
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
 use signxline_core::connect::net_events;
 use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
 };
+use signxline_core::geometry::{PageBox, on_page};
+use signxline_core::{AccountId, BlobId, EnvelopeId, TabId};
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, Tx,
+    Account, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, Derived, Detach,
+    DocumentPrepRow, DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, PageRow, Placed,
+    RecipientRow, SourceState, TabFilter, TabRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
 
@@ -48,6 +115,7 @@ use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::intake;
 use crate::state::ApiState;
+use crate::tabs::{ADD_TABS_ACTION, PlacedTabs, TabWrites};
 
 /// How often a write is run at most. A write loses only to one that won, so
 /// this many writes of one envelope at the same time all succeed.
@@ -92,10 +160,23 @@ impl From<WriteError> for ApiError {
     }
 }
 
+/// Who writes (module documentation).
+#[derive(Clone, Copy)]
+pub(crate) enum Writer<'a> {
+    /// A caller's request.
+    Caller(&'a Caller),
+    /// The system (the prepare job): the envelope's account, and a `Viewer`
+    /// of its sender that is no admin.
+    System {
+        account: &'a Account,
+        viewer: Viewer,
+    },
+}
+
 /// Who writes which envelope, when and from where.
 pub(crate) struct Target<'a> {
     pub(crate) state: &'a ApiState,
-    pub(crate) caller: &'a Caller,
+    pub(crate) writer: Writer<'a>,
     pub(crate) envelope_id: EnvelopeId,
     /// The time the write records, in whole milliseconds: that of the
     /// request, or the one after its slow work ([`Target::stamp`], and for a
@@ -114,11 +195,57 @@ impl<'a> Target<'a> {
     ) -> Target<'a> {
         Target {
             state,
-            caller,
+            writer: Writer::Caller(caller),
             envelope_id,
             now: now_millis(&*state.oauth.clock),
             client_ip,
         }
+    }
+
+    /// The target of the system's write now, as `viewer` of `account`: no
+    /// request, so no client address.
+    pub(crate) fn system(
+        state: &'a ApiState,
+        account: &'a Account,
+        viewer: Viewer,
+        envelope_id: EnvelopeId,
+    ) -> Target<'a> {
+        Target {
+            state,
+            writer: Writer::System { account, viewer },
+            envelope_id,
+            now: now_millis(&*state.oauth.clock),
+            client_ip: None,
+        }
+    }
+
+    /// The account every read and write names.
+    pub(crate) fn account(&self) -> &'a Account {
+        match self.writer {
+            Writer::Caller(caller) => &caller.account,
+            Writer::System { account, .. } => account,
+        }
+    }
+
+    /// The `Viewer` every read and write names.
+    pub(crate) fn viewer(&self) -> Viewer {
+        match self.writer {
+            Writer::Caller(caller) => caller.viewer,
+            Writer::System { viewer, .. } => viewer,
+        }
+    }
+
+    /// The caller, for a request; `None` for the system.
+    pub(crate) fn caller(&self) -> Option<&'a Caller> {
+        match self.writer {
+            Writer::Caller(caller) => Some(caller),
+            Writer::System { .. } => None,
+        }
+    }
+
+    /// Whether a caller's request writes.
+    pub(crate) fn is_caller(&self) -> bool {
+        matches!(self.writer, Writer::Caller(_))
     }
 
     /// Takes the time anew. For right before the write, after work that may
@@ -135,6 +262,8 @@ pub(crate) struct Fresh {
     pub(crate) recipients: Vec<RecipientRow>,
     pub(crate) documents: Vec<DocumentRow>,
     pub(crate) custom_fields: Vec<CustomFieldRow>,
+    /// The envelope's preparation state (`envelopeIdStamping`, spec §4).
+    pub(crate) prep: EnvelopePrepRow,
 }
 
 impl Fresh {
@@ -153,8 +282,8 @@ impl Fresh {
         tx: &mut (dyn Tx + '_),
         target: &Target<'_>,
     ) -> Result<Fresh, ApiError> {
-        let account = target.caller.account.id;
-        let viewer = target.caller.viewer;
+        let account = target.account().id;
+        let viewer = target.viewer();
         let envelope = tx
             .get_envelope(account, target.envelope_id, &viewer)
             .await
@@ -172,11 +301,20 @@ impl Fresh {
             .custom_fields(account, &viewer, target.envelope_id)
             .await
             .map_err(store_error)?;
+        // Every envelope row holds its preparation state, but under READ
+        // COMMITTED a purge may commit after the envelope was read: then
+        // it is gone, as one the caller may not see is.
+        let prep = tx
+            .envelope_prep(account, &viewer, target.envelope_id)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
         Ok(Fresh {
             envelope,
             recipients,
             documents,
             custom_fields,
+            prep,
         })
     }
 
@@ -251,13 +389,81 @@ impl Fresh {
     }
 }
 
+/// The envelope's tabs and anchor sources, every one, and the stored pages
+/// of its documents (those that have any), read in the transaction of the
+/// write after [`Fresh::read`], with the same account and `Viewer`. Empty
+/// for a write that does not ask for them.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    pub(crate) tabs: Vec<TabRow>,
+    pub(crate) sources: Vec<AnchorSourceRow>,
+    pub(crate) pages: BTreeMap<u32, Vec<PageBox>>,
+}
+
+impl Held {
+    /// Reads what `fresh` holds of tabs in `tx`.
+    pub(crate) async fn read(
+        tx: &mut (dyn Tx + '_),
+        target: &Target<'_>,
+        fresh: &Fresh,
+    ) -> Result<Held, ApiError> {
+        let account = target.account().id;
+        let viewer = target.viewer();
+        let envelope_id = target.envelope_id;
+        let tabs = tx
+            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .await
+            .map_err(store_error)?;
+        let sources = tx
+            .anchor_sources(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let mut pages = BTreeMap::new();
+        for doc in &fresh.documents {
+            let rows = tx
+                .pages(account, &viewer, envelope_id, doc.document_id)
+                .await
+                .map_err(store_error)?;
+            if rows.is_empty() {
+                continue;
+            }
+            let boxes = rows
+                .iter()
+                .map(|p| PageBox {
+                    number: p.page,
+                    width: p.width,
+                    height: p.height,
+                    rotation: p.rotation,
+                })
+                .collect();
+            pages.insert(doc.document_id, boxes);
+        }
+        Ok(Held {
+            tabs,
+            sources,
+            pages,
+        })
+    }
+}
+
+/// A document's own `transformPdfFields` and `assignTabsToRecipientId`, as
+/// `PUT …/documents` sent them (Plan 1.4b spec §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DocumentFlags {
+    pub(crate) transform_pdf_fields: bool,
+    pub(crate) assign_tabs_to_recipient_id: Option<u32>,
+}
+
 /// One write of a document's row.
 pub(crate) enum DocumentWrite {
     /// Replaces the document with the row's ID if the envelope has one, else
     /// adds it. `meta` is the new blob's, whose object is there already.
+    /// `flags`, when given, become the document's preparation state; `None`
+    /// keeps the stored ones (a new document's are the defaults).
     Put {
         row: DocumentRow,
         meta: Box<BlobMeta>,
+        flags: Option<DocumentFlags>,
     },
     /// Points the document with the row's ID at the PDF it was converted to,
     /// and keeps the original as its source. `meta` is the PDF's blob, whose
@@ -295,6 +501,8 @@ pub(crate) struct Change<T> {
     pub(crate) email_blurb: Option<String>,
     /// Sets the envelope's `transformPdfFields`; `false` leaves it.
     pub(crate) transform_pdf_fields: bool,
+    /// The new `envelopeIdStamping`, when it changes (spec §4).
+    pub(crate) envelope_id_stamping: Option<bool>,
     /// New recipients.
     pub(crate) recipients_added: Vec<RecipientRow>,
     /// Recipients whose own fields (name, email, ...) change, as they will
@@ -306,8 +514,88 @@ pub(crate) struct Change<T> {
     pub(crate) documents: Vec<DocumentWrite>,
     /// The writes of custom fields, in order.
     pub(crate) custom_fields: Vec<CustomFieldWrite>,
+    /// The tabs and anchor sources added, in order (a radio group before
+    /// its radios), written after the custom fields.
+    pub(crate) tabs: TabWrites,
+    /// The rows of a preparation, written after the tabs
+    /// ([`write_preparation`]).
+    pub(crate) preparation: Option<PreparationWrite>,
+    /// The pages tabs placed after the send rest on, written before the
+    /// tabs ([`write_pages`]); one entry per document.
+    pub(crate) pages: Vec<PagesWrite>,
+    /// The tabs and sources `PUT` and `DELETE …/tabs` change or delete,
+    /// written after the tabs added ([`write_tab_edits`], Plan 1.4b Task 11).
+    pub(crate) tab_edits: TabEdits,
+    /// The preparation error the prepare job stores: its code and the
+    /// document it names (spec §9.2). Written in the envelope's
+    /// preparation state ([`Change::prep`]).
+    pub(crate) store_error: Option<(String, u32)>,
     /// What [`write_envelope`] returns once the change is committed.
     pub(crate) value: T,
+}
+
+/// The pages of a document that a call after the send opened (spec §9.4),
+/// with the blob it opened (its working copy, else its original) and the
+/// top-left corners (page, x, y) of the call's tabs that lie on that
+/// document. Page sizes and positions only: nothing of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PagesWrite {
+    pub(crate) document_id: u32,
+    pub(crate) opened_blob: BlobId,
+    pub(crate) pages: Vec<PageRow>,
+    pub(crate) checks: Vec<(u32, i64, i64)>,
+}
+
+/// What `PUT` and `DELETE …/recipients/{recipientId}/tabs` write of the
+/// envelope's stored tabs (Plan 1.4b Task 11): rows and `pending` sources
+/// changed, then rows and `pending` sources deleted, in that order.
+/// `Debug` shows what the rows' own `Debug` shows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabEdits {
+    /// Each row as it will be, and whether `update_tab` detaches it from
+    /// its anchor source (a moved anchor-placed tab, spec §6.6).
+    pub(crate) updated: Vec<(TabRow, Detach)>,
+    /// `pending` sources as they will be (their anchor unchanged).
+    pub(crate) sources_updated: Vec<AnchorSourceRow>,
+    pub(crate) deleted: Vec<TabId>,
+    /// `pending` sources set `deleted`.
+    pub(crate) sources_deleted: Vec<TabId>,
+    /// The rows of spec §9.2's table that only these operations reach: a
+    /// tab or source that is not transformed deleted, or its `tabLabel` or
+    /// `value` changed. On a caller's write of a draft it clears the mark
+    /// of every document with `transformPdfFields`, as a tab added does.
+    pub(crate) clears_marks: bool,
+}
+
+impl TabEdits {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.updated.is_empty()
+            && self.sources_updated.is_empty()
+            && self.deleted.is_empty()
+            && self.sources_deleted.is_empty()
+    }
+}
+
+/// Whether every corner of `checks` lies on its page of `pages`.
+pub(crate) fn corners_on(checks: &[(u32, i64, i64)], pages: &[PageBox]) -> bool {
+    checks.iter().all(|(page, x, y)| {
+        pages
+            .iter()
+            .find(|p| p.number == *page)
+            .is_some_and(|p| on_page(*x, *y, p))
+    })
+}
+
+/// Page rows as boxes.
+pub(crate) fn page_boxes(rows: &[PageRow]) -> Vec<PageBox> {
+    rows.iter()
+        .map(|p| PageBox {
+            number: p.page,
+            width: p.width,
+            height: p.height,
+            rotation: p.rotation,
+        })
+        .collect()
 }
 
 impl<T> Change<T> {
@@ -322,11 +610,17 @@ impl<T> Change<T> {
             email_subject: None,
             email_blurb: None,
             transform_pdf_fields: false,
+            envelope_id_stamping: None,
             recipients_added: Vec::new(),
             recipients_changed: Vec::new(),
             recipients_removed: Vec::new(),
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            tabs: TabWrites::default(),
+            preparation: None,
+            pages: Vec::new(),
+            tab_edits: TabEdits::default(),
+            store_error: None,
             value,
         }
     }
@@ -340,11 +634,17 @@ impl<T> Change<T> {
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
+            envelope_id_stamping: self.envelope_id_stamping,
             recipients_added: self.recipients_added,
             recipients_changed: self.recipients_changed,
             recipients_removed: self.recipients_removed,
             documents: self.documents,
             custom_fields: self.custom_fields,
+            tabs: self.tabs,
+            preparation: self.preparation,
+            pages: self.pages,
+            tab_edits: self.tab_edits,
+            store_error: self.store_error,
             value,
         }
     }
@@ -368,10 +668,127 @@ impl<T> Change<T> {
             .push((audit_effect(action, details), self.state.status));
     }
 
-    /// Whether anything of the envelope's documents or custom fields is
-    /// written.
+    /// Adds the tabs `placed` adds to the recipient `holder`, with their
+    /// audit event (by `tabId` and type only, spec §5.7): its rows and
+    /// sources, and, after the send, the anchor tabs placed inline, the
+    /// sources' states and the pages they rest on (module documentation).
+    /// Nothing for none.
+    pub(crate) fn add_placed(&mut self, holder: u32, placed: PlacedTabs) {
+        if placed.is_empty() {
+            return;
+        }
+        let details = placed.audit_details(holder);
+        self.events
+            .push((audit_effect(ADD_TABS_ACTION, details), self.state.status));
+        let PlacedTabs {
+            writes,
+            placed,
+            placed_sources,
+            absent_sources,
+            pages,
+        } = placed;
+        self.tabs.extend(writes);
+        if !(placed.is_empty() && placed_sources.is_empty() && absent_sources.is_empty()) {
+            let preparation = self
+                .preparation
+                .get_or_insert_with(PreparationWrite::default);
+            preparation.placed.extend(placed);
+            preparation.placed_sources.extend(placed_sources);
+            preparation.absent_sources.extend(absent_sources);
+        }
+        for write in pages {
+            match self
+                .pages
+                .iter_mut()
+                .find(|p| p.document_id == write.document_id)
+            {
+                Some(known) => known.checks.extend(write.checks),
+                None => self.pages.push(write),
+            }
+        }
+    }
+
+    /// Changes or deletes stored tabs with this change (`PUT` and `DELETE
+    /// …/tabs`), with its one audit event `action` of `details` (by `tabId`
+    /// and type only, spec §5.7). Nothing for none: a call that writes
+    /// nothing writes no event and keeps the version.
+    pub(crate) fn edit_tabs(
+        &mut self,
+        action: &'static str,
+        details: BTreeMap<String, String>,
+        edits: TabEdits,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        self.events
+            .push((audit_effect(action, details), self.state.status));
+        let mine = &mut self.tab_edits;
+        mine.updated.extend(edits.updated);
+        mine.sources_updated.extend(edits.sources_updated);
+        mine.deleted.extend(edits.deleted);
+        mine.sources_deleted.extend(edits.sources_deleted);
+        mine.clears_marks |= edits.clears_marks;
+    }
+
+    /// Writes the preparation `write` with this change, with its `prepare`
+    /// audit event (when it has one) before the core's `send`, with the
+    /// status before it. Nothing for an empty one.
+    pub(crate) fn add_preparation(&mut self, write: PreparationWrite, before: EnvelopeStatus) {
+        if write.is_empty() {
+            return;
+        }
+        if let Some(details) = write.audit_details() {
+            let at = self
+                .events
+                .iter()
+                .position(|(e, _)| matches!(e, Effect::Audit { action, .. } if *action == "send"))
+                .unwrap_or(self.events.len());
+            self.events.insert(
+                at,
+                (
+                    audit_effect(crate::prepare::PREPARE_ACTION, details),
+                    before,
+                ),
+            );
+        }
+        self.preparation = Some(write);
+    }
+
+    /// Writes the prepare job's preparation `write` with this change
+    /// (Plan 1.4b Task 10), with its `prepare` audit event in every case: a
+    /// write that only sets sources' states or writes a working copy has no
+    /// event of [`PreparationWrite::audit_details`], and a change that
+    /// writes rows needs one. Its details are then the IDs of the documents
+    /// it writes (none: empty). Nothing for an empty one.
+    pub(crate) fn add_job_preparation(&mut self, write: PreparationWrite) {
+        if write.is_empty() {
+            return;
+        }
+        let details = write.audit_details().unwrap_or_else(|| {
+            let ids: Vec<String> = write
+                .documents
+                .iter()
+                .map(|d| d.prep.document_id.to_string())
+                .collect();
+            BTreeMap::from([("document_ids".to_owned(), ids.join(","))])
+        });
+        self.events.push((
+            audit_effect(crate::prepare::PREPARE_ACTION, details),
+            self.state.status,
+        ));
+        self.preparation = Some(write);
+    }
+
+    /// Whether anything of the envelope's documents, custom fields, tabs or
+    /// preparation is written.
     fn writes_items(&self) -> bool {
-        !self.documents.is_empty() || !self.custom_fields.is_empty()
+        !self.documents.is_empty()
+            || !self.custom_fields.is_empty()
+            || !self.tabs.is_empty()
+            || self.preparation.as_ref().is_some_and(|p| !p.is_empty())
+            || !self.pages.is_empty()
+            || !self.tab_edits.is_empty()
     }
 
     /// The envelope's row after the change. `last_status_at` moves only with
@@ -402,6 +819,32 @@ impl<T> Change<T> {
             row.transform_pdf_fields = true;
         }
         row
+    }
+
+    /// The envelope's preparation state after the change, if it differs from
+    /// `old`: its `envelopeIdStamping`, the error it stores, and what it
+    /// clears (spec §9.2). `clear_error` clears a stored error unless the
+    /// envelope is blocked; `clear_block` clears the block and its error.
+    fn prep(
+        &self,
+        old: &EnvelopePrepRow,
+        clear_error: bool,
+        clear_block: bool,
+    ) -> Option<EnvelopePrepRow> {
+        let mut next = old.clone();
+        if let Some(stamping) = self.envelope_id_stamping {
+            next.envelope_id_stamping = stamping;
+        }
+        if clear_block {
+            next.preparation_blocked = false;
+            next.preparation_error = None;
+        } else if clear_error && !old.preparation_blocked {
+            next.preparation_error = None;
+        }
+        if let Some(error) = &self.store_error {
+            next.preparation_error = Some(error.clone());
+        }
+        (next != *old).then_some(next)
     }
 
     /// The rows of the recipients this change writes: of the old ones those
@@ -489,14 +932,30 @@ where
     T: Send,
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
 {
+    write_envelope_with(target, retry, false, |fresh: &Fresh, _: &Held| f(fresh)).await
+}
+
+/// [`write_envelope`], whose `f` also sees what the envelope holds of tabs
+/// ([`Held`]), read in the same transaction when `read_held` is set (else
+/// empty).
+pub(crate) async fn write_envelope_with<T, F>(
+    target: &Target<'_>,
+    retry: Retry,
+    read_held: bool,
+    f: F,
+) -> Result<T, WriteError>
+where
+    T: Send,
+    F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
+{
     match retry {
-        Retry::Never { version } => attempt(target, Some(version), &f).await,
+        Retry::Never { version } => attempt(target, Some(version), read_held, &f).await,
         Retry::Fresh => {
             for run in 0..ATTEMPTS {
                 if run > 0 {
                     tokio::time::sleep(RETRY_WAIT * run).await;
                 }
-                match attempt(target, None, &f).await {
+                match attempt(target, None, read_held, &f).await {
                     Err(WriteError::Lost) => {}
                     done => return done,
                 }
@@ -508,14 +967,18 @@ where
 
 /// One transaction. Every return before the commit drops it, which rolls it
 /// back.
-async fn attempt<T, F>(target: &Target<'_>, version: Option<u64>, f: &F) -> Result<T, WriteError>
+async fn attempt<T, F>(
+    target: &Target<'_>,
+    version: Option<u64>,
+    read_held: bool,
+    f: &F,
+) -> Result<T, WriteError>
 where
     T: Send,
-    F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
+    F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
 {
-    let caller = target.caller;
-    let account = caller.account.id;
-    let viewer = caller.viewer;
+    let account = target.account().id;
+    let viewer = target.viewer();
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
@@ -523,11 +986,37 @@ where
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
-    let change = f(&fresh)?;
+    let held = if read_held {
+        Held::read(&mut *tx, target, &fresh).await?
+    } else {
+        Held::default()
+    };
+    let change = f(&fresh, &held)?;
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
+    // Spec §9.2: only a caller's change of a draft, one that stays a draft,
+    // clears or enqueues anything (module documentation).
+    let clearing = target.is_caller()
+        && !change.events.is_empty()
+        && fresh.envelope.status == EnvelopeStatus::Created
+        && envelope.status == EnvelopeStatus::Created;
+    let documents_change = change
+        .documents
+        .iter()
+        .any(|w| matches!(w, DocumentWrite::Put { .. } | DocumentWrite::Delete(_)));
+    // A document's content changes only in such a write, so that no path
+    // keeps the mark of a replaced document (fail closed).
+    if documents_change && !clearing {
+        return Err(ApiError::internal(
+            "write",
+            &"a document changes outside a caller's write of a draft",
+        )
+        .into());
+    }
+    let prep = change.prep(&fresh.prep, clearing, clearing && documents_change);
     if change.events.is_empty() {
         if envelope != fresh.envelope
+            || prep.is_some()
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
             || change.writes_items()
@@ -545,9 +1034,38 @@ where
     if !won {
         return Err(WriteError::Lost);
     }
+    if let Some(prep) = &prep {
+        let written = tx
+            .set_envelope_prep(account, &viewer, envelope_id, prep)
+            .await
+            .map_err(store_error)?;
+        done(written, "the preparation state was not written")?;
+    }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
-    let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
+    // The blobs to delete after the commit: of the documents replaced or
+    // deleted, and every meta `take_derived_blobs` took.
+    let mut discard =
+        write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
+    if clearing {
+        // A tab added, and (Plan 1.4b Task 11) a tab that is not
+        // transformed deleted or its label or value changed, clear the
+        // marks alike.
+        let tabs_added = !change.tabs.is_empty() || change.tab_edits.clears_marks;
+        let routing = routing_changed(&fresh.recipients, &change.state.recipients);
+        discard.extend(clear_transforms(&mut *tx, target, tabs_added, routing).await?);
+    }
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
+    write_pages(&mut *tx, target, &change.pages).await?;
+    write_tabs(&mut *tx, target, &change.tabs).await?;
+    write_tab_edits(&mut *tx, target, &change.tab_edits).await?;
+    if let Some(preparation) = &change.preparation {
+        discard
+            .extend(write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?);
+    }
+    if clearing {
+        let stored = prep.as_ref().unwrap_or(&fresh.prep);
+        enqueue_if_unprepared(&mut *tx, target, &envelope, stored).await?;
+    }
     // A move of a draft to the recycle bin enqueues its purge in this
     // transaction (spec §8.5), so a committed deletion always has its job.
     // Only the audit effects go on to `audit_rows`, which refuses any other.
@@ -587,8 +1105,127 @@ where
     tx.commit()
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
-    intake::discard(&target.state.blobs, &replaced).await;
+    intake::discard(&target.state.blobs, &discard).await;
     Ok(change.value)
+}
+
+/// Whether a recipient was added or removed, or one's routing order changed,
+/// between the rows `old` and the change's state `new`.
+fn routing_changed(old: &[RecipientRow], new: &[RecipientState]) -> bool {
+    let before: BTreeMap<u32, u32> = old
+        .iter()
+        .map(|r| (r.recipient_id, r.routing_order))
+        .collect();
+    let after: BTreeMap<u32, u32> = new
+        .iter()
+        .map(|r| (r.recipient_id, r.routing_order))
+        .collect();
+    before != after
+}
+
+/// The rows of the clearing table that tabs and recipients match (module
+/// documentation), for a caller's write of a draft, in `tx` after its
+/// documents: a tab added (`tabs_added`) clears the mark of every document
+/// with `transformPdfFields`; a recipient added or removed, or a routing
+/// order changed (`routing`), also takes its working copy and cached images
+/// and deletes its transformed tabs. Returns the metas taken, for deletion
+/// after the commit.
+async fn clear_transforms(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    tabs_added: bool,
+    routing: bool,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    if !tabs_added && !routing {
+        return Ok(Vec::new());
+    }
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    let preps = tx
+        .document_preps(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let mut taken = Vec::new();
+    for stored in preps.iter().filter(|p| p.transform_pdf_fields) {
+        let document_id = stored.document_id;
+        let mut next = stored.clone();
+        if routing {
+            // The lock of the document row first (Task 6's order).
+            taken.extend(
+                tx.take_derived_blobs(account, &viewer, envelope_id, document_id, Derived::All)
+                    .await
+                    .map_err(store_error)?,
+            );
+            tx.delete_placed_tabs(
+                account,
+                &viewer,
+                envelope_id,
+                Placed::Transform(document_id),
+            )
+            .await
+            .map_err(store_error)?;
+            // `take_derived_blobs` cleared it in the row.
+            next.working_blob_id = None;
+        }
+        next.prepared_build = None;
+        if next != *stored {
+            let written = tx
+                .set_document_prep(account, &viewer, envelope_id, &next)
+                .await
+                .map_err(store_error)?;
+            done(written, "a document's preparation state was not written")?;
+        }
+    }
+    Ok(taken)
+}
+
+/// Reading 3: enqueues in `tx` the prepare job at the envelope's new version
+/// when the draft `envelope`, as written, is not in the recycle bin, its
+/// preparation state `prep` holds no error and no block, and work is left
+/// unprepared: a document not marked by this build, or a `pending` source.
+/// Read after every other write of the change.
+async fn enqueue_if_unprepared(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    envelope: &EnvelopeRow,
+    prep: &EnvelopePrepRow,
+) -> Result<(), ApiError> {
+    if envelope.status != EnvelopeStatus::Created
+        || envelope.folder == Folder::RecycleBin
+        || prep.preparation_error.is_some()
+        || prep.preparation_blocked
+    {
+        return Ok(());
+    }
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    let build = target.state.build.as_str();
+    let preps = tx
+        .document_preps(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let sources = tx
+        .anchor_sources(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let unprepared = preps
+        .iter()
+        .any(|p| p.prepared_build.as_deref() != Some(build))
+        || sources.iter().any(|s| s.state == SourceState::Pending);
+    if !unprepared {
+        return Ok(());
+    }
+    crate::jobs::schedule_prepare(
+        &mut *tx,
+        account,
+        envelope_id,
+        envelope.sender_user_id,
+        envelope.version + 1,
+    )
+    .await
+    .map_err(store_error)
 }
 
 /// A row the store did not write where it must be there is a fault.
@@ -607,8 +1244,8 @@ async fn write_recipients(
     removed: &[u32],
     writes: &RecipientWrites,
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.account().id;
+    let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     for &recipient_id in removed {
         let written = tx
@@ -635,23 +1272,50 @@ async fn write_recipients(
 }
 
 /// Writes documents in `tx`, in order; `stored` are the envelope's before.
-/// Returns the blobs the envelope no longer needs, for the caller to delete
-/// after the commit.
+/// Returns the blobs the envelope no longer needs, and the metas
+/// `take_derived_blobs` took, for the caller to delete after the commit.
+///
+/// A document put with [`DocumentFlags`] then takes them as its
+/// preparation state, in the same transaction (Plan 1.4b spec §7.1). A
+/// document added, replaced or deleted clears what the first row of the
+/// clearing table says (module documentation, spec §9.2): a replace or a
+/// delete takes the document's derived blobs first; after the document
+/// rows, each document put loses its mark, its page count, its pages and
+/// its transformed tabs; then every anchor placement goes. A deleted
+/// document's pages and tabs go with its row.
 async fn write_documents(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     stored: &[DocumentRow],
     writes: &[DocumentWrite],
 ) -> Result<Vec<BlobMeta>, ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.account().id;
+    let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     let mut replaced = Vec::new();
+    // The documents put, each with the flags sent (`None` keeps the stored).
+    let mut put: BTreeMap<u32, Option<DocumentFlags>> = BTreeMap::new();
+    let mut changed = false;
     for write in writes {
         match write {
-            DocumentWrite::Put { row, meta } => {
+            DocumentWrite::Put { row, meta, flags } => {
+                changed = true;
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
-                if stored.iter().any(|d| d.document_id == row.document_id) {
+                let replacing = stored.iter().any(|d| d.document_id == row.document_id);
+                if replacing {
+                    // Its working copy and cached images first, with the
+                    // lock of its row (Task 6's order).
+                    replaced.extend(
+                        tx.take_derived_blobs(
+                            account,
+                            &viewer,
+                            envelope_id,
+                            row.document_id,
+                            Derived::All,
+                        )
+                        .await
+                        .map_err(store_error)?,
+                    );
                     let old = tx
                         .replace_document(account, &viewer, envelope_id, row)
                         .await
@@ -665,6 +1329,10 @@ async fn write_documents(
                         .map_err(store_error)?;
                     done(written, "a document was not added")?;
                 }
+                let entry = put.entry(row.document_id).or_insert(None);
+                if flags.is_some() {
+                    *entry = *flags;
+                }
             }
             DocumentWrite::Convert { row, meta } => {
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
@@ -675,15 +1343,80 @@ async fn write_documents(
                 done(written, "a converted document was not written")?;
             }
             DocumentWrite::Delete(document_id) => {
+                changed = true;
+                // Its working copy and cached images first, with the lock
+                // of its row (Task 6's order); its pages and tabs go with
+                // the row.
+                replaced.extend(
+                    tx.take_derived_blobs(
+                        account,
+                        &viewer,
+                        envelope_id,
+                        *document_id,
+                        Derived::All,
+                    )
+                    .await
+                    .map_err(store_error)?,
+                );
                 let old = tx
                     .delete_document(account, &viewer, envelope_id, *document_id)
                     .await
                     .map_err(store_error)?;
                 done(old.is_some(), "a document was not deleted")?;
                 replaced.extend(old);
+                put.remove(document_id);
             }
         }
     }
+    if !changed {
+        return Ok(replaced);
+    }
+    if !put.is_empty() {
+        let preps = tx
+            .document_preps(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        for (document_id, flags) in put {
+            let Some(stored) = preps.iter().find(|p| p.document_id == document_id) else {
+                return Err(ApiError::internal(
+                    "documents",
+                    &"a document has no preparation state",
+                ));
+            };
+            let mut prep = stored.clone();
+            if let Some(flags) = flags {
+                prep.transform_pdf_fields = flags.transform_pdf_fields;
+                prep.assign_tabs_to_recipient_id = flags.assign_tabs_to_recipient_id;
+            }
+            // Its content is new: nothing prepared of it counts any more
+            // (spec §9.2). `take_derived_blobs` cleared its working copy.
+            prep.prepared_build = None;
+            prep.page_count = None;
+            if prep != *stored {
+                let written = tx
+                    .set_document_prep(account, &viewer, envelope_id, &prep)
+                    .await
+                    .map_err(store_error)?;
+                done(written, "a document's preparation state was not written")?;
+            }
+            tx.delete_pages(account, &viewer, envelope_id, document_id)
+                .await
+                .map_err(store_error)?;
+            tx.delete_placed_tabs(
+                account,
+                &viewer,
+                envelope_id,
+                Placed::Transform(document_id),
+            )
+            .await
+            .map_err(store_error)?;
+        }
+    }
+    // Every anchor placement, once: a source may match on the documents
+    // that changed (spec §9.2).
+    tx.delete_placed_tabs(account, &viewer, envelope_id, Placed::Anchors)
+        .await
+        .map_err(store_error)?;
     Ok(replaced)
 }
 
@@ -694,8 +1427,8 @@ async fn write_custom_fields(
     target: &Target<'_>,
     writes: &[CustomFieldWrite],
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
-    let viewer = target.caller.viewer;
+    let account = target.account().id;
+    let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     for write in writes {
         let written = match write {
@@ -718,6 +1451,286 @@ async fn write_custom_fields(
     Ok(())
 }
 
+/// Stores the pages a call after the send opened, in `tx`, each with
+/// `insert_pages_if_none` (spec §9.4, Task 6's conditions). `Inserted`: done.
+/// `ListExists`: the list a read stored meanwhile is read in `tx`, and every
+/// corner of the call's tabs on that document must lie on it.
+// READING: a stored list that the call's tabs do not fit ends the whole
+// call as a lost race (`ENVELOPE_INVALID_STATUS`, nothing stored): the
+// change has been decided and cannot leave out one item any more. The
+// closure of such a write already checks each item against a list that a
+// read stored before the write's own read (`Held::pages`), so this only
+// meets a list committed between that read and this insert.
+// READING: `BlobNotCurrent` cannot happen after the send, as documents and
+// working copies no longer change: it is a server fault, the whole call
+// fails closed with `500`.
+async fn write_pages(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    writes: &[PagesWrite],
+) -> Result<(), WriteError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    for write in writes {
+        let inserted = tx
+            .insert_pages_if_none(
+                account,
+                &viewer,
+                envelope_id,
+                write.document_id,
+                write.opened_blob,
+                &write.pages,
+            )
+            .await
+            .map_err(store_error)?;
+        match inserted {
+            InsertPages::Inserted => {}
+            InsertPages::ListExists => {
+                let stored = tx
+                    .pages(account, &viewer, envelope_id, write.document_id)
+                    .await
+                    .map_err(store_error)?;
+                let stored = page_boxes(&stored);
+                if stored.is_empty() || !corners_on(&write.checks, &stored) {
+                    return Err(WriteError::Lost);
+                }
+            }
+            InsertPages::BlobNotCurrent => {
+                return Err(ApiError::internal(
+                    "write",
+                    &"an opened document's blob is no longer current",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inserts tabs, then anchor sources, in `tx`, in order: a radio group
+/// before its radios, and before a source of one of them. Used by the
+/// writes here; a create writes its tabs in its own transaction.
+pub(crate) async fn write_tabs(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    writes: &TabWrites,
+) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    for tab in &writes.tabs {
+        let written = tx
+            .insert_tab(account, &viewer, envelope_id, tab)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not added")?;
+    }
+    for source in &writes.sources {
+        let written = tx
+            .insert_anchor_source(account, &viewer, envelope_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not added")?;
+    }
+    Ok(())
+}
+
+/// Writes in `tx` what `PUT` and `DELETE …/tabs` change ([`TabEdits`]):
+/// the rows, then the `pending` sources, changed; then the rows deleted
+/// (`delete_tab`: a source left with no placed tab becomes `deleted`, a
+/// group goes with its last radio), then the `pending` sources deleted. A
+/// row or source the store did not write is a fault: the call's own read in
+/// the same transaction found it.
+async fn write_tab_edits(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    edits: &TabEdits,
+) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    for (tab, detach) in &edits.updated {
+        let written = tx
+            .update_tab(account, &viewer, envelope_id, tab, *detach)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not changed")?;
+    }
+    for source in &edits.sources_updated {
+        let written = tx
+            .update_anchor_source(account, &viewer, envelope_id, source.source_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not changed")?;
+    }
+    for tab_id in &edits.deleted {
+        let written = tx
+            .delete_tab(account, &viewer, envelope_id, *tab_id)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not deleted")?;
+    }
+    for source_id in &edits.sources_deleted {
+        let written = tx
+            .delete_anchor_source(account, &viewer, envelope_id, *source_id)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not deleted")?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ preparation
+
+/// What a preparation writes of one document. `Debug` shows IDs, counts and
+/// what the rows' own `Debug` shows.
+#[derive(Clone, Debug)]
+pub(crate) struct DocumentPrepWrite {
+    /// Its preparation state after the write.
+    pub(crate) prep: DocumentPrepRow,
+    /// What `take_derived_blobs` takes first: `All` for a document
+    /// transformed again.
+    pub(crate) derived: Option<Derived>,
+    /// The new working copy's `blob` row, written before the state.
+    pub(crate) working: Option<BlobMeta>,
+    /// Its pages, when it is marked prepared.
+    pub(crate) pages: Option<Vec<PageRow>>,
+    /// Transformed again: its transformed tabs are deleted, then `tabs`
+    /// inserted.
+    pub(crate) transformed: bool,
+    pub(crate) tabs: Vec<TabRow>,
+}
+
+/// The rows of a preparation (spec §9.1 step 4), in the order
+/// [`write_preparation`] writes them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparationWrite {
+    pub(crate) documents: Vec<DocumentPrepWrite>,
+    /// The sources whose fields take a sender value, before their tabs are
+    /// placed.
+    pub(crate) source_updates: Vec<AnchorSourceRow>,
+    pub(crate) placed: Vec<TabRow>,
+    pub(crate) placed_sources: Vec<TabId>,
+    pub(crate) absent_sources: Vec<TabId>,
+    /// The fixed tabs that take a sender value.
+    pub(crate) tab_updates: Vec<TabRow>,
+    /// The documents marked prepared, in order.
+    pub(crate) marked: Vec<u32>,
+    /// The other documents that tabs were placed on.
+    pub(crate) placed_documents: Vec<u32>,
+}
+
+impl PreparationWrite {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+            && self.source_updates.is_empty()
+            && self.placed.is_empty()
+            && self.placed_sources.is_empty()
+            && self.absent_sources.is_empty()
+            && self.tab_updates.is_empty()
+    }
+
+    /// The details of its `prepare` audit event: the document IDs, when a
+    /// document was marked or a tab placed; else no event.
+    pub(crate) fn audit_details(&self) -> Option<BTreeMap<String, String>> {
+        if self.marked.is_empty() && self.placed.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = self
+            .marked
+            .iter()
+            .chain(&self.placed_documents)
+            .map(u32::to_string)
+            .collect();
+        Some(BTreeMap::from([("document_ids".to_owned(), ids.join(","))]))
+    }
+}
+
+/// Writes a preparation in `tx`, with the account and `Viewer` on every
+/// call (module documentation). Returns the metas `take_derived_blobs`
+/// took, for the caller to delete after the commit. A row the store did not
+/// write is a fault.
+pub(crate) async fn write_preparation(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    viewer: &Viewer,
+    envelope_id: EnvelopeId,
+    write: &PreparationWrite,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let mut taken = Vec::new();
+    for doc in &write.documents {
+        let document_id = doc.prep.document_id;
+        if let Some(derived) = doc.derived {
+            taken.extend(
+                tx.take_derived_blobs(account, viewer, envelope_id, document_id, derived)
+                    .await
+                    .map_err(store_error)?,
+            );
+        }
+        if let Some(meta) = &doc.working {
+            tx.insert_blob_meta(meta).await.map_err(store_error)?;
+        }
+        let written = tx
+            .set_document_prep(account, viewer, envelope_id, &doc.prep)
+            .await
+            .map_err(store_error)?;
+        done(written, "a document's preparation state was not written")?;
+        if let Some(pages) = &doc.pages {
+            // True when it replaced the stored list, false when it kept it.
+            tx.keep_or_replace_pages(account, viewer, envelope_id, document_id, pages)
+                .await
+                .map_err(store_error)?;
+        }
+        if doc.transformed {
+            tx.delete_placed_tabs(account, viewer, envelope_id, Placed::Transform(document_id))
+                .await
+                .map_err(store_error)?;
+        }
+        for tab in &doc.tabs {
+            let written = tx
+                .insert_tab(account, viewer, envelope_id, tab)
+                .await
+                .map_err(store_error)?;
+            done(written, "a transformed tab was not added")?;
+        }
+    }
+    for source in &write.source_updates {
+        let written = tx
+            .update_anchor_source(account, viewer, envelope_id, source.source_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not written")?;
+    }
+    for tab in &write.placed {
+        let written = tx
+            .insert_tab(account, viewer, envelope_id, tab)
+            .await
+            .map_err(store_error)?;
+        done(written, "a placed tab was not added")?;
+    }
+    for (ids, state) in [
+        (&write.placed_sources, SourceState::Placed),
+        (&write.absent_sources, SourceState::Absent),
+    ] {
+        for source_id in ids {
+            let written = tx
+                .set_anchor_source_state(account, viewer, envelope_id, *source_id, state)
+                .await
+                .map_err(store_error)?;
+            done(written, "an anchor source's state was not written")?;
+        }
+    }
+    for tab in &write.tab_updates {
+        let written = tx
+            .update_tab(account, viewer, envelope_id, tab, Detach::No)
+            .await
+            .map_err(store_error)?;
+        done(written, "a sender tab's value was not written")?;
+    }
+    Ok(taken)
+}
+
 /// An audit effect with these details.
 pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, String>) -> Effect {
     Effect::Audit { action, details }
@@ -725,17 +1738,20 @@ pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, Strin
 
 /// The audit rows of `events`, each with the envelope's status after it,
 /// chained after `last` (none for a new envelope). The actor is the caller
-/// (D-0137).
+/// (D-0137), or `Actor::System` for the system's write (Plan 1.4b Task 10).
 pub(crate) fn audit_rows(
     target: &Target<'_>,
     last: Option<(AuditRecord, [u8; 32])>,
     events: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
-    let caller = target.caller;
-    let actor = Actor::User {
-        id: caller.viewer.user,
-        name: caller.guard.principal.user.name.clone(),
+    let actor = match target.writer {
+        Writer::Caller(caller) => Actor::User {
+            id: caller.viewer.user,
+            name: caller.guard.principal.user.name.clone(),
+        },
+        Writer::System { .. } => Actor::System,
     };
+    let account_id = target.account().id;
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
@@ -772,7 +1788,7 @@ pub(crate) fn audit_rows(
         );
         let hash = audit_hash(&record).map_err(|e| ApiError::internal("audit hash", &e))?;
         rows.push(AuditEventRow {
-            account_id: caller.account.id,
+            account_id,
             record: record.clone(),
             hash,
         });

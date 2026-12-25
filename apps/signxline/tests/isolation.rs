@@ -17,9 +17,20 @@
 //! merged with the OAuth router: each refusal (another account's path, a
 //! token without `signature`, an envelope of another account or of another
 //! sender, a non-admin writing the disclosure) changes nothing, and the same
-//! call with the right token succeeds.
+//! call with the right token succeeds. Its five tab operations (Plan 1.4b
+//! Task 11) act on the tabs every draft's signer 1 holds; the writes among
+//! them must succeed for every item (`Case::whole`). Its two page
+//! operations (Plan 1.4b Task 12) read page 1 of document 1, a real
+//! one-page Letter PDF ([`real_pdf`]), so that each finds its page.
+//!
+//! `cached_image_not_served_across_accounts` and `other_senders_tabs_hidden`
+//! (Plan 1.4b Task 13) add a cached page image refused to another account,
+//! and the tab operations refused to a sender of the same account who is
+//! not the envelope's.
 
 mod common;
+#[path = "../../../crates/signxline-api/tests/common/pdf.rs"]
+mod pdf;
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
@@ -38,21 +49,23 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use signxline::App;
+use signxline::render::pool::{RenderPool, WorkerExe};
 use signxline::server::oauth_state;
+use signxline::{App, ServeRole};
 use signxline_api::routes::ACCOUNT_PREFIX;
-use signxline_api::{ApiError, ApiState, Operation, ROUTES};
+use signxline_api::{ApiError, ApiState, BuildId, Operation, ROUTES};
 use signxline_connect::Settings;
 use signxline_core::connect::UserFilter;
-use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
+use signxline_core::tabs::TabType;
+use signxline_core::{AccountId, EnvelopeId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
     AccessClaims, AccountGuard, Clock, FixedClock, OAuthError, OAuthState, Principal, TokenKeys,
     random, token,
 };
 use signxline_store::{
-    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey, User,
-    UserStatus,
+    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey,
+    TabFilter, TabKind, TabRow, User, UserStatus, Viewer,
 };
 use time::OffsetDateTime;
 use tower::ServiceExt;
@@ -297,10 +310,37 @@ async fn send(e: &Env, req: Request<Body>) -> Res {
     let status = res.status();
     let headers = res.headers().clone();
     let body = to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec();
+    let body = body_text(&headers, body);
     Res {
         status,
         headers,
-        body: String::from_utf8(body).unwrap(),
+        body,
+    }
+}
+
+/// An answer's body as text. A PDF or a PNG (a document's bytes, a page
+/// image, Plan 1.4b Task 12) is binary: after a check that it starts as its
+/// type does, its bytes that are not UTF-8 are replaced. Every other answer
+/// must be UTF-8, as before.
+fn body_text(headers: &HeaderMap, body: Vec<u8>) -> String {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let magic: Option<&[u8]> = match content_type {
+        Some("application/pdf") => Some(&b"%PDF-"[..]),
+        Some("image/png") => Some(&b"\x89PNG\r\n\x1a\n"[..]),
+        _ => None,
+    };
+    match magic {
+        Some(magic) => {
+            assert!(
+                body.starts_with(magic),
+                "a {} body that does not start as one",
+                content_type.unwrap_or_default()
+            );
+            String::from_utf8_lossy(&body).into_owned()
+        }
+        None => String::from_utf8(body).unwrap(),
     }
 }
 
@@ -1074,12 +1114,20 @@ async fn api_env() -> ApiEnv {
             .unwrap()
     );
     let state = Arc::new(state);
+    let pool = RenderPool::new(
+        &app.config.render,
+        WorkerExe::given(common::EXE),
+        app.config.api.document_max_bytes,
+        ServeRole::All,
+    );
     let api = Arc::new(ApiState::new(
         state.clone(),
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
         app.config.connect,
+        pool,
+        BuildId::new(common::TEST_BUILD),
     ));
     let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     let http = signxline_oauth::router(state.clone())
@@ -1162,11 +1210,10 @@ async fn api_tokens(x: &ApiEnv) -> ApiTokens {
     }
 }
 
-/// `len` bytes that start with the PDF header, as the API tests' `pdf`.
-fn pdf(len: usize) -> Vec<u8> {
-    let mut bytes = b"%PDF-1.7\n".to_vec();
-    bytes.resize(len, b'x');
-    bytes
+/// The test writer's one-page Letter PDF ("Hello" in Helvetica 12), so
+/// that every page operation finds a page (Plan 1.4b Task 12).
+fn real_pdf() -> Vec<u8> {
+    pdf::letter()
 }
 
 /// A document of a definition, `doc{id}.pdf`, with its content inline.
@@ -1189,13 +1236,29 @@ fn person(id: u32, order: u32) -> Value {
 }
 
 /// A draft with the document 1, the signer 1 and the text custom field 5,
-/// so that every child ID the paths name exists.
+/// so that every child ID the paths name exists. Signer 1 holds a fixed
+/// text tab and the radio group `iso` with two radios, which the tab
+/// operations name (Plan 1.4b Task 11).
 fn draft_definition() -> Value {
+    let mut signer = person(1, 1);
+    signer["tabs"] = json!({
+        "textTabs": [{
+            "documentId": "1", "pageNumber": "1", "xPosition": "100", "yPosition": "100",
+            "tabLabel": "iso",
+        }],
+        "radioGroupTabs": [{
+            "groupName": "iso", "documentId": "1",
+            "radios": [
+                {"pageNumber": "1", "xPosition": "100", "yPosition": "200", "value": "a"},
+                {"pageNumber": "1", "xPosition": "100", "yPosition": "230", "value": "b"},
+            ],
+        }],
+    });
     json!({
         "status": "created",
         "emailSubject": "Isolation",
-        "documents": [inline_doc(1, &pdf(100))],
-        "recipients": {"signers": [person(1, 1)]},
+        "documents": [inline_doc(1, &real_pdf())],
+        "recipients": {"signers": [signer]},
         "customFields": {
             "textCustomFields": [{"fieldId": "5", "name": "A", "value": "a"}],
         },
@@ -1265,6 +1328,18 @@ fn assert_success(res: &Res, what: &str) {
     assert!(res.status.is_success(), "{what}: {}", res.status);
 }
 
+/// Whether `value` holds an `errorDetails` at any depth: an item that
+/// failed in an answer of several items.
+fn has_error_details(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, v)| key == "errorDetails" || has_error_details(v)),
+        Value::Array(items) => items.iter().any(has_error_details),
+        _ => false,
+    }
+}
+
 /// What an operation is refused for and succeeds with, beyond the two
 /// refusals every operation has (another account's path, a token without
 /// `signature`).
@@ -1295,6 +1370,9 @@ enum Payload {
     Json(fn(&str) -> Value),
     /// A PDF, as `application/pdf`, as the API tests' `put_binary` sends it.
     Pdf,
+    /// JSON, made from the ID of the envelope the call is about and its
+    /// signer 1's tabs ([`signer_tabs`]), read from the store first.
+    Tabs(fn(&str, &Value) -> Value),
 }
 
 /// How the suite calls one operation.
@@ -1309,6 +1387,9 @@ struct Case {
     query: &'static str,
     payload: Payload,
     kind: Kind,
+    /// An answer of several items, each of which must succeed: no
+    /// `errorDetails` at any depth (the tab writes, Plan 1.4b Task 11).
+    whole: bool,
 }
 
 impl Case {
@@ -1320,12 +1401,27 @@ impl Case {
             query: "",
             payload: Payload::Empty,
             kind,
+            whole: false,
         }
     }
 
     fn body(self, make: fn(&str) -> Value) -> Case {
         Case {
             payload: Payload::Json(make),
+            ..self
+        }
+    }
+
+    fn tabs(self, make: fn(&str, &Value) -> Value) -> Case {
+        Case {
+            payload: Payload::Tabs(make),
+            ..self
+        }
+    }
+
+    fn whole(self) -> Case {
+        Case {
+            whole: true,
             ..self
         }
     }
@@ -1417,7 +1513,7 @@ fn case(op: Operation) -> Case {
         }
         Operation::DocumentsPutDocuments => {
             Case::new(Method::PUT, "/envelopes/{envelopeId}/documents", Envelope)
-                .body(|_: &str| json!({"documents": [inline_doc(2, &pdf(20))]}))
+                .body(|_: &str| json!({"documents": [inline_doc(2, &real_pdf())]}))
         }
         Operation::DocumentsGetDocument => Case::new(
             Method::GET,
@@ -1471,6 +1567,73 @@ fn case(op: Operation) -> Case {
         Operation::FoldersPutFolderById => Case::new(Method::PUT, "/folders/{folderId}", Move)
             .folder("recyclebin")
             .body(|id: &str| json!({"envelopeIds": [id]})),
+        Operation::RecipientsGetRecipientTabs => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Envelope,
+        ),
+        Operation::RecipientsPostRecipientTabs => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Envelope,
+        )
+        .body(|_: &str| {
+            json!({"textTabs": [{
+                "documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+            }]})
+        })
+        .whole(),
+        Operation::RecipientsPutRecipientTabs => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Envelope,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"], "tabLabel": "changed"}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{
+                        "tabId": tabs["radioGroupTabs"][0]["radios"][1]["tabId"],
+                        "selected": "true",
+                    }],
+                }],
+            })
+        })
+        .whole(),
+        Operation::RecipientsDeleteRecipientTabs => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Envelope,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"]}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{"tabId": tabs["radioGroupTabs"][0]["radios"][0]["tabId"]}],
+                }],
+            })
+        })
+        .whole(),
+        Operation::TabsGetDocumentTabs => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/tabs",
+            Envelope,
+        ),
+        Operation::FormDataGetFormData => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}/form_data", Envelope)
+        }
+        Operation::PagesGetPageImages => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/pages",
+            Envelope,
+        ),
+        Operation::PagesGetPageImage => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
+            Envelope,
+        ),
         Operation::ConnectGetConnectConfigs => Case::new(Method::GET, "/connect", AdminOnly),
         Operation::ConnectPostConnectConfiguration => {
             Case::new(Method::POST, "/connect", AdminOnly).body(|_: &str| {
@@ -1503,7 +1666,7 @@ fn case(op: Operation) -> Case {
     }
 }
 
-/// `c`'s path about the envelope `envelope`: document 1, recipient 1,
+/// `c`'s path about the envelope `envelope`: document 1, recipient 1, page 1,
 /// language `en` and `c`'s folder, then `c`'s query.
 fn fill(c: &Case, envelope: &str) -> String {
     let path = c
@@ -1512,6 +1675,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
+        .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
         .replace("{keyId}", "1")
         .replace("{folderId}", c.folder);
@@ -1528,13 +1692,72 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
             "application/json",
             serde_json::to_vec(&make(envelope)).unwrap(),
         )),
-        Payload::Pdf => Some(("application/pdf", pdf(20))),
+        Payload::Pdf => Some(("application/pdf", real_pdf())),
+        Payload::Tabs(make) => {
+            let tabs = signer_tabs(e, envelope).await;
+            Some((
+                "application/json",
+                serde_json::to_vec(&make(envelope, &tabs)).unwrap(),
+            ))
+        }
     };
     send(e, rest_req(c.method.clone(), &uri, token, body)).await
 }
 
+/// The signer 1's tabs of the envelope `envelope`, of whichever account
+/// holds it, read straight from the store as an admin of that account (so
+/// that no token of the call reads them, and every refusal names a tab that
+/// exists), as `EnvelopeRecipientTabs` lists them for what the bodies take:
+/// each text tab's `tabId`, and each radio group's `groupName`,
+/// `documentId` and its radios' `tabId`s, by `seq`.
+async fn signer_tabs(e: &Env, envelope: &str) -> Value {
+    let id: EnvelopeId = envelope.parse().expect("an envelope ID");
+    let mut tx = e._app.store.begin().await.unwrap();
+    for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
+        let viewer = Viewer { user, admin: true };
+        if tx
+            .get_envelope(account, id, &viewer)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            continue;
+        }
+        let rows = tx
+            .tabs(account, &viewer, id, &TabFilter::default())
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let rows: Vec<&TabRow> = rows.iter().filter(|t| t.recipient_id == 1).collect();
+        let texts: Vec<Value> = rows
+            .iter()
+            .filter(|t| t.tab_type == TabKind::Tab(TabType::Text))
+            .map(|t| json!({"tabId": t.tab_id.to_string()}))
+            .collect();
+        let groups: Vec<Value> = rows
+            .iter()
+            .filter(|t| t.tab_type == TabKind::Tab(TabType::RadioGroup))
+            .map(|g| {
+                let radios: Vec<Value> = rows
+                    .iter()
+                    .filter(|t| t.parent_tab_id == Some(g.tab_id))
+                    .map(|t| json!({"tabId": t.tab_id.to_string()}))
+                    .collect();
+                json!({
+                    "groupName": g.props.group_name,
+                    "documentId": g.document_id.map(|d| d.to_string()),
+                    "radios": radios,
+                })
+            })
+            .collect();
+        return json!({"textTabs": texts, "radioGroupTabs": groups});
+    }
+    panic!("the envelope is in no account");
+}
+
 /// What a refusal must leave as it was, each with its name: the two
-/// envelopes and their audit events as their senders read them, the
+/// envelopes, their audit events and their signer 1's tabs as their
+/// senders read them, the
 /// envelopes each account lists, each account's disclosure, and its Connect
 /// configurations and keys as the store has them.
 async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static str, String)> {
@@ -1556,6 +1779,14 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
         (
             "eb",
             read_ok(e, e.b, &format!("/envelopes/{eb}"), &t.b1).await,
+        ),
+        (
+            "ea's tabs of signer 1",
+            read_ok(e, e.a, &format!("/envelopes/{ea}/recipients/1/tabs"), &t.a1).await,
+        ),
+        (
+            "eb's tabs of signer 1",
+            read_ok(e, e.b, &format!("/envelopes/{eb}/recipients/1/tabs"), &t.b1).await,
         ),
         ("A's envelopes", read_ok(e, e.a, LIST_ALL, &t.admin_a).await),
         ("B's envelopes", read_ok(e, e.b, LIST_ALL, &t.b1).await),
@@ -1715,6 +1946,11 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 let res = call(e, c, account, envelope, token).await;
                 let what = format!("{name}: {who}");
                 assert_success(&res, &what);
+                if c.whole {
+                    let answer: Value = serde_json::from_str(&res.body)
+                        .unwrap_or_else(|_| panic!("{what}: not JSON"));
+                    assert!(!has_error_details(&answer), "{what}: an item failed");
+                }
                 if c.kind != Kind::Envelope {
                     assert!(
                         res.body.contains(envelope.as_str()),
@@ -1757,4 +1993,169 @@ async fn every_api_operation_isolated() {
         check_operation(&x, &t, *op, &c).await;
     }
     assert_eq!(seen.len(), ROUTES.len(), "the operations covered");
+}
+
+// ------------------------------------------- cached images and tabs (1.4b)
+
+/// The signature every PNG file starts with.
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// How many bytes each window of a PNG that is looked for in an answer has.
+const WINDOW: usize = 32;
+/// The width of the default image of a Letter page (no `dpi`, no maximum),
+/// which the cache keeps (Plan 1.4b Task 12, `page_image_default`).
+const DEFAULT_IMAGE_WIDTH: u32 = 799;
+
+/// The path of page 1's image of document 1 of `envelope`, under `account`.
+fn page_image_path(account: AccountId, envelope: &str) -> String {
+    let rest = format!("/envelopes/{envelope}/documents/1/pages/1/page_image");
+    rest_path(account, &rest)
+}
+
+/// `GET` of page 1's image of `envelope` on `account`'s path with `token`:
+/// the status, the headers and the raw body, read up to 8 MiB. A page image
+/// is binary, so it does not go through [`send`].
+async fn fetch_image(
+    e: &Env,
+    account: AccountId,
+    envelope: &str,
+    token: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let req = bearer_get(&page_image_path(account, envelope), token);
+    let res = e.http.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec();
+    (status, headers, body)
+}
+
+/// A JSON body as a value.
+fn json_of(body: &str, what: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: not JSON"))
+}
+
+/// Whether any [`WINDOW`]-byte window of `value` is in `haystack`.
+fn holds_window(haystack: &[u8], value: &[u8]) -> bool {
+    assert!(value.len() >= WINDOW, "shorter than a window");
+    let seen: HashSet<&[u8]> = haystack.windows(WINDOW).collect();
+    value.windows(WINDOW).any(|w| seen.contains(w))
+}
+
+/// Plan 1.4b Task 13: a page image of A's envelope, rendered and cached for
+/// its sender, is served to nobody else. B's token on A's path is refused
+/// by the account guard, as every operation's "on B's path" refusal in
+/// [`check_operation`] (`USER_AUTHENTICATION_FAILED`, `401`); B's token on
+/// B's own path with A's envelope ID finds no envelope. Neither answer
+/// holds any part of the image, nor of its base64.
+#[tokio::test]
+async fn cached_image_not_served_across_accounts() {
+    let x = api_env().await;
+    let t = api_tokens(&x).await;
+    let e = &x.e;
+    let ea = create_draft(e, e.a, &t.a1).await;
+
+    // A's sender fetches the image: a PNG, rendered and cached.
+    let (status, headers, png) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's page image");
+    assert_eq!(
+        header_str(&headers, header::CONTENT_TYPE),
+        Some("image/png"),
+        "a1's page image"
+    );
+    assert!(png.starts_with(PNG_MAGIC), "a1's page image is not a PNG");
+    assert!(png.len() >= WINDOW, "a1's page image is too short");
+    // The cache holds it: a row for page 1 of the document's bytes at the
+    // default width.
+    let id: EnvelopeId = ea.parse().expect("an envelope ID");
+    let viewer = Viewer {
+        user: e.a1.id,
+        admin: true,
+    };
+    let mut tx = e._app.store.begin().await.unwrap();
+    let documents = tx.documents(e.a, &viewer, id).await.unwrap();
+    assert_eq!(documents.len(), 1, "ea's documents");
+    let blob = documents[0].blob_id;
+    let cached = tx
+        .page_image(e.a, &viewer, id, blob, 1, DEFAULT_IMAGE_WIDTH)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(cached.is_some(), "the image was not cached");
+    // A second fetch, from the cache, answers the same image.
+    let (status, _, again) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's cached page image");
+    assert!(again == png, "the cached image differs");
+
+    // B's token on A's path, then on B's own path with A's envelope ID.
+    let base64 = STANDARD.encode(&png);
+    let refusals = [
+        (e.a, ApiError::UserAuthenticationFailed, "b1 on A's path"),
+        (
+            e.b,
+            ApiError::EnvelopeDoesNotExist,
+            "b1 on B's path with ea",
+        ),
+    ];
+    for (account, error, what) in refusals {
+        let res = send(e, bearer_get(&page_image_path(account, &ea), &t.b1)).await;
+        assert_api_error(&res, &error, what);
+        let body = res.body.as_bytes();
+        assert!(!holds_window(body, &png), "{what}: the image is in it");
+        assert!(
+            !holds_window(body, base64.as_bytes()),
+            "{what}: the image's base64 is in it"
+        );
+    }
+
+    // Still A's sender's, from the cache.
+    let (status, _, last) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's image after the refusals");
+    assert!(last == png, "the image changed after the refusals");
+}
+
+/// Plan 1.4b Task 13: a non-admin member of A (`a2`, a sender) who is not
+/// the sender of a1's envelope can neither read, write nor delete its tabs:
+/// each of the five tab operations answers `ENVELOPE_DOES_NOT_EXIST`, and
+/// the signer's tabs, as a1 reads them, are the same JSON afterwards. Then
+/// a1's own calls succeed, so no refusal is vacuous.
+#[tokio::test]
+async fn other_senders_tabs_hidden() {
+    let x = api_env().await;
+    let t = api_tokens(&x).await;
+    let e = &x.e;
+    let ea = create_draft(e, e.a, &t.a1).await;
+    let tabs_path = format!("/envelopes/{ea}/recipients/1/tabs");
+    let before = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(
+        before["textTabs"].as_array().is_some_and(|l| !l.is_empty()),
+        "signer 1 holds no text tab"
+    );
+
+    let ops = [
+        Operation::RecipientsGetRecipientTabs,
+        Operation::TabsGetDocumentTabs,
+        Operation::RecipientsPostRecipientTabs,
+        Operation::RecipientsPutRecipientTabs,
+        Operation::RecipientsDeleteRecipientTabs,
+    ];
+    for op in ops {
+        let c = case(op);
+        let res = call(e, &c, e.a, &ea, &t.a2).await;
+        let what = format!("{}: a2 on a1's envelope", op.operation_id());
+        assert_api_error(&res, &ApiError::EnvelopeDoesNotExist, &what);
+    }
+    let after = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(after == before, "a2's refused calls changed the tabs");
+
+    // The same five operations with a1's own token succeed: the reads, then
+    // the writes and the delete, each on the tabs as they stand by then.
+    for op in ops {
+        let c = case(op);
+        let res = call(e, &c, e.a, &ea, &t.a1).await;
+        let what = format!("{}: a1 on its own envelope", op.operation_id());
+        assert_success(&res, &what);
+        let answer = json_of(&res.body, &what);
+        assert!(!has_error_details(&answer), "{what}: an item failed");
+    }
+    let changed = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(changed != before, "a1's own calls changed nothing");
 }

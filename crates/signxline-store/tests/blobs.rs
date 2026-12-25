@@ -257,6 +257,66 @@ async fn roundtrip_s3() {
     ));
 }
 
+/// A 1 × 1 PNG (one opaque black pixel), written out so that the test needs
+/// no file.
+const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00,
+    0x00, // 1 × 1, grey
+    0x3a, 0x7e, 0x9b, 0x55, // CRC
+    0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, // IDAT
+    0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, // zlib of [0, 0]
+    0xe5, 0x27, 0xde, 0xfc, // CRC
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, // IEND
+    0xae, 0x42, 0x60, 0x82, // CRC
+];
+
+/// The two new kinds of blob of Plan 1.4b on S3: a cached page image and a
+/// working copy. The blob store does not look at content types, so this is
+/// a smoke test, not a failing-first one.
+#[tokio::test]
+async fn derived_blobs_roundtrip_s3() {
+    let Ok(endpoint) = std::env::var("SIGNXLINE_TEST_S3_ENDPOINT") else {
+        println!("skipped: SIGNXLINE_TEST_S3_ENDPOINT unset");
+        return;
+    };
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} unset"));
+    let cfg = BlobConfig::S3 {
+        bucket: var("SIGNXLINE_TEST_S3_BUCKET"),
+        endpoint: Some(endpoint),
+        region: "us-east-1".to_owned(),
+        access_key_id: var("SIGNXLINE_TEST_S3_ACCESS_KEY_ID"),
+        secret_access_key: Secret(var("SIGNXLINE_TEST_S3_SECRET_ACCESS_KEY")),
+        path_style: true,
+    };
+    let keys = KeyRing::new(MasterKey::generate());
+    let blobs = Blobs::new(&cfg, keys.clone()).unwrap();
+    let (a, b) = (account(&keys, "a"), account(&keys, "b"));
+    let working: &[u8] = b"%PDF-1.7 working copy";
+    let image = blobs.put(&a, "image/png", ONE_PIXEL_PNG).await.unwrap();
+    let copy = blobs.put(&a, "application/pdf", working).await.unwrap();
+    assert_eq!(image.content_type, "image/png");
+    assert_eq!(copy.content_type, "application/pdf");
+    assert_eq!(blobs.get(&a, &image).await.unwrap(), ONE_PIXEL_PNG);
+    assert_eq!(blobs.get(&a, &copy).await.unwrap(), working);
+    for meta in [&image, &copy] {
+        assert!(matches!(
+            blobs.get(&b, meta).await,
+            Err(BlobError::Crypto(
+                CryptoError::WrongKey { .. } | CryptoError::AuthFailed
+            ))
+        ));
+    }
+    for meta in [&image, &copy] {
+        blobs.delete(meta).await.unwrap();
+        assert!(matches!(
+            blobs.get(&a, meta).await,
+            Err(BlobError::NotFound)
+        ));
+    }
+}
+
 /// `list_stale` on S3, whose listing returns prefixes and pages unlike the
 /// disk store: only this account's blob key is listed, not the keys beside
 /// it that are not a blob's. The bucket is shared with the other S3 test, so

@@ -218,6 +218,105 @@ fn a_summary_goes_when_it_is_too_large() {
     assert!(!text.contains("Omitted"));
 }
 
+/// A snapshot as one stored with tabs (Plan 1.4b Task 13a): its signer holds
+/// a `tabs` object, its carbon copy none.
+fn snapshot_with_tabs() -> Value {
+    let mut snapshot = snapshot();
+    snapshot["recipients"] = json!({
+        "signers": [{
+            "recipientId": "1",
+            "name": "Ann",
+            "email": "ann@example.test",
+            "tabs": {
+                "signHereTabs": [{
+                    "documentId": "1", "pageNumber": "1",
+                    "xPosition": "100", "yPosition": "100",
+                }],
+                "textTabs": [{"tabLabel": "Note", "value": "fixed text"}],
+            },
+        }],
+        "carbonCopies": [{"recipientId": "2", "name": "Bo", "email": "bo@example.test"}],
+    });
+    snapshot
+}
+
+/// `includeData` `tabs` keeps each signer's tabs; `recipients` alone takes
+/// them out; a summary that lacks them says so with `tabsOmitted`, but
+/// never beside `summaryOmitted` (spec §9.6, D-0145).
+#[test]
+fn tabs_only_for_receivers_that_ask() {
+    let data_of = |parts: &[&str], snapshot: &Value, max: u64| -> Value {
+        let settings = settings(parts);
+        let m = message(ConnectEvent::EnvelopeSent, &settings, Some(snapshot));
+        let body = m.body(None, max).unwrap();
+        assert!(body.len() as u64 <= max);
+        parse(body)["data"].clone()
+    };
+    let with = snapshot_with_tabs();
+    let signer = &with["recipients"]["signers"][0];
+
+    // Asked for, in any case, alone or beside `recipients`: the same tabs.
+    for parts in [&["tabs"][..], &[" Tabs"], &["recipients", "tabs"]] {
+        let data = data_of(parts, &with, MAX);
+        let got = &data["envelopeSummary"]["recipients"]["signers"][0];
+        assert_eq!(got["tabs"], signer["tabs"], "{parts:?}");
+        assert_eq!(got, signer, "{parts:?}");
+        assert!(data.get("tabsOmitted").is_none(), "{parts:?}");
+    }
+
+    // `recipients` alone: no tabs, and every other field kept.
+    let data = data_of(&["recipients"], &with, MAX);
+    let recipients = &data["envelopeSummary"]["recipients"];
+    let mut bare = signer.clone();
+    bare.as_object_mut().unwrap().remove("tabs");
+    assert_eq!(recipients["signers"][0], bare);
+    assert!(recipients["signers"][0].get("tabs").is_none());
+    assert_eq!(
+        recipients["carbonCopies"],
+        with["recipients"]["carbonCopies"]
+    );
+    assert!(data.get("tabsOmitted").is_none());
+
+    // Nothing asked for: no summary at all.
+    let none = data_of(&[], &with, MAX);
+    assert!(none.get("envelopeSummary").is_none());
+    assert!(none.get("tabsOmitted").is_none());
+
+    // A signer without `tabs`, or no `recipients`: the summary lacks them.
+    let mut no_recipients = snapshot();
+    no_recipients.as_object_mut().unwrap().remove("recipients");
+    for lacking in [snapshot(), no_recipients] {
+        let asked = data_of(&["tabs"], &lacking, MAX);
+        assert!(asked.get("envelopeSummary").is_some(), "{lacking}");
+        assert_eq!(asked["tabsOmitted"], true, "{lacking}");
+        assert!(asked.get("summaryOmitted").is_none(), "{lacking}");
+        let plain = data_of(&["recipients"], &lacking, MAX);
+        assert!(plain.get("tabsOmitted").is_none(), "{lacking}");
+    }
+
+    // Recipients without signers: no tabs to miss, and none flagged.
+    for recipients in [
+        json!({"carbonCopies": [{"recipientId": "2"}]}),
+        json!({"signers": []}),
+    ] {
+        let mut snapshot = snapshot();
+        snapshot["recipients"] = recipients;
+        let asked = data_of(&["tabs"], &snapshot, MAX);
+        let summary = &asked["envelopeSummary"];
+        assert_eq!(summary["recipients"], snapshot["recipients"]);
+        assert!(asked.get("tabsOmitted").is_none(), "{snapshot}");
+        assert!(asked.get("summaryOmitted").is_none(), "{snapshot}");
+    }
+
+    // A summary too large to go: `summaryOmitted`, and no `tabsOmitted`.
+    let mut large = snapshot();
+    large["emailBlurb"] = json!("x".repeat(5000));
+    let asked = data_of(&["tabs"], &large, 1000);
+    assert_eq!(asked["summaryOmitted"], true);
+    assert!(asked.get("envelopeSummary").is_none());
+    assert!(asked.get("tabsOmitted").is_none());
+}
+
 #[test]
 fn sizes_count_as_base64() {
     assert!(documents_fit([3, 4], 12));

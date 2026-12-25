@@ -13,8 +13,20 @@
 //! them. It also records every job enqueued through it
 //! ([`Faults::enqueued`]). `Env::store` is the real store, for the test's own
 //! reads.
+//!
+//! The REST state's renderer is a [`renderer::LocalRenderer`], which runs
+//! the render worker's calls in this process, and its build is
+//! [`TEST_BUILD`].
 
 #![allow(dead_code)]
+
+/// The conversions and the call runner of the render worker, compiled here
+/// too, so that [`renderer::LocalRenderer`] runs the calls as the child
+/// does (Plan 1.4b Task 7).
+#[path = "../../../../apps/signxline/src/render/convert.rs"]
+pub mod convert;
+pub mod pdf;
+pub mod renderer;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
@@ -31,13 +43,13 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use signxline_api::{ApiConfig, ApiState, Preparer, router};
+use signxline_api::{ApiConfig, ApiState, BuildId, HeaderCheck, Preparer, router};
 use signxline_apitool::Contract;
 use signxline_connect::ConnectConfig;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
-    UserId,
+    TabId, UserId,
 };
 use signxline_oauth::token;
 use signxline_oauth::{
@@ -46,12 +58,13 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse,
-    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
-    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob,
-    Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey,
-    Store, StoreError, Tx, User, UserStatus, Viewer,
+    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs,
+    CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
+    Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter,
+    EnvelopePrepRow, EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job,
+    KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob, PageImageRow, PageRow,
+    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
+    SigningKey, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User, UserStatus, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -65,6 +78,10 @@ pub const REST_HOST: &str = "api.example";
 pub const ISS: &str = "https://auth.example";
 /// The largest response body the tests read.
 const MAX_BODY: usize = 1 << 20;
+/// The largest response body [`Env::send_bytes_large`] reads: an answer that
+/// echoes a request of `TABS_BODY_LIMIT` (8 MiB) can pass [`MAX_BODY`]
+/// (Plan 1.4b Task 11).
+const LARGE_BODY: usize = 32 << 20;
 
 pub fn t0() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
@@ -97,7 +114,12 @@ pub struct Env {
     pub blob_dir: PathBuf,
     /// The hooks of the REST state's [`FaultStore`].
     pub faults: Arc<Faults>,
+    /// The REST state's renderer, with its log of requests.
+    pub renderer: Arc<renderer::LocalRenderer>,
 }
+
+/// The build of the REST state in tests.
+pub const TEST_BUILD: &str = "test-build-1";
 
 /// The environment with the default `api` configuration.
 pub async fn env() -> Env {
@@ -108,8 +130,25 @@ pub async fn env_with(config: ApiConfig) -> Env {
     env_full(config, None).await
 }
 
-/// The environment with `config`, and `preparer` in place of the default
-/// [`signxline_api::HeaderCheck`] when given.
+/// The environment for the tests of Plan 1.4b that read PDFs: the default
+/// `api` configuration, a [`renderer::LocalRenderer`] and the build
+/// [`TEST_BUILD`], with the preparer `ApiState::new` sets, the worker's
+/// (`signxline_api::prepare::WorkerPreparer`, Task 9c). [`env`] keeps
+/// [`signxline_api::HeaderCheck`].
+pub async fn env_pdf() -> Env {
+    build_env(ApiConfig::default(), Preparing::Worker, |_| {}).await
+}
+
+/// [`env_pdf`] with `change` made to the REST state after it was built,
+/// for example another converter.
+pub async fn env_pdf_with(change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(ApiConfig::default(), Preparing::Worker, change).await
+}
+
+/// The environment with `config`, a [`renderer::LocalRenderer`], the build
+/// [`TEST_BUILD`], and `preparer` when given, else
+/// [`signxline_api::HeaderCheck`], so that Plan 1.3's tests run as before
+/// (Plan 1.4b Task 9c).
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
     env_built(config, |state| {
         if let Some(preparer) = preparer {
@@ -119,8 +158,25 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
     .await
 }
 
-/// The environment with `config`, and `change` made to the REST state.
+/// The environment with `config`, [`signxline_api::HeaderCheck`] as
+/// preparer (as [`env_full`]), and `change` made to the REST state.
 pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(config, Preparing::Header, change).await
+}
+
+/// Which preparer the REST state gets before `change`.
+enum Preparing {
+    /// [`signxline_api::HeaderCheck`].
+    Header,
+    /// The one `ApiState::new` sets.
+    Worker,
+}
+
+async fn build_env(
+    config: ApiConfig,
+    preparing: Preparing,
+    change: impl FnOnce(&mut ApiState),
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -163,13 +219,20 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         inner: store.clone(),
         faults: faults.clone(),
     });
+    let renderer = renderer::LocalRenderer::new();
     let mut state = ApiState::new(
         oauth.clone(),
         api_store,
         blobs,
         config,
         ConnectConfig::default(),
+        renderer.clone(),
+        BuildId::new(TEST_BUILD),
     );
+    match preparing {
+        Preparing::Header => state.preparer = Arc::new(HeaderCheck),
+        Preparing::Worker => {}
+    }
     change(&mut state);
     let api = Arc::new(state);
     let app = router(api.clone());
@@ -196,6 +259,7 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         sender_a,
         blob_dir,
         faults,
+        renderer,
     }
 }
 
@@ -357,6 +421,76 @@ impl Env {
         body: Option<(String, Vec<u8>)>,
     ) -> (StatusCode, HeaderMap, Value) {
         let (status, headers, bytes) = self.send_bytes(REST_HOST, method, path, token, body).await;
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        let value = if is_json {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Err(errors) = self.contract.check_response(op_id, status.as_u16(), &value) {
+                panic!("{op_id} {status}: the answer breaks the contract: {errors:?}");
+            }
+            value
+        } else if bytes.is_empty() {
+            Value::Null
+        } else {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        (status, headers, value)
+    }
+
+    /// As [`Env::send_bytes`], reading an answer of up to [`LARGE_BODY`].
+    pub async fn send_bytes_large(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<(String, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = match body {
+            Some((content_type, bytes)) => req
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes)),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = to_bytes(res.into_body(), LARGE_BODY)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
+    /// JSON answer is checked against the contract as `call` checks it.
+    pub async fn call_large(
+        &self,
+        op_id: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let body = body.map(|body| {
+            (
+                "application/json".to_owned(),
+                serde_json::to_vec(body).unwrap(),
+            )
+        });
+        let (status, headers, bytes) = self
+            .send_bytes_large(REST_HOST, method, path, token, body)
+            .await;
         let is_json = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -724,6 +858,62 @@ impl Env {
         let user = self.add_user("Other", "other@example.test").await;
         self.add_member(user.id, self.a.id, Role::Sender).await;
         self.token_a(&user).await
+    }
+
+    /// Runs the `prepare_envelope` jobs queued now once each, in the order
+    /// they were enqueued (Plan 1.4b Task 10): claims them on the real
+    /// store, runs `prepare_job` on the REST state, then completes each job
+    /// or fails it as the worker pool would (a retried one waits for its
+    /// backoff, so a later call does not claim it again at once). Returns
+    /// each job's result, in that order.
+    pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
+        use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
+        let lease = StdDuration::from_secs(60);
+        let mut jobs = self
+            .store
+            .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap();
+        let order: Vec<JobId> = self
+            .faults
+            .enqueued(PREPARE_KIND)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        jobs.sort_by_key(|job| order.iter().position(|id| *id == job.id));
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let token = job.lease.clone().unwrap();
+            let result = prepare_job(&self.api, &job.payload).await;
+            match &result {
+                Ok(()) => self.store.complete_job(job.id, &token).await.unwrap(),
+                Err(JobFailure::Retry(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, false)
+                    .await
+                    .unwrap(),
+                Err(JobFailure::Permanent(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, true)
+                    .await
+                    .unwrap(),
+            }
+            results.push(result);
+        }
+        results
+    }
+
+    /// How many `prepare_envelope` jobs are due on the real store now. It
+    /// claims them to count them, so a test calls it only where it expects
+    /// none, or last.
+    pub async fn due_prepare_jobs(&self) -> usize {
+        use signxline_api::jobs::PREPARE_KIND;
+        let lease = StdDuration::from_secs(60);
+        self.store
+            .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap()
+            .len()
     }
 }
 
@@ -1158,6 +1348,109 @@ fault_tx! {
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
+    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Option<EnvelopePrepRow>, StoreError>;
+    set_envelope_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &EnvelopePrepRow,
+    ) -> Result<bool, StoreError>;
+    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<DocumentPrepRow>, StoreError>;
+    set_document_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &DocumentPrepRow,
+    ) -> Result<bool, StoreError>;
+    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<Vec<PageRow>, StoreError>;
+    keep_or_replace_pages(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        pages: &[PageRow],
+    ) -> Result<bool, StoreError>;
+    insert_pages_if_none(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        opened_blob: BlobId,
+        pages: &[PageRow],
+    ) -> Result<InsertPages, StoreError>;
+    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<u64, StoreError>;
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+        -> Result<Vec<TabRow>, StoreError>;
+    find_radio_group(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+        group_name: &str,
+        document_id: u32,
+    ) -> Result<Option<TabRow>, StoreError>;
+    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow)
+        -> Result<bool, StoreError>;
+    update_tab(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab: &TabRow,
+        detach: Detach,
+    ) -> Result<bool, StoreError>;
+    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId)
+        -> Result<bool, StoreError>;
+    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed)
+        -> Result<u64, StoreError>;
+    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<AnchorSourceRow>, StoreError>;
+    insert_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    update_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId)
+        -> Result<bool, StoreError>;
+    set_anchor_source_state(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        state: SourceState,
+    ) -> Result<bool, StoreError>;
+    take_derived_blobs(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        derived: Derived,
+    ) -> Result<Vec<BlobMeta>, StoreError>;
+    page_image(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        rendered_blob: BlobId,
+        page: u32,
+        width: u32,
+    ) -> Result<Option<PageImageRow>, StoreError>;
+    insert_page_image_if_current(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        image: &PageImageRow,
+    ) -> Result<bool, StoreError>;
     purge_draft(
         account: AccountId,
         envelope: EnvelopeId,

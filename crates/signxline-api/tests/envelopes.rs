@@ -21,6 +21,7 @@ use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, 
 use serde_json::{Value, json};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
+use signxline_api::prepare::{Preparation, PrepareWork};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
@@ -221,7 +222,8 @@ struct FailingPreparer;
 
 #[async_trait]
 impl Preparer for FailingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         let document_id = docs.last().map_or(0, |d| d.document_id);
         Err((ApiError::UnableToLoadDocument { document_id }, document_id))
     }
@@ -232,15 +234,17 @@ struct SlowPreparer;
 
 #[async_trait]
 impl Preparer for SlowPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         tokio::time::sleep(StdDuration::from_secs(2)).await;
-        Ok(docs
-            .iter()
-            .map(|d| Prepared {
-                document_id: d.document_id,
-                pages: Vec::new(),
-            })
-            .collect())
+        Ok(Preparation::of(
+            docs.iter()
+                .map(|d| Prepared {
+                    document_id: d.document_id,
+                    pages: Vec::new(),
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -891,6 +895,146 @@ async fn ignored_fields_accepted_and_logged_once() {
     });
 }
 
+/// The stored `envelopeIdStamping` of `id`.
+async fn read_stamping(e: &Env, id: EnvelopeId) -> bool {
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    prep.envelope_id_stamping
+}
+
+/// `GET /envelopes/{id}` and the item of `GET /envelopes?envelope_ids=<id>`
+/// both answer `envelopeIdStamping` as `expected`.
+async fn assert_stamping_answered(e: &Env, token: &str, id: EnvelopeId, expected: &str) {
+    let (status, envelope) = get(e, token, &id.to_string(), "").await;
+    assert_eq!(status, StatusCode::OK, "{envelope}");
+    assert_eq!(envelope["envelopeIdStamping"], expected, "{envelope}");
+    let got = list(e, token, &format!("?envelope_ids={id}")).await;
+    assert_eq!(ids_of(&got), texts(&[id]));
+    let item = &got.1["envelopes"][0];
+    assert_eq!(item["envelopeIdStamping"], expected, "{item}");
+}
+
+/// `create_one`'s envelope, with `envelopeIdStamping` set to `stamping`
+/// unless it is `None`.
+async fn create_stamped(e: &Env, token: &str, status: &str, stamping: Option<Value>) -> EnvelopeId {
+    let mut second = signer(2);
+    second["routingOrder"] = json!("2");
+    let mut body = json!({
+        "status": status,
+        "emailSubject": "Subject",
+        "emailBlurb": "Blurb",
+        "documents": [doc(1, &pdf(100))],
+        "recipients": {"signers": [signer(1), second]},
+    });
+    if let Some(stamping) = stamping {
+        body["envelopeIdStamping"] = stamping;
+    }
+    let (code, summary) = create(e, token, &body).await;
+    assert_eq!(code, StatusCode::CREATED, "{summary}");
+    envelope_id(&summary)
+}
+
+/// Spec §4, D-0149: `envelopeIdStamping` is stored on create and update and
+/// answered on every envelope, not ignored.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn envelope_id_stamping_stored() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+
+    // A value of another type: the field's path, nothing stored.
+    for value in [json!({"anything": [1, 2]}), json!("yes"), json!(1)] {
+        let body = json!({"documents": [doc(1, &pdf(100))], "envelopeIdStamping": value});
+        let got = create(&e, &token, &body).await;
+        assert_refused(&e, &got, StatusCode::BAD_REQUEST, "INVALID_REQUEST_BODY").await;
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with("envelopeIdStamping"), "{message}");
+    }
+
+    // On create: `"true"` and `true` are stored, absent is `false`, and
+    // both `GET` and the list answer it.
+    for (stamping, expected) in [
+        (Some(json!("true")), true),
+        (Some(json!(true)), true),
+        (Some(json!("FALSE")), false),
+        (None, false),
+    ] {
+        let id = create_stamped(&e, &token, "created", stamping.clone()).await;
+        assert_eq!(read_stamping(&e, id).await, expected, "{stamping:?}");
+        let text = if expected { "true" } else { "false" };
+        assert_stamping_answered(&e, &token, id, text).await;
+    }
+
+    // A draft created with `true`, then `false`: stored and answered, one
+    // version more, audited by the field's name only.
+    let id = create_stamped(&e, &token, "created", Some(json!(true))).await;
+    let before = read_envelope(&e, id).await;
+    let body = json!({"envelopeIdStamping": false});
+    assert_updated(&update(&e, &token, id, "", &body).await, id);
+    assert!(!read_stamping(&e, id).await);
+    assert_stamping_answered(&e, &token, id, "false").await;
+    let after = read_envelope(&e, id).await;
+    assert_eq!(after.version, before.version + 1);
+    let records = audit_records(&e, id).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].action, "update");
+    assert_eq!(
+        records[1].details,
+        details(&[("fields", "envelopeIdStamping")])
+    );
+    assert_eq!(records[1].envelope_status, EnvelopeStatus::Created);
+
+    // The same value again: no edit.
+    assert_updated(&update(&e, &token, id, "", &body).await, id);
+    assert_eq!(read_envelope(&e, id).await, after);
+    assert_eq!(audit_records(&e, id).await, records);
+
+    // A value of another type on the update: refused, nothing changes.
+    let got = update(&e, &token, id, "", &json!({"envelopeIdStamping": "yes"})).await;
+    assert_code(&got, "INVALID_REQUEST_BODY");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with("envelopeIdStamping"), "{message}");
+    assert_eq!(read_envelope(&e, id).await, after);
+    assert_eq!(audit_records(&e, id).await, records);
+    assert!(!read_stamping(&e, id).await);
+
+    // Created sent with `true`: another value needs a draft, the equal one
+    // passes.
+    let id = create_stamped(&e, &token, "sent", Some(json!(true))).await;
+    let before = read_envelope(&e, id).await;
+    let got = update(&e, &token, id, "", &json!({"envelopeIdStamping": false})).await;
+    assert_code(&got, "ENVELOPE_INVALID_STATUS");
+    let got = update(&e, &token, id, "", &json!({"envelopeIdStamping": true})).await;
+    assert_updated(&got, id);
+    assert_eq!(read_envelope(&e, id).await, before);
+    assert!(read_stamping(&e, id).await);
+    assert_eq!(audit_actions(&e, id).await, vec!["create", "send"]);
+
+    // A sent envelope holding the default `false`: the equal value does not
+    // stop a void.
+    let id = create_stamped(&e, &token, "sent", None).await;
+    let body = json!({"status": "voided", "voidedReason": "r", "envelopeIdStamping": "false"});
+    assert_updated(&update(&e, &token, id, "", &body).await, id);
+    assert_eq!(read_envelope(&e, id).await.status, EnvelopeStatus::Voided);
+    assert!(!read_stamping(&e, id).await);
+
+    // Stored, so never logged as an ignored field.
+    logs_assert(|lines: &[&str]| {
+        let logged = lines.iter().find(|line| {
+            line.contains("ignored request field") && has_word(line, "envelopeIdStamping")
+        });
+        match logged {
+            Some(line) => Err(format!("logged as ignored: {line}")),
+            None => Ok(()),
+        }
+    });
+}
+
 #[tokio::test]
 async fn string_or_number_accepted() {
     let e = env().await;
@@ -1047,6 +1191,7 @@ async fn get_envelope_fields() {
             "createdDateTime",
             "emailSubject",
             "emailBlurb",
+            "envelopeIdStamping",
             "purgeState",
             "envelopeUri",
             "recipientsUri",
@@ -1307,13 +1452,15 @@ fn details(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn prepared(docs: &[PreparedInput]) -> Vec<Prepared> {
-    docs.iter()
-        .map(|d| Prepared {
-            document_id: d.document_id,
-            pages: Vec::new(),
-        })
-        .collect()
+fn prepared(docs: &[PreparedInput]) -> Preparation {
+    Preparation::of(
+        docs.iter()
+            .map(|d| Prepared {
+                document_id: d.document_id,
+                pages: Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 /// What a test needs to replace a document as another request would.
@@ -1397,7 +1544,8 @@ fn replacement(run: usize) -> Vec<u8> {
 
 #[async_trait]
 impl Preparer for ReplacingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         let run = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(docs[0].bytes.to_vec());
@@ -1407,7 +1555,7 @@ impl Preparer for ReplacingPreparer {
             let replacer = self.replacer.get().unwrap();
             replacer.replace(&replacement(run)).await;
         }
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 
@@ -1419,11 +1567,12 @@ struct MeetingPreparer {
 
 #[async_trait]
 impl Preparer for MeetingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         if self.runs.fetch_add(1, Ordering::SeqCst) < 2 {
             self.both.wait().await;
         }
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 
@@ -2016,9 +2165,10 @@ struct AdvancingPreparer {
 
 #[async_trait]
 impl Preparer for AdvancingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         self.clock.get().unwrap().advance(Duration::minutes(5));
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 

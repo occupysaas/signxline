@@ -6,7 +6,8 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{Env, account_path, assert_code, env, inline_doc, pdf, person};
+use common::pdf::letter_hello;
+use common::{Env, account_path, assert_code, env, env_pdf, inline_doc, item_code, pdf, person};
 use serde_json::{Value, json};
 use signxline_api::ApiError;
 use signxline_api::fields::{
@@ -14,6 +15,7 @@ use signxline_api::fields::{
     REFUSED_FIELDS, REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE, REFUSED_RECIPIENT_TYPES, REFUSED_TOP,
     check_documents_fields, check_fields, check_recipients_fields, check_update_fields,
 };
+use signxline_core::EnvelopeId;
 use signxline_core::envelope::EnvelopeStatus;
 use signxline_oauth::password::verify_password;
 
@@ -45,6 +47,17 @@ fn definition(status: &str) -> Value {
     })
 }
 
+/// Where the first signer's `signHereTabs` lie.
+async fn sign_here_at(e: &Env, token: &str, id: EnvelopeId) -> Vec<Value> {
+    let get = ("Recipients_GetRecipientTabs", Method::GET);
+    let rest = "/recipients/1/tabs";
+    let (status, tabs) = e.on_envelope(get, id, rest, token, None).await;
+    assert_eq!(status, StatusCode::OK, "{tabs}");
+    let tabs = tabs["signHereTabs"].as_array().unwrap();
+    let place = |tab: &Value| json!([tab["xPosition"], tab["yPosition"]]);
+    tabs.iter().map(place).collect()
+}
+
 fn invalid(path: Option<&str>) -> ApiError {
     ApiError::InvalidRequestBody {
         path: path.map(str::to_owned),
@@ -53,9 +66,13 @@ fn invalid(path: Option<&str>) -> ApiError {
 
 #[tokio::test]
 async fn node_access_code_body() {
-    let e = env().await;
+    let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
-    let (status, summary) = create(&e, &token, NODE_ACCESS_CODE).await;
+    // Its tab needs a document that can be opened.
+    let mut body: Value = serde_json::from_str(NODE_ACCESS_CODE).unwrap();
+    let document = letter_hello();
+    body["documents"][0]["DocumentBase64"] = inline_doc(1, &document)["documentBase64"].take();
+    let (status, summary) = create(&e, &token, &body.to_string()).await;
     assert_eq!(status, StatusCode::CREATED, "{summary}");
     assert_eq!(summary["status"], "sent");
 
@@ -73,7 +90,8 @@ async fn node_access_code_body() {
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].document_id, 1);
     assert_eq!(documents[0].name, "Agreement");
-    assert_eq!(e.read_content(&documents[0]).await, b"%PDF-1.7\n%%EOF\n");
+    assert!(e.read_content(&documents[0]).await == document);
+    assert_eq!(sign_here_at(&e, &token, id).await, [json!(["75", "572"])]);
 }
 
 /// `kbaAuthentication.js` sends the same, but for these fields of the signer.
@@ -345,8 +363,8 @@ async fn doubles() {
         r#"{"status": "sent", "\u0073tatus": "created"}"#,
         r#"{"documents": [{"name": "a", "NAME": "b"}]}"#,
         r#"{"recipients": {"signers": [{"accessCode": "a", "AccessCode": null}]}}"#,
-        // In fields that nothing here reads.
         r#"{"recipients": {"signers": [{"tabs": {"signHereTabs": [{"xPosition": "1", "XPosition": "2"}]}}]}}"#,
+        // In fields that nothing here reads.
         r#"{"notification": {"useAccountDefaults": "true", "USEACCOUNTDEFAULTS": "false"}}"#,
         r#"{"madeUp": 1, "madeup": 2}"#,
         r#"{"madeUp": [{"x": {"a": 1, "a": 1.0}}]}"#,
@@ -372,9 +390,10 @@ async fn doubles() {
 /// such as `uSigState`, which nothing here reads.
 #[tokio::test]
 async fn a_repeat_with_the_same_value_is_accepted() {
-    let e = env().await;
+    let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let mut body = definition("sent");
+    body["documents"] = json!([inline_doc(1, &letter_hello())]);
     body["usigState"] = json!("x");
     body["recipients"]["signers"][0]["tabs"] = json!({"signHereTabs": ["TAB"]});
     let body = body.to_string().replacen('{', r#"{"uSigState":"x","#, 1);
@@ -387,6 +406,7 @@ async fn a_repeat_with_the_same_value_is_accepted() {
     let id = summary["envelopeId"].as_str().unwrap().parse().unwrap();
     assert_eq!(e.read_recipients(id).await.len(), 1);
     assert_eq!(e.read_documents(id).await.len(), 1);
+    assert_eq!(sign_here_at(&e, &token, id).await, [json!(["75", "572"])]);
 
     let mut others = vec![with(tab).replace(r#""usigState":"x""#, r#""usigState":"y""#)];
     for other in [r#""xPosition":"76""#, r#""xPosition":75"#] {
@@ -398,6 +418,131 @@ async fn a_repeat_with_the_same_value_is_accepted() {
         assert_code(&got, "INVALID_REQUEST_BODY");
     }
     assert_eq!(e.envelope_count().await, 1);
+}
+
+/// Tabs (Plan 1.4b) are read alike however their names are spelled: in a
+/// create, with a recipient and in the calls for tabs alone. What those calls
+/// refuse, they refuse in any case too.
+#[tokio::test]
+async fn tabs_in_any_case() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let at =
+        |x: &str| json!({"documentId": "1", "pageNumber": "1", "xPosition": x, "yPosition": "20"});
+    let mut text = at("10");
+    text["tabLabel"] = json!("Label");
+    text["value"] = json!("Value");
+    let radio = json!({"pageNumber": "1", "xPosition": "30", "yPosition": "40", "value": "a"});
+    let tabs = json!({
+        "textTabs": [text],
+        "signHereTabs": [{"anchorString": "Hello", "anchorXOffset": "3"}],
+        "radioGroupTabs": [{"documentId": "1", "groupName": "g", "radios": [radio]}],
+        "listTabs": [{
+            "documentId": "1", "pageNumber": "1", "xPosition": "50", "yPosition": "60",
+            "listItems": [{"text": "One", "value": "1", "selected": "true"}],
+        }],
+    });
+    // The signer's tabs as they are answered, without what is new each time.
+    async fn read(e: &Env, token: &str, id: EnvelopeId) -> Value {
+        fn strip(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    fields.retain(|name, _| !["tabId", "recipientIdGuid"].contains(&name.as_str()));
+                    fields.values_mut().for_each(strip);
+                }
+                Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let get = ("Recipients_GetRecipientTabs", Method::GET);
+        let (status, mut tabs) = e
+            .on_envelope(get, id, "/recipients/1/tabs", token, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{tabs}");
+        strip(&mut tabs);
+        tabs
+    }
+
+    let mut with_tabs = definition("created");
+    with_tabs["documents"] = json!([inline_doc(1, &letter_hello())]);
+    let mut without = with_tabs.clone();
+    with_tabs["recipients"]["signers"][0]["tabs"] = tabs.clone();
+    let usual = e.create_envelope(&token, &with_tabs).await;
+    let expected = read(&e, &token, usual).await;
+    for list in ["textTabs", "signHereTabs", "radioGroupTabs", "listTabs"] {
+        assert_eq!(expected[list].as_array().unwrap().len(), 1, "{expected}");
+    }
+    let id = e.create_envelope(&token, &in_capitals(&with_tabs)).await;
+    assert_eq!(read(&e, &token, id).await, expected);
+
+    // With a recipient that is added, and alone.
+    without["recipients"] = json!({});
+    let id = e.create_envelope(&token, &without).await;
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let recipients = in_capitals(&with_tabs["recipients"]);
+    let (status, got) = e
+        .on_envelope(post, id, "/recipients", &token, Some(&recipients))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{got}");
+    assert_eq!(read(&e, &token, id).await, expected);
+
+    without["recipients"] = json!({"signers": [person(1, 1)]});
+    let id = e.create_envelope(&token, &without).await;
+    let on_tabs = async |op: &str, method: Method, body: &Value| {
+        let rest = "/recipients/1/tabs";
+        e.on_envelope((op, method), id, rest, &token, Some(body))
+            .await
+    };
+    let post = "Recipients_PostRecipientTabs";
+    let (status, got) = on_tabs(post, Method::POST, &in_capitals(&tabs)).await;
+    assert_eq!(status, StatusCode::CREATED, "{got}");
+    assert_eq!(read(&e, &token, id).await, expected);
+
+    let tab = got["textTabs"][0]["tabId"].as_str().unwrap();
+    let change = in_capitals(&json!({"textTabs": [{"tabId": tab, "xPosition": "77"}]}));
+    let (status, got) = on_tabs("Recipients_PutRecipientTabs", Method::PUT, &change).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(item_code(&got["textTabs"][0]), "");
+    let changed = read(&e, &token, id).await;
+    assert_eq!(changed["textTabs"][0]["xPosition"], "77");
+    assert_eq!(changed["textTabs"][0]["value"], "Value");
+
+    let gone = in_capitals(&json!({"textTabs": [{"tabId": tab}]}));
+    let (status, got) = on_tabs("Recipients_DeleteRecipientTabs", Method::DELETE, &gone).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let left = read(&e, &token, id).await;
+    assert!(left.get("textTabs").is_none(), "{left}");
+
+    // A refused list and a refused field, and two values for one name.
+    for (body, field) in [
+        (json!({"zipTabs": [at("10")]}), "zipTabs"),
+        (
+            json!({"textTabs": [{"validationPattern": "x"}]}),
+            "validationPattern",
+        ),
+    ] {
+        let got = on_tabs(post, Method::POST, &in_capitals(&body)).await;
+        assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!(": {field}")), "{message}");
+    }
+    let twice = json!({"textTabs": [{"xPosition": "1", "XPOSITION": "2"}]});
+    let got = on_tabs(post, Method::POST, &twice).await;
+    assert_code(&got, "INVALID_REQUEST_BODY");
+    assert_eq!(read(&e, &token, id).await, left);
+}
+
+/// The tabs of a document and its `applyAnchorTabs` are refused in any case.
+#[test]
+fn a_documents_refused_tabs_in_any_case() {
+    for (document, field) in [
+        (json!({"tabs": {"textTabs": [{}]}}), "tabs"),
+        (json!({"applyAnchorTabs": "false"}), "applyAnchorTabs"),
+    ] {
+        for check in [check_fields, check_documents_fields] {
+            assert_refused(check, &json!({"documents": [{}, document]}), field);
+        }
+    }
 }
 
 /// Every field of a request twice, one of them as large as a file.

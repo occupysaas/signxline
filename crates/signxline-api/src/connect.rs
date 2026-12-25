@@ -465,7 +465,7 @@ pub(crate) async fn store_notification(
     target: &Target<'_>,
     settings: &Settings,
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
+    let account = target.account().id;
     let stored = tx
         .insert_event_notification(account, target.envelope_id, &to_json(settings)?)
         .await
@@ -494,7 +494,7 @@ pub(crate) async fn enqueue(
     if events.is_empty() {
         return Ok(());
     }
-    let account = target.caller.account.id;
+    let account = target.account().id;
     let envelope_id = target.envelope_id;
     let mut receivers = Vec::new();
     for row in tx.connect_configs(account).await.map_err(store_error)? {
@@ -524,14 +524,46 @@ pub(crate) async fn enqueue(
     let any = |f: fn(&Settings) -> bool| wanted.iter().any(|(_, s, _)| f(s));
     let snapshot = if any(Settings::wants_summary) {
         let now = Fresh::read(&mut *tx, target).await?;
-        let summary = envelope_response(
+        // The documents as `GET` embeds them, with their page lists read in
+        // this transaction (Plan 1.4b Task 9c).
+        let documents = if any(Settings::wants_documents) {
+            let pages = crate::documents::read_pages(
+                &mut *tx,
+                target
+                    .caller()
+                    .ok_or_else(|| ApiError::internal("connect", &"a summary without a caller"))?,
+                envelope_id,
+                &now.documents,
+            )
+            .await?;
+            Some(crate::documents::response_with_pages(
+                &now.documents,
+                &pages,
+            ))
+        } else {
+            None
+        };
+        let mut summary = envelope_response(
             &now.envelope,
+            &now.prep,
             any(|s| s.wants("recipients") || s.wants("tabs")).then_some(&*now.recipients),
-            any(Settings::wants_documents).then_some(&*now.documents),
+            documents,
             any(|s| s.wants("custom_fields")).then_some(&*now.custom_fields),
         )?;
-        if json_fits(&summary, MAX_SUMMARY) {
-            tx.insert_connect_snapshot(account, envelope_id, &to_json(&summary)?)
+        // Each signer's tabs as `GET …?include=recipients,tabs` embeds them,
+        // read in this transaction as the target sees them, so that the
+        // system's job, which has no caller, reads them too (Task 13a).
+        if any(|s| s.wants("tabs"))
+            && let Some(recipients) = summary.recipients.as_mut()
+        {
+            let viewer = target.viewer();
+            let (tabs, sources) =
+                crate::tabs::read_all_as(&mut *tx, account, &viewer, envelope_id).await?;
+            crate::tabs::embed(recipients, &now.recipients, &tabs, &sources)?;
+        }
+        let mut summary = to_json(&summary)?;
+        if fit_summary(&mut summary, MAX_SUMMARY) {
+            tx.insert_connect_snapshot(account, envelope_id, &summary)
                 .await
                 .map_err(store_error)?
         } else {
@@ -583,6 +615,39 @@ fn json_fits<T: Serialize>(value: &T, max: usize) -> bool {
         }
     }
     serde_json::to_writer(Room(max), value).is_ok()
+}
+
+/// Fits a snapshot `summary` into `max` bytes of JSON: kept whole when it
+/// fits; else stored without the recipients' `tabs`, whose receivers then get
+/// `data.tabsOmitted`, when that fits; else `false`, and no snapshot is
+/// stored (`data.summaryOmitted`, D-0175). D-0145 records the rule.
+fn fit_summary(summary: &mut serde_json::Value, max: usize) -> bool {
+    if json_fits(summary, max) {
+        return true;
+    }
+    let Some(object) = summary.as_object_mut() else {
+        return false;
+    };
+    let had_tabs = object
+        .get("recipients")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|lists| {
+            lists.values().any(|list| {
+                list.as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.get("tabs").is_some()))
+            })
+        });
+    if !had_tabs {
+        return false;
+    }
+    signxline_connect::payload::remove_tabs(object);
+    let fits = json_fits(summary, max);
+    if fits {
+        tracing::warn!(
+            "an envelope's tabs are too large for its Connect messages; they go without them"
+        );
+    }
+    fits
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<serde_json::Value, ApiError> {
@@ -869,4 +934,74 @@ pub async fn delete_secret(
     }
     tx.commit().await.map_err(store_error)?;
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{fit_summary, json_fits};
+
+    /// A summary with one signer holding `tabs` and one carbon copy.
+    fn summary(text: &str) -> Value {
+        json!({
+            "envelopeId": "e",
+            "status": "sent",
+            "recipients": {
+                "signers": [{
+                    "recipientId": "1",
+                    "name": "Signer",
+                    "tabs": {"textTabs": [{"tabId": "t", "value": text}]},
+                }],
+                "carbonCopies": [{"recipientId": "2", "name": "Copy"}],
+                "certifiedDeliveries": [],
+                "recipientCount": "2",
+            },
+        })
+    }
+
+    fn size(value: &Value) -> usize {
+        serde_json::to_vec(value).unwrap().len()
+    }
+
+    #[test]
+    fn a_summary_that_fits_keeps_its_tabs() {
+        let mut fitted = summary("short");
+        let max = size(&fitted);
+        assert!(fit_summary(&mut fitted, max));
+        assert_eq!(fitted, summary("short"));
+    }
+
+    #[test]
+    fn a_summary_that_fits_only_without_tabs_loses_only_them() {
+        let long = "x".repeat(4096);
+        let mut fitted = summary(&long);
+        let mut without = summary(&long);
+        without["recipients"]["signers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("tabs");
+        let max = size(&without);
+        assert!(!json_fits(&summary(&long), max));
+        assert!(fit_summary(&mut fitted, max));
+        assert_eq!(fitted, without);
+        let signers = fitted["recipients"]["signers"].as_array().unwrap();
+        assert!(signers.iter().all(|s| s.get("tabs").is_none()));
+        assert_eq!(fitted["recipients"]["carbonCopies"][0]["name"], "Copy");
+        assert_eq!(fitted["status"], "sent");
+    }
+
+    #[test]
+    fn a_summary_that_fits_neither_way_gives_none() {
+        let mut fitted = summary("short");
+        let mut without = summary("short");
+        without["recipients"]["signers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("tabs");
+        assert!(!fit_summary(&mut fitted, size(&without) - 1));
+        // Without tabs to drop, a summary too large is not fitted either.
+        let mut bare = without.clone();
+        assert!(!fit_summary(&mut bare, size(&without) - 1));
+    }
 }

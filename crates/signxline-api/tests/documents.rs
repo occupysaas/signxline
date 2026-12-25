@@ -314,6 +314,56 @@ async fn put_adds_and_replaces() {
     }
 }
 
+/// `PUT …/documents` does not store `envelopeIdStamping`: it still ignores
+/// and logs it (spec §4), while the documents are applied.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn documents_put_still_logs_envelope_id_stamping() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, "created").await;
+    let body = json!({
+        "documents": [inline_doc(2, &pdf(50))],
+        "envelopeIdStamping": "true",
+    });
+    let (status, got) = e.on_envelope(op_put(), id, REST, &token, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(codes(&got), vec![""]);
+    assert_eq!(
+        stored(&e, id).await,
+        vec![first(), (2, 2, "doc2.pdf".to_owned(), pdf(50))]
+    );
+
+    let get = ("Envelopes_GetEnvelope", Method::GET);
+    let (status, envelope) = e.on_envelope(get, id, "", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{envelope}");
+    assert_eq!(envelope["envelopeIdStamping"], "false", "{envelope}");
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(!prep.envelope_id_stamping);
+
+    logs_assert(|lines: &[&str]| {
+        let n = lines
+            .iter()
+            .filter(|line| line.contains("ignored request field"))
+            .filter(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word == "envelopeIdStamping")
+            })
+            .count();
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(format!("envelopeIdStamping logged {n} times"))
+        }
+    });
+}
+
 /// A document whose content is elsewhere fails the whole call.
 #[tokio::test]
 async fn put_with_a_remote_url_refused() {

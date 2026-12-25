@@ -7,9 +7,32 @@
 //! [`caller_id`] and unique in the envelope; `recipientIdGuid` is ours;
 //! `name` and a well-shaped `email` are required; an `accessCode` is hashed
 //! before it is stored and is only ever answered as `"[omitted]"` (D-0134);
-//! `requireIdLookup=true` is refused. Tabs are accepted and ignored until
-//! 1.4b (matrix). An envelope has at most [`MAX_ITEMS`] recipients; one more
-//! is `INVALID_REQUEST_PARAMETER`.
+//! `requireIdLookup=true` is refused. An envelope has at most [`MAX_ITEMS`]
+//! recipients; one more is `INVALID_REQUEST_PARAMETER`.
+//!
+//! **Tabs** (Plan 1.4b Task 9b, [`crate::tabs`]). A signer's `tabs` are read
+//! and refused as `crate::tabs` says: what it refuses for the whole call
+//! fails the call; an error of a tab item fails its recipient, which is then
+//! neither added nor changed. A carbon copy's non-empty tabs fail it; a
+//! certified delivery's are ignored. Tabs are checked inside the write's
+//! transaction, on the envelope's tabs and pages read there, and written
+//! with an audit event `add_tabs` naming them by `tabId` and type. An
+//! update leaves out the tabs the recipient holds already (plan reading 6).
+//!
+//! **Tabs after the send** (Plan 1.4b Task 9d, spec §5.7, §9.4). Only a
+//! recipient still `created`, as it is after its own add or change, takes
+//! tabs; for any other an item with tabs left to add is
+//! `ENVELOPE_INVALID_STATUS`, and one whose tabs are all held passes. When
+//! the envelope is no longer a draft and the request has tabs, the call
+//! first reads the envelope (rolled back), decides its items on it one by
+//! one, and places each holder's tabs inline with no transaction open
+//! ([`crate::tabs::place_after_send`]); an item whose placement fails
+//! fails, and the items after it are decided without it. Then one write at
+//! the version of that read ([`Retry::Never`]) decides the items again and
+//! takes each item's tab rows, or its error, from that placement, never
+//! planning them anew (tab IDs are made by each plan); an item decided
+//! otherwise than on the first read is a server fault. A concurrent change
+//! fails the whole call with `ENVELOPE_INVALID_STATUS`, nothing of it stored.
 //!
 //! **Add, update, remove.** The whole call fails when the envelope is not
 //! visible, is completed, declined, voided or a draft in the recycle bin, or
@@ -29,13 +52,15 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
-use axum::extract::rejection::RawPathParamsRejection;
-use axum::extract::{RawPathParams, Request, State};
+use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
+use axum::extract::{Query, RawPathParams, Request, State};
 use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use signxline_core::envelope::{
     Action, EnvelopeState, EnvelopeStatus, RecipientKind, RecipientState, RecipientStatus,
     Transition, TransitionError, apply, caller_id,
@@ -45,7 +70,8 @@ use signxline_store::RecipientRow;
 use time::OffsetDateTime;
 
 use crate::envelopes::{
-    client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, transition_error,
+    client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, store_error,
+    transition_error,
 };
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_recipients_fields_of;
@@ -57,14 +83,18 @@ use crate::model::{
 };
 use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
-use crate::write::{Change, Fresh, Retry, Target, routed, write_envelope};
+use crate::tabs::{
+    EnvelopeTabs, ParsedTabs, PlacedTabs, SentEnvelope, TOOLTIP_FIELD, check_request_count,
+    count_of, place_after_send, recipient_tabs,
+};
+use crate::write::{
+    Change, Fresh, Held, Retry, Target, routed, write_envelope, write_envelope_with,
+};
 
 /// The path parameter that names a recipient.
 const RECIPIENT_ID_PARAM: &str = "recipientId";
 
-/// The longest email address accepted, in bytes (RFC 5321 §4.5.3.1.3 less
-/// the angle brackets).
-pub const MAX_EMAIL_LEN: usize = 254;
+pub use signxline_core::email::{MAX_EMAIL_LEN, email_is_valid};
 
 /// What a response says in place of an access code (D-0134).
 pub const OMITTED: &str = "[omitted]";
@@ -138,6 +168,10 @@ pub struct RecipientInput {
     /// Only `false` is allowed (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub require_id_lookup: Option<bool>,
+    /// The recipient's tabs as the request sent them, read by
+    /// [`crate::tabs`] (Plan 1.4b spec §5). `null` reads as absent.
+    #[serde(default)]
+    pub tabs: Option<Value>,
 }
 
 impl fmt::Debug for RecipientInput {
@@ -152,6 +186,8 @@ impl fmt::Debug for RecipientInput {
             .field("note", &self.note)
             .field("email_notification", &self.email_notification)
             .field("require_id_lookup", &self.require_id_lookup)
+            // The tabs hold values of the document: only whether any came.
+            .field("tabs", &self.tabs.as_ref().map(|_| "(sent)"))
             .finish()
     }
 }
@@ -209,7 +245,7 @@ pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, Ap
 
 /// A request's `recipientId`, or `INVALID_RECIPIENT_ID`, which repeats the
 /// ID only as [`shown_id`] allows.
-fn checked_id(raw: &str) -> Result<u32, ApiError> {
+pub(crate) fn checked_id(raw: &str) -> Result<u32, ApiError> {
     caller_id(raw).map_err(|_| ApiError::InvalidRecipientId {
         recipient_id: shown_id(raw),
     })
@@ -264,23 +300,6 @@ pub fn check_one(kind: RecipientKind, input: RecipientInput) -> Result<NewRecipi
     })
 }
 
-/// The shape rule of plan Task 9: at most [`MAX_EMAIL_LEN`] bytes, no
-/// white space or control character, exactly one `@`, a local part that is
-/// not empty, and a domain with a dot whose labels are not empty.
-pub fn email_is_valid(email: &str) -> bool {
-    if email.is_empty() || email.len() > MAX_EMAIL_LEN {
-        return false;
-    }
-    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let mut parts = email.split('@');
-    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    !local.is_empty() && domain.contains('.') && domain.split('.').all(|label| !label.is_empty())
-}
-
 // ------------------------------------------------------------ responses
 
 /// The contract's `EnvelopeRecipients`: the three lists, always present,
@@ -328,6 +347,11 @@ pub struct RecipientResponse {
     pub signed_date_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declined_date_time: Option<String>,
+    /// A signer's tabs (`EnvelopeRecipientTabs`), embedded by
+    /// `include_tabs=true` or `include=recipients,tabs` (Plan 1.4b Task 11);
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Value>,
 }
 
 /// A recipient of a request: as stored, or why it was not applied.
@@ -443,22 +467,51 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
         delivered_date_time: opt_date_time(row.delivered_at)?,
         signed_date_time: opt_date_time(row.completed_at)?,
         declined_date_time: opt_date_time(row.declined_at)?,
+        tabs: None,
     })
 }
 
 // ----------------------------------------------------------- operations
 
-/// `Recipients_GetRecipients`: the envelope's recipients. The query
+/// The query of `GET …/recipients`: `include_tabs` only; the other
 /// parameters the contract lists are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct RecipientsQuery {
+    #[serde(default)]
+    pub include_tabs: Option<String>,
+}
+
+/// `Recipients_GetRecipients`: the envelope's recipients, and with
+/// `include_tabs=true` (in any ASCII case) each signer's tabs, read in the
+/// same transaction (Plan 1.4b Task 11). The other query parameters the
+/// contract lists are ignored.
+// READING: any other value of `include_tabs` embeds nothing, and a query
+// that cannot be read is read as none, as before Task 11.
 pub async fn get_recipients(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
     params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<RecipientsQuery>, QueryRejection>,
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
+    let include_tabs = query.ok().is_some_and(|Query(q)| {
+        q.include_tabs
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    });
     let target = Target::new(&state, &caller, envelope_id, None);
-    let fresh = Fresh::load(&target).await?;
-    response(&fresh.recipients, fresh.envelope.current_routing_order).map(Json)
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let held = if include_tabs {
+        Some(crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?)
+    } else {
+        None
+    };
+    tx.rollback().await.map_err(store_error)?;
+    let mut answer = response(&fresh.recipients, fresh.envelope.current_routing_order)?;
+    if let Some((tabs, sources)) = held {
+        crate::tabs::embed(&mut answer, &fresh.recipients, &tabs, &sources)?;
+    }
+    Ok(Json(answer))
 }
 
 /// `Recipients_PostRecipients`: adds recipients (module documentation).
@@ -474,17 +527,21 @@ pub async fn add_recipients(
     let input = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
-    for (kind, recipient) in input.by_kind() {
+    for (kind, mut recipient) in input.by_kind() {
+        let tabs = recipient_tabs(kind, recipient.tabs.take().as_ref())?;
         let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
         let new = named.id().and_then(|_| check_one(kind, recipient));
-        checked.push((named, new));
+        checked.push((named, new, tabs));
     }
     check_count(&checked)?;
+    let tabs = RequestTabs::of(checked.iter().map(|(_, _, tabs)| tabs))?;
 
     let mut target = Target::new(&state, &caller, envelope_id, client_ip);
-    Fresh::load(&target).await?.check_open()?;
+    let first = Fresh::load(&target).await?;
+    first.check_open()?;
+    let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let mut items = Vec::with_capacity(checked.len());
-    for (named, new) in checked {
+    for (named, new, tabs) in checked {
         let row = match new {
             Ok(mut new) => {
                 let hash = hash_given(new.access_code.take()).await?;
@@ -492,14 +549,420 @@ pub async fn add_recipients(
             }
             Err(e) => Err(e),
         };
-        items.push((named, row));
+        items.push(AddItem { named, row, tabs });
     }
     target.stamp();
-    let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
-        add(&items, fresh, target.now)
-    })
-    .await?;
+    let answer = if after_send {
+        let placed = place_items(&target, &items).await?;
+        // The worker work may take long: the write has the time after it.
+        target.stamp();
+        let version = placed.version;
+        let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            let mut used = 0;
+            let change = add(&items, fresh, target.now, &mut |i, _, holder, takes| {
+                used += 1;
+                placed.tabs_of(i, holder, takes, held)
+            })?;
+            placed.check_used(used)?;
+            Ok(change)
+        };
+        write_envelope_with(&target, Retry::Never { version }, true, write).await?
+    } else {
+        let write = |fresh: &Fresh, held: &Held| {
+            add(
+                &items,
+                fresh,
+                target.now,
+                &mut |i, change, holder, takes| {
+                    let tabs = &items[i].tabs;
+                    Ok(planned_tabs(
+                        fresh, held, change, holder, tabs, false, takes,
+                    ))
+                },
+            )
+        };
+        write_envelope_with(&target, Retry::Fresh, tabs.any, write).await?
+    };
+    tabs.note_tooltip(&state, &caller);
     Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// What the items of a request hold of tabs.
+struct RequestTabs {
+    /// An item has tabs: the write reads the envelope's ([`Held`]).
+    any: bool,
+    /// A radio group of an item carries a `tooltip`.
+    tooltip: bool,
+}
+
+impl RequestTabs {
+    /// More than [`crate::tabs::check_request_count`] allows is the whole
+    /// call's `INVALID_REQUEST_PARAMETER`.
+    fn of<'a>(
+        tabs: impl Iterator<Item = &'a Result<ParsedTabs, ApiError>>,
+    ) -> Result<RequestTabs, ApiError> {
+        let mut items = 0;
+        let mut tooltip = false;
+        for parsed in tabs.flatten() {
+            items += parsed.items.len();
+            tooltip |= parsed.tooltip;
+        }
+        check_request_count(items)?;
+        Ok(RequestTabs {
+            any: items > 0,
+            tooltip,
+        })
+    }
+
+    /// Logs the ignored `tooltip` of a radio group, once per account and
+    /// process, after the write committed.
+    // READING: logged once the call's write succeeded, whether or not the
+    // item that carried it was applied; a refused call logs nothing.
+    fn note_tooltip(&self, state: &ApiState, caller: &Caller) {
+        if self.tooltip {
+            state.ignored.note_all(caller.account.id, &[TOOLTIP_FIELD]);
+        }
+    }
+}
+
+/// A recipient of an add.
+struct AddItem {
+    named: Named,
+    /// Its row.
+    row: Result<RecipientRow, ApiError>,
+    /// Its tabs ([`recipient_tabs`]).
+    tabs: Result<ParsedTabs, ApiError>,
+}
+
+/// The rows of the tabs `tabs` of the recipient `holder`, checked on the
+/// envelope as `fresh` and `held` show it, beside those `change` adds
+/// already (module documentation), when the write plans them itself: on a
+/// draft. `takes` says whether the holder takes tabs ([`takes_tabs`]). The
+/// error is the item's.
+// READING: only the write of a draft plans here. An envelope sent between
+// the call's first read and its write had no worker work done for it, so
+// it takes no tab here: an item with tabs left to add is
+// `ENVELOPE_INVALID_STATUS`, one whose tabs are all held passes.
+fn planned_tabs<T>(
+    fresh: &Fresh,
+    held: &Held,
+    change: &Change<T>,
+    holder: u32,
+    tabs: &Result<ParsedTabs, ApiError>,
+    leave_held: bool,
+    takes: bool,
+) -> Result<PlacedTabs, ApiError> {
+    let parsed = tabs.as_ref().map_err(Clone::clone)?;
+    let envelope = EnvelopeTabs {
+        envelope_id: fresh.envelope.id,
+        draft: takes && fresh.envelope.status == EnvelopeStatus::Created,
+        documents: fresh.documents.iter().map(|d| d.document_id).collect(),
+        pages: &held.pages,
+        tabs: &held.tabs,
+        sources: &held.sources,
+    };
+    crate::tabs::plan(&envelope, &change.tabs, holder, parsed, leave_held).map(PlacedTabs::of)
+}
+
+/// Whether `holder` takes tabs in `state` (spec §5.7): always on a draft;
+/// after the send only while it is `created`.
+pub(crate) fn takes_tabs(state: &EnvelopeState, holder: u32) -> bool {
+    state.status == EnvelopeStatus::Created
+        || state
+            .recipients
+            .iter()
+            .any(|r| r.recipient_id == holder && r.status == RecipientStatus::Created)
+}
+
+/// How a call gets the tabs of its item `index` for `holder`, who takes tabs
+/// or not, beside what `change` holds so far: the item's tabs or its error
+/// (inner), or the whole call's error (outer).
+type TabsOf<'a> = dyn FnMut(usize, &Change<()>, u32, bool) -> ItemTabs + 'a;
+
+/// An item's tabs or its error (inner), or the whole call's error (outer).
+type ItemTabs = Result<Result<PlacedTabs, ApiError>, ApiError>;
+
+/// One item of `POST` or `PUT …/recipients`, as [`place_items`] decides it
+/// on the first read after the send: the same functions that the write's
+/// own decision runs ([`add`], [`update`]).
+trait CallItem {
+    /// An update leaves out the tabs the recipient holds (plan reading 6).
+    const LEAVE_HELD: bool;
+
+    /// Its tabs ([`recipient_tabs`]).
+    fn tabs(&self) -> &Result<ParsedTabs, ApiError>;
+
+    /// Who holds its tabs, and whether that holder takes tabs; `None` when
+    /// the item fails before its tabs are looked at.
+    fn holder(
+        &self,
+        fresh: &Fresh,
+        change: &Change<()>,
+        now: OffsetDateTime,
+    ) -> Result<Option<(u32, bool)>, ApiError>;
+
+    /// Applies the item to `change` with its tabs (`None` when [`holder`]
+    /// gave none). True when it was applied.
+    ///
+    /// [`holder`]: CallItem::holder
+    fn apply(
+        &self,
+        fresh: &Fresh,
+        change: &mut Change<()>,
+        tabs: Option<Result<PlacedTabs, ApiError>>,
+        now: OffsetDateTime,
+    ) -> Result<bool, ApiError>;
+}
+
+impl CallItem for AddItem {
+    const LEAVE_HELD: bool = false;
+
+    fn tabs(&self) -> &Result<ParsedTabs, ApiError> {
+        &self.tabs
+    }
+
+    fn holder(
+        &self,
+        _fresh: &Fresh,
+        change: &Change<()>,
+        now: OffsetDateTime,
+    ) -> Result<Option<(u32, bool)>, ApiError> {
+        Ok(self
+            .row
+            .as_ref()
+            .ok()
+            .map(|row| (row.recipient_id, added_takes(change, row, now))))
+    }
+
+    fn apply(
+        &self,
+        _fresh: &Fresh,
+        change: &mut Change<()>,
+        tabs: Option<Result<PlacedTabs, ApiError>>,
+        now: OffsetDateTime,
+    ) -> Result<bool, ApiError> {
+        Ok(add_one(change, self, tabs, now)?.is_ok())
+    }
+}
+
+impl CallItem for UpdateItem {
+    const LEAVE_HELD: bool = true;
+
+    fn tabs(&self) -> &Result<ParsedTabs, ApiError> {
+        &self.tabs
+    }
+
+    fn holder(
+        &self,
+        fresh: &Fresh,
+        change: &Change<()>,
+        now: OffsetDateTime,
+    ) -> Result<Option<(u32, bool)>, ApiError> {
+        update_holder(self, fresh, change, now)
+    }
+
+    fn apply(
+        &self,
+        fresh: &Fresh,
+        change: &mut Change<()>,
+        tabs: Option<Result<PlacedTabs, ApiError>>,
+        now: OffsetDateTime,
+    ) -> Result<bool, ApiError> {
+        Ok(update_one(self, fresh, change, tabs, now)?.is_none())
+    }
+}
+
+/// What the first read after the send gave one item.
+struct Recorded {
+    holder: u32,
+    takes: bool,
+    /// Its tabs placed, or its error.
+    tabs: Result<PlacedTabs, ApiError>,
+}
+
+/// The tabs of a call's items placed after the send ([`place_items`]), at
+/// the envelope's `version` of that read: one entry per item, `None` for an
+/// item that failed before its tabs were looked at.
+struct PlacedItems {
+    version: u64,
+    items: Vec<Option<Recorded>>,
+}
+
+impl PlacedItems {
+    /// The tabs of item `index` for the write, which decides it again on
+    /// the rows of the same version: they must be decided as on the first
+    /// read (else a server fault), and they are checked against the pages
+    /// the write's own read finds stored (`PlacedTabs::checked_against`).
+    fn tabs_of(
+        &self,
+        index: usize,
+        holder: u32,
+        takes: bool,
+        held: &Held,
+    ) -> Result<Result<PlacedTabs, ApiError>, ApiError> {
+        let Some(Some(recorded)) = self.items.get(index) else {
+            return Err(decided_otherwise());
+        };
+        if recorded.holder != holder || recorded.takes != takes {
+            return Err(decided_otherwise());
+        }
+        Ok(recorded
+            .tabs
+            .clone()
+            .and_then(|tabs| tabs.checked_against(&held.pages)))
+    }
+
+    /// The write asked for the tabs of `used` items: those of every item
+    /// the first read placed, each once (else a server fault).
+    fn check_used(&self, used: usize) -> Result<(), ApiError> {
+        if used != self.items.iter().flatten().count() {
+            return Err(decided_otherwise());
+        }
+        Ok(())
+    }
+}
+
+fn decided_otherwise() -> ApiError {
+    ApiError::internal(
+        "recipients",
+        &"the write decided an item otherwise than the first read",
+    )
+}
+
+/// The first read of a call on a sent envelope (module documentation): the
+/// envelope, its tabs and pages and its documents' current blobs, read in
+/// one transaction that is rolled back; then each item decided on it in
+/// order, and the tabs of each holder planned ([`crate::tabs::plan`]) and
+/// placed inline ([`place_after_send`]) with no transaction open, within
+/// one `api.send_budget_secs` for the call. An item's error fails that
+/// item, and the items after it are decided and counted without it; a
+/// server fault fails the call.
+async fn place_items<I: CallItem>(
+    target: &Target<'_>,
+    items: &[I],
+) -> Result<PlacedItems, ApiError> {
+    let state = target.state;
+    let viewer = target.viewer();
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, target).await?;
+    let held = Held::read(&mut *tx, target, &fresh).await?;
+    let mut sent = SentEnvelope::read(
+        &mut *tx,
+        target.account().id,
+        &viewer,
+        target.envelope_id,
+        &fresh.documents,
+        &held.pages,
+    )
+    .await?;
+    tx.rollback().await.map_err(store_error)?;
+    fresh.check_open()?;
+    // A sent envelope never becomes a draft again; fail closed.
+    if fresh.envelope.status == EnvelopeStatus::Created {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
+    let budget = Duration::from_secs(state.config.send_budget_secs);
+    let call = AfterSend {
+        target,
+        fresh: &fresh,
+        held: &held,
+        stored: count_of(&held.tabs, &held.sources),
+        deadline: tokio::time::Instant::now() + budget,
+    };
+    // The tabs the items applied so far leave on the envelope.
+    let mut counted = 0;
+    let mut change = fresh.unchanged();
+    let mut placed = Vec::with_capacity(items.len());
+    for item in items {
+        let recorded = match item.holder(&fresh, &change, target.now)? {
+            None => None,
+            Some((holder, takes)) => {
+                let tabs = call
+                    .tabs(&mut sent, &change, holder, takes, item, counted)
+                    .await;
+                if matches!(tabs, Err(ApiError::Internal)) {
+                    return Err(ApiError::Internal);
+                }
+                Some(Recorded {
+                    holder,
+                    takes,
+                    tabs,
+                })
+            }
+        };
+        let tabs = recorded.as_ref().map(|r| r.tabs.clone());
+        let count = recorded
+            .as_ref()
+            .and_then(|r| r.tabs.as_ref().ok())
+            .map_or(0, PlacedTabs::count);
+        if item.apply(&fresh, &mut change, tabs, target.now)? {
+            counted += count;
+        }
+        placed.push(recorded);
+    }
+    Ok(PlacedItems {
+        version: fresh.envelope.version,
+        items: placed,
+    })
+}
+
+/// What every item of a call after the send is placed on: the first read,
+/// the count of the tabs stored then, and the end of the call's budget.
+struct AfterSend<'a> {
+    target: &'a Target<'a>,
+    fresh: &'a Fresh,
+    held: &'a Held,
+    stored: usize,
+    deadline: tokio::time::Instant,
+}
+
+impl AfterSend<'_> {
+    /// The tabs of `item` for `holder`: planned on the envelope as known
+    /// now (its pages stored, or opened by an item before this one), beside
+    /// what `change` holds, then placed (`counted`: the tabs the items
+    /// applied so far leave). The error is the item's, `Internal` a fault.
+    async fn tabs<I: CallItem>(
+        &self,
+        sent: &mut SentEnvelope,
+        change: &Change<()>,
+        holder: u32,
+        takes: bool,
+        item: &I,
+        counted: usize,
+    ) -> Result<PlacedTabs, ApiError> {
+        let parsed = item.tabs().as_ref().map_err(Clone::clone)?;
+        let pages = sent.pages();
+        let envelope = EnvelopeTabs {
+            envelope_id: self.fresh.envelope.id,
+            draft: takes,
+            documents: self.fresh.documents.iter().map(|d| d.document_id).collect(),
+            pages: &pages,
+            tabs: &self.held.tabs,
+            sources: &self.held.sources,
+        };
+        let writes = crate::tabs::plan(&envelope, &change.tabs, holder, parsed, I::LEAVE_HELD)?;
+        let state = self.target.state;
+        // Only a caller's request places tabs after the send (fail closed).
+        let caller = self.target.caller().ok_or_else(|| {
+            ApiError::internal("recipients", &"tabs placed after the send without a caller")
+        })?;
+        let others = self.stored + counted;
+        place_after_send(state, caller, sent, holder, writes, others, self.deadline).await
+    }
+}
+
+/// Whether the recipient of `row` takes tabs once it is added to `change`
+/// ([`takes_tabs`] on the state after its add).
+// READING: a recipient added after the send takes tabs as it is after its
+// own add: one that routing reaches at once is no longer `created`. When
+// the add itself would fail, its tabs are still looked at first, so that a
+// tab's error wins as on a draft; the add's error then fails the item.
+fn added_takes(change: &Change<()>, row: &RecipientRow, now: OffsetDateTime) -> bool {
+    let recipient = RecipientState::new(row.recipient_id, row.kind, Some(row.routing_order));
+    match apply(&change.state, &Action::AddRecipient(recipient), now) {
+        Ok(next) => takes_tabs(&next.state, row.recipient_id),
+        Err(_) => true,
+    }
 }
 
 /// `Recipients_PutRecipients`: changes recipients the envelope has, and adds
@@ -516,20 +979,24 @@ pub async fn update_recipients(
     let input = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
-    for (kind, recipient) in input.by_kind() {
+    for (kind, mut recipient) in input.by_kind() {
+        let tabs = recipient_tabs(kind, recipient.tabs.take().as_ref())?;
         let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
         let own = named
             .id()
             .and_then(|id| check_change(id, recipient.clone()));
         let new = named.id().and_then(|_| check_one(kind, recipient));
-        checked.push((named, own, new));
+        checked.push((named, own, new, tabs));
     }
     check_count(&checked)?;
+    let tabs = RequestTabs::of(checked.iter().map(|(_, _, _, tabs)| tabs))?;
 
     let mut target = Target::new(&state, &caller, envelope_id, client_ip);
-    Fresh::load(&target).await?.check_open()?;
+    let first = Fresh::load(&target).await?;
+    first.check_open()?;
+    let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let mut items = Vec::with_capacity(checked.len());
-    for (named, own, mut new) in checked {
+    for (named, own, mut new, item_tabs) in checked {
         let (mut own, code) = match own {
             Ok((own, code)) => (Ok(own), code),
             Err(e) => (Err(e), None),
@@ -541,13 +1008,44 @@ pub async fn update_recipients(
             own.access_code = CodeChange::Set(hash.clone());
         }
         let new = new.map(|new| new_row(envelope_id, new, hash));
-        items.push(UpdateItem { named, own, new });
+        items.push(UpdateItem {
+            named,
+            own,
+            new,
+            tabs: item_tabs,
+        });
     }
     target.stamp();
-    let summary = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
-        update(&items, fresh, target.now)
-    })
-    .await?;
+    let summary = if after_send {
+        let placed = place_items(&target, &items).await?;
+        // The worker work may take long: the write has the time after it.
+        target.stamp();
+        let version = placed.version;
+        let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            let mut used = 0;
+            let change = update(&items, fresh, target.now, &mut |i, _, holder, takes| {
+                used += 1;
+                placed.tabs_of(i, holder, takes, held)
+            })?;
+            placed.check_used(used)?;
+            Ok(change)
+        };
+        write_envelope_with(&target, Retry::Never { version }, true, write).await?
+    } else {
+        let write = |fresh: &Fresh, held: &Held| {
+            update(
+                &items,
+                fresh,
+                target.now,
+                &mut |i, change, holder, takes| {
+                    let tabs = &items[i].tabs;
+                    Ok(planned_tabs(fresh, held, change, holder, tabs, true, takes))
+                },
+            )
+        };
+        write_envelope_with(&target, Retry::Fresh, tabs.any, write).await?
+    };
+    tabs.note_tooltip(&state, &caller);
     Ok(Json(summary))
 }
 
@@ -791,6 +1289,8 @@ struct UpdateItem {
     own: Result<RecipientChange, ApiError>,
     /// Its row, if it is added.
     new: Result<RecipientRow, ApiError>,
+    /// Its tabs ([`recipient_tabs`]).
+    tabs: Result<ParsedTabs, ApiError>,
 }
 
 /// What an update does with one of its recipients.
@@ -848,25 +1348,56 @@ fn add_row(
     Ok(Ok(()))
 }
 
-/// Adds the recipients of `items` that can be added.
+/// The error of an item whose tabs were not looked at, although it needs
+/// them: a fault of this code.
+fn tabs_missing() -> ApiError {
+    ApiError::internal("recipients", &"an item's tabs were not looked at")
+}
+
+/// Adds the recipient of `item`, with its tabs `tabs` ([`AddItem`]'s
+/// [`CallItem::holder`] gave them), or neither: the item's outcome.
+fn add_one<'a>(
+    change: &mut Change<()>,
+    item: &'a AddItem,
+    tabs: Option<Result<PlacedTabs, ApiError>>,
+    now: OffsetDateTime,
+) -> Result<Result<&'a RecipientRow, ApiError>, ApiError> {
+    let row = match &item.row {
+        Ok(row) => row,
+        Err(e) => return Ok(Err(e.clone())),
+    };
+    let placed = match tabs.ok_or_else(tabs_missing)? {
+        Ok(placed) => placed,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(add_row(change, row, now)?.map(|()| {
+        change.add_placed(row.recipient_id, placed);
+        row
+    }))
+}
+
+/// Adds the recipients of `items` that can be added, each with its tabs, or
+/// neither. `tabs_of` gives each item's tabs (module documentation).
 fn add(
-    items: &[(Named, Result<RecipientRow, ApiError>)],
+    items: &[AddItem],
     fresh: &Fresh,
     now: OffsetDateTime,
+    tabs_of: &mut TabsOf<'_>,
 ) -> Result<Change<RecipientsResponse<RecipientItem>>, ApiError> {
     fresh.check_open()?;
     let mut change = fresh.unchanged();
     let mut outcomes = Vec::with_capacity(items.len());
-    for (_, new) in items {
-        outcomes.push(match new {
-            Ok(row) => add_row(&mut change, row, now)?.map(|()| row),
-            Err(e) => Err(e.clone()),
-        });
+    for (i, item) in items.iter().enumerate() {
+        let tabs = match item.holder(fresh, &change, now)? {
+            Some((holder, takes)) => Some(tabs_of(i, &change, holder, takes)?),
+            None => None,
+        };
+        outcomes.push(add_one(&mut change, item, tabs, now)?);
     }
 
     // As stored: a later recipient of the request may have moved the order.
     let mut all = Vec::with_capacity(items.len());
-    for ((named, _), outcome) in items.iter().zip(outcomes) {
+    for (AddItem { named, .. }, outcome) in items.iter().zip(outcomes) {
         let item = match outcome {
             Ok(row) => {
                 let state = change
@@ -898,35 +1429,19 @@ fn update(
     items: &[UpdateItem],
     fresh: &Fresh,
     now: OffsetDateTime,
+    tabs_of: &mut TabsOf<'_>,
 ) -> Result<Change<RecipientsUpdateSummary>, ApiError> {
     fresh.check_open()?;
     let mut change = fresh.unchanged();
     let mut results = Vec::with_capacity(items.len());
-    for item in items {
-        let error = match decide(item, fresh) {
-            Ok(Decided::Add(row)) => add_row(&mut change, row, now)?.err(),
-            Ok(Decided::Change(row, own)) => {
-                let action = Action::ChangeRecipient {
-                    recipient_id: row.recipient_id,
-                    routing_order: own.routing_order,
-                };
-                match step(&change.state, &action, now)? {
-                    Ok(next) => {
-                        let after = own.applied_to(row);
-                        let differs = after != *row;
-                        if differs || next.state != change.state {
-                            change.take(next);
-                        }
-                        if differs {
-                            change.recipients_changed.push(after);
-                        }
-                        None
-                    }
-                    Err(e) => Some(e),
-                }
-            }
-            Err(e) => Some(e),
+    for (i, item) in items.iter().enumerate() {
+        // The tabs of the item that it does not hold already (plan reading
+        // 6); an error fails the item, which then changes nothing.
+        let tabs = match update_holder(item, fresh, &change, now)? {
+            Some((holder, takes)) => Some(tabs_of(i, &change, holder, takes)?),
+            None => None,
         };
+        let error = update_one(item, fresh, &mut change, tabs, now)?;
         // Of a stored recipient, or of one this request has added.
         let row = item.named.id.as_ref().ok().and_then(|id| {
             let mut rows = fresh.recipients.iter().chain(&change.recipients_added);
@@ -941,6 +1456,79 @@ fn update(
     Ok(change.with(RecipientsUpdateSummary {
         recipient_update_results: results,
     }))
+}
+
+/// Who holds the tabs of an update's `item` on `change`, and whether it
+/// takes tabs as it is after its own change; `None` when the item fails
+/// before its tabs are looked at.
+fn update_holder(
+    item: &UpdateItem,
+    fresh: &Fresh,
+    change: &Change<()>,
+    now: OffsetDateTime,
+) -> Result<Option<(u32, bool)>, ApiError> {
+    Ok(match decide(item, fresh) {
+        Ok(Decided::Add(row)) => Some((row.recipient_id, added_takes(change, row, now))),
+        Ok(Decided::Change(row, own)) => {
+            let action = Action::ChangeRecipient {
+                recipient_id: row.recipient_id,
+                routing_order: own.routing_order,
+            };
+            match step(&change.state, &action, now)? {
+                Ok(next) => Some((row.recipient_id, takes_tabs(&next.state, row.recipient_id))),
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    })
+}
+
+/// Applies an update's `item` to `change` with its tabs `tabs`
+/// ([`update_holder`] gave them): the item's error, if it failed.
+fn update_one(
+    item: &UpdateItem,
+    fresh: &Fresh,
+    change: &mut Change<()>,
+    tabs: Option<Result<PlacedTabs, ApiError>>,
+    now: OffsetDateTime,
+) -> Result<Option<ApiError>, ApiError> {
+    Ok(match decide(item, fresh) {
+        Ok(Decided::Add(row)) => match tabs.ok_or_else(tabs_missing)? {
+            Ok(placed) => match add_row(change, row, now)? {
+                Ok(()) => {
+                    change.add_placed(row.recipient_id, placed);
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            Err(e) => Some(e),
+        },
+        Ok(Decided::Change(row, own)) => {
+            let action = Action::ChangeRecipient {
+                recipient_id: row.recipient_id,
+                routing_order: own.routing_order,
+            };
+            match step(&change.state, &action, now)? {
+                Ok(next) => match tabs.ok_or_else(tabs_missing)? {
+                    Ok(placed) => {
+                        let after = own.applied_to(row);
+                        let differs = after != *row;
+                        if differs || next.state != change.state {
+                            change.take(next);
+                        }
+                        if differs {
+                            change.recipients_changed.push(after);
+                        }
+                        change.add_placed(row.recipient_id, placed);
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+                Err(e) => Some(e),
+            }
+        }
+        Err(e) => Some(e),
+    })
 }
 
 /// What becomes of an item of an update, or why nothing does: its ID, then of
@@ -1110,6 +1698,7 @@ mod tests {
             "tabs": {"signHereTabs": [{"xPosition": "1"}]},
             "requireIdLookup": "false",
             "clientUserId": 1000,
+            "autoNavigation": "true",
         }));
         assert_eq!(r.recipient_id.as_deref(), Some("1"));
         assert_eq!(r.routing_order.as_deref(), Some("2"));
@@ -1143,6 +1732,21 @@ mod tests {
         .unwrap();
         let shown = format!("{checked:?}");
         assert!(!shown.contains("CODE-MARKER"), "{shown}");
+    }
+
+    /// Plan 1.4b Task 9b, review point 7: the tabs a recipient sent are
+    /// shown only as sent or not.
+    #[test]
+    fn recipient_input_debug_hides_tabs() {
+        let r = input(json!({
+            "recipientId": "1",
+            "tabs": {"textTabs": [{"value": "TAB-MARKER-9b", "tabLabel": "TAB-MARKER-9b"}]},
+        }));
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("TAB-MARKER"), "{shown}");
+        assert!(shown.contains("(sent)"), "{shown}");
+        let shown = format!("{:?}", input(json!({"recipientId": "1"})));
+        assert!(shown.contains("tabs: None"), "{shown}");
     }
 
     #[test]

@@ -43,9 +43,11 @@ by plan:
   account or for one envelope; their JSON messages are signed, kept in order
   and tried again. With a Gotenberg sidecar, HTML, Office and image files are
   converted to PDF when they are sent.
-- Plan 1.4a (the PDF engine library) is in progress, in
-  [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
-  yet.
+- Plan 1.4b (the PDF engine in the server) is built on the library of Plan
+  1.4a, [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Envelopes
+  take the 18 tab types, anchors and `transformPdfFields`; pages, page
+  images and form data can be read. Every PDF is opened in a separate worker
+  process with its own limits (see "Operations notes").
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -210,6 +212,31 @@ it.
   be nested 1000 levels deep; these two are fixed. The worker
   purges deleted drafts, so a deployment without a process of role `worker`
   or `all` keeps them.
+- **PDF worker.** Every PDF is opened, searched and rendered in a child
+  process of the `signxline` binary, one per request, with its own limits.
+  The `render` section sets how many children may run at once, in three
+  kinds of slot, each 1 to 64: `send_workers` (2) for sends and for tabs
+  added after a send, `job_workers` (1) for preparing drafts in the
+  background, and `image_workers` (2) for page images. It also sets each
+  child's limits: `memory_mib` (2048, 256 to 65,536) of address space,
+  `prepare_cpu_secs` and `prepare_wall_secs` (20 and 30) to prepare one
+  document, and `image_cpu_secs` and `image_wall_secs` (10 and 15) for one
+  page request, each 1 to 600 seconds. A page request that finds no free
+  slot within `image_wall_secs` gets `503`. `api.send_budget_secs` still
+  bounds a whole send, waiting for a slot included. A process of role
+  `api` has the send and image slots, one of role `worker` the job slots,
+  and one of role `all` all three, so the children of one process use at
+  most the sum of its slots times `memory_mib`: with the defaults 10 GiB
+  for `all` (5 × 2 GiB), 8 GiB for `api` and 2 GiB for `worker`. Plan the
+  memory for that, beside the request bodies above. **Linux** is the
+  platform, where every limit applies. Elsewhere the memory limit is not
+  enforced (on Windows only the wall clock is), and `serve` refuses to
+  start unless `render.allow_unenforced_memory_limit` is `true` (or
+  `SIGNXLINE_RENDER__ALLOW_UNENFORCED_MEMORY_LIMIT=true`), then logs a
+  warning. `examples/dev.yaml` does not set it, so `make dev` on another
+  system needs it set on purpose. Outside Linux, replacing the binary
+  while the server runs stops it from starting children: renders and sends
+  fail with `500` until a restart.
 - **Orphaned documents.** A crash, or a client that disconnects while its
   documents are stored, can leave a stored object that no envelope uses. With `api.sweep_orphans: true` the worker deletes such objects once a
   day, when they are older than a day and their account is in this database.

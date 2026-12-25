@@ -1,6 +1,7 @@
-// signxline SDK smoke kit, Java client: the JWT grant, userinfo and the
-// envelope calls of Plan 1.3 through DocuSign's Java SDK
-// (docusign-esign-java, MIT), run as a test client against signxline. Prints
+// signxline SDK smoke kit, Java client: the JWT grant, userinfo, the
+// envelope calls of Plan 1.3 and the tab and page calls of Plan 1.4b through
+// DocuSign's Java SDK (docusign-esign-java, MIT), run as a test client
+// against signxline. Prints
 // one final line, `SMOKE java PASS` or `SMOKE java FAIL <reason>`. It never
 // prints a token or a key.
 
@@ -13,12 +14,17 @@ import com.docusign.esign.model.CustomFields;
 import com.docusign.esign.model.Document;
 import com.docusign.esign.model.Envelope;
 import com.docusign.esign.model.EnvelopeDefinition;
+import com.docusign.esign.model.EnvelopeFormData;
 import com.docusign.esign.model.EnvelopeSummary;
 import com.docusign.esign.model.EnvelopesInformation;
 import com.docusign.esign.model.FoldersRequest;
 import com.docusign.esign.model.FoldersResponse;
+import com.docusign.esign.model.FormDataItem;
 import com.docusign.esign.model.Recipients;
+import com.docusign.esign.model.SignHere;
 import com.docusign.esign.model.Signer;
+import com.docusign.esign.model.Tabs;
+import com.docusign.esign.model.Text;
 import com.docusign.esign.model.TextCustomField;
 
 import java.nio.charset.StandardCharsets;
@@ -90,11 +96,31 @@ public final class Smoke {
 
     /** A one-page PDF with an empty page, with a correct cross-reference table. */
     private static byte[] smokePdf() {
-        String[] objects = {
+        return pdfOf(new String[] {
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
-        };
+        });
+    }
+
+    /** A one-page PDF whose page shows the text {@code Sign /sn1/ here} in
+     *  Helvetica (a standard Type1 font), so that the server's text search
+     *  finds the anchor {@code /sn1/} (Plan 1.4b). */
+    private static byte[] anchorPdf() {
+        String content = "BT /F1 12 Tf 72 720 Td (Sign /sn1/ here) Tj ET";
+        return pdfOf(new String[] {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+                    + " /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length " + content.length() + " >>\nstream\n" + content + "\nendstream",
+        });
+    }
+
+    /** A PDF of these objects, numbered from 1 (the first is the catalog),
+     *  with a correct cross-reference table. The objects are ASCII. */
+    private static byte[] pdfOf(String[] objects) {
         int size = objects.length + 1;
         StringBuilder pdf = new StringBuilder("%PDF-1.4\n");
         StringBuilder xref = new StringBuilder("xref\n0 " + size + "\n0000000000 65535 f \n");
@@ -241,6 +267,122 @@ public final class Smoke {
         }
     }
 
+    /** The value of the text tab, which the form data must answer. */
+    private static final String TEXT_VALUE = "smoke text value";
+    /** The signature every PNG file starts with. */
+    private static final byte[] PNG_MAGIC = {
+        (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    };
+
+    private static boolean filled(String value) {
+        return value != null && !value.isEmpty();
+    }
+
+    private static <T> int count(List<T> list) {
+        return list == null ? 0 : list.size();
+    }
+
+    /** The calls of the Plan 1.4b spec, section 14: an envelope sent at
+     *  create with a PDF that shows {@code /sn1/}, one signer with a fixed and
+     *  an anchor signHere tab and a text tab; its recipients with their tabs,
+     *  the signer's tabs, the form data and page 1's image. */
+    private static void tabCalls(ApiClient api, String accountId) {
+        String step = "create with tabs";
+        try {
+            EnvelopesApi envelopes = new EnvelopesApi(api);
+
+            Document document = new Document();
+            document.setDocumentId("1");
+            document.setName("anchor.pdf");
+            document.setFileExtension("pdf");
+            document.setDocumentBase64(Base64.getEncoder().encodeToString(anchorPdf()));
+            SignHere fixed = new SignHere();
+            fixed.setDocumentId("1");
+            fixed.setPageNumber("1");
+            fixed.setXPosition("100");
+            fixed.setYPosition("600");
+            SignHere anchor = new SignHere();
+            anchor.setAnchorString("/sn1/");
+            Text text = new Text();
+            text.setDocumentId("1");
+            text.setPageNumber("1");
+            text.setXPosition("100");
+            text.setYPosition("500");
+            text.setTabLabel("smokeText");
+            text.setValue(TEXT_VALUE);
+            Tabs tabs = new Tabs();
+            tabs.setSignHereTabs(Arrays.asList(fixed, anchor));
+            tabs.setTextTabs(Arrays.asList(text));
+            Signer signer = new Signer();
+            signer.setRecipientId("1");
+            signer.setRoutingOrder("1");
+            signer.setName("Smoke Signer");
+            signer.setEmail("signer@example.test");
+            signer.setTabs(tabs);
+            Recipients recipients = new Recipients();
+            recipients.setSigners(Arrays.asList(signer));
+            EnvelopeDefinition definition = new EnvelopeDefinition();
+            definition.setEmailSubject("SDK smoke tabs");
+            definition.setStatus("sent");
+            definition.setDocuments(Arrays.asList(document));
+            definition.setRecipients(recipients);
+            EnvelopeSummary created = envelopes.createEnvelope(accountId, definition);
+            String id = created.getEnvelopeId();
+            check(filled(id), "no envelopeId");
+            check("sent".equals(created.getStatus()), "status is not sent");
+            System.out.println("create with tabs: ok, sent");
+
+            step = "list recipients with tabs";
+            EnvelopesApi.ListRecipientsOptions withTabs = envelopes.new ListRecipientsOptions();
+            withTabs.setIncludeTabs("true");
+            List<Signer> signers = envelopes.listRecipients(accountId, id, withTabs).getSigners();
+            check(signers != null && signers.size() == 1
+                    && "1".equals(signers.get(0).getRecipientId()), "not the one signer");
+            Tabs held = signers.get(0).getTabs();
+            check(held != null, "no tabs");
+            check(count(held.getSignHereTabs()) == 2, "not two signHere tabs");
+            check(count(held.getTextTabs()) == 1, "not one text tab");
+            System.out.println("list recipients with tabs: ok, 2 signHere and 1 text tab");
+
+            step = "list tabs";
+            Tabs listed = envelopes.listTabs(accountId, id, "1");
+            List<SignHere> anchored = new ArrayList<>();
+            if (listed.getSignHereTabs() != null) {
+                for (SignHere t : listed.getSignHereTabs()) {
+                    if ("/sn1/".equals(t.getAnchorString())) {
+                        anchored.add(t);
+                    }
+                }
+            }
+            check(anchored.size() == 1, "not one anchor tab");
+            SignHere placed = anchored.get(0);
+            check(filled(placed.getPageNumber()) && filled(placed.getXPosition())
+                    && filled(placed.getYPosition()), "the anchor tab has no page or position");
+            System.out.println("list tabs: ok, the anchor tab is placed");
+
+            step = "get form data";
+            EnvelopeFormData form = envelopes.getFormData(accountId, id);
+            boolean found = false;
+            if (form.getFormData() != null) {
+                for (FormDataItem item : form.getFormData()) {
+                    found |= TEXT_VALUE.equals(item.getValue());
+                }
+            }
+            check(found, "the text tab value is not in it");
+            System.out.println("get form data: ok");
+
+            step = "get page image";
+            byte[] image = envelopes.getDocumentPageImage(accountId, id, "1", "1");
+            check(image != null && image.length > PNG_MAGIC.length
+                    && Arrays.equals(Arrays.copyOf(image, PNG_MAGIC.length), PNG_MAGIC), "not a PNG");
+            System.out.println("get page image: ok, a PNG");
+        } catch (CheckFailed e) {
+            finish("FAIL " + step + ": " + e.getMessage(), 1);
+        } catch (Exception e) {
+            finish("FAIL " + step + ": " + describe(e), 1);
+        }
+    }
+
     public static void main(String[] args) {
         String clientId = env("SMOKE_CLIENT_ID");
         String userId = env("SMOKE_USER_A_ID");
@@ -286,6 +428,7 @@ public final class Smoke {
 
             api.addDefaultHeader("Authorization", "Bearer " + access);
             envelopeCalls(api, accountId);
+            tabCalls(api, accountId);
             finish("PASS", 0);
         } catch (Exception e) {
             finish("FAIL unexpected " + describe(e), 1);

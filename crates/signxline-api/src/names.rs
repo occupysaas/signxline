@@ -599,6 +599,7 @@ mod tests {
     };
     use crate::recipients::{RecipientRef, RecipientsInput};
     use crate::same::LOOKED_AT;
+    use crate::tabs::TabsBody;
 
     /// `body` as an envelope definition, or none if it has a double.
     fn read(body: &str) -> Option<String> {
@@ -634,6 +635,10 @@ mod tests {
             of::<RecipientsInput<RecipientRef>>("Recipients_DeleteRecipients", &mut unknown),
             of::<RecipientsInput>("Recipients_PostRecipients", &mut unknown),
             of::<RecipientsInput>("Recipients_PutRecipients", &mut unknown),
+            // Its names are compared in `crate::tabs`, as it is read as a value.
+            of::<TabsBody>("Recipients_DeleteRecipientTabs", &mut unknown),
+            of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
+            of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
         ];
         ours.sort();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/esignature.yaml");
@@ -645,7 +650,12 @@ mod tests {
             .collect();
         assert_eq!(ours, theirs);
         // One type reads both kinds of custom field, and only a list has items.
-        assert_eq!(Vec::from_iter(unknown), ["TextCustomField.listItems"]);
+        // One reads all recipients too, and the tabs of a certified delivery
+        // are ignored.
+        assert_eq!(
+            Vec::from_iter(unknown),
+            ["CertifiedDelivery.tabs", "TextCustomField.listItems"]
+        );
     }
 
     #[test]
@@ -1379,6 +1389,12 @@ mod tests {
             assert!(!is_read::<EnvelopeUpdate>(&twice));
             assert!(!is_read::<EnvelopeIdsRequest>(&twice));
             assert!(!is_read::<FoldersRequest>(&twice));
+            for (before, after) in [("", ""), (r#"{"textTabs": ["#, "]}")] {
+                assert!(!is_read::<TabsBody>(&within(before, after)));
+                let before = format!(r#"{{"signers": [{{"tabs": {before}"#);
+                let body = within(&before, &format!("{after}}}]}}"));
+                assert!(!is_read::<RecipientsInput>(&body));
+            }
             // Nobody reads these: of the second, only that it is there.
             for before in [r#"{"madeUp": "#, r#"{"brandId": "#] {
                 let body = within(before, "}");

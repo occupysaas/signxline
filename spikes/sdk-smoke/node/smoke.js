@@ -1,6 +1,6 @@
-// signxline SDK smoke kit, Node client: the JWT grant, userinfo and the
-// envelope calls of Plan 1.3 through the docusign-esign SDK (MIT), run as a
-// test client against signxline.
+// signxline SDK smoke kit, Node client: the JWT grant, userinfo, the
+// envelope calls of Plan 1.3 and the tab and page calls of Plan 1.4b through
+// the docusign-esign SDK (MIT), run as a test client against signxline.
 // Prints one final line, `SMOKE node PASS` or `SMOKE node FAIL <reason>`.
 // It never prints a token or a key.
 'use strict';
@@ -38,11 +38,31 @@ function env(name) {
 
 // A one-page PDF with an empty page, with a correct cross-reference table.
 function smokePdf() {
-  const objects = [
+  return pdfOf([
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>',
-  ];
+  ]);
+}
+
+// A one-page PDF whose page shows the text `Sign /sn1/ here` in Helvetica
+// (a standard Type1 font), so that the server's text search finds the
+// anchor `/sn1/` (Plan 1.4b).
+function anchorPdf() {
+  const content = 'BT /F1 12 Tf 72 720 Td (Sign /sn1/ here) Tj ET';
+  return pdfOf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+      + '/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ]);
+}
+
+// A PDF of these objects, numbered from 1 (the first is the catalog), with a
+// correct cross-reference table. The objects are ASCII.
+function pdfOf(objects) {
   let pdf = '%PDF-1.4\n';
   let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
   objects.forEach((object, i) => {
@@ -148,6 +168,114 @@ async function envelopeCalls(api, accountId) {
   }
 }
 
+// The value of the text tab, which the form data must answer.
+const TEXT_VALUE = 'smoke text value';
+// The signature every PNG file starts with.
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// The same signature as the SDK answers it when it decodes the PNG as UTF-8.
+const PNG_TEXT_MAGIC = '\uFFFDPNG\r\n\x1a\n';
+
+// The bytes of a binary answer: a Buffer, a typed array or an ArrayBuffer as
+// they are, a string as the SDK's binary (latin1) text.
+function bytesOf(answer) {
+  if (Buffer.isBuffer(answer)) return answer;
+  if (answer instanceof ArrayBuffer) return Buffer.from(answer);
+  if (ArrayBuffer.isView(answer)) return Buffer.from(answer.buffer, answer.byteOffset, answer.byteLength);
+  if (typeof answer === 'string') return Buffer.from(answer, 'binary');
+  return Buffer.alloc(0);
+}
+
+// The calls of the Plan 1.4b spec, section 14: an envelope sent at create
+// with a PDF that shows `/sn1/`, one signer with a fixed and an anchor
+// signHere tab and a text tab; its recipients with their tabs, the signer's
+// tabs, the form data and page 1's image.
+async function tabCalls(api, accountId) {
+  const envelopes = new docusign.EnvelopesApi(api);
+  let step = 'create with tabs';
+  try {
+    const created = await envelopes.createEnvelope(accountId, {
+      envelopeDefinition: {
+        emailSubject: 'SDK smoke tabs',
+        status: 'sent',
+        documents: [{
+          documentId: '1',
+          name: 'anchor.pdf',
+          fileExtension: 'pdf',
+          documentBase64: anchorPdf().toString('base64'),
+        }],
+        recipients: {
+          signers: [{
+            recipientId: '1',
+            routingOrder: '1',
+            name: 'Smoke Signer',
+            email: 'signer@example.test',
+            tabs: {
+              signHereTabs: [
+                { documentId: '1', pageNumber: '1', xPosition: '100', yPosition: '600' },
+                { anchorString: '/sn1/' },
+              ],
+              textTabs: [{
+                documentId: '1',
+                pageNumber: '1',
+                xPosition: '100',
+                yPosition: '500',
+                tabLabel: 'smokeText',
+                value: TEXT_VALUE,
+              }],
+            },
+          }],
+        },
+      },
+    });
+    const id = created && created.envelopeId;
+    check(id, 'no envelopeId');
+    check(created.status === 'sent', 'status is not sent');
+    console.log('create with tabs: ok, sent');
+
+    step = 'list recipients with tabs';
+    const recipients = await envelopes.listRecipients(accountId, id, { includeTabs: 'true' });
+    const signers = (recipients && recipients.signers) || [];
+    check(signers.length === 1 && signers[0].recipientId === '1', 'not the one signer');
+    const tabs = signers[0].tabs || {};
+    check((tabs.signHereTabs || []).length === 2, 'not two signHere tabs');
+    check((tabs.textTabs || []).length === 1, 'not one text tab');
+    console.log('list recipients with tabs: ok, 2 signHere and 1 text tab');
+
+    step = 'list tabs';
+    const listed = await envelopes.listTabs(accountId, id, '1');
+    const anchored = ((listed && listed.signHereTabs) || []).filter((t) => t.anchorString === '/sn1/');
+    check(anchored.length === 1, 'not one anchor tab');
+    check(anchored[0].pageNumber && anchored[0].xPosition && anchored[0].yPosition,
+      'the anchor tab has no page or position');
+    console.log('list tabs: ok, the anchor tab is placed');
+
+    step = 'get form data';
+    const form = await envelopes.getFormData(accountId, id);
+    check(((form && form.formData) || []).some((item) => item.value === TEXT_VALUE),
+      'the text tab value is not in it');
+    console.log('get form data: ok');
+
+    step = 'get page image';
+    const answer = await envelopes.getDocumentPageImage(accountId, id, '1', '1');
+    if (typeof answer === 'string') {
+      // docusign-esign 8.5.0 asks axios for a stream only for application/pdf,
+      // so an image/png answer reaches us decoded as UTF-8 text: the first
+      // byte of the signature, 0x89, is not valid UTF-8 and comes back as
+      // U+FFFD. The rest of the signature is ASCII and checked as it is.
+      check(answer.length > PNG_TEXT_MAGIC.length && answer.startsWith(PNG_TEXT_MAGIC),
+        'not a PNG (as text)');
+      console.log('get page image: ok, a PNG (the SDK answers it as UTF-8 text)');
+    } else {
+      const image = bytesOf(answer);
+      check(image.length > PNG_MAGIC.length && image.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC),
+        'not a PNG');
+      console.log('get page image: ok, a PNG');
+    }
+  } catch (e) {
+    finish(`FAIL ${step}: ${e instanceof CheckFailed ? e.message : describe(e)}`, 1);
+  }
+}
+
 async function main() {
   const clientId = env('SMOKE_CLIENT_ID');
   const userId = env('SMOKE_USER_A_ID');
@@ -183,6 +311,7 @@ async function main() {
   api.setBasePath(REST_BASE);
   api.addDefaultHeader('Authorization', `Bearer ${token}`);
   await envelopeCalls(api, accountId);
+  await tabCalls(api, accountId);
   finish('PASS', 0);
 }
 

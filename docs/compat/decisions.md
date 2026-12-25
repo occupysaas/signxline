@@ -3,9 +3,6 @@
 Behaviors not specified by public documentation, and how signxline resolves
 them. Each entry: context, sources consulted, decision, rationale.
 
-D-0003 (tab default sizes) is reserved by design §16 for Plan 1.4b and is not
-yet written.
-
 From D-0100 on, IDs are taken from blocks, so parallel branches don't
 collide: Plan N.M owns D-0NM0 to D-0NM9. See
 [docs/paths/README.md](../paths/README.md#decision-ids).
@@ -85,6 +82,38 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   non-zero CropBox origin and /Rotate 180/270 are untested and are Plan 1.4
   test cases. If DocuSign uses the unrotated frame, only rotated pages are
   affected and the fix is local to Plan 1.4.
+
+## D-0003: Default tab sizes
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** A tab may be sent without a `width` or a `height`, and a
+  sign-here tab takes no size at all, only `scaleValue`. Placing a tab,
+  checking it against its page and drawing it (Plan 1.5) all need a size.
+  Sub-project 1 design §16 reserved this ID for the default sizes.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/concepts/tabs/` and
+  `…/esign101/concepts/tabs/fixed/`, read 2026-12-21: neither gives a
+  default size. `docusign/OpenAPI-Specifications` commit `858a3ae5`,
+  `esignature.rest.swagger-v2.1.json`, read 2026-12-21: `scaleValue` from
+  0.5 to 2.0, and the `fontSize` names `Size7` to `Size72`. Plan 1.4b
+  design §5.1 and §5.4.
+- **Decision:** Sizes are in pixels of 1/72 inch.
+  - `signHere`: 140 × 40, times `scaleValue`. A sent `width` or `height` is
+    not read, as the type takes `scaleValue` only.
+  - `initialHere`: 56 × 40, times `scaleValue`. A sent `width` and `height`
+    are scaled too.
+  - `checkbox` and each radio: 12 × 12. A radio's size is stored for Plan
+    1.5 and not answered (D-0145); a `radioGroup` has no size of its own.
+  - `note`: 200 × three line heights.
+  - Every other type (the text types, the types filled from the recipient
+    or at completion, `numerical` and `list`): 120 × one line height.
+  - The line height is `ceil(1.5 × fontSize)`, with a `fontSize` of 11 when
+    none is sent, so 17 pixels by default.
+  - A size times `scaleValue` is rounded once, half away from zero. A tab
+    made from a form field keeps the size of its widget (D-0147).
+- **Rationale:** The public pages give no sizes, so these are signxline's:
+  room for a signature or a line of text at the default font. They live in
+  one function in `signxline-core`, so a correction is local.
 
 ## D-0004: Recycle bin: moves, restore and purge
 
@@ -209,8 +238,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
-    create reads it, D-0171) and `envelopeIdStamping` (until Plan 1.4b). The log names the field, never its value, once per account
-    and field in each process. A process remembers at most 10 000 such
+    create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
+    documents (a create and a draft's `PUT` store it, D-0149). The log names
+    the field, never its value, once per account and field in each process. A process remembers at most 10 000 such
     pairs; after that it logs no new ones.
   - **Looked at and ignored.** Leaving these out changes none of the three:
     `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`,
@@ -225,7 +255,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     description says that a request may set `delegatedBy`, `delegatedTo`,
     `isSignatureProviderEnvelope`, `documentTemplateId`
     or `bulkSendV2Recipient`.
-  - **Ignored without a log:** tabs (until Plan 1.4b) and unknown fields;
+  - **Ignored without a log:** unknown fields (tabs are read since Plan
+    1.4b, D-0145);
     `include` values other than `recipients`, `documents` and
     `custom_fields`; `customFields` in a `PUT` of an envelope, and its
     `advanced_update` and `recycle_on_void`; `resend_envelope` and
@@ -1007,6 +1038,691 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   put tabs off the image. Rewriting a file breaks its signatures anyway, and a
   signature that is left in it would look valid to a reader who doesn't check.
 
+## D-0145: The tab model where the docs are silent
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** Plan 1.4b stores tabs, places them, answers them, and reads
+  them back as form data. The spec file and the public pages name the
+  fields, but leave open which of them signxline must honour, how values
+  are written, who may hold tabs and when they may change.
+- **Sources:**
+  - `docusign/OpenAPI-Specifications` commit `858a3ae5`,
+    `esignature.rest.swagger-v2.1.json` ("the spec file"), read 2026-12-21:
+    the definitions `tabs`, `EnvelopeRecipientTabs`, `EnvelopeDocumentTabs`,
+    the 18 tab definitions, `radio`, `listItem`, `localePolicyTab` and
+    `document`. Among them: `senderRequired`, which makes filling the tab a
+    duty of the sender before the send; `applyAnchorTabs`, which it only
+    describes as reserved for DocuSign; `include_anchor_tab_locations`,
+    false by default, which when true adds the tabs with anchor
+    properties; `page_numbers`, described both as page GUIDs and, in its
+    example and note, as single page numbers; and the note of the tab
+    update that changing a tab with `templateLocked` set is an error. Read
+    again 2026-12-24 for form data: the operation `FormData_GetFormData`
+    and the definitions `envelopeFormData`, `recipientFormData`,
+    `formDataItem` and `prefillFormData`; it lists `created` among the
+    statuses that answer carries.
+  - developers.docusign.com
+    `/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/`, the
+    index page of the group, read 2026-12-21: tabs belong to signers and
+    in-person signers; nine types (sign here, initial here, date signed,
+    full, first and last name, email address, company, title) have values
+    that cannot be set; on lists, its table of types and its table of
+    properties disagree.
+  - The reference pages `…/enveloperecipienttabs/list/`, `…/create/`,
+    `…/update/`, `…/delete/` and `…/envelopedocumenttabs/get/`, the first
+    part of each read 2026-12-21 and the rest 2026-12-23: the list page's
+    `include_anchor_tab_locations` and `include_metadata`; positions are
+    integers at 72 DPI and `tabLabel` has at most 500 characters; some
+    anchor fields can be set in a `POST` only; the update answers `200`
+    with an `errorDetails` per failed item, works on drafts, and on an
+    envelope in process only for recipients whose status is `created`,
+    other changes going through a correction flow; the delete works on
+    drafts; the document's tabs take `page_numbers` as single page numbers.
+  - `…/esign101/concepts/tabs/number-fields/`, read 2026-12-21: the number
+    and currency formats, an example stored value with thousands
+    separators, the default U.S. value with `useLongCurrencyFormat`, the
+    example of the `fr` culture, and that a pair of formats with different
+    separators is an error. Without a policy the sender's own locale
+    policy applies.
+  - `…/reference/envelopes/envelopeformdata/get/`, read 2026-12-24: the
+    operation returns the envelope's tab data, for envelopes in process,
+    completed or cancelled, to their sender and to callers they are shared
+    with, and to a full admin who is a recipient, when an account setting
+    lets senders download form data. It is silent on which tabs are
+    included and how check box, radio or list values are written. The
+    how-to page it links, `/docs/esign-rest-api/how-to/get-envelope-tab-values/`,
+    read 2026-12-24, shows an answer whose `formData` lists are empty, so it
+    settles none of these points.
+  - developers.docusign.com `/platform/webhooks/connect/`, the JSON SIM
+    event model, read 2026-12-22 (D-0170); Plan 1.7 design §7.3.
+  - Plan 1.4b design §4, §5, §5.8 and §9.6. The maintainer's answer on #6,
+    2026-12-24 (question 1: 1.4b adds form data and answers the values as
+    stored).
+- **Decision:**
+  - **Types and fields.** The 18 types of design §5.1 are stored. Every
+    other list of the spec file's `tabs` definition, and `tabGroups`, is
+    refused when it is not empty, with `NOT_IMPLEMENTED_IN_THIS_RELEASE`
+    naming the list, and so is a non-empty `documents[].tabs`. Fields that
+    only change how a tab looks or is navigated (`italic`, `underline`,
+    `fontColor`, `caption`, `disableAutoSize`, `templateLocked`,
+    `templateRequired`, the `…Metadata` objects,
+    `anchorTabProcessorVersion`, `source`, `status`) are accepted and
+    ignored. Fields that would change what is signed or who may fill a
+    tab are refused when their value asks for something, naming the
+    field: `conditionalParentLabel`, `conditionalParentValue`, `shared`,
+    `requireAll`, `requireInitialOnSharedChange`, `shareToRecipients`,
+    `concealValueOnDocument`, `validationPattern`, `validationMessage`,
+    `tabGroupLabels`, `customTabId`, `mergeField`, `formula`,
+    `handDrawRequired`, `isSealSignTab`, `stampType` other than
+    `signature`, `anchorTabScope`, and `senderRequired` when true. A false
+    `senderRequired` is accepted: signxline does not enforce that the
+    sender fills a tab before the send. `documents[].applyAnchorTabs` is
+    accepted and ignored when absent or true (`true`, or `"true"` in any
+    case), as anchors are always applied; any other value is refused,
+    naming it, on `POST /envelopes` and `PUT …/documents`, because no
+    permitted source says what `false` asks.
+  - **`name`, `tooltip` and text without a limit.** `name` and `tooltip` are
+    stored for every type and answered where the type's definition declares
+    them. They, a radio group's `groupName` and a list item's `text` have no
+    length limit beyond the cap on the request body. A `radioGroup`'s
+    `tooltip` is accepted, ignored, logged once per account and process as
+    `radioGroupTabs.tooltip`, and not answered: signxline keeps no property
+    of a group beyond its `groupName` and `documentId`.
+  - **Positions.** `pageNumber`, `xPosition` and `yPosition` are integers,
+    the page at least 1 and the positions at least 0. A tab's top-left
+    corner is on its page when `0 ≤ x < width` and `0 ≤ y < height`, in
+    whole pixels after rounding, against the page's displayed size in
+    points. A tab with both an anchor and a position is placed by the
+    anchor, and its position fields are ignored. Once a document's pages
+    are stored, every added or moved tab is checked against them at once;
+    before that, at the next preparation. After the send, a tab moved onto
+    a document without stored pages, or given such a `documentId`, opens
+    that document first, inline, and is then checked against the pages
+    stored.
+  - **Sizes.** `width` and `height` from 1 to 10,000, `scaleValue` from 0.5
+    to 2.0; defaults are D-0003's. The limit applies to the size sent, so
+    a size times `scaleValue` may pass 10,000.
+  - **Who holds tabs, and when.** Signers only: tabs on a carbon copy fail
+    that recipient with `INVALID_REQUEST_PARAMETER`, and on a certified
+    delivery they are an unknown field and ignored. On a draft that is not
+    in the recycle bin tabs may always change. After the send, `POST`,
+    `PUT` and `DELETE …/tabs` change only the tabs of a recipient who is
+    still `created`, as the update page allows, so this is narrower than
+    D-0133 for recipients. Otherwise `ENVELOPE_INVALID_STATUS`: on the
+    whole call when the envelope's status is the cause, on the item when
+    the recipient's is.
+  - **Recipients added after the send.** The tabs of a recipient that
+    `POST …/recipients` adds are placed at once, as `POST …/tabs` places
+    them, when the recipient is still `created` after its own add. One that
+    routing reaches at once (D-0133) is not, and its tabs fail the item
+    with `ENVELOPE_INVALID_STATUS`.
+  - **Tabs in a `PUT …/recipients` item** are added to the recipient's, as a
+    `POST …/tabs` would, and replace none. A tab whose `tabId` the recipient
+    holds (a tab, or an unplaced anchor source answered under that ID), and
+    a group whose `groupName` and `documentId` it holds when every radio of
+    the item carries a `tabId` of that group, are left as they are, neither
+    added nor changed; a `tabId` counts as held in the form the server
+    answers it, in any case. So an echo of a recipient read with
+    `include_tabs=true` stores no tab twice and, after the send, fails no
+    item that D-0133 allows. After the send, tabs left to add for a
+    recipient who is no longer `created` fail the item with
+    `ENVELOPE_INVALID_STATUS`; an item whose tabs are all left out does not
+    fail for them.
+  - **A document deleted from a draft** deletes its fixed tabs. A replaced
+    document keeps them, and the next preparation checks them against the
+    new pages.
+  - **Values.** The values of the nine types the index page marks are
+    ignored when sent; the signer and the completion fill them. A sender
+    may pre-select a list item (`listItems[].selected`), as the spec file's
+    `listItem` allows, although the index page contradicts itself on lists.
+    A list's `value` is answered as its selected item's `value`, and a sent
+    `value` is ignored. A `numberTabs` value is a decimal number, an
+    `emailTabs` value an address of the shape recipients have.
+  - **`numericalTabs`.**
+    - `numericalValue` is an optional `-`, digits either plain or in comma
+      groups of three, and an optional `.` with one or two digits. It is
+      answered with comma groups and two decimals (`-50,000.00`), whatever
+      the locale. A tab without an amount answers no `numericalValue` in
+      the tab reads, a `value` of `""`, and in form data a
+      `numericalValue` and `originalNumericalValue` of `""`.
+    - The bounds default to -999,999,999.99 and 999,999,999.99 and may not
+      pass them; a `minNumericalValue` above the `maxNumericalValue`, or an
+      amount outside the bounds, is `INVALID_REQUEST_PARAMETER` on the tab.
+      `validationType` is `number` or `currency`, in any case, `number` by
+      default.
+    - The `value` is computed and answered; a sent one is ignored. The
+      format names of the spec file are implemented as they spell their
+      layout. Two formats agree when each separator is the same in both
+      where both name one; a format without a decimal part agrees with
+      either. A pair that does not agree is refused, also when one of the
+      two comes from the culture. Where the spec file's example text
+      differs from the name, the name decides. A `number` value uses the
+      separators and the sign style of the formats in force, without the
+      symbol.
+    - `cultureName` is matched in any case. Only `fr` selects the `fr` row
+      (`1 234 567.89 €`, `-1 234 567.89 €`, `EUR`), taken from the page's
+      example. Every other culture, and none, uses the `en` row
+      (`$1,234,567.89`, `($1,234,567.89)`, `USD`), built from the page's
+      default U.S. value; the spec file's example puts a space after the
+      symbol, and the row follows the page. `en` also stands in for the
+      sender's own locale policy, as signxline has no user settings.
+    - The currency symbol of `USD`, `EUR`, `GBP` and `JPY` is `$`, `€`, `£`
+      and `¥`; any other code the spec file lists is written as its three
+      letters, and a code it does not list is refused.
+      `useLongCurrencyFormat` adds a space and the code, on a `currency`
+      tab only.
+  - **Limits.** At most 1000 tab items a request (D-0006), 10,000 tabs an
+    envelope counting every anchor match, radio and transformed field (one
+    more is `INVALID_REQUEST_PARAMETER`, on the call or, in preparation, on
+    the document that would add it), 4000 bytes a `value`, 500 characters a
+    `tabLabel`, and 1000 list items or radios a tab.
+  - **Request bodies.** No existing operation's body limit changes: tabs
+    sent in a create or a recipients call fit in its limit, or the call is
+    `413` `REQUEST_TOO_LARGE`. The three tab writes take up to 8 MiB
+    (`TABS_BODY_LIMIT`, no more than the API's body limit), as 1000 tabs
+    with long values do not fit in 1 MiB. A larger set of tabs is sent
+    through `…/tabs`.
+  - **Reads.** Each tab answers only the properties its type's definition
+    declares, `tabLabel` being the type's name when none was sent and
+    `status` `active`. A `radioGroup` answers its `groupName`, recipient,
+    `documentId`, `tabType` and `radios`, but not the `tooltip` or `value`
+    its definition declares; the selection is answered on the radios. Radio
+    sizes are stored and not answered. `include_anchor_tab_locations` and
+    `include_metadata` are accepted and ignored, on
+    `GET /envelopes/{envelopeId}` too: every tab is always answered, those
+    with anchor properties included, although the list page and the spec
+    file leave those out by default. `include=tabs` without `recipients`
+    changes nothing, as tabs are answered inside their recipient. An anchor
+    tab not placed yet is answered once, with its source's `tabId` and
+    anchor fields and without a document, page or position; a `deleted`
+    source is not answered. `page_numbers` is a comma list of page numbers,
+    as the document-tabs page and the spec file's example have it (its
+    description also speaks of page GUIDs); anything else is
+    `INVALID_REQUEST_PARAMETER`. It filters radios by their own page and
+    leaves out a group none of whose radios is left.
+  - **Order**, as the definitions fix none: the lists in the order of
+    design §5.1 (`TabType` in `signxline-core`); within a list, tabs in
+    the order they were stored, then a type's unplaced anchor sources by
+    `tabId`; in a group, its unplaced anchored radios after its placed
+    ones. Every tab read and form data use it.
+  - **Radio groups.** A `radioGroup` needs a `documentId`, also when its
+    radios are anchored; its radios lie on that document. In `PUT` and
+    `DELETE` a group is named by `groupName` and `documentId`, compared
+    byte for byte, and a radio by its `tabId`; `PUT` changes neither of
+    the two. A second group with the same pair on one recipient is refused
+    with `INVALID_REQUEST_PARAMETER` on the item, on a create, on
+    `POST …/tabs` and on `POST` and `PUT …/recipients`. A group item without
+    radios is refused for the whole call. A group the recipient does not
+    hold is `TAB_DOES_NOT_EXIST` (D-0149), and so is a radio the named
+    group does not hold, on that radio. A group's errors are answered on
+    each of its radios, as `radioGroup` has no `errorDetails`. A `DELETE`
+    of a group item deletes the radios it lists; the group goes when the
+    caller deletes its last radio and no anchor source of its radios is
+    `pending` or `placed`. A document change keeps the group for its radios
+    to be placed again; deleting its document deletes it with its radios'
+    sources. A group's `value` is accepted only when empty or equal to the
+    `value` of the radio it selects, else `INVALID_REQUEST_PARAMETER` on
+    the item, and it is not answered.
+  - **Changing tabs.** `PUT` changes a tab named by its `tabId` in the list
+    of its type; it changes neither `tabId`, `recipientId` nor the anchor
+    fields, which are ignored, as the update page lets some of them be set
+    in a `POST` only. An unplaced anchor tab is changed or deleted through
+    its source's `tabId`. Nothing is held back by `templateLocked`: it is
+    ignored when sent, so no stored tab has it set, and the update note on
+    it has nothing to apply to.
+  - **`anchorMatchWholeWord`** is off by default, as D-0141 decides where
+    the documentation contradicts itself.
+  - **Form data** (`GET …/form_data`):
+    - Answered in every state in which `GET /envelopes/{envelopeId}`
+      answers the envelope, a draft before its preparation included, as
+      the spec file lists `created` among the statuses. Every caller whom
+      D-0130 lets see the envelope may read it, its sender or any admin of
+      the account. The reference page names the sender, callers the
+      envelope is shared with and full admins who are its recipients, and
+      asks for an account setting for downloading form data; signxline has
+      neither the setting nor sharing.
+    - `recipientFormData` holds one item per recipient, in the order
+      `GET …/recipients` answers them. Its `formData` holds one item per
+      tab as `GET …/recipients/{recipientId}/tabs` answers it, in the order
+      above: an unplaced anchor source once, each placed match as its own
+      item, and neither a `deleted` source nor a dropped anchor. A
+      recipient without tabs has an empty list.
+    - An item's `name` is the tab's `tabLabel` as stored, a radio group's
+      its `groupName`. Its `value` and `originalValue` are both the stored
+      value, until Plan 1.5 keeps what a signer enters: a check box
+      `"true"` or `"false"`, a radio group its selected radio's `value`, a
+      list its selected item's `value`, also in `listSelectedValue`, and
+      `""` when nothing is stored or selected and for the nine types whose
+      value cannot be set. `numericalValue` and `originalNumericalValue`
+      appear on numerical tabs only.
+    - The envelope's `formData` holds the items of every recipient, one
+      recipient after the other in the same order.
+    - `prefillFormData` is never answered, as prefill tabs are refused.
+      `errorDetails` is never set on an item. `SentTime`, `DeliveredTime`,
+      `SignedTime` and `DeclinedTime` come only from the times signxline
+      stores, so the last three are missing until Plan 1.5 records them.
+    - The pages are silent on all of these points, except the statuses
+      above.
+  - **Tabs in Connect messages.** `includeData` `tabs` puts each signer's
+    tabs into the recipients of the message's summary, as
+    `GET /envelopes/{envelopeId}?include=recipients,tabs` answers them; a
+    signer without tabs gets an empty `tabs` object, and other recipients
+    get none. `recipients` alone puts no tabs into a message, also when
+    another receiver's summary of the same event holds them. The tabs are
+    read in the transaction of the event.
+  - **Tabs too large for a summary.** The summary stored for an event is
+    kept whole when it fits into the bound D-0175 sets for a stored summary
+    (2 MiB). Else it is stored without the recipients' `tabs`, and the
+    messages of receivers that asked for tabs say so with
+    `data.tabsOmitted` `true`, signxline's own flag beside D-0175's; a
+    receiver that asked for other parts keeps its summary. Only when it
+    does not fit without its tabs either does D-0175 hold: no summary is
+    stored, and the messages say `data.summaryOmitted`. That bound is fixed
+    and separate from `connect.max_payload_bytes` (at least 64 KiB,
+    D-0175), which applies later, when each message is built: the
+    documents' bytes go first, then the whole summary, tabs included.
+    `tabsOmitted` is written into `data` like D-0175's flags, so it counts
+    toward that size, and it is never set beside `summaryOmitted` or in a
+    message without a summary. A receiver that asked for tabs only after
+    the event also gets it when the stored summary lacks them.
+- **Rationale:** Every field that would change what is signed or who fills
+  it is either honoured or refused by name, never dropped. Where the pages
+  contradict each other or are silent, signxline takes the reading that is
+  documented somewhere and keeps one rule for every path that reads tabs,
+  so a client sees the same tab whichever operation it uses.
+
+## D-0146: Anchors
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** Anchor tabs are placed where a text occurs in the documents.
+  The public pages say every occurrence places a tab and that a missing
+  anchor is an error, but not how alignment, units, limits or changes of a
+  draft's documents work.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/concepts/tabs/auto-place/`, read
+  2026-12-21: offsets, units and alignment; every occurrence places a tab;
+  an anchor that is not found returns an error; hidden anchor text is
+  recommended; the offset of a right-aligned tab is measured from the
+  anchor's right edge. It names no limits and no error code. The spec file
+  (`docusign/OpenAPI-Specifications` commit `858a3ae5`), read 2026-12-21:
+  the anchor fields, `anchorUnits` without `points`, and a right-aligned
+  tab's left side lined up with the last character. D-0141 for matching;
+  Plan 1.4 design §6.4 and §13; Plan 1.4b design §6.
+- **Decision:**
+  - **Search.** Every document of the envelope is searched, in document
+    order, and every match places a tab. A `documentId` sent with an anchor
+    tab must name a document of the envelope but does not limit the search.
+    The one exception: the anchored radios of a `radioGroup` are searched
+    and placed in the group's `documentId` only.
+  - **Queries.** A query is the trimmed anchor string with its three
+    matching flags; tabs with the same query share its matches. Strings
+    that differ only in case are separate queries, also when matching
+    ignores case, and each counts toward the limit below.
+  - **Position.** `left` (the default) starts at the anchor's first glyph,
+    `right` at the right edge of its last glyph, which follows the auto-place
+    page. `points` is accepted as a synonym of `pixels`, both being 1/72
+    inch; `inches`, `mms` and `cms` are converted, and any other unit is
+    `INVALID_REQUEST_PARAMETER` on the item. Decimal and negative
+    offsets are allowed, and the result is rounded once, half away from
+    zero. A match whose tab's top-left corner falls off its page fails the
+    document, as a fixed tab would.
+  - **Limits.** An `anchorString` has at most 200 characters after trimming
+    and may not be empty; an envelope has at most 100 distinct queries; one
+    anchor tab places at most 1000 tabs, counted across all documents. The
+    first two are checked on the request, the third in preparation, on the
+    document where the 1001st match falls.
+  - **Not found.** Whether an anchor was found is decided per tab, within
+    the documents it searches. A tab not found fails the preparation with
+    `ANCHOR_TAB_STRING_NOT_FOUND` (D-0149), naming its group's document for
+    an anchored radio and the envelope's first document otherwise, unless
+    it has `anchorIgnoreIfNotPresent`; such a tab is dropped and not
+    answered. This differs from deciding per query only when an anchored
+    radio shares its query with a tab that searches other documents (a tab
+    of another kind, or a radio of a group on another document): the radio
+    may be found nowhere in its group's document while the other tab is
+    found elsewhere. A document
+    whose text cannot be searched fails with
+    `ANCHOR_TAG_PROCESSING_FAILURE`.
+  - **Sources and placed tabs.** An anchor tab as sent is kept as its
+    source. Its first match keeps the source's `tabId`; each further match
+    is a new tab with its own `tabId`.
+  - **A placed tab that is moved** is detached from its source and stays a
+    fixed tab. When that tab holds its source's `tabId`, the source takes a
+    new one in the same write, and its other placed tabs follow it, so no
+    detached tab shares an ID with a source.
+  - **A source whose last placed tab the caller deleted**, or that the
+    caller deleted while it was pending, is `deleted` and never placed
+    again. Detaching a tab deletes no source.
+  - **When a draft's documents change** (a document added, replaced or
+    deleted), every tab an anchor placed is deleted and every source that
+    is not `deleted` is pending again, so the next preparation searches the
+    new documents. Changes to the second and later matches are lost, and
+    they get new `tabId`s; the first match takes its source's `tabId`. Once
+    the envelope is sent, documents cannot change and no preparation moves
+    a placed tab.
+- **Rationale:** The auto-place page is followed where it speaks: every
+  occurrence, and the right edge for right alignment, where the spec file's
+  wording is less exact. The limits bound the cost of a search, which grows
+  with the length of the text times that of the anchor; the worker's limits
+  bound the rest. Placing again after a document change is the only way the
+  tabs can match the new text.
+
+## D-0147: `transformPdfFields`
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** With `transformPdfFields`, a PDF's form fields become tabs.
+  The public page describes how a field's name picks the tab type and how
+  its properties map, but not case, collisions, the recipient when the
+  public page and the design differ, or what happens when a draft changes.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/concepts/tabs/pdf-transform/`, read
+  2026-12-21: name fragments after the prefixes,
+  written `Docusign` (older material `DocuSign`) and `eSign`; the property
+  mapping; `assignTabsToRecipientId` defaulting to 1; `tabLabel` matching
+  that counts case; a field without a fragment becoming a data field. It
+  does not say whether the prefixes count case. The spec file
+  (`docusign/OpenAPI-Specifications` commit `858a3ae5`), read 2026-12-21:
+  `document.transformPdfFields` and `assignTabsToRecipientId`.
+  `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read 2026-12-21: `UNABLE_TO_LOAD_DOCUMENT` for processing that would
+  break an existing signature. Sub-project 1 design §7 (the first signer;
+  a working copy for every PDF); D-0144. The maintainer's answers on #6,
+  2026-12-24: fields of types signxline does not offer fail the document,
+  and a field without a fragment follows the page (question 5); the page's
+  recipient first, then the design's (question 6).
+- **Decision:**
+  - **Type.** A name that contains, anywhere, a fragment right after
+    `Docusign` or `eSign` gives that type, the longest fragment winning.
+    `Docusign` and the fragment are compared without regard to case;
+    `eSign` only exactly in that case, since without regard to case it
+    occurs in everyday words such as `DesignDate` or `ResignNumber`.
+  - **No fragment:** a `text` tab, whatever the field's kind. Push buttons
+    and hidden fields make no tab. `IgnoreTransform` makes none either, and
+    wins over a `tabLabel` match: such a field gives no value to a sender's
+    tab.
+  - **Types outside the 18** (`EnvelopeID`, `SSN`, `ZIP5`, approve,
+    decline, view, attachments) fail the document with
+    `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming the tab type.
+  - **Properties**, as the page maps them: the name to `tabLabel` (the
+    type's name for a widget without one), the tooltip to `name`, read-only
+    to `locked`, required to `required`, and the maximum length to
+    `maxLength`. The field's current value, when it has one, wins over its
+    default value; a check box or radio sets `selected`. A radio group's
+    tooltip is dropped (D-0145).
+  - **`tabLabel` matching.** A field whose name equals, in its exact case,
+    the `tabLabel` of one of the sender's tabs (fixed tabs and anchor
+    sources; transformed tabs are not the sender's) makes no tab. Its value
+    is untrusted document text and is never stored without the check a
+    sent value gets. The first rule that applies decides:
+    - two or more of the sender's tabs carry the label: the document fails
+      with `INVALID_REQUEST_PARAMETER`;
+    - the tab's type takes no value from the sender (the nine of D-0145,
+      `numerical`, `checkbox` and `radioGroup`): the document fails the
+      same way;
+    - the sender gave the tab a value, or selected a list item: the
+      field's value is not used;
+    - the field has no value: nothing is written;
+    - otherwise the value must pass the check a sent value of that type
+      gets (a list's must be the `value` of one of its items, which is
+      then selected); if it fails, the document fails, the message naming
+      the document and never the field.
+  - **Conflicting values.** Two widgets of one name that give a sender's
+    tab different values fail the document, as nothing says which one the
+    tab takes, and so do two documents that would give one sender's tab two
+    values (the later document fails).
+  - **Recipient.** Every other transformed tab goes to the document's
+    `assignTabsToRecipientId`, else recipient 1. That recipient must be a
+    signer; if recipient 1 does not exist or is not a signer, the first
+    signer by routing order and then `recipientId`. An
+    `assignTabsToRecipientId` that names no signer, or an envelope without
+    a signer, fails the document with `INVALID_REQUEST_PARAMETER`.
+  - **Groups and lists.** Radio buttons with the `Radio` fragment that
+    share a name make one group, each radio valued by its on-state. A
+    transform that would give a recipient two radio groups with the same
+    `groupName` and `documentId` fails its document. A list field becomes a
+    `list` whose items are the field's options; a value that is not among
+    them selects nothing and is lost.
+  - **Widgets.** A transformed tab keeps its widget's position and size,
+    rounded, and is checked as a sent tab is: a widget whose size rounds to
+    0 or more than 10,000 pixels, or whose top-left corner is not on its
+    page (also slightly off it), fails the whole document with
+    `INVALID_REQUEST_PARAMETER`.
+  - **Signed documents** are refused with `UNABLE_TO_LOAD_DOCUMENT`,
+    whatever a later call of the same worker request answers.
+  - **Working copy.** Only a transformed document gets a working copy, kept
+    beside the original; for every other document the original is the
+    working copy, as 1.4b changes nothing in it (sub-project 1 design §7
+    asks one for every PDF). A transform always reads the original. A
+    document transformed again loses its earlier working copy, the images
+    cached of it and its transformed tabs in the same write that stores the
+    new ones.
+  - **Made again.** On a draft, the transformed tabs are made again when
+    the documents or the recipients change (a recipient added or deleted,
+    or its `routingOrder` changed; a recipient change deletes them at
+    once), and whenever a tab that did not come from a transform is added
+    or deleted or its `tabLabel` or `value` changes. The caller's own
+    changes to transformed tabs clear nothing: they last until such a
+    remake, are then lost, and the tabs get new `tabId`s. A moved
+    transformed tab stays transformed and is remade like the others. After
+    the send, a recipient's transformed tabs stay with it.
+  - **Drafts from before Plan 1.4b.** Plan 1.3 kept the flag for the
+    envelope only, so which documents asked is lost. Their documents' new
+    flag is false; a draft whose envelope flag is set and that has a
+    document is blocked until its documents change (D-0149). A sent
+    envelope keeps its forms as they are.
+- **Rationale:** The public page is followed where it speaks, as the
+  maintainer chose. Comparing `eSign` in any case would turn ordinary field
+  names into typed tabs that then fail on their values. A form field's text
+  is checked like anything a caller sends, because it is untrusted. A
+  widget of zero size, or one slightly off its page, fails the whole
+  document like any other tab (design §5.3, §5.4); skipping data fields of
+  zero area, which show nothing, was considered and is left to the
+  maintainer.
+
+## D-0148: Page images
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** Two operations serve a document's pages: one image, or a
+  window of pages with their sizes. Their pages leave the format, the
+  range of some parameters and the meaning of `imageBytes` open.
+- **Sources:** The spec file (`docusign/OpenAPI-Specifications` commit
+  `858a3ae5`), read 2026-12-21: `Pages_GetPageImages` (`dpi` 1 to 310,
+  default 94; `nocache`, true by default; `show_changes`; `max_width`,
+  `max_height`), `Pages_GetPageImage` (only `image/png`), and the
+  definitions `page` (with an `errorDetails`, and `imageBytes` described as
+  a number of bytes) and `pageImages`. developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/envelopes/getpageimages/` and
+  `…/getpageimage/`, the first part read 2026-12-21 and the rest
+  2026-12-23: the same range and default for the list only, `start_position`
+  offering `thumbnail` without saying what it returns, `prefer_svg`, and
+  `max_width` and `max_height` recalculating the DPI. The troubleshooting
+  page `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read 2026-12-21: `PAGE_IMAGE_NOT_FOUND`. Sub-project 1 design §7 (WebP
+  with a PNG fallback; the three widths); Plan 1.4 design §2 and §7; Plan
+  1.4b design §8. The maintainer's answers on #6, 2026-12-24: PNG only
+  (question 2), and the base64 image in `imageBytes`, kept here as an
+  inference (question 8).
+- **Decision:**
+  - **Format.** PNG only; WebP comes with Plan 1.5 (Plan 1.4 design §2 and
+    §7 had given it to 1.4b). `prefer_svg` is ignored, on both operations.
+  - **Size.** `dpi` is an integer from 1 to 310, default 94, as documented
+    for `Pages_GetPageImages`, and the same for `Pages_GetPageImage`, whose
+    page gives neither. `max_width` and `max_height` (integers of at least
+    1) lower the scale until the image fits. The library's limit (8192
+    pixels a side, 32 million pixels) lowers it further instead of failing.
+    When the library's rounding still passes a limit, the scale is lowered
+    again, one pixel of the larger side at a time, until the image fits.
+  - **`GET …/pages`** reads `dpi`, `max_width` and `max_height` as the
+    single image does, then lowers each image further, to at most 1600
+    pixels wide and 4 million pixels. Its `dpi`, `width` and `height` are
+    those of the image sent. `imageBytes` carries the image in base64: the
+    spec file and the reference page call the field a number of bytes,
+    while the operation returns images, so this is an inference, which the
+    maintainer agreed to. A window has at most 10 pages (`count`, default
+    10) and 16 MiB of images before base64; it ends before the page that
+    would pass that, but its first page is always sent. `start_position` is
+    a page index from 0, and `thumbnail` is `INVALID_REQUEST_PARAMETER`.
+    `nextUri` and `previousUri` are relative, as 1.3's `uri`s are, and carry
+    `start_position` and `count`. `nocache` and `show_changes` are ignored,
+    as the cache is never stale. The `page` definition allows an
+    `errorDetails` on each page; signxline sets none, as the call answers
+    whole or fails: when the document cannot be opened, or any page of the
+    window fails or passes a worker limit, it answers `PAGE_IMAGE_NOT_FOUND`
+    and no page.
+  - **`pageId`s** are GUIDs, stored with the page list by the first read
+    or the preparation that opens the document, and kept until the document
+    is sent again or deleted. A read whose opened document was replaced
+    meanwhile, or got a working copy, opens the current one once more, and
+    fails with `PAGE_IMAGE_NOT_FOUND` if that changed too.
+  - **`{pageNumber}`** of `0` or past the last page is
+    `PAGE_IMAGE_NOT_FOUND`, and so is a render of the page that fails or
+    passes a worker limit. One that is not a decimal integer (`a`, `-1`,
+    `1.5`) is `INVALID_REQUEST_PARAMETER`. `show_changes` is ignored here
+    too. On both operations, a document that is not a PDF yet (Plan 1.7
+    converts it at the send) is `PAGE_IMAGE_NOT_FOUND`.
+  - **Cache.** Images are cached only for the three widths of sub-project 1
+    design §7 and the default, keyed by the bytes that were rendered (the
+    working copy, or the original), the page and the width. A working copy
+    or a replaced document therefore makes every older image unreachable
+    at once, and no read can meet a stale one.
+  - **Slots.** Page requests have worker slots of their own. One that finds
+    no free slot within its wall-clock limit is `503` with `Retry-After: 5`
+    and no body.
+- **Rationale:** PNG is the only type the spec file lists for the image.
+  Lowering the size instead of failing still answers a giant page, and the
+  caps bound the memory one answer holds.
+
+## D-0149: The render worker, preparation and its errors
+
+- **Status:** Decided (Plan 1.4b).
+- **Context:** Every PDF is parsed in a child process that a hostile file
+  cannot use to take the server down. Preparation opens, searches and
+  checks the documents before a send. The public pages list some of the
+  errors this can give, but not all, and say nothing of limits.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/error-codes/` and
+  `…/troubleshooting-common-errors/`, read 2026-12-21: statuses, and
+  `ANCHOR_TAG_PROCESSING_FAILURE`, `PAGE_IMAGE_NOT_FOUND`,
+  `PDF_VALIDATION_FAILED` and `UNABLE_TO_LOAD_DOCUMENT`.
+  `/docs/esign-rest-api/esign101/concepts/tabs/auto-place/`, read
+  2026-12-21: an anchor that is not found is an error, without a code.
+  Issues #6 and #8 of DocuSign's MIT-licensed
+  `docusign/sample-app-emr-java`
+  (https://github.com/docusign/sample-app-emr-java/issues/6 and
+  …/issues/8, read 2026-12-24): the code `ANCHOR_TAB_STRING_NOT_FOUND` with
+  status `400`, which a DocuSign member explains as the anchor string not
+  being in the document. The spec file (`docusign/OpenAPI-Specifications`
+  commit `858a3ae5`), read 2026-12-21: `envelope` has no `errorDetails`;
+  `envelopeIdStamping`. Sub-project 1 design §6.2 (a send prepares again);
+  Plan 1.4 design §3.5 and §13; D-0142; Linux `setrlimit(2)` and
+  `prctl(2)`; Plan 1.4b design §9 to §11. The maintainer's answers on #6,
+  2026-12-24: the anchor code and its source (question 4), and the
+  refusal to start where memory cannot be limited (question 7).
+- **Decision:**
+  - **Errors.** `PDF_VALIDATION_FAILED` for a file that cannot be opened or
+    checked, and for a worker limit, an abort, an oversized reply or a
+    crash while opening or checking it; `UNABLE_TO_LOAD_DOCUMENT` for a
+    signed document with `transformPdfFields` (D-0147) and, as in Plan 1.3,
+    a preparation past the send budget; `ANCHOR_TAG_PROCESSING_FAILURE` when
+    a document's anchor search fails or passes a limit; too many matches
+    or form fields are `INVALID_REQUEST_PARAMETER`, as the tab limit is;
+    `PAGE_IMAGE_NOT_FOUND` for page images (D-0148). Oversized replies and
+    aborts count as the document's fault, not the server's. A library error
+    the worker does not know counts as an internal error of the file.
+  - **`ANCHOR_TAB_STRING_NOT_FOUND`**, status `400`, for an anchor that is
+    not found (D-0146). The auto-place page documents the error but not its
+    code. The code and its status are taken from issues #6 and #8 of
+    `docusign/sample-app-emr-java`, where a DocuSign member explains its
+    meaning; only the code, its status and its meaning are taken, and the
+    message is signxline's own words. The maintainer chose this code and
+    accepted the text of those issues as its source (on #6, 2026-12-24).
+  - **`TAB_DOES_NOT_EXIST`** is signxline's own code: a `PUT` or `DELETE`
+    of a `tabId`, or of a radio group's `groupName` and `documentId`, that
+    the recipient does not hold, or of a radio the named group does not
+    hold (on that radio). Its message names the item by its path in the
+    request.
+  - **Signals.** `Limit(Cpu)` only on `SIGXCPU`. A `SIGKILL` the parent did
+    not send is a crash, also the kernel's at the hard CPU limit, which a
+    child that inherited `SIGXCPU` ignored or blocked runs on to; the
+    parent does not read the child's CPU time to tell them apart. A crash
+    is the document's fault too.
+  - **Stored errors.** A preparation error is stored only when it names a
+    document (its code and `documentId` are both set, a `CHECK` of the
+    migration), and is answered in that document's `errorDetails` only, as
+    the spec file's `envelope` has none. The next change clears it.
+  - **The job of a draft.** Every write of a draft that leaves work
+    unprepared (a document without a mark of this build, or a pending
+    anchor source) and has no stored error or block enqueues the
+    `prepare_envelope` job at its new version; a write that stores an error
+    enqueues none. The job prepares at that version and ends when another
+    write won meanwhile. An error of the document is stored by a write at
+    the job's version, which raises the version like any write and adds one
+    `prepare` audit event naming only the code and the document ID. A
+    server fault is retried by the queue and stores nothing: an error of
+    the store, a document whose bytes cannot be read, a preparation that
+    passes the send budget, a worker that cannot start, an incomplete
+    result, or a write that is refused or whose commit is uncertain. The
+    job does nothing for a draft that is blocked, already holds an error,
+    has no document, or has a document that is not a PDF yet, which its
+    send converts and prepares.
+  - **Marks.** A send reuses what is still marked prepared. Marks are
+    cleared by the caller's changes that could change a result (design
+    §9.2), never by preparation's own writes. On a draft a mark counts only
+    for the build that set it, and only with the document's whole page list
+    stored; a document that is not a PDF never counts. After the send a
+    mark counts whatever build set it, and nothing is prepared again: only
+    `open` for documents without pages, anchors, and the check of new or
+    moved fixed tabs. Sub-project 1 design §6.2 says a send always prepares
+    again; preparation is deterministic, so what a mark covers would come
+    out the same.
+  - **The build.** The build ID is the SHA-256 of the running executable.
+    On Linux it is read through `/proc/self/exe`, from which the child is
+    started too, so the child is always that build. Elsewhere it is read
+    from `current_exe()`, and the pool records that file's identity and
+    starts no child once the file has changed; requests then fail with
+    `500` until a restart. A replacement between the process's start and
+    that read goes unseen. `serve` refuses to start if the ID cannot be
+    read.
+  - **The stamp check.** Preparation stamps every document once with a
+    test text and throws the result away; a document that cannot be
+    stamped fails with `PDF_VALIDATION_FAILED`, at the send rather than
+    after everyone signed.
+  - **`envelopeIdStamping`** is stored on a create and on a draft's
+    `PUT /envelopes`, and answered by `GET` and the lists; it is no longer
+    an ignored field there. A value equal to the stored one is no edit, on
+    any status; a different one on any envelope but a draft outside the
+    recycle bin is `ENVELOPE_INVALID_STATUS`. A value other than `true`,
+    `false` or those words as strings in any case is
+    `INVALID_REQUEST_BODY`, as for 1.3's other booleans.
+    `PUT …/documents` still accepts, ignores and logs it.
+  - **Envelopes from before Plan 1.4b.** The migration marks no document
+    prepared and enqueues no job. A draft is prepared by the job of its
+    next change, or at its send. A draft whose envelope-level
+    `transformPdfFields` is set and that has a document is blocked with
+    `INVALID_REQUEST_PARAMETER` on its first document until its documents
+    change (D-0147); a draft without a document is not. A sent envelope
+    stays as it is: it has no tabs, and its documents' pages are stored by
+    the first read that opens them.
+  - **Too large.** `TooManyFields` (more than 10,001 widgets, or a reply
+    over 8 MiB, which a legitimate form of 10,000 fields with more than
+    about 800 bytes of JSON each also meets) and a page list over its cap
+    (about 45,000 pages) refuse the document.
+  - **Limits and slots.** Each child has its own CPU-time, wall-clock and
+    memory limits, set before it reads the document: by default 2048 MiB
+    of address space, 20 s of CPU and 30 s of wall clock to prepare a
+    document, 10 s and 15 s for a page request. Three kinds of slot run
+    them: 2 for sends and tabs after the send, 1 for the job, 2 for page
+    images, so that neither page requests nor the job can hold the slots a
+    send waits for.
+  - **Platforms.** Where memory cannot be limited (any system but Linux),
+    `serve` refuses to start unless `render.allow_unenforced_memory_limit`
+    is true.
+- **Rationale:** A file is the caller's input: whatever it does to the
+  child fails its own request, and the server answers the next one. Errors
+  use the documented codes with their documented meaning; the one code no
+  page lists comes from a public DocuSign repository, as the maintainer
+  chose. Reusing what is still prepared keeps sends inside their budget.
+
 ## D-0170: Connect events are effects of the state machine
 
 - **Status:** Proposed.
@@ -1298,6 +2014,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     (developers.docusign.com, `/docs/esign-rest-api/esign101/rules-and-limits/`,
     read 2026-12-24. It limits a request by its size, about 36 MB, and names
     no limit of values or levels.)
+- **Tabs** (Plan 1.4b): their names match in the same way, in a create, with a
+  recipient and in the calls for tabs alone, and so do the refused tab lists
+  and fields (D-0145). As everywhere, this holds where the contract has the
+  name. A few refused fields are looked for on every tab, also where the
+  contract's type of tab doesn't have them; there they are found only as
+  they are spelled in the contract, and are unknown fields otherwise.
 - **Rationale:** The published how-to code only works if such names are
   taken. What comes out of that one place has each name once, but for the
   second exception, and every reader reads that: the probe of refused

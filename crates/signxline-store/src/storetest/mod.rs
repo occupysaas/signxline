@@ -15,9 +15,10 @@ use std::time::Duration;
 use serde_json::json;
 use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record, verify_chain};
 use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
+use signxline_core::tabs::{Alignment, AnchorSpec, FontSize, TabProps, TabType, Units};
 use signxline_core::{
-    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
-    SealedSecret, Secret, UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, PageId,
+    RecipientIdGuid, SealedSecret, Secret, TabId, UserId,
 };
 use time::OffsetDateTime;
 use tokio::sync::{Barrier, oneshot};
@@ -25,11 +26,13 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, CustomFieldRow,
-    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob, Purge,
-    RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
-    StoreError, User, UserStatus, Viewer, migration_checksum,
+    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
+    CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
+    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey, Job, JobStatus,
+    KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob, PageImageRow, PageRow,
+    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
+    SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin,
+    TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
 };
 
 use connect::*;
@@ -131,6 +134,39 @@ const CASES: &[(&str, Case)] = cases![
     purge_removes_children_and_blob_rows,
     purge_keeps_audit_events,
     restore_races_purge,
+    prep_rows_roundtrip,
+    pages_replace_and_cascade,
+    tabs_roundtrip_in_seq,
+    tabs_filter_by_viewer,
+    tabs_cascade_with_recipient,
+    fixed_tabs_cascade_with_document,
+    radio_children_cascade_with_group,
+    delete_placed_anchors_and_transform,
+    anchored_radio_group_lifecycle,
+    pages_deleted_after_document_update,
+    rendered_blob_delete_refused_while_images,
+    anchor_sources_state,
+    derived_blobs_taken_in_order,
+    page_image_insert_only_for_current_blob,
+    page_image_insert_once,
+    page_image_rows_filter_by_viewer,
+    preparation_cas_races_tab_change,
+    purge_takes_derived_blobs,
+    pages_inserted_once,
+    pages_insert_for_old_blob_is_refused,
+    pages_insert_races_document_change,
+    pages_kept_when_they_match,
+    page_image_insert_races_working_copy,
+    retransform_takes_old_working_copy,
+    page_image_insert_races_document_change,
+    tab_detached_from_source,
+    pages_insert_races_preparation,
+    anchor_source_lifecycle,
+    tab_rows_debug_hides_values,
+    radios_and_sources_need_a_radio_group,
+    radio_group_never_anchor_placed,
+    update_tab_keeps_the_stored_shape,
+    page_lists_of_wrong_shape_refused,
     connect_config_roundtrip_and_scope,
     connect_id_never_reused,
     connect_limits_hold_concurrently,
@@ -4307,4 +4343,2495 @@ async fn restore_races_purge(store: Arc<dyn Store>) {
         ..c
     };
     assert_children_unchanged(&store, &back).await;
+}
+
+// ------------------------------------------- Plan 1.4b: pages, tabs, images
+
+/// The account, the sender's view and the envelope of a case.
+type Ids = (AccountId, Viewer, EnvelopeId);
+
+fn ids(c: &Children) -> Ids {
+    (c.team.account.id, c.team.sender(), c.envelope.id)
+}
+
+/// A4 in points: neither number is exact in binary.
+const A4: (f64, f64) = (595.28, 841.89);
+const LETTER: (f64, f64) = (612.0, 792.0);
+
+/// The document's pages, of these sizes, each with a new `pageId`.
+fn page_list(document: u32, sizes: &[(f64, f64)]) -> Vec<PageRow> {
+    sizes
+        .iter()
+        .zip(1..)
+        .map(|(&(width, height), page)| PageRow {
+            document_id: document,
+            page,
+            page_id: PageId::new(),
+            width,
+            height,
+            rotation: 0,
+        })
+        .collect()
+}
+
+fn page_ids(pages: &[PageRow]) -> Vec<PageId> {
+    pages.iter().map(|p| p.page_id).collect()
+}
+
+fn bare_prep(document_id: u32) -> DocumentPrepRow {
+    DocumentPrepRow {
+        document_id,
+        transform_pdf_fields: false,
+        assign_tabs_to_recipient_id: None,
+        working_blob_id: None,
+        prepared_build: None,
+        page_count: None,
+    }
+}
+
+/// A cached page image's blob.
+fn png_meta(a: &Account) -> BlobMeta {
+    BlobMeta {
+        content_type: "image/png".to_owned(),
+        ..blob_meta(a)
+    }
+}
+
+/// The image of `page` of `rendered`, 800 pixels wide, stored as `blob`.
+fn image(
+    e: EnvelopeId,
+    document: u32,
+    rendered: BlobId,
+    page: u32,
+    blob: &BlobMeta,
+) -> PageImageRow {
+    PageImageRow {
+        envelope_id: e,
+        document_id: document,
+        rendered_blob_id: rendered,
+        page,
+        width: 800,
+        height: 1132,
+        blob_id: blob.id,
+    }
+}
+
+/// A fixed tab of recipient 1 on `page` of `document`.
+fn fixed_tab(e: EnvelopeId, kind: TabType, document: u32, page: u32) -> TabRow {
+    TabRow {
+        envelope_id: e,
+        tab_id: TabId::new(),
+        recipient_id: 1,
+        tab_type: TabKind::Tab(kind),
+        parent_tab_id: None,
+        origin: TabOrigin::Fixed,
+        document_id: Some(document),
+        position: Some(TabPosition {
+            page,
+            x: 72,
+            y: 144,
+            width: 100,
+            height: 20,
+        }),
+        label: "Label".to_owned(),
+        value: String::new(),
+        locked: None,
+        required: Some(true),
+        tab_order: None,
+        props: TabProps::default(),
+        seq: 0,
+    }
+}
+
+/// A radio group of the recipient on `document`: no position of its own.
+fn radio_group(e: EnvelopeId, recipient: u32, document: u32, name: &str) -> TabRow {
+    TabRow {
+        recipient_id: recipient,
+        position: None,
+        props: TabProps {
+            group_name: name.to_owned(),
+            ..TabProps::default()
+        },
+        ..fixed_tab(e, TabType::RadioGroup, document, 1)
+    }
+}
+
+/// A radio of `group` on `page` of the group's document.
+fn radio(group: &TabRow, page: u32, origin: TabOrigin) -> TabRow {
+    TabRow {
+        tab_id: TabId::new(),
+        tab_type: TabKind::Radio,
+        parent_tab_id: Some(group.tab_id),
+        origin,
+        position: Some(TabPosition {
+            page,
+            x: 10,
+            y: 20,
+            width: 12,
+            height: 12,
+        }),
+        value: "Yes".to_owned(),
+        props: TabProps::default(),
+        ..group.clone()
+    }
+}
+
+/// A tab placed from `source` on `page` of document 1.
+fn anchored(source: &AnchorSourceRow, page: u32) -> TabRow {
+    TabRow {
+        recipient_id: source.recipient_id,
+        origin: TabOrigin::Anchor {
+            source_id: source.source_id,
+        },
+        ..fixed_tab(source.envelope_id, TabType::SignHere, 1, page)
+    }
+}
+
+fn with_seq(t: &TabRow, seq: u64) -> TabRow {
+    TabRow { seq, ..t.clone() }
+}
+
+fn anchor_spec(text: &str) -> AnchorSpec {
+    AnchorSpec {
+        text: text.to_owned(),
+        x_offset: 0.5,
+        y_offset: -1.25,
+        units: Units::Points,
+        ignore_if_not_present: false,
+        case_sensitive: false,
+        whole_word: true,
+        allow_white_space: false,
+        alignment: Alignment::Left,
+        only_document: None,
+    }
+}
+
+/// An anchor source of recipient 1 with a new ID.
+fn source_row(
+    e: EnvelopeId,
+    group: Option<TabId>,
+    kind: TabKind,
+    state: SourceState,
+) -> AnchorSourceRow {
+    AnchorSourceRow {
+        envelope_id: e,
+        source_id: TabId::new(),
+        recipient_id: 1,
+        group_tab_id: group,
+        tab_type: kind,
+        anchor: anchor_spec("Sign here"),
+        fields: SourceFields {
+            width: Some(100),
+            height: Some(20),
+            label: "Label".to_owned(),
+            value: String::new(),
+            locked: None,
+            required: Some(true),
+            tab_order: None,
+            props: TabProps::default(),
+        },
+        state,
+    }
+}
+
+fn sign_here() -> TabKind {
+    TabKind::Tab(TabType::SignHere)
+}
+
+async fn put_tabs(store: &Arc<dyn Store>, (a, v, e): Ids, tabs: &[&TabRow]) {
+    let mut tx = store.begin().await.unwrap();
+    for t in tabs {
+        assert!(tx.insert_tab(a, &v, e, t).await.unwrap(), "{t:?}");
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn put_sources(store: &Arc<dyn Store>, (a, v, e): Ids, sources: &[&AnchorSourceRow]) {
+    let mut tx = store.begin().await.unwrap();
+    for s in sources {
+        assert!(tx.insert_anchor_source(a, &v, e, s).await.unwrap(), "{s:?}");
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn read_tabs(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<TabRow> {
+    let mut tx = store.begin().await.unwrap();
+    let tabs = tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap();
+    tx.commit().await.unwrap();
+    tabs
+}
+
+async fn read_sources(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<AnchorSourceRow> {
+    let mut tx = store.begin().await.unwrap();
+    let sources = tx.anchor_sources(a, &v, e).await.unwrap();
+    tx.commit().await.unwrap();
+    sources
+}
+
+async fn find_source(store: &Arc<dyn Store>, ids: Ids, source: TabId) -> Option<AnchorSourceRow> {
+    read_sources(store, ids)
+        .await
+        .into_iter()
+        .find(|s| s.source_id == source)
+}
+
+async fn state_of(store: &Arc<dyn Store>, ids: Ids, source: TabId) -> Option<SourceState> {
+    find_source(store, ids, source).await.map(|s| s.state)
+}
+
+async fn read_pages(store: &Arc<dyn Store>, (a, v, e): Ids, document: u32) -> Vec<PageRow> {
+    let mut tx = store.begin().await.unwrap();
+    let pages = tx.pages(a, &v, e, document).await.unwrap();
+    tx.commit().await.unwrap();
+    pages
+}
+
+/// The 800-pixel image of `page` of `rendered`.
+async fn read_image(
+    store: &Arc<dyn Store>,
+    (a, v, e): Ids,
+    rendered: BlobId,
+    page: u32,
+) -> Option<PageImageRow> {
+    let mut tx = store.begin().await.unwrap();
+    let image = tx.page_image(a, &v, e, rendered, page, 800).await.unwrap();
+    tx.commit().await.unwrap();
+    image
+}
+
+async fn read_blob(store: &Arc<dyn Store>, a: AccountId, id: BlobId) -> Option<BlobMeta> {
+    let mut tx = store.begin().await.unwrap();
+    let meta = tx.get_blob_meta(a, id).await.unwrap();
+    tx.commit().await.unwrap();
+    meta
+}
+
+async fn read_document_preps(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<DocumentPrepRow> {
+    let mut tx = store.begin().await.unwrap();
+    let preps = tx.document_preps(a, &v, e).await.unwrap();
+    tx.commit().await.unwrap();
+    preps
+}
+
+/// With `ready`, tells the other task that this one has run its
+/// statements, and keeps its transaction open 100 ms longer.
+async fn hold(ready: Option<oneshot::Sender<()>>) {
+    if let Some(ready) = ready {
+        ready.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Runs `first` and `second` on two connections: `second` starts once
+/// `first` has run its statements, while `first`'s transaction is still
+/// open (`first` gets the sender for [`hold`]). On SQLite `second`'s
+/// `begin` waits for `first`'s commit; on PostgreSQL its statements meet
+/// `first`'s row locks.
+async fn overlapped<A, B>(
+    first: impl FnOnce(oneshot::Sender<()>) -> A,
+    second: B,
+) -> (A::Output, B::Output)
+where
+    A: Future + Send + 'static,
+    A::Output: Send + 'static,
+    B: Future + Send + 'static,
+    B::Output: Send + 'static,
+{
+    let (ready, wait) = oneshot::channel();
+    let one = tokio::spawn(first(ready));
+    let two = tokio::spawn(async move {
+        wait.await.unwrap();
+        second.await
+    });
+    let one = timeout(RACE_WAIT, one)
+        .await
+        .expect("first: deadlock")
+        .unwrap();
+    let two = timeout(RACE_WAIT, two)
+        .await
+        .expect("second: deadlock")
+        .unwrap();
+    (one, two)
+}
+
+/// Stores the image's blob and then the image, in a transaction of its
+/// own that, as a read does, rolls back when the insert is refused.
+async fn put_image(
+    store: &Arc<dyn Store>,
+    ids: Ids,
+    image: &PageImageRow,
+    blob: &BlobMeta,
+) -> bool {
+    insert_image(store.clone(), ids, image.clone(), blob.clone(), None).await
+}
+
+async fn insert_image(
+    store: Arc<dyn Store>,
+    (a, v, e): Ids,
+    image: PageImageRow,
+    blob: BlobMeta,
+    ready: Option<oneshot::Sender<()>>,
+) -> bool {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&blob).await.unwrap();
+    let stored = tx
+        .insert_page_image_if_current(a, &v, e, &image)
+        .await
+        .unwrap();
+    hold(ready).await;
+    if stored {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    stored
+}
+
+/// Gives document 1 the working copy `w`.
+async fn set_working(store: &Arc<dyn Store>, (a, v, e): Ids, w: &BlobMeta) {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(w).await.unwrap();
+    let prep = DocumentPrepRow {
+        working_blob_id: Some(w.id),
+        ..bare_prep(1)
+    };
+    assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+/// A preparation of document 1 in Task 9c's order: it takes the cached
+/// images and the working copy, then points the document at the working
+/// copy `next`. Returns the metas it took.
+async fn prepare(tx: &mut (dyn Tx + '_), (a, v, e): Ids, next: &BlobMeta) -> Vec<BlobMeta> {
+    let taken = tx
+        .take_derived_blobs(a, &v, e, 1, Derived::All)
+        .await
+        .unwrap();
+    tx.insert_blob_meta(next).await.unwrap();
+    let prep = DocumentPrepRow {
+        working_blob_id: Some(next.id),
+        ..bare_prep(1)
+    };
+    assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
+    taken
+}
+
+async fn prepare_in_tx(
+    store: Arc<dyn Store>,
+    ids: Ids,
+    next: BlobMeta,
+    ready: Option<oneshot::Sender<()>>,
+) -> Vec<BlobMeta> {
+    let mut tx = store.begin().await.unwrap();
+    let taken = prepare(&mut *tx, ids, &next).await;
+    hold(ready).await;
+    tx.commit().await.unwrap();
+    taken
+}
+
+/// A read's `insert_pages_if_none` of document 1, opened as `opened`.
+async fn read_inserts_pages(
+    store: Arc<dyn Store>,
+    (a, v, e): Ids,
+    opened: BlobId,
+    pages: Vec<PageRow>,
+    ready: Option<oneshot::Sender<()>>,
+) -> InsertPages {
+    let mut tx = store.begin().await.unwrap();
+    let done = tx
+        .insert_pages_if_none(a, &v, e, 1, opened, &pages)
+        .await
+        .unwrap();
+    hold(ready).await;
+    tx.commit().await.unwrap();
+    done
+}
+
+async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let o = team(&store, "B").await;
+    let (a, v, e) = ids(&c);
+    let w = blob_meta(&c.team.account);
+    let foreign = blob_meta(&o.account);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&w).await.unwrap();
+    tx.insert_blob_meta(&foreign).await.unwrap();
+    // A new draft and document: nothing set.
+    assert_eq!(
+        tx.envelope_prep(a, &v, e).await.unwrap(),
+        Some(EnvelopePrepRow::default())
+    );
+    assert_eq!(tx.document_preps(a, &v, e).await.unwrap(), [bare_prep(1)]);
+
+    let env = EnvelopePrepRow {
+        envelope_id_stamping: true,
+        preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 1)),
+        preparation_blocked: true,
+    };
+    assert!(tx.set_envelope_prep(a, &v, e, &env).await.unwrap());
+    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env.clone()));
+    let doc = DocumentPrepRow {
+        document_id: 1,
+        transform_pdf_fields: true,
+        assign_tabs_to_recipient_id: Some(1),
+        working_blob_id: Some(w.id),
+        prepared_build: Some("build-1".to_owned()),
+        page_count: Some(3),
+    };
+    assert!(tx.set_document_prep(a, &v, e, &doc).await.unwrap());
+    assert_eq!(
+        tx.document_preps(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&doc)
+    );
+    // No such document; a working copy of another account.
+    assert!(!tx.set_document_prep(a, &v, e, &bare_prep(9)).await.unwrap());
+    let foreign_copy = DocumentPrepRow {
+        working_blob_id: Some(foreign.id),
+        ..doc.clone()
+    };
+    assert!(!tx.set_document_prep(a, &v, e, &foreign_copy).await.unwrap());
+    // The document's own original is never its working copy.
+    let own_original = DocumentPrepRow {
+        working_blob_id: Some(c.blob.id),
+        ..doc.clone()
+    };
+    assert!(!tx.set_document_prep(a, &v, e, &own_original).await.unwrap());
+    assert_eq!(
+        tx.document_preps(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&doc)
+    );
+
+    // Another member and another account read nothing and change nothing.
+    for (account, viewer) in [(a, c.team.other()), (o.account.id, o.admin())] {
+        assert_eq!(tx.envelope_prep(account, &viewer, e).await.unwrap(), None);
+        assert!(
+            tx.document_preps(account, &viewer, e)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !tx.set_envelope_prep(account, &viewer, e, &EnvelopePrepRow::default())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.set_document_prep(account, &viewer, e, &bare_prep(1))
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env));
+
+    // Cleared again; the admin reads them.
+    assert!(
+        tx.set_envelope_prep(a, &v, e, &EnvelopePrepRow::default())
+            .await
+            .unwrap()
+    );
+    let admin = c.team.admin();
+    assert_eq!(
+        tx.envelope_prep(a, &admin, e).await.unwrap(),
+        Some(EnvelopePrepRow::default())
+    );
+    assert_eq!(tx.document_preps(a, &admin, e).await.unwrap(), [doc]);
+    tx.commit().await.unwrap();
+}
+
+async fn pages_replace_and_cascade(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let b2 = blob_meta(&c.team.account);
+    let first = page_list(1, &[A4, LETTER]);
+    let second = page_list(2, &[LETTER]);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&b2).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
+            .await
+            .unwrap()
+    );
+    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &first).await.unwrap());
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 2, &second)
+            .await
+            .unwrap()
+    );
+    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), first);
+    // Other sizes replace the list.
+    let changed = page_list(1, &[LETTER, A4, A4]);
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 1, &changed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), changed);
+    // A list of the wrong shape; a document that is not there.
+    let result = tx.keep_or_replace_pages(a, &v, e, 1, &[]).await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    let result = tx.keep_or_replace_pages(a, &v, e, 1, &second).await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    assert!(
+        !tx.keep_or_replace_pages(a, &v, e, 9, &page_list(9, &[A4]))
+            .await
+            .unwrap()
+    );
+    assert!(tx.pages(a, &v, e, 9).await.unwrap().is_empty());
+    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), changed);
+
+    // Pages go with their document.
+    assert_eq!(
+        tx.delete_document(a, &v, e, 1).await.unwrap(),
+        Some(c.blob.clone())
+    );
+    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert_eq!(tx.pages(a, &v, e, 2).await.unwrap(), second);
+    // A new document with the same ID has none.
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 1, 1, &c.spare))
+            .await
+            .unwrap()
+    );
+    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+}
+
+async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let mut full = fixed_tab(e, TabType::Text, 1, 2);
+    full.recipient_id = 2;
+    full.position = Some(TabPosition {
+        page: 2,
+        x: -5,
+        y: 9_000_000_000,
+        width: 300,
+        height: 40,
+    });
+    full.value = "A value".to_owned();
+    full.locked = Some(false);
+    full.required = Some(false);
+    full.tab_order = Some(7);
+    full.props = TabProps {
+        name: "Name".to_owned(),
+        tooltip: "Tip".to_owned(),
+        font: Some("Arial".to_owned()),
+        font_size: Some(FontSize::Size12),
+        bold: Some(true),
+        max_length: Some(40),
+        ..TabProps::default()
+    };
+    let transformed = TabRow {
+        origin: TabOrigin::Transform { document_id: 1 },
+        ..fixed_tab(e, TabType::Checkbox, 1, 1)
+    };
+    let placed = TabRow {
+        origin: TabOrigin::Anchor {
+            source_id: TabId::new(),
+        },
+        ..fixed_tab(e, TabType::SignHere, 1, 1)
+    };
+    let group = radio_group(e, 1, 1, "Choice");
+    let one = radio(&group, 3, TabOrigin::Fixed);
+    let made = [full, transformed, placed, group, one];
+    let stored: Vec<TabRow> = made.iter().zip(1..).map(|(t, n)| with_seq(t, n)).collect();
+
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
+            .await
+            .unwrap()
+    );
+    for t in &made {
+        // The row's own seq is not stored.
+        assert!(tx.insert_tab(a, &v, e, &with_seq(t, 99)).await.unwrap());
+    }
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        stored
+    );
+    let filter = |recipient, document, pages| TabFilter {
+        recipient,
+        document,
+        pages,
+    };
+    assert_eq!(
+        tx.tabs(a, &v, e, &filter(Some(2), None, None))
+            .await
+            .unwrap(),
+        [stored[0].clone()]
+    );
+    assert_eq!(
+        tx.tabs(a, &v, e, &filter(Some(1), Some(1), None))
+            .await
+            .unwrap(),
+        &stored[1..]
+    );
+    assert!(
+        tx.tabs(a, &v, e, &filter(None, Some(2), None))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A tab on one of the pages, and a group with a radio on one.
+    assert_eq!(
+        tx.tabs(a, &v, e, &filter(None, None, Some(vec![3])))
+            .await
+            .unwrap(),
+        &stored[3..]
+    );
+    assert_eq!(
+        tx.tabs(a, &v, e, &filter(None, None, Some(vec![1, 2])))
+            .await
+            .unwrap(),
+        &stored[..3]
+    );
+    assert!(
+        tx.tabs(a, &v, e, &filter(None, None, Some(Vec::new())))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        tx.find_radio_group(a, &v, e, 1, "Choice", 1).await.unwrap(),
+        Some(stored[3].clone())
+    );
+    tx.commit().await.unwrap();
+
+    // A repeated tab ID is a conflict.
+    let mut tx = store.begin().await.unwrap();
+    let result = tx.insert_tab(a, &v, e, &made[0]).await;
+    assert!(is_conflict(&result), "{result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    // Rows of the wrong shape are refused before any write.
+    let unplaced = TabRow {
+        position: None,
+        ..fixed_tab(e, TabType::Text, 1, 1)
+    };
+    let placed_group = TabRow {
+        position: made[0].position,
+        ..radio_group(e, 1, 1, "Placed")
+    };
+    let parentless = TabRow {
+        parent_tab_id: None,
+        ..radio(&made[3], 1, TabOrigin::Fixed)
+    };
+    for bad in [&unplaced, &placed_group, &parentless] {
+        let result = tx.insert_tab(a, &v, e, bad).await;
+        assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    }
+    // A radio of a group that is not a tab of the envelope stores nothing.
+    let orphan = radio(&radio_group(e, 1, 1, "Elsewhere"), 1, TabOrigin::Fixed);
+    assert!(!tx.insert_tab(a, &v, e, &orphan).await.unwrap());
+
+    // An update writes the fields; the seq and the origin stay.
+    let moved = TabRow {
+        position: Some(TabPosition {
+            page: 1,
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        }),
+        label: "Other".to_owned(),
+        value: "New".to_owned(),
+        locked: Some(true),
+        ..stored[0].clone()
+    };
+    assert!(tx.update_tab(a, &v, e, &moved, Detach::No).await.unwrap());
+    let kept = TabRow {
+        value: "x".to_owned(),
+        ..stored[2].clone()
+    };
+    assert!(tx.update_tab(a, &v, e, &kept, Detach::No).await.unwrap());
+    assert!(
+        !tx.update_tab(a, &v, e, &fixed_tab(e, TabType::Text, 1, 1), Detach::No)
+            .await
+            .unwrap()
+    );
+    assert!(tx.delete_tab(a, &v, e, stored[1].tab_id).await.unwrap());
+    assert!(!tx.delete_tab(a, &v, e, stored[1].tab_id).await.unwrap());
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        [moved, kept, stored[3].clone(), stored[4].clone()]
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let o = team(&store, "B").await;
+    let (a, v, e) = ids(&c);
+    let tab = fixed_tab(e, TabType::SignHere, 1, 1);
+    let group = radio_group(e, 1, 1, "G");
+    let source = source_row(e, None, sign_here(), SourceState::Pending);
+    let pages = page_list(1, &[A4]);
+    put_tabs(&store, (a, v, e), &[&tab, &group]).await;
+    put_sources(&store, (a, v, e), &[&source]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &pages).await.unwrap());
+    tx.commit().await.unwrap();
+    let stored = vec![with_seq(&tab, 1), with_seq(&group, 2)];
+
+    for viewer in [c.team.sender(), c.team.admin()] {
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(
+            tx.tabs(a, &viewer, e, &TabFilter::default()).await.unwrap(),
+            stored
+        );
+        assert_eq!(
+            tx.find_radio_group(a, &viewer, e, 1, "G", 1).await.unwrap(),
+            Some(stored[1].clone())
+        );
+        assert_eq!(
+            tx.anchor_sources(a, &viewer, e).await.unwrap(),
+            std::slice::from_ref(&source)
+        );
+        assert_eq!(tx.pages(a, &viewer, e, 1).await.unwrap(), pages);
+        tx.commit().await.unwrap();
+    }
+
+    // Another member, another account's admin, and the sender under the
+    // other account's ID: they read nothing and change nothing.
+    let hidden = [
+        (a, c.team.other()),
+        (o.account.id, o.admin()),
+        (o.account.id, c.team.sender()),
+    ];
+    for (account, viewer) in hidden {
+        let mut tx = store.begin().await.unwrap();
+        assert!(
+            tx.tabs(account, &viewer, e, &TabFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tx.find_radio_group(account, &viewer, e, 1, "G", 1)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            tx.anchor_sources(account, &viewer, e)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(tx.pages(account, &viewer, e, 1).await.unwrap().is_empty());
+        assert!(
+            !tx.insert_tab(account, &viewer, e, &fixed_tab(e, TabType::Text, 1, 1))
+                .await
+                .unwrap()
+        );
+        let changed = TabRow {
+            value: "changed".to_owned(),
+            ..stored[0].clone()
+        };
+        assert!(
+            !tx.update_tab(account, &viewer, e, &changed, Detach::No)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.delete_tab(account, &viewer, e, tab.tab_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.delete_tab(account, &viewer, e, group.tab_id)
+                .await
+                .unwrap()
+        );
+        for placed in [Placed::Anchors, Placed::Transform(1), Placed::AllTransform] {
+            assert_eq!(
+                tx.delete_placed_tabs(account, &viewer, e, placed)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        let new_source = source_row(e, None, sign_here(), SourceState::Pending);
+        assert!(
+            !tx.insert_anchor_source(account, &viewer, e, &new_source)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.update_anchor_source(account, &viewer, e, source.source_id, &source)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.set_anchor_source_state(account, &viewer, e, source.source_id, SourceState::Placed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.delete_anchor_source(account, &viewer, e, source.source_id)
+                .await
+                .unwrap()
+        );
+        let other_pages = page_list(1, &[LETTER]);
+        assert!(
+            !tx.keep_or_replace_pages(account, &viewer, e, 1, &other_pages)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tx.insert_pages_if_none(account, &viewer, e, 1, c.blob.id, &other_pages)
+                .await
+                .unwrap(),
+            InsertPages::BlobNotCurrent
+        );
+        assert_eq!(tx.delete_pages(account, &viewer, e, 1).await.unwrap(), 0);
+        tx.commit().await.unwrap();
+    }
+
+    assert_eq!(read_tabs(&store, (a, v, e)).await, stored);
+    assert_eq!(read_sources(&store, (a, v, e)).await, [source]);
+    assert_eq!(read_pages(&store, (a, v, e), 1).await, pages);
+}
+
+async fn tabs_cascade_with_recipient(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let mine = fixed_tab(e, TabType::SignHere, 1, 1);
+    let theirs = TabRow {
+        recipient_id: 2,
+        ..fixed_tab(e, TabType::Text, 1, 1)
+    };
+    let group = radio_group(e, 2, 1, "G");
+    let one = radio(&group, 1, TabOrigin::Fixed);
+    let my_source = source_row(e, None, sign_here(), SourceState::Pending);
+    let their_source = AnchorSourceRow {
+        recipient_id: 2,
+        ..source_row(e, None, sign_here(), SourceState::Pending)
+    };
+    put_tabs(&store, (a, v, e), &[&mine, &theirs, &group, &one]).await;
+    put_sources(&store, (a, v, e), &[&my_source, &their_source]).await;
+
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_recipient(a, &v, e, 2).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&mine, 1)]);
+    assert_eq!(read_sources(&store, (a, v, e)).await, [my_source]);
+}
+
+async fn fixed_tabs_cascade_with_document(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let b2 = blob_meta(&c.team.account);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&b2).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let kept = fixed_tab(e, TabType::SignHere, 1, 1);
+    let gone = fixed_tab(e, TabType::SignHere, 2, 1);
+    let transformed = TabRow {
+        origin: TabOrigin::Transform { document_id: 2 },
+        ..fixed_tab(e, TabType::Text, 2, 1)
+    };
+    let group = radio_group(e, 1, 2, "G");
+    let one = radio(&group, 1, TabOrigin::Fixed);
+    put_tabs(
+        &store,
+        (a, v, e),
+        &[&kept, &gone, &transformed, &group, &one],
+    )
+    .await;
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.delete_document(a, &v, e, 2).await.unwrap(), Some(b2));
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&kept, 1)]);
+}
+
+async fn radio_children_cascade_with_group(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let other = fixed_tab(e, TabType::SignHere, 1, 1);
+    let group = radio_group(e, 1, 1, "G");
+    let (r1, r2) = (
+        radio(&group, 1, TabOrigin::Fixed),
+        radio(&group, 2, TabOrigin::Fixed),
+    );
+    put_tabs(&store, (a, v, e), &[&other, &group, &r1, &r2]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, group.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&other, 1)]);
+
+    // A group whose radios are deleted one by one goes with its last one.
+    // `seq` is one more than the highest left: 2, 3 and 4 again.
+    let g2 = radio_group(e, 1, 1, "H");
+    let (r3, r4) = (
+        radio(&g2, 1, TabOrigin::Fixed),
+        radio(&g2, 2, TabOrigin::Fixed),
+    );
+    put_tabs(&store, (a, v, e), &[&g2, &r3, &r4]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, r3.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        read_tabs(&store, (a, v, e)).await,
+        [with_seq(&other, 1), with_seq(&g2, 2), with_seq(&r4, 4)]
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, r4.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&other, 1)]);
+}
+
+async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let (a, v, e) = ids(&c);
+    let b2 = blob_meta(&c.team.account);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&b2).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let fixed = fixed_tab(e, TabType::SignHere, 1, 1);
+    let source = source_row(e, None, sign_here(), SourceState::Placed);
+    let placed = anchored(&source, 1);
+    let t1 = TabRow {
+        origin: TabOrigin::Transform { document_id: 1 },
+        ..fixed_tab(e, TabType::Text, 1, 1)
+    };
+    let t2 = TabRow {
+        origin: TabOrigin::Transform { document_id: 2 },
+        ..fixed_tab(e, TabType::Text, 2, 1)
+    };
+    put_sources(&store, (a, v, e), &[&source]).await;
+    put_tabs(&store, (a, v, e), &[&fixed, &placed, &t1, &t2]).await;
+    let (fixed, placed, t2) = (with_seq(&fixed, 1), with_seq(&placed, 2), with_seq(&t2, 4));
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Transform(1))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        [fixed.clone(), placed.clone(), t2]
+    );
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::AllTransform)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        [fixed.clone(), placed]
+    );
+    assert_eq!(
+        tx.anchor_sources(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&source)
+    );
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        [fixed]
+    );
+    assert_eq!(
+        tx.anchor_sources(a, &v, e).await.unwrap(),
+        [AnchorSourceRow {
+            state: SourceState::Pending,
+            ..source
+        }]
+    );
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        0
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let b2 = blob_meta(&c.team.account);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&b2).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // A group with two anchored radios, placed.
+    let group = radio_group(e, 1, 1, "G");
+    let s1 = source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Placed);
+    let s2 = source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Placed);
+    let placed = |s: &AnchorSourceRow| {
+        radio(
+            &group,
+            1,
+            TabOrigin::Anchor {
+                source_id: s.source_id,
+            },
+        )
+    };
+    put_tabs(&store, ids, &[&group]).await;
+    put_sources(&store, ids, &[&s1, &s2]).await;
+    put_tabs(&store, ids, &[&placed(&s1), &placed(&s2)]).await;
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        2
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await, [with_seq(&group, 1)]);
+    assert_eq!(
+        state_of(&store, ids, s1.source_id).await,
+        Some(SourceState::Pending)
+    );
+    assert_eq!(
+        state_of(&store, ids, s2.source_id).await,
+        Some(SourceState::Pending)
+    );
+
+    // Placed again; the caller then deletes both radios. The group goes
+    // once no source of it is pending or placed (its sources with it).
+    let (r3, r4) = (placed(&s1), placed(&s2));
+    let mut tx = store.begin().await.unwrap();
+    for s in [&s1, &s2] {
+        assert!(
+            tx.set_anchor_source_state(a, &v, e, s.source_id, SourceState::Placed)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(tx.insert_tab(a, &v, e, &r3).await.unwrap());
+    assert!(tx.insert_tab(a, &v, e, &r4).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, r3.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        state_of(&store, ids, s1.source_id).await,
+        Some(SourceState::Deleted)
+    );
+    assert_eq!(
+        state_of(&store, ids, s2.source_id).await,
+        Some(SourceState::Placed)
+    );
+    // Seq 2 and 3 again: the radios that had them are gone.
+    assert_eq!(
+        read_tabs(&store, ids).await,
+        [with_seq(&group, 1), with_seq(&r4, 3)]
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, r4.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(read_tabs(&store, ids).await.is_empty());
+    assert!(read_sources(&store, ids).await.is_empty());
+
+    // Another such group, on document 2: deleting the document takes the
+    // group, its radios and their sources.
+    let g2 = radio_group(e, 1, 2, "H");
+    let s3 = source_row(e, Some(g2.tab_id), TabKind::Radio, SourceState::Placed);
+    let r5 = radio(
+        &g2,
+        1,
+        TabOrigin::Anchor {
+            source_id: s3.source_id,
+        },
+    );
+    put_tabs(&store, ids, &[&g2]).await;
+    put_sources(&store, ids, &[&s3]).await;
+    put_tabs(&store, ids, &[&r5]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.delete_document(a, &v, e, 2).await.unwrap(), Some(b2));
+    tx.commit().await.unwrap();
+    assert!(read_tabs(&store, ids).await.is_empty());
+    assert!(read_sources(&store, ids).await.is_empty());
+
+    // A group named `G` is not found as `g`, nor on another document or
+    // for another recipient.
+    let g3 = radio_group(e, 1, 1, "G");
+    put_tabs(&store, ids, &[&g3]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.find_radio_group(a, &v, e, 1, "g", 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.find_radio_group(a, &v, e, 1, "G", 2).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.find_radio_group(a, &v, e, 2, "G", 1).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.find_radio_group(a, &v, e, 1, "G", 1)
+            .await
+            .unwrap()
+            .map(|t| t.tab_id),
+        Some(g3.tab_id)
+    );
+    tx.commit().await.unwrap();
+}
+
+/// `delete_pages` after the document row's `UPDATE` leaves no page row; a
+/// read's `insert_pages_if_none` for the old blob racing it, in both
+/// orders, leaves none either.
+async fn pages_deleted_after_document_update(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &page_list(1, &[A4]))
+            .await
+            .unwrap(),
+        InsertPages::Inserted
+    );
+    tx.commit().await.unwrap();
+    let mut current = blob_meta(&c.team.account);
+    let mut tx = store.begin().await.unwrap();
+    prepare(&mut *tx, ids, &current).await;
+    assert_eq!(tx.delete_pages(a, &v, e, 1).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    assert!(read_pages(&store, ids, 1).await.is_empty());
+
+    for update_first in [true, false] {
+        let old = current.id;
+        let next = blob_meta(&c.team.account);
+        let update = |ready: Option<oneshot::Sender<()>>| {
+            let (store, next) = (store.clone(), next.clone());
+            async move {
+                let mut tx = store.begin().await.unwrap();
+                prepare(&mut *tx, ids, &next).await;
+                let deleted = tx.delete_pages(a, &v, e, 1).await.unwrap();
+                hold(ready).await;
+                tx.commit().await.unwrap();
+                deleted
+            }
+        };
+        let read = |ready| read_inserts_pages(store.clone(), ids, old, page_list(1, &[A4]), ready);
+        let (deleted, inserted) = if update_first {
+            overlapped(|r| update(Some(r)), read(None)).await
+        } else {
+            let (inserted, deleted) = overlapped(|r| read(Some(r)), update(None)).await;
+            (deleted, inserted)
+        };
+        assert!(
+            read_pages(&store, ids, 1).await.is_empty(),
+            "update first: {update_first}"
+        );
+        if update_first {
+            assert_eq!(inserted, InsertPages::BlobNotCurrent);
+            assert_eq!(deleted, 0);
+        } else {
+            assert_eq!(inserted, InsertPages::Inserted);
+            assert_eq!(deleted, 1);
+        }
+        current = next;
+    }
+}
+
+async fn rendered_blob_delete_refused_while_images(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let png = png_meta(&c.team.account);
+    assert!(put_image(&store, ids, &image(e, 1, c.blob.id, 1, &png), &png).await);
+    // Replacing the document deletes its original's `blob` row, which an
+    // image still names: the database refuses.
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
+        .await;
+    // The foreign key of `page_image.rendered_blob_id`, which the store
+    // maps to a `Db` error ("FOREIGN KEY constraint failed" on SQLite,
+    // "violates foreign key constraint" on PostgreSQL).
+    assert!(
+        matches!(&result, Err(StoreError::Db(m)) if m.to_lowercase().contains("foreign key")),
+        "{result:?}"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(read_blob(&store, a, c.blob.id).await, Some(c.blob.clone()));
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.take_derived_blobs(a, &v, e, 1, Derived::Images)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&png)
+    );
+    assert_eq!(
+        tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
+            .await
+            .unwrap(),
+        Some(c.blob.clone())
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(read_blob(&store, a, c.blob.id).await, None);
+    assert_eq!(read_blob(&store, a, png.id).await, None);
+}
+
+async fn anchor_sources_state(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let group = radio_group(e, 1, 1, "G");
+    let plain = source_row(e, None, sign_here(), SourceState::Pending);
+    let of_group = AnchorSourceRow {
+        anchor: AnchorSpec {
+            only_document: Some(1),
+            units: Units::Mms,
+            alignment: Alignment::Right,
+            ..anchor_spec("Choose")
+        },
+        fields: SourceFields {
+            value: "Yes".to_owned(),
+            locked: Some(true),
+            tab_order: Some(3),
+            ..plain.fields.clone()
+        },
+        ..source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Absent)
+    };
+    put_tabs(&store, ids, &[&group]).await;
+    put_sources(&store, ids, &[&plain, &of_group]).await;
+    let mut both = vec![plain.clone(), of_group.clone()];
+    both.sort_by_key(|s| s.source_id);
+    assert_eq!(read_sources(&store, ids).await, both);
+
+    // A repeated source ID is a conflict.
+    let mut tx = store.begin().await.unwrap();
+    let result = tx.insert_anchor_source(a, &v, e, &plain).await;
+    assert!(is_conflict(&result), "{result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    // A source of a group that is not a tab of the envelope stores nothing.
+    let orphan = source_row(e, Some(TabId::new()), TabKind::Radio, SourceState::Pending);
+    assert!(!tx.insert_anchor_source(a, &v, e, &orphan).await.unwrap());
+    for state in [
+        SourceState::Placed,
+        SourceState::Absent,
+        SourceState::Pending,
+        SourceState::Placed,
+        SourceState::Deleted,
+    ] {
+        assert!(
+            tx.set_anchor_source_state(a, &v, e, plain.source_id, state)
+                .await
+                .unwrap()
+        );
+        let read = tx.anchor_sources(a, &v, e).await.unwrap();
+        let found = read.iter().find(|s| s.source_id == plain.source_id);
+        assert_eq!(found.map(|s| s.state), Some(state));
+    }
+    // A deleted source stays deleted.
+    assert!(
+        !tx.set_anchor_source_state(a, &v, e, plain.source_id, SourceState::Pending)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.set_anchor_source_state(a, &v, e, TabId::new(), SourceState::Placed)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        state_of(&store, ids, plain.source_id).await,
+        Some(SourceState::Deleted)
+    );
+    assert_eq!(
+        find_source(&store, ids, of_group.source_id).await,
+        Some(of_group)
+    );
+}
+
+async fn derived_blobs_taken_in_order(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let w = blob_meta(&c.team.account);
+    set_working(&store, ids, &w).await;
+    let (p1, p2) = (png_meta(&c.team.account), png_meta(&c.team.account));
+    assert!(put_image(&store, ids, &image(e, 1, w.id, 2, &p2), &p2).await);
+    assert!(put_image(&store, ids, &image(e, 1, w.id, 1, &p1), &p1).await);
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.take_derived_blobs(a, &v, e, 1, Derived::All)
+            .await
+            .unwrap(),
+        [p1.clone(), p2.clone(), w.clone()]
+    );
+    assert!(
+        tx.take_derived_blobs(a, &v, e, 1, Derived::All)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(read_image(&store, ids, w.id, 1).await, None);
+    assert_eq!(read_image(&store, ids, w.id, 2).await, None);
+    for gone in [&p1, &p2, &w] {
+        assert_eq!(read_blob(&store, a, gone.id).await, None);
+    }
+    assert_eq!(read_blob(&store, a, c.blob.id).await, Some(c.blob.clone()));
+    assert_eq!(read_document_preps(&store, ids).await, [bare_prep(1)]);
+}
+
+async fn page_image_insert_only_for_current_blob(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let e = c.envelope.id;
+    let w = blob_meta(&c.team.account);
+    set_working(&store, ids, &w).await;
+    let (p1, p2, p3) = (
+        png_meta(&c.team.account),
+        png_meta(&c.team.account),
+        png_meta(&c.team.account),
+    );
+    assert!(!put_image(&store, ids, &image(e, 1, c.blob.id, 1, &p1), &p1).await);
+    assert_eq!(read_image(&store, ids, c.blob.id, 1).await, None);
+    assert_eq!(read_blob(&store, ids.0, p1.id).await, None);
+    let current = image(e, 1, w.id, 1, &p2);
+    assert!(put_image(&store, ids, &current, &p2).await);
+    assert_eq!(read_image(&store, ids, w.id, 1).await, Some(current));
+    // A document that is not there.
+    assert!(!put_image(&store, ids, &image(e, 9, w.id, 2, &p3), &p3).await);
+    // The image's blob is never the document's original or working copy.
+    let (a, v, _) = ids;
+    let mut tx = store.begin().await.unwrap();
+    for own in [&c.blob, &w] {
+        let row = image(e, 1, w.id, 3, own);
+        assert!(
+            !tx.insert_page_image_if_current(a, &v, e, &row)
+                .await
+                .unwrap()
+        );
+    }
+    tx.rollback().await.unwrap();
+    assert_eq!(read_image(&store, ids, w.id, 3).await, None);
+}
+
+async fn page_image_insert_once(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let e = c.envelope.id;
+    let (p1, p2) = (png_meta(&c.team.account), png_meta(&c.team.account));
+    let first = image(e, 1, c.blob.id, 1, &p1);
+    assert!(put_image(&store, ids, &first, &p1).await);
+    assert!(!put_image(&store, ids, &image(e, 1, c.blob.id, 1, &p2), &p2).await);
+    assert_eq!(read_image(&store, ids, c.blob.id, 1).await, Some(first));
+    assert_eq!(read_blob(&store, ids.0, p2.id).await, None);
+
+    // Two at once, for page 2: one is stored.
+    let gate = overlap_gate(&store);
+    let tasks: Vec<_> = (0..2)
+        .map(|_| {
+            let (store, gate) = (store.clone(), gate.clone());
+            let png = png_meta(&c.team.account);
+            let row = image(e, 1, c.blob.id, 2, &png);
+            tokio::spawn(async move {
+                let (a, v, e) = ids;
+                let mut tx = store.begin().await.unwrap();
+                tx.insert_blob_meta(&png).await.unwrap();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+                let stored = tx
+                    .insert_page_image_if_current(a, &v, e, &row)
+                    .await
+                    .unwrap();
+                if stored {
+                    tx.commit().await.unwrap();
+                } else {
+                    tx.rollback().await.unwrap();
+                }
+                (stored, row)
+            })
+        })
+        .collect();
+    let mut stored = Vec::new();
+    for task in tasks {
+        let (won, row) = timeout(RACE_WAIT, task).await.expect("deadlock").unwrap();
+        if won {
+            stored.push(row);
+        }
+    }
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(
+        read_image(&store, ids, c.blob.id, 2).await,
+        Some(stored[0].clone())
+    );
+}
+
+async fn page_image_rows_filter_by_viewer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let o = team(&store, "B").await;
+    let ids = ids(&c);
+    let (a, _, e) = ids;
+    let png = png_meta(&c.team.account);
+    let stored = image(e, 1, c.blob.id, 1, &png);
+    assert!(put_image(&store, ids, &stored, &png).await);
+    for viewer in [c.team.sender(), c.team.admin()] {
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(
+            tx.page_image(a, &viewer, e, c.blob.id, 1, 800)
+                .await
+                .unwrap(),
+            Some(stored.clone())
+        );
+        tx.commit().await.unwrap();
+    }
+    let hidden = [
+        (a, c.team.other()),
+        (o.account.id, o.admin()),
+        (o.account.id, c.team.sender()),
+    ];
+    for (account, viewer) in hidden {
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(
+            tx.page_image(account, &viewer, e, c.blob.id, 1, 800)
+                .await
+                .unwrap(),
+            None
+        );
+        let other = png_meta(&c.team.account);
+        tx.insert_blob_meta(&other).await.unwrap();
+        assert!(
+            !tx.insert_page_image_if_current(
+                account,
+                &viewer,
+                e,
+                &image(e, 1, c.blob.id, 2, &other)
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            tx.take_derived_blobs(account, &viewer, e, 1, Derived::All)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.rollback().await.unwrap();
+    }
+    assert_eq!(read_image(&store, ids, c.blob.id, 1).await, Some(stored));
+    assert_eq!(read_image(&store, ids, c.blob.id, 2).await, None);
+    assert_eq!(read_blob(&store, a, png.id).await, Some(png));
+}
+
+/// A preparation and a tab insert, each with the envelope's
+/// compare-and-set at the same version in its transaction: exactly one
+/// commits, and only its change is stored.
+async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let gate = overlap_gate(&store);
+    let tab = fixed_tab(e, TabType::SignHere, 1, 1);
+    let prepared = DocumentPrepRow {
+        prepared_build: Some("build-1".to_owned()),
+        page_count: Some(1),
+        ..bare_prep(1)
+    };
+    let stamped = EnvelopePrepRow {
+        envelope_id_stamping: true,
+        ..EnvelopePrepRow::default()
+    };
+    let preparation = {
+        let (store, gate, row) = (store.clone(), gate.clone(), c.envelope.clone());
+        let (prepared, stamped) = (prepared.clone(), stamped.clone());
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            assert!(tx.set_document_prep(a, &v, e, &prepared).await.unwrap());
+            assert!(tx.set_envelope_prep(a, &v, e, &stamped).await.unwrap());
+            let won = tx.update_envelope_if_version(a, &v, &row, 1).await.unwrap();
+            if won {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+            won
+        })
+    };
+    let tab_change = {
+        let (store, gate, row, tab) =
+            (store.clone(), gate.clone(), c.envelope.clone(), tab.clone());
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            assert!(tx.insert_tab(a, &v, e, &tab).await.unwrap());
+            let won = tx.update_envelope_if_version(a, &v, &row, 1).await.unwrap();
+            if won {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+            won
+        })
+    };
+    let prep_won = timeout(RACE_WAIT, preparation)
+        .await
+        .expect("deadlock")
+        .unwrap();
+    let tab_won = timeout(RACE_WAIT, tab_change)
+        .await
+        .expect("deadlock")
+        .unwrap();
+    assert!(prep_won != tab_won, "preparation {prep_won}, tab {tab_won}");
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap().unwrap().version, 2);
+    let (doc, env, tabs) = if prep_won {
+        (prepared, stamped, Vec::new())
+    } else {
+        (
+            bare_prep(1),
+            EnvelopePrepRow::default(),
+            vec![with_seq(&tab, 1)],
+        )
+    };
+    assert_eq!(tx.document_preps(a, &v, e).await.unwrap(), [doc]);
+    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env));
+    assert_eq!(
+        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tabs
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn purge_takes_derived_blobs(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let ids = ids(&c);
+    let (a, _, e) = ids;
+    let w = blob_meta(&c.team.account);
+    set_working(&store, ids, &w).await;
+    let (p1, p2) = (png_meta(&c.team.account), png_meta(&c.team.account));
+    assert!(put_image(&store, ids, &image(e, 1, w.id, 2, &p2), &p2).await);
+    assert!(put_image(&store, ids, &image(e, 1, w.id, 1, &p1), &p1).await);
+    // The document's original, then its working copy, then its images.
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Purged(vec![c.blob.clone(), w.clone(), p1.clone(), p2.clone()])
+    );
+    for gone in [&c.blob, &w, &p1, &p2] {
+        assert_eq!(read_blob(&store, a, gone.id).await, None);
+    }
+    assert_eq!(
+        read_blob(&store, a, c.spare.id).await,
+        Some(c.spare.clone())
+    );
+}
+
+async fn pages_inserted_once(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let first = page_list(1, &[A4, LETTER]);
+    let second = page_list(1, &[A4, LETTER]);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &first)
+            .await
+            .unwrap(),
+        InsertPages::Inserted
+    );
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &second)
+            .await
+            .unwrap(),
+        InsertPages::ListExists
+    );
+    tx.commit().await.unwrap();
+    let stored = read_pages(&store, ids, 1).await;
+    assert_eq!(stored, first);
+    assert_eq!(page_ids(&stored), page_ids(&first));
+    // The envelope (its version included) and its audit rows are unchanged.
+    assert_children_unchanged(&store, &c).await;
+}
+
+async fn pages_insert_for_old_blob_is_refused(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let pages = page_list(1, &[A4]);
+    // Replaced after the open.
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
+            .await
+            .unwrap(),
+        Some(c.blob.clone())
+    );
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &pages)
+            .await
+            .unwrap(),
+        InsertPages::BlobNotCurrent
+    );
+    tx.commit().await.unwrap();
+    assert!(read_pages(&store, ids, 1).await.is_empty());
+
+    // Given a working copy after the open.
+    let w = blob_meta(&c.team.account);
+    set_working(&store, ids, &w).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.spare.id, &pages)
+            .await
+            .unwrap(),
+        InsertPages::BlobNotCurrent
+    );
+    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    // A document that is not there.
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 9, w.id, &page_list(9, &[A4]))
+            .await
+            .unwrap(),
+        InsertPages::BlobNotCurrent
+    );
+    // The current blob's list is stored.
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, w.id, &pages)
+            .await
+            .unwrap(),
+        InsertPages::Inserted
+    );
+    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), pages);
+    tx.commit().await.unwrap();
+}
+
+/// One connection replaces document 1's blob (and then deletes its pages,
+/// as `keep_or_replace_pages` callers do) while the other's
+/// `insert_pages_if_none` for the old blob runs: in both orders no page
+/// row of the old blob remains.
+async fn pages_insert_races_document_change(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    for change_first in [true, false] {
+        let c = children(&store, "A").await;
+        let ids = ids(&c);
+        let (a, v, e) = ids;
+        let old = c.blob.clone();
+        let change = |ready: Option<oneshot::Sender<()>>| {
+            let (store, spare, old) = (store.clone(), c.spare.clone(), old.clone());
+            async move {
+                let mut tx = store.begin().await.unwrap();
+                assert_eq!(
+                    tx.replace_document(a, &v, e, &document(e, 1, 1, &spare))
+                        .await
+                        .unwrap(),
+                    Some(old)
+                );
+                let deleted = tx.delete_pages(a, &v, e, 1).await.unwrap();
+                hold(ready).await;
+                tx.commit().await.unwrap();
+                deleted
+            }
+        };
+        let read =
+            |ready| read_inserts_pages(store.clone(), ids, old.id, page_list(1, &[A4]), ready);
+        let (inserted, deleted) = if change_first {
+            let (deleted, inserted) = overlapped(|r| change(Some(r)), read(None)).await;
+            (inserted, deleted)
+        } else {
+            overlapped(|r| read(Some(r)), change(None)).await
+        };
+        assert!(
+            read_pages(&store, ids, 1).await.is_empty(),
+            "change first: {change_first}"
+        );
+        if change_first {
+            assert_eq!(inserted, InsertPages::BlobNotCurrent);
+            assert_eq!(deleted, 0);
+        } else {
+            assert_eq!(inserted, InsertPages::Inserted);
+            assert_eq!(deleted, 1);
+        }
+    }
+}
+
+async fn pages_kept_when_they_match(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let stored = page_list(1, &[A4, A4]);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &stored)
+            .await
+            .unwrap(),
+        InsertPages::Inserted
+    );
+    // An A4 page reads back with the exact `f64`s.
+    let read = tx.pages(a, &v, e, 1).await.unwrap();
+    assert_eq!(read, stored);
+    assert_eq!(read[0].width.to_bits(), 595.28f64.to_bits());
+    assert_eq!(read[0].height.to_bits(), 841.89f64.to_bits());
+    // The same count and sizes with new IDs: kept, IDs unchanged.
+    assert!(
+        !tx.keep_or_replace_pages(a, &v, e, 1, &page_list(1, &[A4, A4]))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        page_ids(&tx.pages(a, &v, e, 1).await.unwrap()),
+        page_ids(&stored)
+    );
+    // Another count: replaced, with the new IDs.
+    let three = page_list(1, &[A4, A4, LETTER]);
+    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &three).await.unwrap());
+    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), three);
+    // A width one unit in the last place off: replaced.
+    let off = page_list(1, &[(595.2800000000001, 841.89), A4, LETTER]);
+    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &off).await.unwrap());
+    let read = tx.pages(a, &v, e, 1).await.unwrap();
+    assert_eq!(read, off);
+    assert_eq!(read[0].width.to_bits(), 595.2800000000001f64.to_bits());
+    tx.commit().await.unwrap();
+}
+
+/// An image insert for the document's current blob and a preparation that
+/// takes the images and then sets a working copy, in both orders: once for
+/// a document without a working copy, once for one with W1 (the image
+/// keyed by W1). Afterwards no image of the old blob is left, and every
+/// image or working-copy `blob` row deleted was returned as a meta.
+async fn page_image_insert_races_working_copy(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    for (with_w1, image_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let c = children(&store, "A").await;
+        let ids = ids(&c);
+        let (a, _, e) = ids;
+        let w1 = blob_meta(&c.team.account);
+        let rendered = if with_w1 {
+            set_working(&store, ids, &w1).await;
+            w1.id
+        } else {
+            c.blob.id
+        };
+        let png = png_meta(&c.team.account);
+        let row = image(e, 1, rendered, 1, &png);
+        let next = blob_meta(&c.team.account);
+        let insert = |ready| insert_image(store.clone(), ids, row.clone(), png.clone(), ready);
+        let preparation = |ready| prepare_in_tx(store.clone(), ids, next.clone(), ready);
+        let (stored, taken) = if image_first {
+            overlapped(|r| insert(Some(r)), preparation(None)).await
+        } else {
+            let (taken, stored) = overlapped(|r| preparation(Some(r)), insert(None)).await;
+            (stored, taken)
+        };
+        let case = format!("working copy: {with_w1}, image first: {image_first}");
+        assert_eq!(stored, image_first, "{case}");
+        assert_eq!(read_image(&store, ids, rendered, 1).await, None, "{case}");
+        assert_eq!(read_image(&store, ids, c.blob.id, 1).await, None, "{case}");
+        assert_eq!(read_blob(&store, a, png.id).await, None, "{case}");
+        assert_eq!(taken.contains(&png), stored, "{case}: {taken:?}");
+        if with_w1 {
+            assert_eq!(read_blob(&store, a, w1.id).await, None, "{case}");
+            assert!(taken.contains(&w1), "{case}: {taken:?}");
+        }
+        assert_eq!(
+            read_document_preps(&store, ids).await[0].working_blob_id,
+            Some(next.id),
+            "{case}"
+        );
+    }
+}
+
+async fn retransform_takes_old_working_copy(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let ids = ids(&c);
+    let (a, _, e) = ids;
+    let w1 = blob_meta(&c.team.account);
+    set_working(&store, ids, &w1).await;
+    let png = png_meta(&c.team.account);
+    assert!(put_image(&store, ids, &image(e, 1, w1.id, 1, &png), &png).await);
+    let w2 = blob_meta(&c.team.account);
+    let mut tx = store.begin().await.unwrap();
+    let taken = prepare(&mut *tx, ids, &w2).await;
+    tx.commit().await.unwrap();
+    assert_eq!(taken, [png.clone(), w1.clone()]);
+    assert_eq!(read_blob(&store, a, png.id).await, None);
+    assert_eq!(read_blob(&store, a, w1.id).await, None);
+
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Purged(vec![c.blob.clone(), w2.clone()])
+    );
+    for gone in [&c.blob, &w2, &w1, &png] {
+        assert_eq!(read_blob(&store, a, gone.id).await, None);
+    }
+}
+
+/// An image insert for document 1's current blob against a document write
+/// (`take_derived_blobs(All)`, then `replace_document` or
+/// `delete_document`), in both orders. The write always commits; no image
+/// names the old blob or the deleted document; every image `blob` row
+/// deleted was returned as a meta, and none of the document's is left.
+async fn page_image_insert_races_document_change(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    for (replace, image_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = children(&store, "A").await;
+        let ids = ids(&c);
+        let (a, v, e) = ids;
+        let png = png_meta(&c.team.account);
+        let row = image(e, 1, c.blob.id, 1, &png);
+        let write = |ready: Option<oneshot::Sender<()>>| {
+            let (store, spare) = (store.clone(), c.spare.clone());
+            async move {
+                let mut tx = store.begin().await.unwrap();
+                let taken = tx
+                    .take_derived_blobs(a, &v, e, 1, Derived::All)
+                    .await
+                    .unwrap();
+                let old = if replace {
+                    tx.replace_document(a, &v, e, &document(e, 1, 1, &spare))
+                        .await
+                        .unwrap()
+                } else {
+                    tx.delete_document(a, &v, e, 1).await.unwrap()
+                };
+                hold(ready).await;
+                tx.commit().await.unwrap();
+                (taken, old)
+            }
+        };
+        let insert = |ready| insert_image(store.clone(), ids, row.clone(), png.clone(), ready);
+        let (stored, (taken, old)) = if image_first {
+            overlapped(|r| insert(Some(r)), write(None)).await
+        } else {
+            let (written, stored) = overlapped(|r| write(Some(r)), insert(None)).await;
+            (stored, written)
+        };
+        let case = format!("replace: {replace}, image first: {image_first}");
+        assert_eq!(old, Some(c.blob.clone()), "{case}");
+        assert_eq!(stored, image_first, "{case}");
+        assert_eq!(read_image(&store, ids, c.blob.id, 1).await, None, "{case}");
+        assert_eq!(taken.contains(&png), stored, "{case}: {taken:?}");
+        assert_eq!(read_blob(&store, a, png.id).await, None, "{case}");
+        assert_eq!(read_blob(&store, a, c.blob.id).await, None, "{case}");
+    }
+}
+
+async fn tab_detached_from_source(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    // The first match holds the source's ID.
+    let source = source_row(e, None, sign_here(), SourceState::Placed);
+    let first = TabRow {
+        tab_id: source.source_id,
+        ..anchored(&source, 1)
+    };
+    let second = anchored(&source, 2);
+    put_sources(&store, ids, &[&source]).await;
+    put_tabs(&store, ids, &[&first, &second]).await;
+    let new_id = TabId::new();
+    let moved = TabRow {
+        position: Some(TabPosition {
+            page: 1,
+            x: 300,
+            y: 400,
+            width: 100,
+            height: 20,
+        }),
+        ..with_seq(&first, 1)
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_tab(
+            a,
+            &v,
+            e,
+            &moved,
+            Detach::Yes {
+                new_source_id: new_id
+            }
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let detached = TabRow {
+        origin: TabOrigin::Fixed,
+        ..moved
+    };
+    let follows = TabRow {
+        origin: TabOrigin::Anchor { source_id: new_id },
+        ..with_seq(&second, 2)
+    };
+    assert_eq!(read_tabs(&store, ids).await, [detached.clone(), follows]);
+    assert_eq!(
+        read_sources(&store, ids).await,
+        [AnchorSourceRow {
+            source_id: new_id,
+            ..source.clone()
+        }]
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let tabs = read_tabs(&store, ids).await;
+    assert_eq!(tabs, std::slice::from_ref(&detached));
+    let sources = read_sources(&store, ids).await;
+    assert_eq!(
+        sources,
+        [AnchorSourceRow {
+            source_id: new_id,
+            state: SourceState::Pending,
+            ..source
+        }]
+    );
+    assert_ne!(sources[0].source_id, tabs[0].tab_id);
+
+    // Detaching the second match changes no source ID.
+    let other = source_row(e, None, sign_here(), SourceState::Placed);
+    let holder = TabRow {
+        tab_id: other.source_id,
+        ..anchored(&other, 1)
+    };
+    let later = anchored(&other, 2);
+    put_sources(&store, ids, &[&other]).await;
+    // Seq 2 and 3: the tab that had 2 is gone.
+    put_tabs(&store, ids, &[&holder, &later]).await;
+    let moved = TabRow {
+        position: Some(TabPosition {
+            page: 2,
+            x: 1,
+            y: 2,
+            width: 100,
+            height: 20,
+        }),
+        ..with_seq(&later, 3)
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_tab(
+            a,
+            &v,
+            e,
+            &moved,
+            Detach::Yes {
+                new_source_id: TabId::new()
+            }
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        read_tabs(&store, ids).await,
+        [
+            detached,
+            with_seq(&holder, 2),
+            TabRow {
+                origin: TabOrigin::Fixed,
+                ..moved
+            }
+        ]
+    );
+    assert_eq!(find_source(&store, ids, other.source_id).await, Some(other));
+}
+
+/// A read's `insert_pages_if_none` for the current blob and a preparation
+/// that updates the document row and calls `keep_or_replace_pages` with the
+/// same sizes (no working copy), in both orders: one page list, with the
+/// IDs of whichever committed first.
+async fn pages_insert_races_preparation(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    for read_first in [true, false] {
+        let c = children(&store, "A").await;
+        let ids = ids(&c);
+        let (a, v, e) = ids;
+        let read_list = page_list(1, &[A4, LETTER]);
+        let prepared_list = page_list(1, &[A4, LETTER]);
+        let preparation = |ready: Option<oneshot::Sender<()>>| {
+            let (store, pages) = (store.clone(), prepared_list.clone());
+            async move {
+                let mut tx = store.begin().await.unwrap();
+                let prep = DocumentPrepRow {
+                    prepared_build: Some("build-1".to_owned()),
+                    page_count: Some(2),
+                    ..bare_prep(1)
+                };
+                assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
+                let replaced = tx.keep_or_replace_pages(a, &v, e, 1, &pages).await.unwrap();
+                hold(ready).await;
+                tx.commit().await.unwrap();
+                replaced
+            }
+        };
+        let read =
+            |ready| read_inserts_pages(store.clone(), ids, c.blob.id, read_list.clone(), ready);
+        let (inserted, replaced) = if read_first {
+            overlapped(|r| read(Some(r)), preparation(None)).await
+        } else {
+            let (replaced, inserted) = overlapped(|r| preparation(Some(r)), read(None)).await;
+            (inserted, replaced)
+        };
+        let stored = read_pages(&store, ids, 1).await;
+        if read_first {
+            assert_eq!(inserted, InsertPages::Inserted);
+            assert!(!replaced);
+            assert_eq!(stored, read_list);
+        } else {
+            assert!(replaced);
+            assert_eq!(inserted, InsertPages::ListExists);
+            assert_eq!(stored, prepared_list);
+        }
+    }
+}
+
+async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+
+    // A pending source, updated and then deleted.
+    let pending = source_row(e, None, sign_here(), SourceState::Pending);
+    put_sources(&store, ids, &[&pending]).await;
+    let changed = AnchorSourceRow {
+        fields: SourceFields {
+            width: Some(150),
+            label: "Changed".to_owned(),
+            ..pending.fields.clone()
+        },
+        ..pending.clone()
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_anchor_source(a, &v, e, pending.source_id, &changed)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        find_source(&store, ids, pending.source_id).await,
+        Some(changed.clone())
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.delete_anchor_source(a, &v, e, pending.source_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.delete_anchor_source(a, &v, e, pending.source_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.update_anchor_source(a, &v, e, pending.source_id, &pending)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        find_source(&store, ids, pending.source_id).await,
+        Some(AnchorSourceRow {
+            state: SourceState::Deleted,
+            ..changed
+        })
+    );
+
+    // A placed source whose two tabs are deleted one by one.
+    let placed = source_row(e, None, sign_here(), SourceState::Placed);
+    let (t1, t2) = (anchored(&placed, 1), anchored(&placed, 2));
+    put_sources(&store, ids, &[&placed]).await;
+    put_tabs(&store, ids, &[&t1, &t2]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, t1.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        state_of(&store, ids, placed.source_id).await,
+        Some(SourceState::Placed)
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, t2.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        state_of(&store, ids, placed.source_id).await,
+        Some(SourceState::Deleted)
+    );
+
+    // One tab detached, the other deleted: the detached tab does not keep
+    // the source.
+    let third = source_row(e, None, sign_here(), SourceState::Placed);
+    let (t3, t4) = (anchored(&third, 1), anchored(&third, 2));
+    put_sources(&store, ids, &[&third]).await;
+    put_tabs(&store, ids, &[&t3, &t4]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_tab(
+            a,
+            &v,
+            e,
+            &t3,
+            Detach::Yes {
+                new_source_id: TabId::new()
+            }
+        )
+        .await
+        .unwrap()
+    );
+    assert!(tx.delete_tab(a, &v, e, t4.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(
+        state_of(&store, ids, third.source_id).await,
+        Some(SourceState::Deleted)
+    );
+
+    // Through `delete_placed_tabs(Anchors)` a deleted source stays deleted
+    // and a placed one becomes pending.
+    let fourth = source_row(e, None, sign_here(), SourceState::Placed);
+    let t5 = anchored(&fourth, 1);
+    put_sources(&store, ids, &[&fourth]).await;
+    put_tabs(&store, ids, &[&t5]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    for (source, state) in [
+        (pending.source_id, SourceState::Deleted),
+        (placed.source_id, SourceState::Deleted),
+        (third.source_id, SourceState::Deleted),
+        (fourth.source_id, SourceState::Pending),
+    ] {
+        assert_eq!(state_of(&store, ids, source).await, Some(state));
+    }
+}
+
+async fn tab_rows_debug_hides_values(_store: Arc<dyn Store>) {
+    const MARKER: &str = "MARKER-6";
+    let e = EnvelopeId::new();
+    let props = TabProps {
+        name: MARKER.to_owned(),
+        tooltip: MARKER.to_owned(),
+        group_name: MARKER.to_owned(),
+        ..TabProps::default()
+    };
+    let tab = TabRow {
+        label: MARKER.to_owned(),
+        value: MARKER.to_owned(),
+        props: props.clone(),
+        ..fixed_tab(e, TabType::Text, 1, 1)
+    };
+    let source = AnchorSourceRow {
+        anchor: anchor_spec(MARKER),
+        fields: SourceFields {
+            label: MARKER.to_owned(),
+            value: MARKER.to_owned(),
+            props,
+            ..SourceFields::default()
+        },
+        ..source_row(e, None, TabKind::Tab(TabType::Text), SourceState::Pending)
+    };
+    for text in [format!("{tab:?}"), format!("{source:?}")] {
+        assert!(!text.contains(MARKER), "{text}");
+    }
+}
+
+/// A radio's group must be a radio group of the radio's recipient on its
+/// document, and a source's group a radio group: a radio or source that
+/// names another tab is refused, so that deleting it can never take that
+/// tab with it.
+async fn radios_and_sources_need_a_radio_group(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let plain = fixed_tab(e, TabType::Text, 1, 1);
+    let group = radio_group(e, 1, 1, "G");
+    put_tabs(&store, ids, &[&plain, &group]).await;
+    let stored = vec![with_seq(&plain, 1), with_seq(&group, 2)];
+
+    let mut tx = store.begin().await.unwrap();
+    // A radio whose group is a tab of another type.
+    let of_plain = TabRow {
+        parent_tab_id: Some(plain.tab_id),
+        ..radio(&group, 1, TabOrigin::Fixed)
+    };
+    // A radio of the group for another recipient, or on another document.
+    let other_recipient = TabRow {
+        recipient_id: 2,
+        ..radio(&group, 1, TabOrigin::Fixed)
+    };
+    let other_document = TabRow {
+        document_id: Some(2),
+        ..radio(&group, 1, TabOrigin::Fixed)
+    };
+    for bad in [&of_plain, &other_recipient, &other_document] {
+        assert!(!tx.insert_tab(a, &v, e, bad).await.unwrap(), "{bad:?}");
+    }
+    // A source whose group is a tab of another type.
+    let source = source_row(e, Some(plain.tab_id), TabKind::Radio, SourceState::Pending);
+    assert!(!tx.insert_anchor_source(a, &v, e, &source).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await, stored);
+    assert!(read_sources(&store, ids).await.is_empty());
+
+    // The last radio of the real group takes the group, never the other
+    // tab.
+    let one = radio(&group, 1, TabOrigin::Fixed);
+    put_tabs(&store, ids, &[&one]).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_tab(a, &v, e, one.tab_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await, [stored[0].clone()]);
+}
+
+/// A radio group is never anchor-placed: such a row is refused on insert
+/// and on update, and `delete_placed_tabs(Anchors)` never takes a group.
+async fn radio_group_never_anchor_placed(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let anchored_group = TabRow {
+        origin: TabOrigin::Anchor {
+            source_id: TabId::new(),
+        },
+        ..radio_group(e, 1, 1, "G")
+    };
+    let mut tx = store.begin().await.unwrap();
+    let result = tx.insert_tab(a, &v, e, &anchored_group).await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    tx.commit().await.unwrap();
+    assert!(read_tabs(&store, ids).await.is_empty());
+
+    let group = radio_group(e, 1, 1, "G");
+    let source = source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Placed);
+    let one = radio(
+        &group,
+        1,
+        TabOrigin::Anchor {
+            source_id: source.source_id,
+        },
+    );
+    put_tabs(&store, ids, &[&group]).await;
+    put_sources(&store, ids, &[&source]).await;
+    put_tabs(&store, ids, &[&one]).await;
+    let mut tx = store.begin().await.unwrap();
+    let to_anchored = TabRow {
+        origin: anchored_group.origin,
+        ..with_seq(&group, 1)
+    };
+    let result = tx.update_tab(a, &v, e, &to_anchored, Detach::No).await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    assert_eq!(
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await, [with_seq(&group, 1)]);
+}
+
+/// `update_tab` changes only a stored tab of the row's type, group and
+/// recipient: a row of another shape with a stored tab's ID changes
+/// nothing (it cannot, say, clear a tab's position as a group would).
+async fn update_tab_keeps_the_stored_shape(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let plain = fixed_tab(e, TabType::Text, 1, 1);
+    let group = radio_group(e, 1, 1, "G");
+    let one = radio(&group, 1, TabOrigin::Fixed);
+    put_tabs(&store, ids, &[&plain, &group, &one]).await;
+    let stored = read_tabs(&store, ids).await;
+    assert_eq!(
+        stored,
+        [with_seq(&plain, 1), with_seq(&group, 2), with_seq(&one, 3)]
+    );
+
+    let as_group = TabRow {
+        tab_type: TabKind::Tab(TabType::RadioGroup),
+        position: None,
+        ..stored[0].clone()
+    };
+    let as_checkbox = TabRow {
+        tab_type: TabKind::Tab(TabType::Checkbox),
+        value: "changed".to_owned(),
+        ..stored[0].clone()
+    };
+    let as_radio = TabRow {
+        tab_type: TabKind::Radio,
+        parent_tab_id: Some(group.tab_id),
+        ..stored[0].clone()
+    };
+    let other_recipient = TabRow {
+        recipient_id: 2,
+        value: "changed".to_owned(),
+        ..stored[0].clone()
+    };
+    let other_group = TabRow {
+        parent_tab_id: Some(TabId::new()),
+        value: "changed".to_owned(),
+        ..stored[2].clone()
+    };
+    let mut tx = store.begin().await.unwrap();
+    for bad in [
+        &as_group,
+        &as_checkbox,
+        &as_radio,
+        &other_recipient,
+        &other_group,
+    ] {
+        assert!(
+            !tx.update_tab(a, &v, e, bad, Detach::No).await.unwrap(),
+            "{bad:?}"
+        );
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await, stored);
+
+    // A row of the stored shape still updates.
+    let changed = TabRow {
+        value: "changed".to_owned(),
+        ..stored[0].clone()
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.update_tab(a, &v, e, &changed, Detach::No).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read_tabs(&store, ids).await[0], changed);
+}
+
+/// A page list must be numbered 1 to n in order with distinct `pageId`s;
+/// otherwise both writes refuse it before any write. A list whose row
+/// clashes with a stored page is an error, and nothing of it is stored.
+async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let good = page_list(1, &[A4, LETTER, A4]);
+    let from_two: Vec<PageRow> = good
+        .iter()
+        .map(|p| PageRow {
+            page: p.page + 1,
+            ..*p
+        })
+        .collect();
+    let gap = vec![good[0], PageRow { page: 3, ..good[1] }];
+    let reversed: Vec<PageRow> = good.iter().rev().copied().collect();
+    let same_id = vec![
+        good[0],
+        PageRow {
+            page_id: good[0].page_id,
+            ..good[1]
+        },
+    ];
+    let mut tx = store.begin().await.unwrap();
+    for bad in [&from_two, &gap, &reversed, &same_id] {
+        let result = tx.keep_or_replace_pages(a, &v, e, 1, bad).await;
+        assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+        let result = tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, bad).await;
+        assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    }
+    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert_eq!(
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &good)
+            .await
+            .unwrap(),
+        InsertPages::Inserted
+    );
+    let b2 = blob_meta(&c.team.account);
+    tx.insert_blob_meta(&b2).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // Document 2's list, whose second page has a `pageId` of document 1:
+    // an error, never skipped.
+    let mut clash = page_list(2, &[A4, A4]);
+    clash[1].page_id = good[0].page_id;
+    let mut tx = store.begin().await.unwrap();
+    let result = tx.keep_or_replace_pages(a, &v, e, 2, &clash).await;
+    assert!(is_conflict(&result), "{result:?}");
+    tx.rollback().await.unwrap();
+    assert!(read_pages(&store, ids, 2).await.is_empty());
+    assert_eq!(read_pages(&store, ids, 1).await, good);
 }

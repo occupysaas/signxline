@@ -1,10 +1,11 @@
-# SDK smoke kit (Plan 1.2, Task 17; Plan 1.3, Task 14)
+# SDK smoke kit (Plan 1.2, Task 17; Plan 1.3, Task 14; Plan 1.4b, Task 13)
 
 A hand-run check that DocuSign's official SDKs, used as test clients, can
-get a token from signxline, read `/oauth/userinfo` with it and work with an
-envelope, and that a plain HTTP client can complete signxline's authorization
-code flow. It is the "SDK smoke" item of the Plan 1.2 spec (§11) and of the
-Plan 1.3 spec (§10).
+get a token from signxline, read `/oauth/userinfo` with it, work with an
+envelope and with its tabs, form data and page images, and that a plain HTTP
+client can complete signxline's authorization code flow. It is the "SDK
+smoke" item of the Plan 1.2 spec (§11), of the Plan 1.3 spec (§10) and of the
+Plan 1.4b spec (§14).
 
 ## What it checks, and why
 
@@ -27,6 +28,20 @@ Plan 1.3 spec (§10).
   shows it, and that it comes back `voided`, as D-0004 decides for an envelope
   in process. Nothing is mailed. For Node, Python and Java this is part of the
   one `PASS`.
+- **Tabs and pages, per SDK (Plan 1.4b).** After those calls pass, each
+  client creates a second envelope, sent at create (`status` `sent`), with a
+  one-page PDF made in the program whose page shows the text `/sn1/` in
+  Helvetica, and one signer holding a fixed `signHereTabs` entry, an anchor
+  `signHereTabs` entry (`anchorString` `/sn1/`) and a `textTabs` entry with a
+  value. It lists the recipients with `include_tabs` and checks that the
+  signer holds two signHere tabs and one text tab; reads the signer's tabs
+  (`listTabs`) and checks that the anchor tab has a page number and a
+  position; reads the envelope's form data (`getFormData`, conformance
+  scenario 9) and checks that it holds the text tab's value; and fetches page
+  1's image (`getDocumentPageImage`) and checks its PNG signature. A failed
+  step ends the client's line with `FAIL <step>`, as the steps before do. For
+  Node, Python and Java this is part of the one `PASS`; for C# it is part of
+  the `SMOKE csharp-envelopes` line, with the code flow's token.
 - **C# and D-0007.** Spike D recorded that the C# SDK 8.5.0 labels its
   RS256 signature with the `alg` value
   `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`. Since Plan 1.8
@@ -35,7 +50,8 @@ Plan 1.3 spec (§10).
   The envelope calls have a line of their own, `SMOKE csharp-envelopes`, and
   don't use the grant's token: `run.sh` first runs the plain-HTTP code flow
   for user A (`run-codeflow.sh handoff`), and the client sets that access
-  token as the bearer header.
+  token as the bearer header. The tab and page calls of Plan 1.4b are part of
+  that line.
 - **Consent (D-0008).** The JWT grant needs the user's consent to cover
   `impersonation`. The seed records both users' consent to
   `signature impersonation` for the integration key.
@@ -175,6 +191,9 @@ account or service is contacted.
 
 Filled in after each run by hand.
 
+No single run has covered both the C# SDK's own grant (Plan 1.8) and the tab
+and page calls (Plan 1.4b) yet.
+
 Plan 1.8 (Task 3), the C# SDK's own grant: the commit that adds this text
 (debug build), `bash spikes/sdk-smoke/run.sh csharp`, exit 3 (only this runner
 was named), 2026-12-24, with Podman 6.2.1 as `docker`.
@@ -183,7 +202,24 @@ was named), 2026-12-24, with Podman 6.2.1 as `docker`.
 |---|---|---|
 | C# `DocuSign.eSign.dll` | 8.5.0 | `csharp` PASS: JWT grant, then `GetUserInfo` names user A and the account. `csharp-envelopes` PASS, all nine steps, with the code flow's token |
 
-The two tables below are from before, when signxline refused that grant.
+The tables below are from before that, when signxline refused that grant.
+
+Plan 1.4b (Task 13), the tab and page calls: signxline at commit 19cceb4 plus
+this change (debug build), `bash spikes/sdk-smoke/run.sh`, exit 0, 2026-12-25
+(UTC). The same run repeated the Plan 1.3 envelope calls and the Plan 1.2
+token and userinfo results below.
+
+| SDK | Version | Tab and page calls |
+|---|---|---|
+| Node `docusign-esign` | 8.5.0 | PASS, all five steps; the SDK hands the page image back as UTF-8 text (it asks for a stream only for `application/pdf`), so its first byte, 0x89, arrives as U+FFFD and the client checks the rest of the PNG signature |
+| Python `docusign-esign` | 5.4.0 | PASS, all five steps; `get_document_page_image` takes `document_id` before `envelope_id`, so the client names its arguments |
+| Java `docusign-esign-java` | 6.4.0 | PASS, all five steps |
+| C# `DocuSign.eSign.dll` | 8.5.0 | PASS, all five steps, with the code flow's token; its own JWT grant stays `EXPECTED-REFUSAL` |
+
+The five steps: create a sent envelope with a fixed and an anchor
+`signHereTabs` and a `textTabs`, list recipients with `include_tabs`, list the
+signer's tabs (the anchor tab placed), get the form data (the text value in
+it), get page 1's image (a PNG).
 
 Plan 1.3 (Task 14), the envelope calls: signxline at commit fdde31a (debug
 build), `bash spikes/sdk-smoke/run.sh`, exit 0, 2026-12-21 (UTC). The same run

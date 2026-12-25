@@ -24,8 +24,10 @@ use crate::error::ApiError;
 use crate::folders;
 use crate::host::require_rest_host;
 use crate::list;
+use crate::pages;
 use crate::recipients;
 use crate::state::ApiState;
+use crate::tabs;
 
 /// The prefix of every row of [`ROUTES`].
 pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
@@ -37,6 +39,13 @@ pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
 /// ample for what they read: a subject, a blurb and a reason, 1000 envelope
 /// IDs (about 40 KB), or a list of recipients or fields.
 const SMALL_BODY_LIMIT: usize = 1 << 20;
+
+/// The largest body, in bytes, of `POST`, `PUT` and `DELETE
+/// …/recipients/{recipientId}/tabs` (8 MiB, capped by `api.body_limit()`;
+/// Plan 1.4b reading 10): up to 1000 tab items, each with its anchor,
+/// label, value and list items, do not fit in [`SMALL_BODY_LIMIT`]. Every
+/// other route keeps its limit.
+pub const TABS_BODY_LIMIT: usize = 8 << 20;
 
 /// Documented paths of operations signxline doesn't have (D-0171) that
 /// `/connect/{connectId}` would match.
@@ -75,6 +84,14 @@ pub enum Operation {
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
+    RecipientsGetRecipientTabs,
+    RecipientsPostRecipientTabs,
+    RecipientsPutRecipientTabs,
+    RecipientsDeleteRecipientTabs,
+    TabsGetDocumentTabs,
+    PagesGetPageImages,
+    PagesGetPageImage,
+    FormDataGetFormData,
     ConnectGetConnectConfigs,
     ConnectPostConnectConfiguration,
     ConnectPutConnectConfiguration,
@@ -128,6 +145,14 @@ impl Operation {
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
+            Operation::RecipientsGetRecipientTabs => "Recipients_GetRecipientTabs",
+            Operation::RecipientsPostRecipientTabs => "Recipients_PostRecipientTabs",
+            Operation::RecipientsPutRecipientTabs => "Recipients_PutRecipientTabs",
+            Operation::RecipientsDeleteRecipientTabs => "Recipients_DeleteRecipientTabs",
+            Operation::TabsGetDocumentTabs => "Tabs_GetDocumentTabs",
+            Operation::PagesGetPageImages => "Pages_GetPageImages",
+            Operation::PagesGetPageImage => "Pages_GetPageImage",
+            Operation::FormDataGetFormData => "FormData_GetFormData",
             Operation::ConnectGetConnectConfigs => "Connect_GetConnectConfigs",
             Operation::ConnectPostConnectConfiguration => "Connect_PostConnectConfiguration",
             Operation::ConnectPutConnectConfiguration => "Connect_PutConnectConfiguration",
@@ -277,6 +302,46 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/folders/{folderId}",
         Operation::FoldersPutFolderById,
     ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsGetRecipientTabs,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPostRecipientTabs,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPutRecipientTabs,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsDeleteRecipientTabs,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/tabs",
+        Operation::TabsGetDocumentTabs,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/pages",
+        Operation::PagesGetPageImages,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
+        Operation::PagesGetPageImage,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/form_data",
+        Operation::FormDataGetFormData,
+    ),
     (Method::GET, "/connect", Operation::ConnectGetConnectConfigs),
     (
         Method::POST,
@@ -360,14 +425,15 @@ fn inner(state: Arc<ApiState>) -> Router {
 /// operation without a handler does not compile. The method of each arm is
 /// the one of its row in [`ROUTES`]; `every_route_is_served` checks that.
 /// A limit set here is inside the router's own, `body_limit`, and so replaces
-/// it for that route: [`SMALL_BODY_LIMIT`], or `document_limit` for a body
-/// that is one document.
+/// it for that route: [`SMALL_BODY_LIMIT`], [`TABS_BODY_LIMIT`] for the
+/// three tab writes, or `document_limit` for a body that is one document.
 fn handler_for(
     op: Operation,
     body_limit: usize,
     document_limit: usize,
 ) -> MethodRouter<Arc<ApiState>> {
     let small = DefaultBodyLimit::max(SMALL_BODY_LIMIT.min(body_limit));
+    let tab_rows = DefaultBodyLimit::max(TABS_BODY_LIMIT.min(body_limit));
     let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
         Operation::AccountsGetAccount => get(account::get_account),
@@ -413,6 +479,16 @@ fn handler_for(
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
+        Operation::RecipientsGetRecipientTabs => get(tabs::get_recipient_tabs),
+        Operation::RecipientsPostRecipientTabs => post(tabs::post_recipient_tabs).layer(tab_rows),
+        Operation::RecipientsPutRecipientTabs => put(tabs::put_recipient_tabs).layer(tab_rows),
+        Operation::RecipientsDeleteRecipientTabs => {
+            delete(tabs::delete_recipient_tabs).layer(tab_rows)
+        }
+        Operation::TabsGetDocumentTabs => get(tabs::get_document_tabs),
+        Operation::FormDataGetFormData => get(tabs::get_form_data),
+        Operation::PagesGetPageImages => get(pages::get_page_images),
+        Operation::PagesGetPageImage => get(pages::get_page_image),
         Operation::ConnectGetConnectConfigs => get(connect::list_configs),
         Operation::ConnectPostConnectConfiguration => post(connect::create_config).layer(small),
         Operation::ConnectPutConnectConfiguration => put(connect::update_config).layer(small),
