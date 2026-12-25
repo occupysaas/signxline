@@ -66,10 +66,10 @@ can create and send envelopes through the API. To sign one, build from
   process with its own limits (see "Operations notes").
 - Plan 1.5 (signing) is built. Recipients open the
   [signing page](apps/signing-ui/README.md) from an email or inside an app.
-  After the last recipient finishes, the envelope stays `delivered`.
-- Plan 1.6 (the sealed PDF) is being built. Its parts are in: drawing the
-  values, merging documents, the seal with its keys, and the certificate of
-  completion. Nothing uses them yet, so no envelope is sealed or completed.
+- Plan 1.6 adds completion. After the last signature the envelope stays
+  `delivered` until the worker has stored every sealed PDF. It then becomes
+  `completed`. The sender and email signers get download links valid for
+  90 days. The sender's app handles embedded signers.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -351,18 +351,18 @@ it.
 - **Signing keys.** `signxline keys rotate token` makes a new
   access-token signing key and retires the old one, which still verifies
   tokens for 8 hours.
-- **Seal keys.** For Plan 1.6; no file is sealed yet. A finished file is
-  sealed with a key of its account. At
+- **Seal keys.** By default each account has its own seal key. At
   first use signxline makes an authority of its own for this, and a
   certificate per account. It replaces both in good time: a certificate a
   year before its end, the authority when it has less than 5 years left.
-  Programs show an unknown signer until somebody trusts the authority's
-  certificate, which `signxline keys export-ca` prints. Set `seal.public_url`
+  Readers may report an unknown signer. Verify the source before
+  trusting the authority's certificate, which `signxline keys export-ca` prints. Set `seal.public_url`
   to the address this server has from outside, such as
   `https://sign.example.com`, **before the first envelope is completed**: the
   certificates name the revocation list
   (`<public_url>/seal/<authority>.crl`) and the authority's certificate
-  (`.cer`) there. Certificates that exist don't change. Keep the address
+  (`<public_url>/seal/<authority>.cer`) there. Existing certificates
+  keep their original addresses. Keep the address
   reachable for as long as files are checked. Without it, give
   `signxline keys export-crl` and `keys export-ca` to whoever checks a file.
 - **Revoking a seal key.** `signxline keys rotate seal --account <id>`
@@ -377,8 +377,8 @@ it.
   certificate the ID is required, and only signxline's own key is revoked: ask
   your certificate's issuer to revoke that one. Files sealed with a revoked
   key fail a check, as nothing shows that they are older than the revocation.
-  A file with a timestamp from before the revocation still passes in some
-  programs and not in others.
+  For B-T with a timestamp before revocation, DSS can still accept the
+  file while pyHanko in our checks rejects it.
 - **If a seal key can't be revoked.** The authority signs the revocation list,
   so `--revoke` fails, and changes nothing, if the authority's private key can't
   be opened: its row in the database is damaged, or the master key is lost, in
@@ -390,14 +390,17 @@ it.
   authority's certificate (`keys export-ca`) to stop trusting it, which ends the
   trust in all files sealed under it. To go on without waiting, set your own
   seal certificate, which replaces all of signxline's keys.
-- **The clock and the revocation lists.** Lists are valid for 30 days and
+- **The clock and the revocation lists.** Keep server and worker clocks
+  synchronised. Lists are valid for 30 days and
   renewed weekly by an hourly job of the workers. If the clock was ahead and
   has been corrected, signxline makes no new seal certificate or list that
   would be older than the last; revoking still works. The warning names both
   times, and the metric `signxline_crl_renewal_failed` is 1 until a run finds
   nothing wrong. Each process has its own value of it. For a few minutes'
   difference, wait. Otherwise check the clock and run `signxline keys
-  reset-crl`.
+  reset-crl`. This preserves revocations and retires certificates that
+  start in the future. If the authority changes, check and trust the new
+  one separately. Old files may fail until their certificate starts.
 - **Your own seal certificate.** `seal.certificate_file` and `seal.key_file`
   (PEM), or `seal.pkcs12_file` with `seal.pkcs12_password_file`, replace
   signxline's for all accounts: ECDSA P-256 or P-384, with the authorities
@@ -413,6 +416,37 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
+
+## Checking a completed envelope
+
+The seal covers the file made by this server for the account. It detects
+changes after sealing. The people named in the file do not sign with this key.
+A second PDF worker checks the first worker's output before the server signs.
+Someone who controls both workers could get a false file sealed. The original
+document hash would still be in the certificate and the audit trail.
+
+Use `signxline envelope verify --id <id>` to check the audit chain and stored
+files. Check the PDF signature separately with the trusted authority and
+current revocation list. For B-T, also obtain the timestamp issuer's trust
+chain and revocation information. Without a timestamp the seal is B-B.
+
+For embedded signing the certificate uses the last view statement recorded
+at or before that signer finished. Later read-only views do not count.
+If the app created several views, we cannot tell which one the signer used.
+The wording awaits maintainer review. No PDF reader has been tried by hand
+for this milestone.
+
+The validator table needs Rust, Node and Docker or Podman.
+
+```sh
+make signing-ui
+(cd apps/signing-ui && node_modules/.bin/playwright install --with-deps chromium)
+make test-validators
+```
+
+The test starts a local timestamp authority and signs through the browser.
+pyHanko and DSS check the downloads offline. Only the certificate must pass
+veraPDF's PDF/A-2b check. The log records the other results.
 
 ## Documentation
 

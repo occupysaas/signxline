@@ -2,13 +2,13 @@
 # Seals test files with signxline-seal and checks that both validators judge each
 # one as expected, and that each bad file fails for its own reason.
 # usage: tests/validators/run-table.sh
-# Run it with `make test-validators`. Needs Rust and Docker (or Podman).
+# Run it with `make test-validators`. See README for Chromium setup.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-(cd "$here/../.." && cargo run --quiet --locked -p signxline-seal --example validator_cases -- "$work")
+(cd "$here/../.." && cargo run --quiet --locked -p signxline-seal --example validator_cases -- "$work" --server)
 
 failed=0
 
@@ -101,6 +101,23 @@ unusable crl
 # A seal doesn't break PDF/A. Rule 6.6.2.1 asks for the metadata.
 pdfa timestamped pass '"detail": ""'
 pdfa not-pdfa fail 'failed rules: 6\.6\.2\.1-1"'
+
+# M1 downloads both documents and both combinations. Only the certificate
+# claims PDF/A. Keep the other verdicts in the log whatever the result.
+for level in B-B B-T; do
+  timestamp=none
+  if [ "$level" = B-T ]; then timestamp=passed; fi
+  printf -v pattern '"level": *"%s".*"timestamp": *"%s"' "$level" "$timestamp"
+  for kind in 1 2 combined with-certificate certificate; do
+    pdf="$level/$kind"
+    row "$pdf" "$level" pass "$pattern" "$pattern.*signature: TOTAL_PASSED"
+    if [ "$kind" = certificate ]; then
+      pdfa "$pdf" pass '"detail": ""'
+    else
+      "$here/verapdf.sh" "$work/$pdf/file.pdf" || echo "veraPDF exit $? for $pdf (informational)"
+    fi
+  done
+done
 
 if [ "$failed" -ne 0 ]; then
   echo "$failed problem(s)" >&2

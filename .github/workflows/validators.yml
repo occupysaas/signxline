@@ -1,0 +1,46 @@
+name: Validators
+
+on:
+  push:
+    branches: [main, "plan-*"]
+    paths:
+      - apps/signing-ui/**
+      - apps/signxline/**
+      - crates/**
+      - tests/validators/**
+      - examples/seed-oauth.yaml
+      - Cargo.toml
+      - Cargo.lock
+      - Makefile
+      - rust-toolchain.toml
+      - .github/workflows/validators.yml
+
+permissions:
+  contents: read
+
+jobs:
+  validators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Build the validator images while building the server
+        run: |
+          for image in pyhanko dss verapdf; do
+            tests/validators/image.sh "$image" || exit 1
+          done &
+          images=$!
+          make signing-ui
+          cargo build --locked -p signxline
+          wait "$images"
+      - run: node_modules/.bin/playwright install --with-deps chromium
+        working-directory: apps/signing-ui
+      - run: make test-validators

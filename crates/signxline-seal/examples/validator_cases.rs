@@ -87,7 +87,49 @@ async fn main() -> std::io::Result<()> {
     write("changed", &changed, &[])?;
 
     write("not-pdfa", &seal(&key, None, false).await, &[])?;
-    new_account(dir).await
+    new_account(dir).await?;
+    if std::env::args().nth(2).as_deref() == Some("--server") {
+        let url =
+            support::serve(move |request| answer(0, Some(&token(&info(&request), &issued)))).await;
+        server_cases(&dir.canonicalize()?, url.as_str())?;
+    }
+    Ok(())
+}
+
+// The browser fixture owns the SQLite server. The other Tokio threads serve
+// timestamp requests while the main thread waits for Playwright.
+fn server_cases(dir: &Path, url: &str) -> std::io::Result<()> {
+    let tsa = dir.join("timestamped");
+    for level in ["B-B", "B-T"] {
+        let output = dir.join(level);
+        let mut test = std::process::Command::new("node_modules/.bin/playwright");
+        test.current_dir("apps/signing-ui")
+            .args([
+                "test",
+                "m1.spec.ts",
+                "--project=chromium-1280",
+                "--workers=1",
+            ])
+            .env("VALIDATOR_OUTPUT", &output)
+            .env_remove("VALIDATOR_TSA")
+            .env_remove("VALIDATOR_CA");
+        if level == "B-T" {
+            test.env("VALIDATOR_TSA", url)
+                .env("VALIDATOR_CA", tsa.join("trust/tsa.pem"));
+        }
+        if !test.status()?.success() {
+            return Err(std::io::Error::other(format!("M1 failed at {level}")));
+        }
+        if level == "B-T" {
+            for case in std::fs::read_dir(output)? {
+                let case = case?.path();
+                for file in ["trust/tsa.pem", "crl/tsa.crl"] {
+                    std::fs::copy(tsa.join(file), case.join(file))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The first file of a new account, whose authority and revocation list are from the day
