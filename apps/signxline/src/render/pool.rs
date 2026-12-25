@@ -41,7 +41,7 @@ use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
 use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
 use tokio::time::Instant;
 
 use super::child::{EXIT_ORPHANED, EXIT_SETUP};
@@ -196,6 +196,10 @@ enum SpawnFailure {
     /// The child was not started within the request's wall clock.
     TooSlow,
 }
+
+/// How many times the limits of one document a combined download may take. It
+/// is made while a caller waits, and holds up other downloads.
+const DOWNLOAD_SHARES: usize = 4;
 
 /// One child to start, with the CPU-time limit and the slot of its request.
 struct SpawnOrder {
@@ -370,6 +374,9 @@ pub struct RenderPool {
     send: Option<Arc<Semaphore>>,
     job: Option<Arc<Semaphore>>,
     image: Option<Arc<Semaphore>>,
+    /// Files made for a download use `image` slots, but leave one for the pages
+    /// that signers wait for, if there are several.
+    downloads: Semaphore,
     spawner: Option<mpsc::Sender<SpawnOrder>>,
     hook: SharedHook,
 }
@@ -412,17 +419,34 @@ impl RenderPool {
         failed.into_error()
     }
 
-    /// `shares` is how many times the limits of one document it may take.
+    /// `shares` is how many times the limits of one document it may take, for
+    /// a download at most [`DOWNLOAD_SHARES`].
     async fn file_worker(
         &self,
         download: bool,
         shares: usize,
-    ) -> Result<(Running, Instant), RenderError> {
+    ) -> Result<(Running, Instant, Option<SemaphorePermit<'_>>), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         // A wall deadline alone cannot bound the memory used by a file.
         if !cfg!(unix) {
             return Err(error(RenderFailure::Unavailable));
         }
+        let turn = if download {
+            let limit = Duration::from_secs(self.config.image_wall_secs);
+            let turn = tokio::time::timeout(limit, self.downloads.acquire()).await;
+            let turn = turn.map_err(|_| {
+                tracing::warn!("too many downloads make files at the same time");
+                error(RenderFailure::Busy)
+            })?;
+            Some(turn.map_err(|_| error(RenderFailure::Unavailable))?)
+        } else {
+            None
+        };
+        let shares = if download {
+            shares.min(DOWNLOAD_SHARES)
+        } else {
+            shares
+        };
         let permit = self
             .acquire(self.file_slot(download))
             .await
@@ -434,7 +458,7 @@ impl RenderPool {
             .start_child(times(cpu), false, permit, deadline)
             .await
             .map_err(|_| error(RenderFailure::Unavailable))?;
-        Ok((running, deadline))
+        Ok((running, deadline, turn))
     }
 
     async fn file(
@@ -446,7 +470,7 @@ impl RenderPool {
         // A combined file takes as long as all its parts together. The check
         // makes the file again and draws the pages of the parts and the file.
         let shares = job.parts.len().max(1) * if bytes.is_some() { 3 } else { 1 };
-        let (mut running, deadline) = self.file_worker(job.space == 0, shares).await?;
+        let (mut running, deadline, _turn) = self.file_worker(job.space == 0, shares).await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -486,6 +510,7 @@ impl RenderPool {
             send: slots(config.send_workers, api),
             job: slots(config.job_workers, jobs),
             image: slots(config.image_workers, api),
+            downloads: Semaphore::new(config.image_workers.saturating_sub(1).max(1) as usize),
             spawner,
             hook,
         })
@@ -725,7 +750,7 @@ impl Renderer for RenderPool {
     }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline) = self
+        let (mut running, deadline, _turn) = self
             .file_worker(signxline_api::render::downloading(), 1)
             .await?;
         let child = running

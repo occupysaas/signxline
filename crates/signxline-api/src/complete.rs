@@ -966,17 +966,30 @@ pub(crate) fn areas(tabs: &[TabRow], pages: &[PageRow]) -> Areas {
                 ))
             })
             .collect();
-        let others = boxes.iter().map(|(_, b)| *b).collect::<Vec<_>>();
-        for (id, b) in boxes {
-            let nearby = if b.width.is_some() { &[][..] } else { &others };
-            let size = (page.width as f32, page.height as f32);
-            result.insert(
-                id,
-                on_page(layout::area(&b, nearby, size), b.font_size, size),
-            );
-        }
+        result.extend(page_areas(boxes, (page.width as f32, page.height as f32)));
     }
     result
+}
+
+/// The areas of one page's fields. All move onto the page before any width is
+/// worked out, as a width ends where the next field is in the end.
+fn page_areas(mut boxes: Vec<(Uuid, TabBox)>, page: (f32, f32)) -> Areas {
+    for (_, b) in &mut boxes {
+        if let Some(width) = b.width {
+            b.x = b.x.min((page.0 - width).max(0.));
+        }
+        let height = b.height.unwrap_or(1.2 * b.font_size);
+        b.y = b.y.min((page.1 - height).max(0.));
+    }
+    let others = boxes.iter().map(|(_, b)| *b).collect::<Vec<_>>();
+    boxes
+        .iter()
+        .map(|(id, b)| {
+            let nearby = if b.width.is_some() { &[][..] } else { &others };
+            let area = layout::area(b, nearby, page);
+            (*id, on_page(area, b.font_size, page))
+        })
+        .collect()
 }
 
 /// A field that reaches past the end of its page moves back onto it, so that
@@ -1313,7 +1326,16 @@ pub(crate) async fn trial(
         .map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
-    let work = run_trial(input, t, dates);
+    let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
+    let weight = trial_weight(bytes, input.fresh.tabs.len());
+    // The transaction is over, so that waiting here holds nothing up.
+    let work = async {
+        let _room = TRIALS
+            .acquire_many(weight)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        run_trial(input, t, dates).await
+    };
     if let Some(end) = deadline {
         let end = end + trial_time(pages);
         let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
@@ -1333,6 +1355,19 @@ pub(crate) async fn trial(
 /// times, so 2,000 pages, the most there can be, take about a minute.
 fn trial_time(pages: usize) -> std::time::Duration {
     std::time::Duration::from_millis(50 * pages.min(2000) as u64)
+}
+
+/// A trial keeps its files in memory from one worker to the next, so all the
+/// trials of this process share about this many MiB.
+const TRIAL_MIB: u32 = 1024;
+static TRIALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(TRIAL_MIB as usize);
+
+/// About how many MiB a trial keeps: each document as it came, flattened,
+/// finished and in the combined file, and the text of its fields. The largest
+/// envelopes run alone.
+fn trial_weight(bytes: u64, tabs: usize) -> u32 {
+    let mib = 1 + bytes.saturating_mul(4) / (1 << 20) + tabs as u64 / 8;
+    mib.min(TRIAL_MIB.into()) as u32
 }
 
 async fn run_trial(
@@ -1570,6 +1605,45 @@ pub fn date(settings: &signxline_store::DateSettings, at: OffsetDateTime) -> Res
         .replace("yyyy", &format!("{:04}", local.year()))
         .replace("MM", &format!("{:02}", local.month()))
         .replace("dd", &format!("{:02}", local.day())))
+}
+
+#[test]
+fn trials_share_the_memory() {
+    assert_eq!(trial_weight(200_000, 10), 2);
+    assert_eq!(trial_weight(25 << 20, 80), 111);
+    assert_eq!(trial_weight(u64::MAX, usize::MAX), TRIAL_MIB);
+}
+
+#[test]
+fn widths_end_at_moved_fields() {
+    let (text, sign) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let field = |x, y, width, height| TabBox {
+        x,
+        y,
+        width,
+        height,
+        font_size: 10.,
+    };
+    let page = (612., 792.);
+    let areas = page_areas(
+        vec![
+            (text, field(400., 100., None, None)),
+            (sign, field(600., 100., Some(140.), Some(40.))),
+        ],
+        page,
+    );
+    assert_eq!((areas[&text].x, areas[&text].width), (400., 72.));
+    assert_eq!((areas[&sign].x, areas[&sign].width), (472., 140.));
+    // One that moves up into the row counts too.
+    let areas = page_areas(
+        vec![
+            (text, field(100., 755., None, None)),
+            (sign, field(300., 780., Some(140.), Some(40.))),
+        ],
+        page,
+    );
+    assert_eq!(areas[&sign].y, 752.);
+    assert_eq!(areas[&text].width, 200.);
 }
 
 #[test]
