@@ -35,12 +35,13 @@ test("a pin that is none is refused", () => {
 });
 
 test("the pinned tests of the suites are read by scenario", () => {
-  const add = (line) => parsePins(pins.replace("[csharp]\n", `[csharp]\n${line}\n`)).sources.csharp.tests;
+  const without = pins.replace(/(\[csharp\][^[]*?)tests = .*\n/, "$1");
+  const add = (line) => parsePins(without.replace("[csharp]\n", `[csharp]\n${line}\n`)).sources.csharp.tests;
   assert.deepEqual(add('tests = ["1 one test", "1 another", "10 values"]'), {
     1: ["one test", "another"],
     10: ["values"],
   });
-  assert.deepEqual(parsePins(pins).sources.csharp.tests, {});
+  assert.deepEqual(parsePins(without).sources.csharp.tests, {});
   for (const value of ['"1 one"', '["3 a driver only"]', '["1"]', '["1 "]', '["one"]', '["2 a", "2 a"]', "[1]"]) {
     assert.throws(() => add(`tests = ${value}`), /\[csharp\] tests/, value);
   }

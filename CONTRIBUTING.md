@@ -45,7 +45,7 @@ each platform. The server and its checks need none of it.
 | `scripts/check-release.sh` | Checks that `CHANGELOG.md`, `Cargo.toml` and the lock files name the same version, and says what a push to `release` would publish ([how releases are made](docs/server-release.md)) |
 | `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
 | `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
-| `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python` and with `LANG=java` |
+| `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python`, with `LANG=java` and with `LANG=csharp` |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make test-validators` | Seals test files and judges them with pyHanko, EU DSS and veraPDF in containers |
 | `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
