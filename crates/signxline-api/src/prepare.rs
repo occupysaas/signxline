@@ -25,15 +25,16 @@
 //! IDs, counts and lengths, and every error names a document ID or a path
 //! of our own (spec §13).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
-use signxline_core::geometry::{PageBox, on_page};
+use signxline_core::geometry::{PageBox, on_page, onto_page};
 use signxline_core::tabs::anchor::{
-    AnchorError, AnchorSource, MatchBoxes, PlacedAnchor, queries, resolve,
+    AnchorError, AnchorSource, MatchBoxes, PlacedAnchor, absent, queries, resolve,
 };
 use signxline_core::tabs::transform::{
     FieldRecord, RecipientRef, SenderLabel, SenderTab, TransformError, map_fields,
@@ -161,14 +162,13 @@ impl fmt::Debug for DocumentWork {
     }
 }
 
-/// A pending anchor source: its `tabId`, holder, `tabLabel` and anchor.
-/// `Debug` shows the IDs and what [`AnchorSpec`]'s own `Debug` shows (the
-/// text by its length), never the label.
+/// A pending anchor source: its `tabId`, holder and anchor. `Debug` shows
+/// the IDs and what [`AnchorSpec`]'s own `Debug` shows (the text by its
+/// length).
 #[derive(Clone)]
 pub struct AnchorSourceWork {
     pub source_id: TabId,
     pub recipient_id: u32,
-    pub label: String,
     pub spec: AnchorSpec,
 }
 
@@ -177,42 +177,43 @@ impl fmt::Debug for AnchorSourceWork {
         f.debug_struct("AnchorSourceWork")
             .field("source_id", &self.source_id)
             .field("recipient_id", &self.recipient_id)
-            .field("label_len", &self.label.len())
             .field("spec", &self.spec)
             .finish()
     }
 }
 
-/// A fixed tab (or radio) to check against its page, with its `tabLabel`
-/// for `tabLabel` matching (spec §7.3). `Debug` shows no label.
-#[derive(Clone)]
+/// A fixed tab (or radio) to check against its page.
+#[derive(Clone, Debug)]
 pub struct FixedTabWork {
     pub tab_id: TabId,
     pub document_id: u32,
     pub page: u32,
     pub x: i64,
     pub y: i64,
-    pub label: String,
-    /// A radio's row: never a sender tab that takes a value.
-    pub radio: bool,
 }
 
-impl fmt::Debug for FixedTabWork {
+/// A tab of the sender for `tabLabel` matching (spec §7.3): a fixed tab, a
+/// pending source, or the tabs of a source placed before that have one
+/// label, under the ID of one of them. `Debug` shows no label.
+#[derive(Clone)]
+pub struct SenderWork {
+    pub tab_id: TabId,
+    pub label: String,
+    pub tab: SenderTab,
+}
+
+impl fmt::Debug for SenderWork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FixedTabWork")
+        f.debug_struct("SenderWork")
             .field("tab_id", &self.tab_id)
-            .field("document_id", &self.document_id)
-            .field("page", &self.page)
-            .field("x", &self.x)
-            .field("y", &self.y)
             .field("label_len", &self.label.len())
-            .field("radio", &self.radio)
+            .field("tab", &self.tab)
             .finish()
     }
 }
 
 /// What a preparation has to do (spec §9.1 step 1). `Debug` shows IDs,
-/// counts and lengths only: the labels of `sender_labels` by their count.
+/// counts and lengths only.
 #[derive(Clone)]
 pub struct PrepareWork {
     pub mode: PrepareMode,
@@ -221,10 +222,9 @@ pub struct PrepareWork {
     pub sources: Vec<AnchorSourceWork>,
     /// The fixed tabs to check against their pages.
     pub fixed: Vec<FixedTabWork>,
-    /// The sender's tabs by `tabLabel`, as stored: the fixed tabs and the
-    /// anchor sources, not the transformed tabs nor radios (review round
+    /// The sender's tabs, not the transformed tabs nor radios (review round
     /// 8, S1).
-    pub sender_labels: BTreeMap<String, SenderLabel>,
+    pub senders: Vec<SenderWork>,
     pub recipients: Vec<RecipientRef>,
     /// The envelope's tabs that stay, other than the pending sources and
     /// the transformed tabs made again (a radio group's own row is not
@@ -252,7 +252,7 @@ impl PrepareWork {
                 .collect(),
             sources: Vec::new(),
             fixed: Vec::new(),
-            sender_labels: BTreeMap::new(),
+            senders: Vec::new(),
             recipients: Vec::new(),
             stored_tab_count: 0,
             blocked: None,
@@ -278,7 +278,7 @@ impl fmt::Debug for PrepareWork {
             .field("documents", &self.documents)
             .field("sources", &self.sources)
             .field("fixed", &self.fixed)
-            .field("sender_labels", &self.sender_labels.len())
+            .field("senders", &self.senders)
             .field("recipients", &self.recipients)
             .field("stored_tab_count", &self.stored_tab_count)
             .field("blocked", &self.blocked)
@@ -304,6 +304,9 @@ pub struct Preparation {
     /// A checked value for a sender tab (a fixed tab, or a source and every
     /// tab placed from it), from `tabLabel` matching.
     pub sender_values: Vec<(TabId, String)>,
+    /// The sender's tabs that took a field, by the ID of their
+    /// [`SenderWork`], and the absent sources that would have.
+    pub met_fields: Vec<TabId>,
 }
 
 impl Preparation {
@@ -340,6 +343,7 @@ impl fmt::Debug for Preparation {
             .field("absent_sources", &self.absent_sources)
             .field("transformed", &transformed)
             .field("sender_values", &values)
+            .field("met_fields", &self.met_fields)
             .finish()
     }
 }
@@ -521,9 +525,7 @@ fn read_run(
                 RenderFailure::Protocol | RenderFailure::Unavailable => {
                     ApiError::internal("prepare", &"the render worker failed")
                 }
-                // READING: no free slot within the send is a server fault
-                // here, as `Unavailable` is (fail closed).
-                RenderFailure::Busy => ApiError::internal("prepare", &"no render worker was free"),
+                RenderFailure::Busy => ApiError::Busy,
                 RenderFailure::Cpu
                 | RenderFailure::Wall
                 | RenderFailure::Aborted
@@ -673,22 +675,25 @@ fn anchor_error(e: AnchorError, first: u32) -> (ApiError, u32) {
     }
 }
 
-/// The sender tab that carries `label`, if exactly one does: a fixed tab
-/// (not a radio) or a source.
-fn label_owner(work: &PrepareWork, label: &str) -> Option<TabId> {
-    let mut owners = work
-        .fixed
-        .iter()
-        .filter(|t| !t.radio && t.label == label)
-        .map(|t| t.tab_id)
-        .chain(
-            work.sources
-                .iter()
-                .filter(|s| s.label == label)
-                .map(|s| s.source_id),
-        );
-    let owner = owners.next()?;
-    owners.next().is_none().then_some(owner)
+/// The sender's tabs by label, and the ID of the one tab of each label that
+/// has only one. An `absent` source is dropped, so it takes no field.
+fn by_label(
+    senders: &[SenderWork],
+    absent: &BTreeSet<TabId>,
+) -> (BTreeMap<String, SenderLabel>, BTreeMap<String, TabId>) {
+    let mut labels = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    for sender in senders.iter().filter(|s| !absent.contains(&s.tab_id)) {
+        let label = &sender.label;
+        if labels.contains_key(label) {
+            labels.insert(label.clone(), SenderLabel::Several);
+            owners.remove(label);
+        } else {
+            labels.insert(label.clone(), SenderLabel::One(sender.tab.clone()));
+            owners.insert(label.clone(), sender.tab_id);
+        }
+    }
+    (labels, owners)
 }
 
 /// Spec §9.1 step 3 on what the requests gave: the transforms, the anchors,
@@ -722,6 +727,23 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
         }
     }
 
+    let sources: Vec<AnchorSource<'_>> = work
+        .sources
+        .iter()
+        .map(|s| AnchorSource {
+            tab_id: s.source_id,
+            spec: &s.spec,
+        })
+        .collect();
+    let per_document: Vec<(u32, Vec<Vec<MatchBoxes>>)> = runs
+        .iter()
+        .filter_map(|r| r.matches.clone().map(|m| (r.document_id, m)))
+        .collect();
+    let dropped = absent(&sources, &per_document).map_err(|e| anchor_error(e, first))?;
+    let (labels, owners) = by_label(&work.senders, &dropped);
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+
     // The transforms (spec §7).
     let mut total = work.stored_tab_count;
     let mut values: BTreeMap<String, String> = BTreeMap::new();
@@ -749,12 +771,24 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
         };
         // The recipient is decided below, only when there are tabs (brief
         // point 4); it is no input of the mapping's checks.
-        let mapped = map_fields(document_id, fields, &work.sender_labels, 0)
+        let pages = pages_of.get(&document_id).map_or(&[][..], Vec::as_slice);
+        names.extend(fields.iter().map(|f| f.name.as_str()));
+        // A widget partly on its page keeps its tab (D-0147).
+        let fields: Vec<FieldRecord> = fields
+            .iter()
+            .cloned()
+            .map(|mut field| {
+                if let Some(page) = pages.iter().find(|p| p.number == field.page) {
+                    field.bounds = onto_page(field.bounds, page);
+                }
+                field
+            })
+            .collect();
+        let mapped = map_fields(document_id, &fields, &labels, 0)
             .map_err(|e| (transform_error(e, document_id), document_id))?;
         if !mapped.tabs.is_empty() {
             transform_recipient(doc.assign_to, &work.recipients)
                 .map_err(|e| (transform_error(e, document_id), document_id))?;
-            let pages = pages_of.get(&document_id).map_or(&[][..], Vec::as_slice);
             // READING: a transformed tab is checked against its page as a
             // fixed one is (fail closed).
             if !tabs_on_pages(&mapped.tabs, pages) {
@@ -776,33 +810,31 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
                 }
             }
         }
+        taken.extend(mapped.taken);
         out.working_copies.push((document_id, rewritten.clone()));
         out.transformed.push((document_id, mapped.tabs));
     }
     for (label, value) in values {
-        let Some(owner) = label_owner(work, &label) else {
+        let Some(owner) = owners.get(&label) else {
             return Err((
                 ApiError::internal("prepare", &"a matched label has no one sender tab"),
                 first,
             ));
         };
-        out.sender_values.push((owner, value));
+        out.sender_values.push((*owner, value));
     }
+    out.met_fields = taken
+        .iter()
+        .filter_map(|l| owners.get(l).copied())
+        .collect();
+    let would_take = |s: &&SenderWork| {
+        dropped.contains(&s.tab_id) && !s.label.is_empty() && names.contains(s.label.as_str())
+    };
+    out.met_fields
+        .extend(work.senders.iter().filter(would_take).map(|s| s.tab_id));
 
     // The anchors (spec §6).
-    if !work.sources.is_empty() {
-        let sources: Vec<AnchorSource<'_>> = work
-            .sources
-            .iter()
-            .map(|s| AnchorSource {
-                tab_id: s.source_id,
-                spec: &s.spec,
-            })
-            .collect();
-        let per_document: Vec<(u32, Vec<Vec<MatchBoxes>>)> = runs
-            .iter()
-            .filter_map(|r| r.matches.clone().map(|m| (r.document_id, m)))
-            .collect();
+    if !sources.is_empty() {
         let pages: Vec<(u32, Vec<PageBox>)> =
             pages_of.iter().map(|(id, p)| (*id, p.clone())).collect();
         let resolved =
@@ -830,31 +862,26 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
 
 // --------------------------------------------------------- building work
 
-/// The sender's tab a stored row or source is, for `tabLabel` matching.
-fn sender_tab(tab_type: TabType, value: &str, props: &TabProps) -> SenderTab {
-    let list = tab_type == TabType::List;
-    SenderTab {
-        tab_type,
-        has_value: if list {
-            props.list_items.iter().any(|i| i.selected)
-        } else {
-            !value.is_empty()
-        },
-        list_values: if list {
-            props.list_items.iter().map(|i| i.value.clone()).collect()
-        } else {
-            Vec::new()
-        },
+/// Whether a tab has a value: for a `list`, a selected item.
+fn has_value(tab_type: TabKind, value: &str, props: &TabProps) -> bool {
+    if tab_type == TabKind::Tab(TabType::List) {
+        props.list_items.iter().any(|i| i.selected)
+    } else {
+        !value.is_empty()
     }
 }
 
-/// Adds one sender tab under `label`: `One` for the first, `Several` from
-/// the second.
-fn add_label(labels: &mut BTreeMap<String, SenderLabel>, label: &str, tab: SenderTab) {
-    labels
-        .entry(label.to_owned())
-        .and_modify(|l| *l = SenderLabel::Several)
-        .or_insert(SenderLabel::One(tab));
+/// The sender's tab a stored row or source is, for `tabLabel` matching.
+fn sender_tab(tab_type: TabType, value: &str, props: &TabProps) -> SenderTab {
+    SenderTab {
+        tab_type,
+        has_value: has_value(TabKind::Tab(tab_type), value, props),
+        list_values: if tab_type == TabType::List {
+            props.list_items.iter().map(|i| i.value.clone()).collect()
+        } else {
+            BTreeSet::new()
+        },
+    }
 }
 
 /// The work of an envelope (spec §9.1 step 1) from its documents' work and
@@ -879,7 +906,11 @@ pub(crate) fn build_work(
         .collect();
     let group = TabKind::Tab(TabType::RadioGroup);
     let mut fixed = Vec::new();
-    let mut labels = BTreeMap::new();
+    let mut senders = Vec::new();
+    // The tabs of the placed sources, as one for each source and label: with
+    // a value only if every one has it, and of a list the items that all
+    // those without one have.
+    let mut placed: BTreeMap<(TabId, &str), (TabId, SenderTab)> = BTreeMap::new();
     let mut stored = 0;
     for t in tabs {
         let stays = match t.origin {
@@ -889,6 +920,26 @@ pub(crate) fn build_work(
         };
         if stays && t.tab_type != group {
             stored += 1;
+        }
+        if let TabOrigin::Anchor { source_id } = t.origin
+            && let TabKind::Tab(tab_type) = t.tab_type
+            && stays
+        {
+            let tab = sender_tab(tab_type, &t.value, &t.props);
+            match placed.entry((source_id, &t.label)) {
+                Entry::Vacant(slot) => {
+                    slot.insert((t.tab_id, tab));
+                }
+                Entry::Occupied(mut slot) if !tab.has_value => {
+                    let (_, one) = slot.get_mut();
+                    if one.has_value {
+                        *one = tab;
+                    } else {
+                        one.list_values.retain(|v| tab.list_values.contains(v));
+                    }
+                }
+                Entry::Occupied(_) => {}
+            }
         }
         if t.origin != TabOrigin::Fixed {
             continue;
@@ -900,49 +951,46 @@ pub(crate) fn build_work(
                 page: p.page,
                 x: p.x,
                 y: p.y,
-                label: t.label.clone(),
-                radio: t.tab_type == TabKind::Radio,
             });
         }
         if let TabKind::Tab(tab_type) = t.tab_type {
-            add_label(
-                &mut labels,
-                &t.label,
-                sender_tab(tab_type, &t.value, &t.props),
-            );
-        }
-    }
-    let mut work_sources = Vec::new();
-    for s in sources {
-        if s.state == SourceState::Deleted {
-            continue;
-        }
-        if let TabKind::Tab(tab_type) = s.tab_type {
-            add_label(
-                &mut labels,
-                &s.fields.label,
-                sender_tab(tab_type, &s.fields.value, &s.fields.props),
-            );
-        }
-        if s.state == SourceState::Pending {
-            work_sources.push(AnchorSourceWork {
-                source_id: s.source_id,
-                recipient_id: s.recipient_id,
-                label: if matches!(s.tab_type, TabKind::Tab(_)) {
-                    s.fields.label.clone()
-                } else {
-                    String::new()
-                },
-                spec: s.anchor.clone(),
+            senders.push(SenderWork {
+                tab_id: t.tab_id,
+                label: t.label.clone(),
+                tab: sender_tab(tab_type, &t.value, &t.props),
             });
         }
+    }
+    senders.extend(
+        placed
+            .into_iter()
+            .map(|((_, label), (tab_id, tab))| SenderWork {
+                tab_id,
+                label: label.to_owned(),
+                tab,
+            }),
+    );
+    let mut work_sources = Vec::new();
+    for s in sources.iter().filter(|s| s.state == SourceState::Pending) {
+        if let TabKind::Tab(tab_type) = s.tab_type {
+            senders.push(SenderWork {
+                tab_id: s.source_id,
+                label: s.fields.label.clone(),
+                tab: sender_tab(tab_type, &s.fields.value, &s.fields.props),
+            });
+        }
+        work_sources.push(AnchorSourceWork {
+            source_id: s.source_id,
+            recipient_id: s.recipient_id,
+            spec: s.anchor.clone(),
+        });
     }
     PrepareWork {
         mode,
         documents,
         sources: work_sources,
         fixed,
-        sender_labels: labels,
+        senders,
         recipients,
         stored_tab_count: stored,
         blocked,
@@ -1012,11 +1060,13 @@ pub(crate) fn check_complete(work: &PrepareWork, prep: &Preparation) -> Result<(
             return fault("a working copy of no document the work transforms");
         }
     }
+    let placed: BTreeSet<TabId> = prep.placed.iter().map(|p| p.source).collect();
+    let absent: BTreeSet<TabId> = prep.absent_sources.iter().copied().collect();
+    let sources: BTreeSet<TabId> = work.sources.iter().map(|s| s.source_id).collect();
     for source in &work.sources {
         let id = source.source_id;
-        let placed = prep.placed.iter().any(|p| p.source == id);
-        let absent = prep.absent_sources.contains(&id);
-        if placed == absent {
+        let absent = absent.contains(&id);
+        if placed.contains(&id) == absent {
             return fault("an anchor source of the work was not answered once");
         }
         // Absent only where a missing anchor may be ignored (spec §6.4;
@@ -1025,35 +1075,37 @@ pub(crate) fn check_complete(work: &PrepareWork, prep: &Preparation) -> Result<(
             return fault("an anchor source was dropped that may not be");
         }
     }
-    for id in &prep.absent_sources {
-        if !work.sources.iter().any(|s| s.source_id == *id) {
-            return fault("an absent source of no source of the work");
-        }
+    if !absent.is_subset(&sources) {
+        return fault("an absent source of no source of the work");
     }
+    if !placed.is_subset(&sources) {
+        return fault("a placed tab of no source of the work");
+    }
+    let pages: BTreeMap<u32, Vec<PageBox>> = work
+        .documents
+        .iter()
+        .map(|d| d.input.document_id)
+        .chain(prep.documents.iter().map(|p| p.document_id))
+        .filter_map(|id| Some((id, known_pages(work, prep, id)?)))
+        .collect();
+    let fits = |pages: &[PageBox], page: u32, x: i64, y: i64| {
+        pages
+            .iter()
+            .find(|p| p.number == page)
+            .is_some_and(|p| on_page(x, y, p))
+    };
     for tab in &prep.placed {
-        if !work.sources.iter().any(|s| s.source_id == tab.source) {
-            return fault("a placed tab of no source of the work");
-        }
         let at = &tab.position;
-        let fits = known_pages(work, prep, at.document_id).is_some_and(|pages| {
-            pages
-                .iter()
-                .find(|p| p.number == at.page)
-                .is_some_and(|p| on_page(at.x, at.y, p))
-        });
-        if !fits {
+        let known = pages.get(&at.document_id);
+        if !known.is_some_and(|pages| fits(pages, at.page, at.x, at.y)) {
             return fault("a placed tab lies off a known page");
         }
     }
     for tab in &work.fixed {
-        let Some(pages) = known_pages(work, prep, tab.document_id) else {
+        let Some(pages) = pages.get(&tab.document_id) else {
             return fault("a fixed tab lies on a document without pages");
         };
-        let fits = pages
-            .iter()
-            .find(|p| p.number == tab.page)
-            .is_some_and(|p| on_page(tab.x, tab.y, p));
-        if !fits {
+        if !fits(pages, tab.page, tab.x, tab.y) {
             return fault("a fixed tab lies off its page");
         }
     }
@@ -1220,8 +1272,9 @@ fn transformed_rows(
     Ok(rows)
 }
 
-/// Gives a sender tab of `tab_type` the value `value`: for a `list`, the
-/// item with that value is selected and every other one is not.
+/// Gives a sender tab of `tab_type` the value `value` of a form field: for
+/// a `list`, the item with that value is selected and every other one is
+/// not.
 fn set_value(
     tab_type: TabKind,
     value: &str,
@@ -1239,7 +1292,46 @@ fn set_value(
         }
     }
     *row_value = value.to_owned();
+    props.from_field = true;
     Ok(())
+}
+
+/// Takes the value a form field gave ([`set_value`]) back: a `list` then
+/// has no item selected.
+pub(crate) fn take_back_value(row_value: &mut String, props: &mut TabProps) {
+    row_value.clear();
+    for item in &mut props.list_items {
+        item.selected = false;
+    }
+    props.from_field = false;
+}
+
+/// The radio groups that have a selected radio, while anchored radios are
+/// placed in them: each match of a source would else be selected, or one
+/// beside a selected radio that stayed (D-0146).
+pub(crate) struct Chosen(BTreeSet<TabId>);
+
+impl Chosen {
+    /// From the groups' radios that are there already.
+    pub(crate) fn of<'a>(tabs: impl IntoIterator<Item = &'a TabRow>) -> Chosen {
+        let selected = tabs
+            .into_iter()
+            .filter(|t| t.tab_type == TabKind::Radio && t.props.selected == Some(true));
+        Chosen(selected.filter_map(|t| t.parent_tab_id).collect())
+    }
+
+    /// The props of the next tab placed from `source`: a radio is selected
+    /// only as the first of its group.
+    pub(crate) fn props(&mut self, source: &AnchorSourceRow) -> TabProps {
+        let mut props = source.fields.props.clone();
+        if props.selected == Some(true)
+            && let Some(group) = source.group_tab_id
+            && !self.0.insert(group)
+        {
+            props.selected = Some(false);
+        }
+        props
+    }
 }
 
 /// The rows a preparation writes (spec §9.1 step 4), after
@@ -1326,20 +1418,22 @@ pub(crate) fn plan_write(
                 let rows = transformed_rows(envelope_id, holder, id, tabs).map_err(|e| (e, id))?;
                 // A group beside one its recipient holds on this document,
                 // other than the transformed ones this write replaces.
-                for row in rows
+                let group = TabKind::Tab(TabType::RadioGroup);
+                let held: BTreeSet<&str> = input
+                    .tabs
                     .iter()
-                    .filter(|r| r.tab_type == TabKind::Tab(TabType::RadioGroup))
-                {
-                    let clash = input.tabs.iter().any(|t| {
+                    .filter(|t| {
                         t.recipient_id == holder
-                            && t.tab_type == TabKind::Tab(TabType::RadioGroup)
+                            && t.tab_type == group
                             && t.document_id == Some(id)
                             && t.origin != TabOrigin::Transform { document_id: id }
-                            && t.props.group_name == row.props.group_name
-                    });
-                    if clash {
-                        return Err((invalid_on(id), id));
-                    }
+                    })
+                    .map(|t| t.props.group_name.as_str())
+                    .collect();
+                let clash =
+                    |r: &TabRow| r.tab_type == group && held.contains(r.props.group_name.as_str());
+                if rows.iter().any(clash) {
+                    return Err((invalid_on(id), id));
                 }
                 write.tabs = rows;
             }
@@ -1371,39 +1465,93 @@ pub(crate) fn plan_write(
         out.documents.push(write);
     }
 
-    // The sender values (spec §7.3): on a fixed tab's row, or on a source,
-    // whose placed tabs take it below.
+    // The sender values (spec §7.3): on a fixed tab's row; on a source,
+    // whose placed tabs take it below; or on every tab of a source placed
+    // before that has the label and no value, and on that source.
+    let tabs: BTreeMap<TabId, &TabRow> = input.tabs.iter().map(|t| (t.tab_id, t)).collect();
+    let sources: BTreeMap<TabId, &AnchorSourceRow> =
+        input.sources.iter().map(|s| (s.source_id, s)).collect();
+    let source_of = |t: &TabRow| match t.origin {
+        TabOrigin::Anchor { source_id } => Some(source_id),
+        TabOrigin::Fixed | TabOrigin::Transform { .. } => None,
+    };
+    let mut of_label: BTreeMap<(TabId, &str), Vec<&TabRow>> = BTreeMap::new();
+    for tab in input.tabs {
+        if let Some(source_id) = source_of(tab) {
+            of_label
+                .entry((source_id, &tab.label))
+                .or_default()
+                .push(tab);
+        }
+    }
+    // The sources that change, as they will be.
     let mut source_rows: BTreeMap<TabId, AnchorSourceRow> = BTreeMap::new();
+    for id in &prep.met_fields {
+        let source_id = tabs.get(id).map_or(Some(*id), |t| source_of(t));
+        let source = source_id.and_then(|id| sources.get(&id));
+        if let Some(source) = source.filter(|s| !s.fields.meets_field) {
+            let mut source = (*source).clone();
+            source.fields.meets_field = true;
+            source_rows.insert(source.source_id, source);
+        }
+    }
     for (tab_id, value) in &prep.sender_values {
-        if let Some(row) = input.tabs.iter().find(|t| t.tab_id == *tab_id) {
-            let mut row = row.clone();
-            set_value(row.tab_type, value, &mut row.value, &mut row.props)
-                .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
-            out.tab_updates.push(row);
-        } else if let Some(source) = input.sources.iter().find(|s| s.source_id == *tab_id) {
-            let mut source = source.clone();
-            set_value(
-                source.tab_type,
-                value,
-                &mut source.fields.value,
-                &mut source.fields.props,
-            )
-            .map_err(|e| (e, work.first_document()))?;
-            source_rows.insert(source.source_id, source.clone());
-            out.source_updates.push(source);
-        } else {
+        let mut source_id = Some(*tab_id);
+        if let Some(named) = tabs.get(tab_id) {
+            source_id = source_of(named);
+            let same = source_id
+                .and_then(|id| of_label.get(&(id, named.label.as_str())))
+                .into_iter()
+                .flatten()
+                .filter(|t| !has_value(t.tab_type, &t.value, &t.props));
+            let rows: Vec<&TabRow> = if source_id.is_some() {
+                same.copied().collect()
+            } else {
+                vec![*named]
+            };
+            for row in rows {
+                let mut row = row.clone();
+                set_value(row.tab_type, value, &mut row.value, &mut row.props)
+                    .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
+                out.tab_updates.push(row);
+            }
+            // The source's list may have other items than the matches left,
+            // when its first match was moved away: it then stays without.
+            source_id = source_id.filter(|id| {
+                sources.get(id).is_some_and(|s| {
+                    let f = &s.fields;
+                    f.label == named.label
+                        && !has_value(s.tab_type, &f.value, &f.props)
+                        && (s.tab_type != TabKind::Tab(TabType::List)
+                            || f.props.list_items.iter().any(|i| i.value == *value))
+                })
+            });
+        } else if !sources.contains_key(tab_id) {
             return Err(internal("a sender value of no tab", work.first_document()));
+        }
+        if let Some(stored) = source_id.and_then(|id| sources.get(&id)) {
+            let source = source_rows
+                .entry(stored.source_id)
+                .or_insert_with(|| (*stored).clone());
+            let fields = &mut source.fields;
+            set_value(source.tab_type, value, &mut fields.value, &mut fields.props)
+                .map_err(|e| (e, work.first_document()))?;
         }
     }
 
     // The placed anchor tabs (spec §6.3, §6.6), each with its source's
     // fields.
-    let mut placed_sources = Vec::new();
+    let mut placed_sources = BTreeSet::new();
+    let mut chosen = Chosen::of(input.tabs.iter().filter(|t| {
+        // The tabs of a pending source are not there any more.
+        let source = source_of(t).and_then(|id| sources.get(&id));
+        source.is_none_or(|s| s.state != SourceState::Pending)
+    }));
     for placed in &prep.placed {
         let document_id = placed.position.document_id;
         let source = source_rows
             .get(&placed.source)
-            .or_else(|| input.sources.iter().find(|s| s.source_id == placed.source))
+            .or_else(|| sources.get(&placed.source).copied())
             .ok_or_else(|| internal("a placed tab of no source", document_id))?;
         if source.state != SourceState::Pending {
             return Err(internal(
@@ -1437,17 +1585,17 @@ pub(crate) fn plan_write(
             locked: source.fields.locked,
             required: source.fields.required,
             tab_order: source.fields.tab_order,
-            props: source.fields.props.clone(),
+            props: chosen.props(source),
             seq: 0,
         });
-        if !placed_sources.contains(&placed.source) {
-            placed_sources.push(placed.source);
+        if placed_sources.insert(placed.source) {
+            out.placed_sources.push(placed.source);
         }
         if !out.marked.contains(&document_id) && !out.placed_documents.contains(&document_id) {
             out.placed_documents.push(document_id);
         }
     }
-    out.placed_sources = placed_sources;
+    out.source_updates = source_rows.into_values().collect();
     out.absent_sources = prep.absent_sources.clone();
     Ok(out)
 }
@@ -1553,7 +1701,6 @@ mod tests {
         work.sources.push(AnchorSourceWork {
             source_id: TabId::new(),
             recipient_id: 1,
-            label: MARKER.to_owned(),
             spec: spec(MARKER),
         });
         work.fixed.push(FixedTabWork {
@@ -1562,21 +1709,20 @@ mod tests {
             page: 1,
             x: 3,
             y: 4,
-            label: MARKER.to_owned(),
-            radio: false,
         });
-        work.sender_labels.insert(
-            MARKER.to_owned(),
-            SenderLabel::One(SenderTab {
+        work.senders.push(SenderWork {
+            tab_id: TabId::new(),
+            label: MARKER.to_owned(),
+            tab: SenderTab {
                 tab_type: TabType::List,
                 has_value: false,
-                list_values: vec![MARKER.to_owned()],
-            }),
-        );
+                list_values: BTreeSet::from([MARKER.to_owned()]),
+            },
+        });
         let shown = format!("{work:?}");
         assert_hidden(&shown);
         assert!(shown.contains("document_id: 1"), "{shown}");
-        assert!(shown.contains("sender_labels: 1"), "{shown}");
+        assert!(shown.contains("label_len: 12"), "{shown}");
     }
 
     #[test]
@@ -1605,6 +1751,7 @@ mod tests {
             absent_sources: vec![TabId::new()],
             transformed: vec![(2, Vec::new())],
             sender_values: vec![(source, MARKER.to_owned())],
+            met_fields: vec![source],
         };
         let shown = format!("{prep:?}");
         assert_hidden(&shown);
@@ -1629,7 +1776,6 @@ mod tests {
         work.sources.push(AnchorSourceWork {
             source_id: source,
             recipient_id: 1,
-            label: String::new(),
             spec: spec("/a/"),
         });
         let at = |x: i64| PlacedAnchor {

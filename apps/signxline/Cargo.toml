@@ -43,6 +43,7 @@ url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

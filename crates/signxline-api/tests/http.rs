@@ -356,6 +356,7 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::Busy
         | ApiError::Internal => {}
     }
 }
@@ -562,6 +563,14 @@ async fn error_codes_listed() {
     assert!(!distinct.contains(ApiError::Internal.code()));
     let res = ApiError::Internal.into_response();
     assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(res.headers().get(header::CONTENT_TYPE).is_none());
+    assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+
+    // No free worker slot: 503, when to try again, and no body.
+    listed(&ApiError::Busy);
+    let res = ApiError::Busy.into_response();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers().get(header::RETRY_AFTER).unwrap(), "5");
     assert!(res.headers().get(header::CONTENT_TYPE).is_none());
     assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
 }

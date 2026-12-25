@@ -393,8 +393,8 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
 
 /// The migration of Plan 1.4b blocks a draft whose envelope flag is set and
 /// that has documents, with an error on its first document, and enqueues no
-/// job. It runs on a database migrated with every migration but the last
-/// (never a count, so that a renumber at merge leaves this test as it is).
+/// job. It runs on a database migrated with every migration before it
+/// (found by name, so that a renumber at merge leaves this test as it is).
 #[tokio::test]
 async fn migration_blocks_transform_drafts() {
     let Some((base, schema, url)) = new_schema().await else {
@@ -402,7 +402,8 @@ async fn migration_blocks_transform_drafts() {
     };
     let store = PgStore::open(&url).await.unwrap();
     let all = store.migrations();
-    store.migrate_with(&all[..all.len() - 1]).await.unwrap();
+    let before = all.iter().position(|m| m.name == "pdf_server").unwrap();
+    store.migrate_with(&all[..before]).await.unwrap();
     let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
     store.migrate().await.unwrap();
 

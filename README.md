@@ -233,7 +233,8 @@ it.
   document, and `image_cpu_secs` and `image_wall_secs` (10 and 15) for one
   page request, each 1 to 600 seconds. A page request that finds no free
   slot within `image_wall_secs` gets `503`. `api.send_budget_secs` still
-  bounds a whole send, waiting for a slot included. A process of role
+  bounds a whole send, waiting for a slot included; a send that is still
+  waiting for one then gets `503`. A process of role
   `api` has the send and image slots, one of role `worker` the job slots,
   and one of role `all` all three, so the children of one process use at
   most the sum of its slots times `memory_mib`: with the defaults 10 GiB

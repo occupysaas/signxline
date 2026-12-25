@@ -766,9 +766,10 @@ pub trait Tx: ConnectTx {
     /// origin and `seq` stay. With [`Detach::Yes`] an anchor-placed tab
     /// becomes `fixed` without a source in the same statement, and when its
     /// `tab_id` is its source's `source_id`, the source and its other
-    /// placed tabs move to `new_source_id` (spec §6.6). False if there is
-    /// no such tab, the stored tab's type, group or recipient is not the
-    /// row's, or the envelope is not visible.
+    /// placed tabs move to `new_source_id` (spec §6.6). A source that is
+    /// left without a placed tab is `deleted`, as `delete_tab` leaves it.
+    /// False if there is no such tab, the stored tab's type, group or
+    /// recipient is not the row's, or the envelope is not visible.
     async fn update_tab(
         &mut self,
         account: AccountId,
@@ -816,8 +817,9 @@ pub trait Tx: ConnectTx {
         envelope: EnvelopeId,
         source: &AnchorSourceRow,
     ) -> Result<bool, StoreError>;
-    /// Writes the sent fields (not the anchor) of the `pending` source
-    /// `source_id`. False otherwise.
+    /// Writes the sent fields (not the anchor) of the source `source_id`
+    /// unless it is `deleted`. False otherwise. The tabs placed from it
+    /// stay as they are.
     async fn update_anchor_source(
         &mut self,
         account: AccountId,
@@ -837,6 +839,9 @@ pub trait Tx: ConnectTx {
         source_id: TabId,
     ) -> Result<bool, StoreError>;
     /// Sets the source's state. A `deleted` source stays deleted: false.
+    /// An anchored radio set `absent` takes its group, and with it the
+    /// group's sources, when the group has no radio and no `pending` or
+    /// `placed` source left.
     async fn set_anchor_source_state(
         &mut self,
         account: AccountId,
