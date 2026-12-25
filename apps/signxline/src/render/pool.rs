@@ -450,14 +450,13 @@ impl RenderPool {
         match step {
             Step::Finished { output, status } => match status {
                 Ok(status) if status.success() => Ok(output),
-                Ok(status) => {
-                    Err(Failed::new(progress, exit_failure(&status)).with_fault("exit_after_done"))
-                }
+                Ok(status) => Err(Failed::new(progress, exit_failure(&status, request.slot))
+                    .with_fault("exit_after_done")),
                 Err(_) => Err(Failed::new(progress, unknown_exit())),
             },
             Step::Ended { fault, status } => {
                 let failure = match status {
-                    Ok(status) => exit_failure(&status),
+                    Ok(status) => exit_failure(&status, request.slot),
                     Err(_) => unknown_exit(),
                 };
                 Err(Failed::new(progress, failure).with_fault(fault))
@@ -465,7 +464,7 @@ impl RenderPool {
             Step::Fault { fault } => {
                 // The parent kills the child: its own `SIGKILL` is no crash.
                 let failure = match end(&mut child).await {
-                    Some(status) if !killed(&status) => exit_failure(&status),
+                    Some(status) if !killed(&status) => exit_failure(&status, request.slot),
                     _ => RenderFailure::Protocol,
                 };
                 Err(Failed::new(progress, failure).with_fault(fault))
@@ -660,19 +659,32 @@ fn killed(_status: &ExitStatus) -> bool {
 }
 
 /// The outcome of an exit the parent did not cause (spec §10.3):
-/// `SIGXCPU` is `Cpu`, `SIGABRT` `Aborted`, any other signal or a code
-/// other than 0 `Crashed`; a normal exit without its replies `Protocol`.
-fn exit_failure(status: &ExitStatus) -> RenderFailure {
+/// `SIGXCPU` is `Cpu`, `SIGABRT` `Aborted`, a signal that asks a process to
+/// stop `Unavailable`, any other signal or a code other than 0 `Crashed`; a
+/// normal exit without its replies `Protocol`. A `SIGKILL` is `Unavailable`
+/// for a job, which tries again, so that a kill from outside (the kernel
+/// out of memory, an operator) is not stored as its document's error.
+fn exit_failure(status: &ExitStatus, slot: Slot) -> RenderFailure {
     if let Some(signal) = signal_of(status) {
         #[cfg(unix)]
         {
-            if signal == rustix::process::Signal::XCPU.as_raw() {
+            use rustix::process::Signal;
+            if signal == Signal::XCPU.as_raw() {
                 return RenderFailure::Cpu;
             }
-            if signal == rustix::process::Signal::ABORT.as_raw() {
+            if signal == Signal::ABORT.as_raw() {
                 return RenderFailure::Aborted;
             }
+            let stop = [Signal::TERM, Signal::INT, Signal::HUP];
+            if stop.iter().any(|s| signal == s.as_raw())
+                || (slot == Slot::Job && signal == Signal::KILL.as_raw())
+            {
+                tracing::warn!(slot = ?slot, signal, "a render worker was stopped from outside");
+                return RenderFailure::Unavailable;
+            }
         }
+        #[cfg(not(unix))]
+        let _ = slot;
         return RenderFailure::Crashed {
             detail: format!("signal {signal}"),
         };

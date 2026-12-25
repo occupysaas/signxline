@@ -192,6 +192,9 @@ fn script_texts() -> Vec<(&'static str, String)> {
         ),
         ("open_then_9", fake(printf(&pages_reply()) + "exit 9\n")),
         ("sigkill", fake("kill -9 $$\n".to_owned())),
+        ("sigterm", fake("kill -TERM $$\n".to_owned())),
+        ("sigint", fake("kill -INT $$\n".to_owned())),
+        ("sighup", fake("kill -HUP $$\n".to_owned())),
         ("png_open", fake(png_of(true))),
         ("png_given", fake(png_of(false))),
         (
@@ -1035,6 +1038,29 @@ async fn failure_index_is_the_call_in_flight() {
         RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
         other => panic!("expected Crashed: {other:?}"),
     }
+}
+
+/// A signal that asks a process to stop comes from whoever stops the server
+/// (Ctrl-C, or systemd, which signals the unit's every process): it says
+/// nothing of the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_signals_are_not_the_documents_fault() {
+    scripts();
+    for name in ["sigterm", "sigint", "sighup"] {
+        let error = failure(fake_pool(name).run(fake_request(vec![Call::Open])).await);
+        assert_eq!(error.failure, RenderFailure::Unavailable, "{name}");
+    }
+}
+
+/// The background job can try again, so a kill from outside (the kernel out
+/// of memory, an operator) is not held against its document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigkill_of_a_jobs_child_is_unavailable() {
+    scripts();
+    let mut wanted = fake_request(vec![Call::Open]);
+    wanted.slot = Slot::Job;
+    let error = failure(fake_pool("sigkill").run(wanted).await);
+    assert_eq!(error.failure, RenderFailure::Unavailable);
 }
 
 /// A `SIGKILL` the parent did not send is a crash, not a CPU limit.

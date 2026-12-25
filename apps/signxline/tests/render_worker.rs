@@ -585,4 +585,40 @@ mod child {
         assert!(out.is_empty(), "{} bytes on stdout", out.len());
         drop(child.stdin.take());
     }
+
+    /// A line of `/proc/<pid>/<file>` that starts with `name`.
+    fn proc_line(pid: u32, file: &str, name: &str) -> String {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+        text.lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Waits until the child has set its last limit, so all its guards.
+    fn wait_for_setup(child: &Child) {
+        let started = Instant::now();
+        while !proc_line(child.id(), "limits", "Max core file size").contains(" 0  ") {
+            assert!(started.elapsed() < Duration::from_secs(300), "no setup");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Stopping the server signals its children too (Ctrl-C, systemd): the
+    /// request in flight goes on, and the parent decides when it ends.
+    #[test]
+    fn stop_signals_do_not_end_the_child() {
+        let mut child = start(std::process::id());
+        wait_for_setup(&child);
+        for signal in ["-TERM", "-INT", "-HUP"] {
+            let sent = Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .expect("run kill");
+            assert!(sent.success());
+        }
+        send(&mut child, &[Call::Open], &pdf::letter());
+        let status = child.wait().expect("the exit");
+        assert!(status.success(), "{status:?}");
+    }
 }

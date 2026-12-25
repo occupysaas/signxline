@@ -64,9 +64,10 @@ sha2 = "0.11"
 rand = "0.10"
 base64 = "0.23"
 anyhow = "1"
-# The render worker (apps/signxline): resource limits and prctl without
-# `unsafe`, and the page images it encodes.
+# The render worker (apps/signxline): resource limits, prctl and signals
+# without `unsafe`, and the page images it encodes.
 rustix = { version = "1.1", features = ["process", "thread"] }
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 png = "0.18"
 
 # PDF engine (signxline-pdf). hayro reads, lopdf writes.

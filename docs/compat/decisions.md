@@ -1624,7 +1624,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     not send is a crash, also the kernel's at the hard CPU limit, which a
     child that inherited `SIGXCPU` ignored or blocked runs on to; the
     parent does not read the child's CPU time to tell them apart. A crash
-    is the document's fault too.
+    is the document's fault too. Two ends are not: `SIGTERM`, `SIGINT` and
+    `SIGHUP`, which stopping the server can send to its children (they
+    block them), and, for the job of a draft, a `SIGKILL` from outside, as
+    the kernel out of memory sends one. The job tries again and stores
+    nothing; a send answers `500` for the first three, and counts the
+    `SIGKILL` as a crash, since it cannot tell whose fault it was.
   - **Stored errors.** A preparation error is stored only when it names a
     document (its code and `documentId` are both set, a `CHECK` of the
     migration), and is answered in that document's `errorDetails` only, as

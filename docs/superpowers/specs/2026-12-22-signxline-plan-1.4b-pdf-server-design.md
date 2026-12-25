@@ -1186,7 +1186,9 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
 
 - **Child:** `signxline render-worker`, a hidden subcommand that reads no
   configuration file and opens no store. Before it reads its request it:
-  sets a panic hook that prints nothing (1.4 design §3.4); on Linux, asks to
+  sets a panic hook that prints nothing (1.4 design §3.4); blocks
+  `SIGTERM`, `SIGINT` and `SIGHUP`, which whoever stops the server sends to
+  its children too (Ctrl-C, systemd); on Linux, asks to
   be killed when its parent dies (`PR_SET_PDEATHSIG`), then checks that
   `getppid()` is still the process ID the parent passed as an argument and
   exits at once if not (the parent died before the `prctl`), and sets
@@ -1300,7 +1302,8 @@ refused), `B` frames raw bytes.
 | Wall clock passed, killed by the parent | `Limit(Wall)` | warn |
 | Killed by `SIGABRT` | `Aborted`: Rust aborts both on an allocation that fails under `RLIMIT_AS` and on a stack overflow, and the parent cannot tell them apart | warn |
 | A frame over its cap (§10.2) | `TooLarge` | warn |
-| Any other exit or signal before `done`, a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
+| Killed by `SIGTERM`, `SIGINT` or `SIGHUP`, or, for the job, by a `SIGKILL` the parent did not send | `Unavailable`, `500`; the job tries again | warn, with the signal |
+| Any other exit or signal before `done`, for a send and a page request a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
 | A protocol fault after a normal exit | `Protocol`, answered as a server fault (`500`) | error |
 | The child cannot be started, or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
 
@@ -1308,7 +1311,8 @@ The child installs no handler for `SIGXCPU`, so with the default action it
 ends at the soft CPU limit. If it inherited an ignored or blocked
 `SIGXCPU`, it runs on to the hard limit and the kernel's `SIGKILL` ends it;
 the parent does not read the child's CPU time to tell that `SIGKILL`
-apart, so it is `Crashed`, still the document's fault (D-0149).
+apart, so it is `Crashed`, still the document's fault (D-0149), except for
+the job: it tries again, up to the queue's attempts, and stores nothing.
 
 No log line holds bytes of the document or of a reply. A limit, an abort, an
 oversized reply or a crash is the document's fault, never the server's: the request fails, the slot is

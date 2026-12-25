@@ -293,7 +293,8 @@ pub enum RenderFailure {
     Crashed { detail: String },
     /// Replies that do not fit the calls, after a normal exit.
     Protocol,
-    /// The worker cannot be started, or its executable changed.
+    /// The worker cannot be started in time, its executable changed, or it
+    /// was stopped from outside.
     Unavailable,
     /// No free slot in time.
     Busy,

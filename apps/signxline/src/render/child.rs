@@ -1,7 +1,8 @@
 //! The child: `signxline render-worker` (Plan 1.4b spec §10.1, §10.3).
 //!
 //! It reads no configuration and opens no store. Before it reads its
-//! request it sets a panic hook that prints nothing, asks to be killed when
+//! request it sets a panic hook that prints nothing, blocks the signals that
+//! ask a process to stop, asks to be killed when
 //! its parent dies, checks that its parent is still the one that started
 //! it, forbids new privileges and sets its resource limits. Then it reads
 //! one request from stdin, runs its calls in order on one document, stops
@@ -69,6 +70,9 @@ pub fn run(args: ChildArgs) -> ExitCode {
 /// them; on other Unix systems the parent check and the limits; elsewhere
 /// none, and only the parent's wall clock bounds the child (spec §10.5).
 fn setup(args: &ChildArgs) -> Result<(), u8> {
+    #[cfg(unix)]
+    block_stop_signals().map_err(|_| EXIT_SETUP)?;
+
     #[cfg(target_os = "linux")]
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
         .map_err(|_| EXIT_SETUP)?;
@@ -88,6 +92,20 @@ fn setup(args: &ChildArgs) -> Result<(), u8> {
     let _ = args;
 
     Ok(())
+}
+
+/// Blocks `SIGTERM`, `SIGINT` and `SIGHUP`. Whoever stops the server sends
+/// them to its children too (Ctrl-C to the process group, systemd to the
+/// unit's every process), but the server finishes what is in flight, and it
+/// alone ends a child: by `SIGKILL`, or by dying.
+#[cfg(unix)]
+fn block_stop_signals() -> nix::Result<()> {
+    use nix::sys::signal::{SigSet, Signal};
+
+    [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP]
+        .into_iter()
+        .collect::<SigSet>()
+        .thread_block()
 }
 
 /// Whether the parent is still the process the arguments name.
