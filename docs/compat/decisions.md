@@ -237,7 +237,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
-    create reads it, D-0171) and `envelopeIdStamping` (until Plan 1.4b). The log names the field, never its value, once per account
+    create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
+    documents (a create and a draft's `PUT` store it, D-0149). The log names the field, never its value, once per account
     and field in each process. A process remembers at most 10 000 such
     pairs; after that it logs no new ones.
   - **Looked at and ignored.** Leaving these out changes none of the three:
@@ -253,9 +254,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     description says that a request may set `delegatedBy`, `delegatedTo`,
     `isSignatureProviderEnvelope`, `documentTemplateId`
     or `bulkSendV2Recipient`.
-  - **Ignored without a log:** tabs (until Plan 1.4b) and unknown fields;
-    `include` values other than `recipients`, `documents` and
-    `custom_fields`; `customFields` in a `PUT` of an envelope, and its
+  - **Ignored without a log:** unknown fields; `include` values other than
+    `recipients`, `documents`, `custom_fields` and `tabs` (D-0145); `customFields` in a `PUT` of an envelope, and its
     `advanced_update` and `recycle_on_void`; `resend_envelope` and
     `combine_same_order_recipients` on recipients, and the other query
     parameters of the create, recipient and document operations, among them
@@ -1563,7 +1563,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     again, one pixel of the larger side at a time, until the image fits.
   - **`GET …/pages`** reads `dpi`, `max_width` and `max_height` as the
     single image does, then lowers each image further, to at most 1600
-    pixels wide and 4 million pixels. Its `dpi`, `width` and `height` are
+    pixels wide and 4 million pixels. Its answer has the image's
+    `Cache-Control: private, no-store` and `nosniff`. Its `dpi`, `width` and `height` are
     those of the image sent. `imageBytes` carries the image in base64: the
     spec file and the reference page call the field a number of bytes,
     while the operation returns images, so this is an inference, which the
@@ -1582,7 +1583,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or the preparation that opens the document, and kept until the document
     is sent again or deleted. A read whose opened document was replaced
     meanwhile, or got a working copy, opens the current one once more, and
-    fails with `PAGE_IMAGE_NOT_FOUND` if that changed too.
+    fails with `PAGE_IMAGE_NOT_FOUND` if that changed too. A replacement
+    committed after the read's last check is not seen: the read then
+    answers the document as it was when the request came in.
   - **`{pageNumber}`** of `0` or past the last page is
     `PAGE_IMAGE_NOT_FOUND`, and so is a render of the page that fails or
     passes a worker limit. One that is not a decimal integer (`a`, `-1`,
