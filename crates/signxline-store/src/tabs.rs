@@ -277,6 +277,10 @@ pub struct SourceFields {
     pub required: Option<bool>,
     pub tab_order: Option<u32>,
     pub props: TabProps,
+    /// A form field of a transformed document has the `tabLabel` of this
+    /// source or of a tab placed from it: a document change that places the
+    /// anchor again has the fields read again (D-0147).
+    pub meets_field: bool,
 }
 
 impl fmt::Debug for SourceFields {
@@ -288,6 +292,7 @@ impl fmt::Debug for SourceFields {
             .field("required", &self.required)
             .field("tab_order", &self.tab_order)
             .field("props", &format_args!(".."))
+            .field("meets_field", &self.meets_field)
             .finish()
     }
 }
@@ -476,6 +481,22 @@ fn opt_flag(v: &Value, key: &str) -> Result<Option<bool>, StoreError> {
     }
 }
 
+/// A flag that rows written before it was added do not have: false there.
+fn added_flag(v: &Value, key: &str) -> Result<bool, StoreError> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(b) => b.as_bool().ok_or_else(bad),
+    }
+}
+
+/// A number that rows written before it was added do not have: none there.
+fn added_u32(v: &Value, key: &str) -> Result<Option<u32>, StoreError> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(_) => opt_u32(v, key),
+    }
+}
+
 fn opt_u32(v: &Value, key: &str) -> Result<Option<u32>, StoreError> {
     match field(v, key)? {
         Value::Null => Ok(None),
@@ -543,6 +564,9 @@ pub(crate) fn props_to_json(p: &TabProps) -> Result<Value, StoreError> {
         "bold": p.bold,
         "maxLength": p.max_length,
         "numerical": p.numerical.as_ref().map(numerical_to_json),
+        "fromField": p.from_field,
+        "unscaledWidth": p.unscaled.map(|(width, _)| width),
+        "unscaledHeight": p.unscaled.map(|(_, height)| height),
     }))
 }
 
@@ -586,6 +610,8 @@ pub(crate) fn props_from_json(v: &Value) -> Result<TabProps, StoreError> {
         bold: opt_flag(v, "bold")?,
         max_length: opt_u32(v, "maxLength")?,
         numerical,
+        from_field: added_flag(v, "fromField")?,
+        unscaled: added_u32(v, "unscaledWidth")?.zip(added_u32(v, "unscaledHeight")?),
     })
 }
 
@@ -710,6 +736,7 @@ pub(crate) fn fields_to_json(f: &SourceFields) -> Result<Value, StoreError> {
     m.insert("required".into(), json!(f.required));
     m.insert("tabOrder".into(), json!(f.tab_order));
     m.insert("props".into(), props_to_json(&f.props)?);
+    m.insert("meetsField".into(), json!(f.meets_field));
     Ok(Value::Object(m))
 }
 
@@ -723,6 +750,7 @@ pub(crate) fn fields_from_json(v: &Value) -> Result<SourceFields, StoreError> {
         required: opt_flag(v, "required")?,
         tab_order: opt_u32(v, "tabOrder")?,
         props: props_from_json(field(v, "props")?)?,
+        meets_field: added_flag(v, "meetsField")?,
     })
 }
 
@@ -764,6 +792,8 @@ mod tests {
                 positive_format: POSITIVE_FORMATS[1],
                 negative_format: NEGATIVE_FORMATS[2],
             }),
+            from_field: true,
+            unscaled: Some((80, 60)),
         }
     }
 
@@ -774,7 +804,33 @@ mod tests {
         let back: Value = serde_json::from_str(&props_to_json(&p).unwrap().to_string()).unwrap();
         assert!(props_from_json(&back).unwrap() == p);
         let empty = TabProps::default();
-        assert!(props_from_json(&props_to_json(&empty).unwrap()).unwrap() == empty);
+        let mut stored = props_to_json(&empty).unwrap();
+        assert!(props_from_json(&stored).unwrap() == empty);
+        // As rows were written before these were added.
+        for key in ["fromField", "unscaledWidth", "unscaledHeight"] {
+            assert!(stored.as_object_mut().unwrap().remove(key).is_some());
+        }
+        assert!(props_from_json(&stored).unwrap() == empty);
+    }
+
+    #[test]
+    fn source_fields_roundtrip_through_json() {
+        let fields = SourceFields {
+            label: "l".into(),
+            meets_field: true,
+            ..SourceFields::default()
+        };
+        assert!(fields_from_json(&fields_to_json(&fields).unwrap()).unwrap() == fields);
+        // As rows were written before it was added.
+        let mut stored = fields_to_json(&fields).unwrap();
+        assert!(
+            stored
+                .as_object_mut()
+                .unwrap()
+                .remove("meetsField")
+                .is_some()
+        );
+        assert!(!fields_from_json(&stored).unwrap().meets_field);
     }
 
     #[test]

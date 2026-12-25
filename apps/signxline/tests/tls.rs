@@ -292,6 +292,36 @@ async fn tls_serves_with_dev_certs() {
     server.stop().await;
 }
 
+/// `signxline healthcheck` follows `/readyz`, over TLS and over plain HTTP.
+#[tokio::test]
+async fn healthcheck_follows_readyz() {
+    for tls in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = common::config(dir.path()).server;
+        config.tls = tls.then(|| certs(dir.path()).1);
+        let server = start_app(dir.path(), config.tls.clone()).await;
+        config.listen = server.addr;
+        signxline::healthcheck::check(&config).await.unwrap();
+
+        // Without its folder no blob can be stored.
+        let signxline_store::BlobConfig::Disk { path } = common::config(dir.path()).blobs else {
+            panic!("the test configuration keeps its blobs on disk");
+        };
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let err = signxline::healthcheck::check(&config).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("503") && err.contains(r#""blobs":"error""#),
+            "{err}"
+        );
+
+        server.stop().await;
+        let err = signxline::healthcheck::check(&config).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no answer"), "{err:#}");
+    }
+}
+
 /// TLS 1.2 and TLS 1.3 each work alone; the server offers `h2` and
 /// `http/1.1`, and HTTP/2 is served.
 #[tokio::test]

@@ -1,12 +1,14 @@
 name: Fuzz
-# Fuzzes signxline-pdf: one minute per target on pull requests that touch the
-# crate or this file, 15 minutes per target once a week, shared by two jobs.
-# The nightly toolchain is used in this workflow only. Runs on pull_request,
-# so fork PRs get a read-only token and no secrets.
+# Fuzzes signxline-pdf and the JSON bodies of signxline-api: one minute per
+# target on pull requests that touch one of the crates or this file, 15
+# minutes per target once a week, shared by two jobs. The nightly toolchain is
+# used in this workflow only. Runs on pull_request, so fork PRs get a read-only
+# token and no secrets.
 
 on:
   pull_request:
     paths:
+      - "crates/signxline-api/**"
       - "crates/signxline-pdf/**"
       - ".github/workflows/fuzz.yml"
   schedule:
@@ -24,14 +26,21 @@ env:
 
 jobs:
   fuzz:
+    name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target: [read, anchor, rewrite]
+        target: [read, anchor, rewrite, json]
         # Each job searches from another random start.
         part: ${{ fromJSON(github.event_name == 'schedule' && '[1, 2]' || '[1]') }}
+        # What belongs to each target; these add no jobs.
+        include:
+          - { target: read, crate: signxline-pdf }
+          - { target: anchor, crate: signxline-pdf }
+          - { target: rewrite, crate: signxline-pdf }
+          - { target: json, crate: signxline-api, seeds: tests/fixtures }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,10 +53,10 @@ jobs:
         run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
       - name: Dependencies
         # Fails if the lock file of the fuzz workspace is out of date.
-        run: cargo fetch --locked --manifest-path crates/signxline-pdf/fuzz/Cargo.toml
+        run: cargo fetch --locked --manifest-path crates/${{ matrix.crate }}/fuzz/Cargo.toml
       - name: Seeds
         # The built files of the corpus, for the targets that read PDFs.
-        if: matrix.target != 'anchor'
+        if: matrix.target == 'read' || matrix.target == 'rewrite'
         run: cargo run -p signxline-pdf --example fuzz_seeds
       - name: Time
         id: time
@@ -58,7 +67,7 @@ jobs:
             echo "seconds=60" >> "$GITHUB_OUTPUT"
           fi
       - name: Build
-        working-directory: crates/signxline-pdf
+        working-directory: crates/${{ matrix.crate }}
         env:
           TARGET: ${{ matrix.target }}
         run: cargo "+$NIGHTLY" fuzz build "$TARGET"
@@ -69,15 +78,17 @@ jobs:
         # print the input, and a panic message can quote it. To search for such
         # an input, run `make fuzz` on your own computer, if needed with
         # FUZZ_SECONDS=900.
-        working-directory: crates/signxline-pdf
+        working-directory: crates/${{ matrix.crate }}
         env:
           TARGET: ${{ matrix.target }}
+          SEEDS: ${{ matrix.seeds }}
           SECONDS_TO_RUN: ${{ steps.time.outputs.seconds }}
         run: |
           mkdir -p "fuzz/corpus/$TARGET"
           log="$RUNNER_TEMP/fuzz.log"
           status=0
-          cargo "+$NIGHTLY" fuzz run "$TARGET" -- \
+          cargo "+$NIGHTLY" fuzz run "$TARGET" \
+            "fuzz/corpus/$TARGET" ${SEEDS:+"$SEEDS"} -- \
             -max_total_time="$SECONDS_TO_RUN" -timeout=60 \
             > "$log" 2>&1 || status=$?
           # Only the kind: the rest of the name is a hash of the input. A slow

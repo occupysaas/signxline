@@ -58,15 +58,16 @@ use crate::envelopes::{
     assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
 };
 use crate::error::{ApiError, ErrorDetails};
-use crate::fields::check_documents_fields;
+use crate::fields::check_documents_fields_of;
 use crate::guard::Caller;
 use crate::intake::{self, OTHER_CONTENT_TYPE, PDF_CONTENT_TYPE};
-use crate::json::{content_type_is, parse_json};
+use crate::json::{Body, content_type_is, parse_json};
 use crate::model::{
     DocumentInput, DocumentQuery, DocumentRefs, DocumentsDefinition, EnvelopeDocumentResponse,
     EnvelopeDocumentsResult, FailedDocument, Item, MAX_ITEMS, PageResponse, check_count,
     envelope_uri, failed_id,
 };
+use crate::names::RequestBody;
 use crate::state::ApiState;
 use crate::write::{
     Change, DocumentFlags, DocumentWrite, Fresh, Retry, Target, WriteError, write_envelope,
@@ -380,9 +381,11 @@ pub async fn put_documents(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
-    let ignored = check_documents_fields(&raw)?;
+    let body = Body::new(&raw, DocumentsDefinition::CONTRACT)?;
+    let ignored = check_documents_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let definition: DocumentsDefinition = parse_json(&raw)?;
+    let definition: DocumentsDefinition = body.parse()?;
+    drop(body);
     drop(raw);
     // The create's check and refusals, for the whole body (Plan 1.4b spec
     // §7.3): one in the order sent.

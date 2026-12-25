@@ -451,3 +451,23 @@ async fn migration_blocks_transform_drafts() {
     assert_eq!((documents, flagged, jobs), (4, 0, 0));
     raw.close().await.unwrap();
 }
+
+/// The next `seq` of an envelope's tabs is read from an index: without it
+/// every insert reads all of the envelope's tabs, and a preparation of
+/// thousands of them holds the write lock for too long.
+#[tokio::test]
+async fn next_tab_seq_uses_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("i.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT coalesce(max(seq), 0) + 1 FROM tab WHERE envelope_id = 'e'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let steps: Vec<String> = plan.iter().map(|r| sqlx::Row::get(r, "detail")).collect();
+    assert!(steps.iter().any(|s| s.contains("tab_seq")), "{steps:?}");
+}

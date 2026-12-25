@@ -28,7 +28,7 @@ use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
 use signxline_api::prepare::{DocumentWork, PrepareMode, PrepareWork, WorkerPreparer};
 use signxline_api::render::{
     Call, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer, Reply,
-    Slot,
+    Slot, waiting_for_slot,
 };
 use signxline_api::{ApiConfig, BuildId, PreparedInput, Preparer};
 use signxline_convert::{ConvertError, ConvertInput, Converter};
@@ -988,11 +988,7 @@ async fn error_mapping() {
             assert_code(&got, code);
         }
     }
-    for failure in [
-        RenderFailure::Protocol,
-        RenderFailure::Unavailable,
-        RenderFailure::Busy,
-    ] {
+    for failure in [RenderFailure::Protocol, RenderFailure::Unavailable] {
         let got = answer_of(&ScriptedRenderer::failing(failure, 0), false).await;
         assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", got.1);
         assert_eq!(got.1, Value::Null);
@@ -2053,6 +2049,48 @@ async fn after_send_list_stored_meanwhile() {
     assert_eq!(pages_of(&e, id, 1).await, stored);
     assert!(tabs_of(&e, id).await.is_empty());
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+}
+
+/// Never gets a slot, or never ends once it has one.
+struct StuckRenderer {
+    waits: bool,
+}
+
+#[async_trait]
+impl Renderer for StuckRenderer {
+    async fn run(&self, _request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        if self.waits {
+            waiting_for_slot(std::future::pending::<()>()).await;
+        }
+        std::future::pending().await
+    }
+}
+
+/// A send that gets no worker slot in time is the server's fault, not the
+/// document's: `503` with `Retry-After` and no body, and nothing is sent.
+/// One whose preparation outlasts the budget names its document.
+#[tokio::test]
+async fn send_without_a_free_slot_is_503() {
+    for waits in [true, false] {
+        let worker: Arc<dyn Renderer> = Arc::new(StuckRenderer { waits });
+        let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+        let config = ApiConfig {
+            send_budget_secs: 1,
+            ..ApiConfig::default()
+        };
+        let e = env_full(config, Some(Arc::new(preparer))).await;
+        let token = e.token_a(&e.sender_a).await;
+        let doc = inline_doc(1, &common::pdf::letter());
+        let id =
+            created_id(&create(&e, &token, &definition("created", vec![doc], json!({}))).await);
+        let got = send(&e, &token, id).await;
+        if waits {
+            assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, Value::Null));
+        } else {
+            assert_code(&got, "UNABLE_TO_LOAD_DOCUMENT");
+        }
+        assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
+    }
 }
 
 /// Answers as `ok_reply`; once `late` is set, only after two seconds.

@@ -15,7 +15,10 @@ use axum::{Json, Router};
 use common::{OAUTH_HOST, account_path, env, error_code};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use signxline_api::{ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ROUTES, de_str_or_num};
+use signxline_api::{
+    ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ContractType, ROUTES, RequestBody,
+    de_str_or_num,
+};
 use signxline_oauth::AuthError;
 use signxline_store::Role;
 use tower::ServiceExt;
@@ -357,6 +360,7 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::Busy
         | ApiError::Internal => {}
     }
 }
@@ -581,6 +585,14 @@ async fn error_codes_listed() {
     assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(res.headers().get(header::CONTENT_TYPE).is_none());
     assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+
+    // No free worker slot: 503, when to try again, and no body.
+    listed(&ApiError::Busy);
+    let res = ApiError::Busy.into_response();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers().get(header::RETRY_AFTER).unwrap(), "5");
+    assert!(res.headers().get(header::CONTENT_TYPE).is_none());
+    assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
 }
 
 // ------------------------------------------------------- JSON request bodies
@@ -591,6 +603,10 @@ async fn error_codes_listed() {
 struct Probe {
     documents: Vec<ProbeDocument>,
     recipients: ProbeRecipients,
+}
+
+impl RequestBody for Probe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 #[derive(Deserialize)]

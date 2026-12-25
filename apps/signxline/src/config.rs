@@ -142,12 +142,17 @@ pub struct StoreConfig {
     /// Can hold a password (`postgres://user:password@host/db`), which
     /// `Debug` hides.
     pub url: String,
+    /// A file with the password for a PostgreSQL `url` that has none, so
+    /// that the password is in no configuration file or environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreConfig")
             .field("url", &without_password(&self.url))
+            .field("password_file", &self.password_file)
             .finish()
     }
 }
@@ -204,6 +209,7 @@ impl Default for Config {
             },
             store: StoreConfig {
                 url: "sqlite://signxline.db?mode=rwc".to_owned(),
+                password_file: None,
             },
             blobs: BlobConfig::Disk {
                 path: PathBuf::from("signxline-blobs"),

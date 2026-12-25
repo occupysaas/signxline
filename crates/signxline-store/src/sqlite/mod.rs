@@ -83,8 +83,13 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 7,
+        name: "tab_seq",
+        sql: include_str!("../../migrations/sqlite/0007_tab_seq.sql"),
+    },
+    Migration {
+        version: 8,
         name: "signing",
-        sql: include_str!("../../migrations/sqlite/0007_signing.sql"),
+        sql: include_str!("../../migrations/sqlite/0008_signing.sql"),
     },
 ];
 
@@ -116,7 +121,10 @@ impl SqliteStore {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let file = options.get_filename().display();
+                    return Err(StoreError::Db(format!("cannot open {file}: {e}")));
+                }
             }
         };
         Ok(SqliteStore { pool })
@@ -987,6 +995,29 @@ const SOURCE_COLUMNS: &str = "s.envelope_id, s.source_id, s.recipient_id, s.grou
 
 const IMAGE_COLUMNS: &str = "i.envelope_id, i.document_id, i.rendered_blob_id, i.page, i.width,
      i.height, i.blob_id";
+
+/// Sets the source `source` of the envelope `deleted` once no tab placed
+/// from it is left (spec §6.6). A detached tab is `fixed` and does not
+/// count.
+async fn delete_unplaced_source(
+    conn: &mut SqliteConnection,
+    envelope: EnvelopeId,
+    source: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE tab_anchor SET state = 'deleted'
+         WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
+           AND NOT EXISTS (SELECT 1 FROM tab t
+                           WHERE t.envelope_id = tab_anchor.envelope_id
+                             AND t.origin = 'anchor'
+                             AND t.anchor_source_id = tab_anchor.source_id)",
+    )
+    .bind(envelope.to_string())
+    .bind(source)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
 
 /// Deletes the radio group `group` of the envelope once it has no radio
 /// and no source of it is `pending` or `placed` (spec §5.7). Only a row of
@@ -3128,29 +3159,32 @@ impl Tx for SqliteTx {
             .await?
             .rows_affected()
             == 1;
-        // The detached tab held its source's ID: the source and its other
-        // placed tabs take the new one, so no detached tab shares an ID
-        // with a source.
-        if let (true, Detach::Yes { new_source_id }, Some(old)) = (done, detach, source)
-            && old == t.tab_id.to_string()
-        {
-            sqlx::query(
-                "UPDATE tab_anchor SET source_id = ? WHERE envelope_id = ? AND source_id = ?",
-            )
-            .bind(new_source_id.to_string())
-            .bind(envelope.to_string())
-            .bind(&old)
-            .execute(&mut *self.tx)
-            .await?;
-            sqlx::query(
-                "UPDATE tab SET anchor_source_id = ?
-                 WHERE envelope_id = ? AND anchor_source_id = ?",
-            )
-            .bind(new_source_id.to_string())
-            .bind(envelope.to_string())
-            .bind(&old)
-            .execute(&mut *self.tx)
-            .await?;
+        if let (true, Detach::Yes { new_source_id }, Some(old)) = (done, detach, source) {
+            // The detached tab held its source's ID: the source and its
+            // other placed tabs take the new one, so no detached tab shares
+            // an ID with a source.
+            let mut now = old.clone();
+            if old == t.tab_id.to_string() {
+                now = new_source_id.to_string();
+                sqlx::query(
+                    "UPDATE tab_anchor SET source_id = ? WHERE envelope_id = ? AND source_id = ?",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE tab SET anchor_source_id = ?
+                     WHERE envelope_id = ? AND anchor_source_id = ?",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            delete_unplaced_source(&mut self.tx, envelope, &now).await?;
         }
         Ok(done)
     }
@@ -3195,20 +3229,7 @@ impl Tx for SqliteTx {
             return Ok(false);
         }
         if let Some(source) = source {
-            // No tab placed from the source is left: it is deleted. A
-            // detached tab is `fixed` and does not count.
-            sqlx::query(
-                "UPDATE tab_anchor SET state = 'deleted'
-                 WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
-                   AND NOT EXISTS (SELECT 1 FROM tab t
-                                   WHERE t.envelope_id = tab_anchor.envelope_id
-                                     AND t.origin = 'anchor'
-                                     AND t.anchor_source_id = tab_anchor.source_id)",
-            )
-            .bind(envelope.to_string())
-            .bind(source)
-            .execute(&mut *self.tx)
-            .await?;
+            delete_unplaced_source(&mut self.tx, envelope, &source).await?;
         }
         if let Some(group) = parent {
             delete_empty_group(&mut self.tx, envelope, group).await?;
@@ -3336,7 +3357,7 @@ impl Tx for SqliteTx {
         check_envelope(s.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tab_anchor SET fields = ?
-             WHERE envelope_id = ? AND source_id = ? AND state = 'pending'
+             WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
         )))
@@ -3409,7 +3430,20 @@ impl Tx for SqliteTx {
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        let done = done.rows_affected() == 1;
+        if done && state == SourceState::Absent {
+            let group: Option<String> = sqlx::query_scalar(
+                "SELECT group_tab_id FROM tab_anchor WHERE envelope_id = ? AND source_id = ?",
+            )
+            .bind(envelope.to_string())
+            .bind(source_id.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+            if let Some(group) = group {
+                delete_empty_group(&mut self.tx, envelope, group).await?;
+            }
+        }
+        Ok(done)
     }
 
     async fn take_derived_blobs(

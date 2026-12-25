@@ -10,7 +10,7 @@ use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::hmac;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeyPair, KeySize};
-use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RSA_PKCS1_SHA512};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::connect_info::MockConnectInfo;
@@ -39,7 +39,7 @@ const REST_HOST: &str = "api.example";
 const ISS: &str = "https://auth.example";
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const FORM: &str = "application/x-www-form-urlencoded";
-/// The C# SDK's header `alg` (D-0007), refused by the ruling of 2026-12-16.
+/// The C# SDK's header `alg`, another name for RS256 (D-0007).
 const CSHARP_ALG: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const ALL_SCOPES: [&str; 3] = ["signature", "impersonation", "extended"];
 /// The clock of every test.
@@ -635,13 +635,62 @@ async fn jwt_unknown_sub_after_signature() {
     }
 }
 
+/// The C# SDK's name for RS256 is taken, and the signature is checked as
+/// under `RS256`: the header doesn't choose how (D-0007).
 #[tokio::test]
-async fn jwt_alg_alias_refused() {
+async fn jwt_alg_alias_is_rs256() {
     let r = ready().await;
     let pair = r.client.pair(0);
-    // Validly signed with RS256 under the C# SDK's alias (D-0007, as ruled
-    // 2026-12-16), and under other spellings of RS256.
-    for alg in [CSHARP_ALG, "rs256", "RS256 ", "RS384", "PS256"] {
+    for kid in [None, Some(r.client.kid(0))] {
+        let h = with(rs256(kid), "alg", json!(CSHARP_ALG));
+        let a = sign(&h, &r.claims(), pair);
+        granted(&r.e, &a, "the alias").await;
+        let bad = tamper_signature(&a);
+        refused(&r.e, &bad, OAuthError::InvalidGrant, "tampered").await;
+        let other = sign(&h, &r.claims(), &rsa_pair());
+        refused(&r.e, &other, OAuthError::InvalidGrant, "another key").await;
+    }
+
+    let header = serde_json::to_vec(&json!({"alg": CSHARP_ALG, "typ": "JWT"})).unwrap();
+    let payload = serde_json::to_vec(&r.claims()).unwrap();
+    let signed = format!("{}.{}", b64(&header), b64(&payload));
+    let refuse = async |signature: &[u8], what| {
+        let a = format!("{signed}.{}", b64(signature));
+        refused(&r.e, &a, OAuthError::InvalidGrant, what).await;
+    };
+    refuse(&[], "unsigned").await;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &spki(pair));
+    let tag = hmac::sign(&key, signed.as_bytes());
+    refuse(tag.as_ref(), "HMAC with the key").await;
+    let mut sha512 = vec![0; pair.public_modulus_len()];
+    pair.sign(
+        &RSA_PKCS1_SHA512,
+        &SystemRandom::new(),
+        signed.as_bytes(),
+        &mut sha512,
+    )
+    .unwrap();
+    refuse(&sha512, "RSA with SHA-512").await;
+}
+
+#[tokio::test]
+async fn jwt_other_alg_refused() {
+    let r = ready().await;
+    let pair = r.client.pair(0);
+    // Validly signed with RS256, under names that are not quite its two.
+    let capitals = CSHARP_ALG.to_uppercase();
+    let (before, after) = (format!(" {CSHARP_ALG}"), format!("{CSHARP_ALG} "));
+    for alg in [
+        "rs256",
+        "RS256 ",
+        "RS384",
+        "PS256",
+        &capitals,
+        &before,
+        &after,
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+        "https://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+    ] {
         for kid in [None, Some(r.client.kid(0))] {
             let h = with(rs256(kid), "alg", json!(alg));
             let a = sign(&h, &r.claims(), pair);

@@ -6,9 +6,11 @@
 //!   sending a different envelope. [`check_fields`] reads the raw JSON for
 //!   them before the definition is parsed into its typed form. There are two
 //!   groups, looked for one after the other.
-//! - The first group ([`REFUSED_FIELDS`]) is refused whatever the value: a
-//!   key counts as present when it is in the object, `null` included. The
-//!   first one found is named, in the order of [`REFUSED_FIELDS`]: the
+//! - The first group ([`REFUSED_FIELDS`]) is refused whatever the value, an
+//!   empty one too: a key counts as present when it is in the object, `null`
+//!   included. Only a field of a recipient ([`REFUSED_ON_RECIPIENT`]) that is
+//!   `null` counts as not sent: it asks for no check, so nothing is left out.
+//!   The first one found is named, in the order of [`REFUSED_FIELDS`]: the
 //!   top level, then the recipient types, then the fields of a recipient of
 //!   `signers`, `carbonCopies` or `certifiedDeliveries` (the last
 //!   [`SIGNER_ONLY`] of [`REFUSED_ON_RECIPIENT`] on a signer only: the
@@ -44,6 +46,8 @@
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
+//! - Each of these names counts in any case, and the same name twice with
+//!   different values is `INVALID_REQUEST_BODY` ([`crate::names`], D-0180).
 //!
 //! An update (`PUT /envelopes/{envelopeId}`) has its own check,
 //! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does
@@ -74,7 +78,8 @@ use serde::{Deserialize, Deserializer};
 use signxline_core::AccountId;
 
 use crate::error::ApiError;
-use crate::json::parse_json;
+use crate::json::Body;
+use crate::names::{ContractType, RequestBody};
 
 /// The most `(account, field name)` pairs remembered.
 pub const MAX_PAIRS: usize = 10_000;
@@ -109,6 +114,7 @@ pub const REFUSED_RECIPIENT_TYPES: [&str; 10] = [
 /// how the recipient is authenticated and how the signature is made. The
 /// last [`SIGNER_ONLY`] of them are documented on a signer only: on a
 /// carbon copy or a certified delivery they are unknown fields, ignored.
+/// `null` in any of them counts as not sent.
 pub const REFUSED_ON_RECIPIENT: [&str; 8] = [
     "signingGroupId",
     "identityVerification",
@@ -174,6 +180,7 @@ pub const ASKED_ON_RECIPIENT: [&str; 11] = [
 pub const ASKED_SIGNER_ONLY: usize = 5;
 
 /// Every field refused whatever its value, in the order they are looked for.
+/// `null` in a field of [`REFUSED_ON_RECIPIENT`] counts as not sent.
 pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
@@ -234,9 +241,14 @@ pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "do
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_ON_CREATE`]. A body that is not
 /// JSON, or whose `documents`, `recipients` or recipient lists have the wrong
-/// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// shape, is `INVALID_REQUEST_BODY` as `parse_json` answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: DefinitionProbe = parse_json(body)?;
+    check_fields_of(&Body::new(body, DefinitionProbe::CONTRACT)?)
+}
+
+/// [`check_fields`] of a body that is parsed too.
+pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: DefinitionProbe = body.parse()?;
     let refused = probe
         .refused()
         .or_else(|| later_on_documents(probe.documents.as_deref()));
@@ -250,10 +262,15 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// one of [`ASKED_TOP`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
-/// JSON object is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// JSON object is `INVALID_REQUEST_BODY` as `parse_json` answers it.
 /// `documents` is not a field of this body and is not read.
 pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: UpdateProbe = parse_json(body)?;
+    check_update_fields_of(&Body::new(body, UpdateProbe::CONTRACT)?)
+}
+
+/// [`check_update_fields`] of a body that is parsed too.
+pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: UpdateProbe = body.parse()?;
     let refused = [
         probe.recipients,
         probe.envelope_documents,
@@ -285,7 +302,12 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, in the order
 /// [`check_fields`] looks for them. Wrong shapes are `INVALID_REQUEST_BODY`.
 pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
-    let probe: RecipientsProbe = parse_json(body)?;
+    check_recipients_fields_of(&Body::new(body, RecipientsProbe::CONTRACT)?)
+}
+
+/// [`check_recipients_fields`] of a body that is parsed too.
+pub(crate) fn check_recipients_fields_of(body: &Body<'_>) -> Result<(), ApiError> {
+    let probe: RecipientsProbe = body.parse()?;
     match probe.refused().or_else(|| probe.asked()) {
         Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
         None => Ok(()),
@@ -300,9 +322,14 @@ pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
 /// (`envelopeIdStamping` included: this operation does not store it, unlike
 /// a create or an update). A body that is not a JSON object, or whose
 /// `documents` has the wrong shape, is `INVALID_REQUEST_BODY` as
-/// [`parse_json`] answers it.
+/// `parse_json` answers it.
 pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: DocumentsProbe = parse_json(body)?;
+    check_documents_fields_of(&Body::new(body, DocumentsProbe::CONTRACT)?)
+}
+
+/// [`check_documents_fields`] of a body that is parsed too.
+pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: DocumentsProbe = body.parse()?;
     let top = [
         probe.template_id,
         probe.template_roles,
@@ -375,6 +402,10 @@ struct DocumentsProbe {
     envelope_id_stamping: bool,
 }
 
+impl RequestBody for DocumentsProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 /// The keys of an update [`check_update_fields`] looks for; every other key
 /// is skipped unread.
 #[derive(Deserialize)]
@@ -404,6 +435,10 @@ struct UpdateProbe {
     event_notification: bool,
 }
 
+impl RequestBody for UpdateProbe {
+    const CONTRACT: ContractType = ContractType::Envelope;
+}
+
 /// The fields of a recipient view without effect, as [`IGNORED_FIELDS`]:
 /// keeping the caller's own session alive, messages to the page around, another
 /// layout, the forerunner of `frameAncestors`, and addresses for the events
@@ -420,8 +455,8 @@ pub const IGNORED_ON_VIEW: [&str; 7] = [
 
 /// Reads the raw body of a recipient view: the fields of [`IGNORED_ON_VIEW`]
 /// that are present.
-pub fn check_view_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: ViewProbe = parse_json(body)?;
+pub(crate) fn check_view_fields(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: ViewProbe = body.parse()?;
     let found = [
         probe.ping_url,
         probe.ping_frequency,
@@ -453,9 +488,18 @@ struct ViewProbe {
     client_urls: bool,
 }
 
+impl RequestBody for ViewProbe {
+    const CONTRACT: ContractType = ContractType::RecipientViewRequest;
+}
+
 /// True whenever the key is there, whatever its value (`null` included).
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+/// True when the key is there with any value but `null`.
+fn present_unless_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<IgnoredAny>::deserialize(deserializer).map(|value| value.is_some())
 }
 
 /// Whether the value asks for something ([`Asks`]).
@@ -591,6 +635,10 @@ struct DefinitionProbe {
     email_settings: bool,
 }
 
+impl RequestBody for DefinitionProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecipientsProbe {
@@ -622,24 +670,28 @@ struct RecipientsProbe {
     certified_deliveries: Option<Vec<RecipientProbe>>,
 }
 
+impl RequestBody for RecipientsProbe {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecipientProbe {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     signing_group_id: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     identity_verification: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     phone_authentication: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     sms_authentication: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     id_check_configuration_name: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     id_check_information_input: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     recipient_signature_providers: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_unless_null")]
     require_signer_certificate: bool,
     #[serde(default, deserialize_with = "asks_unless_email")]
     delivery_method: bool,
@@ -1081,11 +1133,16 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        DOCUMENTS_IGNORED_FIELDS, IGNORED_FIELDS, IGNORED_ON_CREATE, IgnoredFieldLog, MAX_PAIRS,
-        REFUSED_FIELDS, REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe, check_documents_fields,
-        check_fields, check_recipients_fields, check_update_fields,
+        ASKED_ON_RECIPIENT, ASKED_SIGNER_ONLY, DOCUMENTS_IGNORED_FIELDS, DefinitionProbe,
+        DocumentsProbe, IGNORED_FIELDS, IGNORED_ON_CREATE, IgnoredFieldLog, MAX_PAIRS,
+        REFUSED_FIELDS, REFUSED_ON_RECIPIENT, REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe,
+        RecipientsProbe, SIGNER_ONLY, UpdateProbe, check_documents_fields, check_fields,
+        check_recipients_fields, check_update_fields,
     };
     use crate::error::ApiError;
+    use crate::model::{DocumentsDefinition, EnvelopeDefinition, EnvelopeUpdate};
+    use crate::names::{RequestBody, walk};
+    use crate::recipients::RecipientsInput;
 
     fn check(value: Value) -> Result<Vec<&'static str>, ApiError> {
         check_fields(&serde_json::to_vec(&value).unwrap())
@@ -1122,12 +1179,20 @@ mod tests {
         assert_eq!(len, MAX_PAIRS);
     }
 
-    /// Each refused field, where it is documented, with a value and with
-    /// `null`.
+    /// Each refused field, where it is documented, with a value, empty ones,
+    /// and `null`, which only the fields of a recipient may have.
     #[test]
     fn each_refused_field_is_named() {
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
-            for value in [json!("x"), Value::Null] {
+            for value in [
+                json!("x"),
+                json!(""),
+                json!([]),
+                json!({}),
+                json!(false),
+                Value::Null,
+            ] {
+                let passes = i >= 14 && value.is_null();
                 let body = match i {
                     0..=3 => json!({ field: value }),
                     4..=13 => json!({"recipients": { field: value }}),
@@ -1136,11 +1201,12 @@ mod tests {
                     }
                     _ => json!({"recipients": {"signers": [{}, { field: value }]}}),
                 };
-                assert_eq!(
-                    check(body.clone()).unwrap_err(),
-                    ApiError::NotImplementedInThisRelease { field },
-                    "{body}"
-                );
+                let expected = if passes {
+                    Ok(vec![])
+                } else {
+                    Err(ApiError::NotImplementedInThisRelease { field })
+                };
+                assert_eq!(check(body.clone()), expected, "{body}");
             }
         }
     }
@@ -1288,10 +1354,13 @@ mod tests {
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate().skip(4) {
             let body = match i {
                 4..=13 => json!({ field: null }),
-                _ => json!({"signers": [{}, { field: null }]}),
+                _ => json!({"signers": [{}, { field: {} }]}),
             };
             let refused = ApiError::NotImplementedInThisRelease { field };
             assert_eq!(check(body), Some(refused));
+            if i > 13 {
+                assert_eq!(check(json!({"signers": [{}, { field: null }]})), None);
+            }
         }
         // The top-level fields of a definition are unknown here.
         assert_eq!(check(json!({"templateId": "x", "signers": null})), None);
@@ -1503,7 +1572,7 @@ mod tests {
         }
     }
 
-    /// The fields refused whatever their value are looked for first.
+    /// The fields refused with an empty value too are looked for first.
     #[test]
     fn asked_fields_come_after_the_others() {
         let body = json!({
@@ -1512,7 +1581,7 @@ mod tests {
             "documents": [{"remoteUrl": "x"}],
             "recipients": {
                 "signers": [{"deliveryMethod": "SMS"}],
-                "certifiedDeliveries": [{"idCheckInformationInput": null}],
+                "certifiedDeliveries": [{"idCheckInformationInput": {}}],
             },
         });
         assert_eq!(
@@ -1590,6 +1659,30 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// The body of each probe is that of the request type it runs before. The
+    /// names a probe looks for are the contract's, but for those that it looks
+    /// for in more types than have them.
+    #[test]
+    fn probes_read_names_of_the_contract() {
+        fn pair<P: RequestBody, T: RequestBody>() -> Vec<String> {
+            assert_eq!(P::CONTRACT, T::CONTRACT);
+            walk::unknown::<P>()
+        }
+        // The fields documented on a signer only don't count on the others.
+        let mut signer_only = Vec::new();
+        for other in ["CarbonCopy", "CertifiedDelivery"] {
+            let refused = REFUSED_ON_RECIPIENT[REFUSED_ON_RECIPIENT.len() - SIGNER_ONLY..].iter();
+            let asked = &ASKED_ON_RECIPIENT[ASKED_ON_RECIPIENT.len() - ASKED_SIGNER_ONLY..];
+            signer_only.extend(refused.chain(asked).map(|field| format!("{other}.{field}")));
+        }
+        assert_eq!(pair::<DefinitionProbe, EnvelopeDefinition>(), signer_only);
+        assert_eq!(pair::<RecipientsProbe, RecipientsInput>(), signer_only);
+        // Ignored in any case, and only logged if it is spelled like this.
+        let on_update = pair::<UpdateProbe, EnvelopeUpdate>();
+        assert_eq!(on_update, ["Envelope.eventNotification"]);
+        assert!(pair::<DocumentsProbe, DocumentsDefinition>().is_empty());
     }
 
     /// Plan 1.4b spec §4: a document's `tabs` that hold a tab, then

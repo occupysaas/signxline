@@ -25,8 +25,9 @@ use crate::envelopes::{client_ip, optional_json_body, path_envelope_id, store_er
 use crate::error::ApiError;
 use crate::fields::check_view_fields;
 use crate::guard::Caller;
-use crate::json::parse_json;
+use crate::json::Body;
 use crate::model::opt_str_or_num;
+use crate::names::{ContractType, RequestBody};
 use crate::recipients::checked_id;
 use crate::state::ApiState;
 use crate::write::{Fresh, Target, append_audit, audit_effect};
@@ -50,7 +51,7 @@ const MAX_ORIGIN: usize = 300;
 /// `Debug`: it is about a person.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ViewRequest {
+pub(crate) struct ViewRequest {
     #[serde(default, deserialize_with = "opt_str_or_num")]
     client_user_id: Option<String>,
     user_name: Option<String>,
@@ -64,6 +65,10 @@ struct ViewRequest {
     authentication_instant: Option<String>,
     authentication_method: Option<String>,
     security_domain: Option<String>,
+}
+
+impl RequestBody for ViewRequest {
+    const CONTRACT: ContractType = ContractType::RecipientViewRequest;
 }
 
 /// The contract's `EnvelopeViews`. No `Debug`: the URL is a secret.
@@ -88,9 +93,10 @@ pub(crate) async fn create_recipient_view(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
-    let ignored = check_view_fields(&raw)?;
+    let body = Body::new(&raw, ViewRequest::CONTRACT)?;
+    let ignored = check_view_fields(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let asked = Asked::check(parse_json(&raw)?, state.dev)?;
+    let asked = Asked::check(body.parse()?, state.dev)?;
     let signing_url = state
         .signing_url
         .as_ref()

@@ -26,6 +26,7 @@ use axum::Json;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{CALLER_ID_MAX, caller_id};
@@ -38,6 +39,7 @@ use crate::json::parse_json;
 use crate::model::{
     Item, MAX_ITEMS, bool_text, check_count, failed_id, opt_str_or_bool, opt_str_or_num,
 };
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::write::{Change, CustomFieldWrite, Fresh, Retry, Target, write_envelope};
 
@@ -65,6 +67,10 @@ pub struct CustomFieldsInput<F = CustomFieldInput> {
     pub text_custom_fields: Option<Vec<F>>,
     #[serde(default)]
     pub list_custom_fields: Option<Vec<F>>,
+}
+
+impl<F: DeserializeOwned + Default> RequestBody for CustomFieldsInput<F> {
+    const CONTRACT: ContractType = ContractType::EnvelopeCustomFields;
 }
 
 impl<F> CustomFieldsInput<F> {

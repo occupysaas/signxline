@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline"]
-exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
+exclude = ["spikes", "crates/signxline-api/fuzz", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -55,6 +55,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 serde_norway = "0.9"
+memchr = "2"
 figment = { version = "0.10", features = ["yaml", "env"] }
 clap = { version = "4.6", features = ["derive"] }
 tracing = "0.1"
@@ -70,9 +71,10 @@ sha2 = "0.11"
 rand = "0.10"
 base64 = "0.23"
 anyhow = "1"
-# The render worker (apps/signxline): resource limits and prctl without
-# `unsafe`, and the page images it encodes.
+# The render worker (apps/signxline): resource limits, prctl and signals
+# without `unsafe`, and the page images it encodes.
 rustix = { version = "1.1", features = ["process", "thread"] }
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 png = "0.18"
 
 # PDF engine (signxline-pdf). hayro reads, lopdf writes.

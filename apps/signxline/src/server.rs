@@ -388,15 +388,19 @@ async fn run(
     }
     if role != ServeRole::Api {
         // The prepare job runs on the API's own state (Plan 1.4b Task 10):
-        // the same preparer, render pool, blob store and build.
-        let mut handlers = handlers;
+        // the same preparer, render pool, blob store and build. It has a
+        // pool of its own with a worker for each job slot: a job that runs
+        // has its slot, and slow drafts hold up no other kind of job.
         let prepare: Arc<dyn JobHandler> = Arc::new(PrepareHandler {
             state: state.clone(),
         });
-        handlers.insert(PREPARE_KIND, prepare);
+        let prepare = HashMap::from([(PREPARE_KIND, prepare)]);
+        let job_workers = app.config.render.job_workers;
         let connect = app.config.connect;
         let pools = [
             WorkerPool::new(app.clone(), handlers, 4),
+            WorkerPool::new(app.clone(), prepare, usize::try_from(job_workers)?)
+                .per_lane(job_workers.div_ceil(2)),
             WorkerPool::new(
                 app.clone(),
                 crate::worker::connect_handlers(&connect)?,

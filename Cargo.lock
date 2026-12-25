@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "signxline"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3210,8 +3210,10 @@ dependencies = [
  "log",
  "metrics",
  "metrics-exporter-prometheus",
+ "nix",
  "png",
  "rcgen",
+ "reqwest",
  "rustix",
  "rustls",
  "serde",
@@ -3244,11 +3246,12 @@ dependencies = [
 
 [[package]]
 name = "signxline-api"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "memchr",
  "png",
  "serde",
  "serde_json",
@@ -3273,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-apitool"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "clap",
  "serde",
@@ -3285,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-connect"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3313,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-convert"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3330,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3348,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-mail"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3368,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-oauth"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3391,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "hayro",
  "hayro-font",
@@ -3405,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-signing"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3435,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-store"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "async-trait",

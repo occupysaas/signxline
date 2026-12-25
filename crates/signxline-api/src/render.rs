@@ -8,6 +8,9 @@
 //! or PNG bytes shows only kinds, counts, sizes and lengths (spec §13).
 
 use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -15,6 +18,7 @@ use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
 use signxline_core::tabs::anchor::{AnchorQueryKey, MatchBoxes};
 use signxline_core::tabs::transform::FieldRecord;
+use tokio::time::{Instant, timeout_at};
 
 /// Runs requests on documents, each in a fresh worker.
 #[async_trait]
@@ -25,6 +29,52 @@ pub trait Renderer: Send + Sync {
     /// A page-image cache hit (`true`) or miss, for the metric of spec
     /// §10.6. The default counts nothing.
     fn observe_cache(&self, _hit: bool) {}
+}
+
+/// Why work with the render worker did not end by its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutOfTime {
+    /// It was waiting for a slot, or for a worker to start in one: the server
+    /// was busy.
+    NoSlot,
+    /// A worker, or anything else, was at work.
+    Working,
+}
+
+tokio::task_local! {
+    /// Whether the work under [`run_until`] waits for a slot.
+    static WAITS: Arc<AtomicBool>;
+}
+
+/// Runs `work` until `deadline`, and says what it was doing when it did not
+/// end. The renderer has the slots and the caller the deadline, and between
+/// them stands the [`Preparer`](crate::Preparer), so the renderer marks its
+/// waits with [`waiting_for_slot`]. Work spawned on another task is not
+/// seen.
+pub async fn run_until<F: Future>(deadline: Instant, work: F) -> Result<F::Output, OutOfTime> {
+    let waits = Arc::new(AtomicBool::new(false));
+    timeout_at(deadline, WAITS.scope(waits.clone(), work))
+        .await
+        .map_err(|_| {
+            if waits.load(Ordering::Relaxed) {
+                OutOfTime::NoSlot
+            } else {
+                OutOfTime::Working
+            }
+        })
+}
+
+/// Awaits a slot, or the start of a worker in it, marked as such for [`run_until`]. A wait that is cancelled
+/// leaves its mark, which is what `run_until` then reads.
+pub async fn waiting_for_slot<F: Future>(wait: F) -> F::Output {
+    let mark = |waits: bool| {
+        // Outside `run_until` no one asks.
+        let _ = WAITS.try_with(|w| w.store(waits, Ordering::Relaxed));
+    };
+    mark(true);
+    let slot = wait.await;
+    mark(false);
+    slot
 }
 
 /// What a request is for: the `kind` label of `signxline_render_seconds`.
@@ -303,7 +353,8 @@ pub enum RenderFailure {
     Crashed { detail: String },
     /// Replies that do not fit the calls, after a normal exit.
     Protocol,
-    /// The worker cannot be started, or its executable changed.
+    /// The worker cannot be started in time, its executable changed, or it
+    /// was stopped from outside.
     Unavailable,
     /// No free slot in time.
     Busy,

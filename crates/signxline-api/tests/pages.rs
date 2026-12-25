@@ -1004,6 +1004,8 @@ async fn pages_window_default() {
     let id = draft(&e, &token, &letter_hello()).await;
     let got = pages(&e, &token, id, "").await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.2);
+    assert_eq!(got.1[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(got.1[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let body = &got.2;
     let entries = listed(body);
     assert_eq!(entries.len(), 1);

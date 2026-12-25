@@ -162,6 +162,7 @@ const CASES: &[(&str, Case)] = cases![
     retransform_takes_old_working_copy,
     page_image_insert_races_document_change,
     tab_detached_from_source,
+    group_of_absent_radios_deleted,
     pages_insert_races_preparation,
     anchor_source_lifecycle,
     tab_rows_debug_hides_values,
@@ -4603,6 +4604,7 @@ fn source_row(
             required: Some(true),
             tab_order: None,
             props: TabProps::default(),
+            meets_field: false,
         },
         state,
     }
@@ -6582,11 +6584,25 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
         })
     );
 
-    // A placed source whose two tabs are deleted one by one.
-    let placed = source_row(e, None, sign_here(), SourceState::Placed);
+    // A placed source, updated, whose two tabs are deleted one by one.
+    let mut placed = source_row(e, None, sign_here(), SourceState::Placed);
     let (t1, t2) = (anchored(&placed, 1), anchored(&placed, 2));
     put_sources(&store, ids, &[&placed]).await;
     put_tabs(&store, ids, &[&t1, &t2]).await;
+    let before = read_tabs(&store, ids).await;
+    placed.fields.label = "Changed".to_owned();
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_anchor_source(a, &v, e, placed.source_id, &placed)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        find_source(&store, ids, placed.source_id).await,
+        Some(placed.clone())
+    );
+    assert_eq!(read_tabs(&store, ids).await, before);
     let mut tx = store.begin().await.unwrap();
     assert!(tx.delete_tab(a, &v, e, t1.tab_id).await.unwrap());
     tx.commit().await.unwrap();
@@ -6628,6 +6644,35 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
         state_of(&store, ids, third.source_id).await,
         Some(SourceState::Deleted)
     );
+
+    // The only tab detached, with its source's ID or another: the source
+    // ends, under its new ID if the tab had its old one.
+    let kept = source_row(e, None, sign_here(), SourceState::Placed);
+    let renamed = source_row(e, None, sign_here(), SourceState::Placed);
+    let t6 = anchored(&kept, 1);
+    let t7 = TabRow {
+        tab_id: renamed.source_id,
+        ..anchored(&renamed, 1)
+    };
+    put_sources(&store, ids, &[&kept, &renamed]).await;
+    put_tabs(&store, ids, &[&t6, &t7]).await;
+    let new_source_id = TabId::new();
+    let mut tx = store.begin().await.unwrap();
+    for tab in [&t6, &t7] {
+        assert!(
+            tx.update_tab(a, &v, e, tab, Detach::Yes { new_source_id })
+                .await
+                .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(state_of(&store, ids, renamed.source_id).await, None);
+    for source in [kept.source_id, new_source_id] {
+        assert_eq!(
+            state_of(&store, ids, source).await,
+            Some(SourceState::Deleted)
+        );
+    }
 
     // Through `delete_placed_tabs(Anchors)` a deleted source stays deleted
     // and a placed one becomes pending.
@@ -6778,6 +6823,37 @@ async fn radio_group_never_anchor_placed(store: Arc<dyn Store>) {
     );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, ids).await, [with_seq(&group, 1)]);
+}
+
+/// A group whose anchored radios are all set `absent` goes with the last
+/// one, and only then; one with a radio of its own stays.
+async fn group_of_absent_radios_deleted(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let empty = radio_group(e, 1, 1, "G");
+    let kept = radio_group(e, 1, 1, "H");
+    let one = radio(&kept, 1, TabOrigin::Fixed);
+    let source =
+        |group: &TabRow| source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Pending);
+    let (s1, s2, s3) = (source(&empty), source(&empty), source(&kept));
+    put_tabs(&store, ids, &[&empty, &kept, &one]).await;
+    put_sources(&store, ids, &[&s1, &s2, &s3]).await;
+    for (source, left) in [(&s1, 3), (&s3, 3), (&s2, 2)] {
+        let mut tx = store.begin().await.unwrap();
+        assert!(
+            tx.set_anchor_source_state(a, &v, e, source.source_id, SourceState::Absent)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(read_tabs(&store, ids).await.len(), left);
+    }
+    assert_eq!(
+        read_tabs(&store, ids).await,
+        [with_seq(&kept, 2), with_seq(&one, 3)]
+    );
 }
 
 /// `update_tab` changes only a stored tab of the row's type, group and

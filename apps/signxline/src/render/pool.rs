@@ -15,9 +15,12 @@
 //!   each start, so a file swapped between that check and the `exec` is
 //!   not caught; that system needs `render.allow_unenforced_memory_limit`
 //!   anyway (§10.5).
-//! - **The wall clock** starts with the child. The request is written,
-//!   stdin closed and the replies read under it, so a child that does not
-//!   read its stdin cannot hold the slot past the clock. Each reply frame's
+//! - **The wall clock** starts with the order to start the child. The
+//!   request is written, stdin closed and the replies read under it, so a
+//!   child that does not read its stdin is killed when it runs out. A start
+//!   that takes too long is a failure of the server, not of the document.
+//! - **A slot** is free once its child is gone, also after a request that
+//!   was cancelled. Each reply frame's
 //!   length is checked against its cap before its body is read (§10.2).
 //! - **Outcomes** (§10.3) come from the replies and the exit status only.
 //!   No log line, error or metric label holds bytes of the document or of a
@@ -32,6 +35,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use signxline_api::render::{
     Call, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Renderer, Slot,
+    waiting_for_slot,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
@@ -40,6 +44,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
+use super::child::{EXIT_ORPHANED, EXIT_SETUP};
 use super::config::RenderConfig;
 use super::protocol::{
     Decoder, FIELDS_CAP, Frame, FrameError, IMAGE_CAP, JSON_CAP, Next, ProtocolError, REQUEST_CAP,
@@ -188,13 +193,56 @@ enum SpawnFailure {
     Io(io::ErrorKind),
     /// The spawner thread is not running.
     NoSpawner,
+    /// The child was not started within the request's wall clock.
+    TooSlow,
 }
 
-/// One child to start, with the CPU-time limit of its request.
+/// One child to start, with the CPU-time limit and the slot of its request.
 struct SpawnOrder {
     signature: bool,
     cpu_secs: u64,
-    reply: oneshot::Sender<Result<Child, SpawnFailure>>,
+    slot: OwnedSemaphorePermit,
+    reply: oneshot::Sender<Result<Running, SpawnFailure>>,
+}
+
+/// A child and the slot it runs in. The slot is free once the child is gone
+/// and reaped, also when the request that asked for it was dropped, so the
+/// slots bound the children there are at any time (spec §10.4).
+struct Running {
+    /// `None` only while it drops.
+    held: Option<(Child, OwnedSemaphorePermit)>,
+}
+
+impl Running {
+    fn new(child: Child, slot: OwnedSemaphorePermit) -> Running {
+        Running {
+            held: Some((child, slot)),
+        }
+    }
+
+    fn child(&mut self) -> Option<&mut Child> {
+        self.held.as_mut().map(|(child, _)| child)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some((mut child, slot)) = self.held.take() else {
+            return;
+        };
+        // No process ID once it was reaped.
+        if child.id().is_none() {
+            return;
+        }
+        let _ = child.start_kill();
+        // Without a runtime, or when it ends first, `kill_on_drop` holds.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+                drop(slot);
+            });
+        }
+    }
 }
 
 /// Starts the spawner thread. It enters the runtime, as tokio's `Command`
@@ -212,25 +260,25 @@ fn start_spawner(
             let _entered = handle.enter();
             let parent = std::process::id();
             while let Ok(order) = received.recv() {
-                let result = spawn_child(
-                    &exe,
-                    parent,
-                    if order.signature {
-                        memory_mib.min(256)
-                    } else {
-                        memory_mib
-                    },
-                    order.cpu_secs,
-                );
-                if let Ok(child) = &result
-                    && let Some(pid) = child.id()
+                // A request that ended while its order waited needs no child.
+                if order.reply.is_closed() {
+                    continue;
+                }
+                let memory = if order.signature {
+                    memory_mib.min(256)
+                } else {
+                    memory_mib
+                };
+                let result = spawn_child(&exe, parent, memory, order.cpu_secs)
+                    .map(|child| Running::new(child, order.slot));
+                if let Ok(running) = &result
+                    && let Some(pid) = running.held.as_ref().and_then(|(child, _)| child.id())
                     && let Ok(guard) = hook.read()
                     && let Some(callback) = guard.as_ref()
                 {
                     callback(pid);
                 }
-                // A requester that is gone drops the child, which kills it
-                // (`kill_on_drop`).
+                // A requester that is gone drops the child, which kills it.
                 let _ = order.reply.send(result);
             }
         });
@@ -284,6 +332,9 @@ fn log_spawn_failure(failure: SpawnFailure) {
         }
         SpawnFailure::NoSpawner => {
             tracing::error!("the render worker's spawner is not running");
+        }
+        SpawnFailure::TooSlow => {
+            tracing::error!("the render worker was not started in time");
         }
     }
 }
@@ -368,6 +419,12 @@ impl RenderPool {
         }
     }
 
+    /// For tests only: how many slots of this kind are free.
+    #[doc(hidden)]
+    pub fn free_slots(&self, slot: Slot) -> usize {
+        self.semaphore(slot).map_or(0, |s| s.available_permits())
+    }
+
     /// For tests only: calls `f` with each child's process ID right after
     /// the spawner starts it.
     #[doc(hidden)]
@@ -398,7 +455,9 @@ impl RenderPool {
 
     /// A slot of this kind. An `Image` request that waits longer than
     /// `image_wall_secs` is `Busy`; the others wait as long as their caller
-    /// does (the send budget bounds a send).
+    /// does. The send budget bounds a send, which learns from
+    /// [`waiting_for_slot`] that it was waiting when that ran out; a job has
+    /// its slot at once, as `serve` runs no more of them than there are.
     async fn acquire(&self, slot: Slot) -> Result<OwnedSemaphorePermit, RenderFailure> {
         let Some(semaphore) = self.semaphore(slot) else {
             tracing::error!(slot = ?slot, "this process has no render slots of this kind");
@@ -419,13 +478,19 @@ impl RenderPool {
                 }
             }
         } else {
-            wait.await
+            waiting_for_slot(wait).await
         };
         acquired.map_err(|_| RenderFailure::Unavailable)
     }
 
-    /// Asks the spawner for a child.
-    async fn start_child(&self, cpu_secs: u64, signature: bool) -> Result<Child, SpawnFailure> {
+    /// Asks the spawner for a child in `slot`, until `deadline`.
+    async fn start_child(
+        &self,
+        cpu_secs: u64,
+        signature: bool,
+        slot: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Running, SpawnFailure> {
         let Some(spawner) = &self.spawner else {
             return Err(SpawnFailure::NoSpawner);
         };
@@ -433,15 +498,24 @@ impl RenderPool {
         spawner
             .send(SpawnOrder {
                 cpu_secs,
-                reply,
                 signature,
+                slot,
+                reply,
             })
             .map_err(|_| SpawnFailure::NoSpawner)?;
-        answer.await.map_err(|_| SpawnFailure::NoSpawner)?
+        match waiting_for_slot(tokio::time::timeout_at(deadline, answer)).await {
+            Ok(started) => started.map_err(|_| SpawnFailure::NoSpawner)?,
+            Err(_) => Err(SpawnFailure::TooSlow),
+        }
     }
 
-    /// One child, from its start to its end, under the wall clock.
-    async fn exchange(&self, request: &RenderRequest, json: &[u8]) -> Result<RenderOutput, Failed> {
+    /// One child in `slot`, from its start to its end, under the wall clock.
+    async fn exchange(
+        &self,
+        request: &RenderRequest,
+        json: &[u8],
+        slot: OwnedSemaphorePermit,
+    ) -> Result<RenderOutput, Failed> {
         let (cpu_secs, wall_secs) = self.limits(request.kind);
         let signature = request.calls == [Call::Signature];
         let (cpu_secs, wall_secs) = if signature {
@@ -449,53 +523,60 @@ impl RenderPool {
         } else {
             (cpu_secs, wall_secs)
         };
-        let mut child = match self.start_child(cpu_secs, signature).await {
-            Ok(child) => child,
+        let wall = Duration::from_secs(wall_secs);
+        let deadline = Instant::now() + wall;
+        let mut running = match self.start_child(cpu_secs, signature, slot, deadline).await {
+            Ok(running) => running,
             Err(failure) => {
                 log_spawn_failure(failure);
                 return Err(Failed::new(0, RenderFailure::Unavailable));
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(wall_secs);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(child) = running.child() else {
+            return Err(Failed::new(0, RenderFailure::Unavailable));
+        };
         let mut progress = 0;
-        let talked = tokio::time::timeout_at(
-            deadline,
-            self.talk(&mut child, request, json, &mut progress),
-        )
-        .await;
+        let talked =
+            tokio::time::timeout_at(deadline, self.talk(child, request, json, &mut progress)).await;
         let Ok(step) = talked else {
-            end(&mut child).await;
+            end(child).await;
+            // A child that got less than half of its time, because its
+            // start took the rest, tells nothing about the document.
+            if left < wall / 2 {
+                log_spawn_failure(SpawnFailure::TooSlow);
+                return Err(Failed::new(progress, RenderFailure::Unavailable));
+            }
             return Err(Failed::new(progress, RenderFailure::Wall));
         };
         match step {
             Step::Finished { output, status } => match status {
                 Ok(status) if status.success() => Ok(output),
-                Ok(status) => {
-                    Err(Failed::new(progress, exit_failure(&status)).with_fault("exit_after_done"))
-                }
+                Ok(status) => Err(Failed::new(progress, exit_failure(&status, request.slot))
+                    .with_fault("exit_after_done")),
                 Err(_) => Err(Failed::new(progress, unknown_exit())),
             },
             Step::Ended { fault, status } => {
                 let failure = match status {
-                    Ok(status) => exit_failure(&status),
+                    Ok(status) => exit_failure(&status, request.slot),
                     Err(_) => unknown_exit(),
                 };
                 Err(Failed::new(progress, failure).with_fault(fault))
             }
             Step::Fault { fault } => {
                 // The parent kills the child: its own `SIGKILL` is no crash.
-                let failure = match end(&mut child).await {
-                    Some(status) if !killed(&status) => exit_failure(&status),
+                let failure = match end(child).await {
+                    Some(status) if !killed(&status) => exit_failure(&status, request.slot),
                     _ => RenderFailure::Protocol,
                 };
                 Err(Failed::new(progress, failure).with_fault(fault))
             }
             Step::OverCap => {
-                end(&mut child).await;
+                end(child).await;
                 Err(Failed::new(progress, RenderFailure::TooLarge))
             }
             Step::WindowEnded { output } => {
-                end(&mut child).await;
+                end(child).await;
                 Ok(output)
             }
         }
@@ -563,12 +644,12 @@ impl Renderer for RenderPool {
                 return Err(failed.into_error());
             }
         };
-        let _slot = self
+        let permit = self
             .acquire(slot)
             .await
             .map_err(|failure| RenderError { at: 0, failure })?;
         let started = std::time::Instant::now();
-        match self.exchange(&request, &json).await {
+        match self.exchange(&request, &json, permit).await {
             Ok(output) => {
                 record_seconds(kind, started);
                 if let Some((at, failure)) = output.error {
@@ -680,25 +761,43 @@ fn killed(_status: &ExitStatus) -> bool {
 }
 
 /// The outcome of an exit the parent did not cause (spec §10.3):
-/// `SIGXCPU` is `Cpu`, `SIGABRT` `Aborted`, any other signal or a code
-/// other than 0 `Crashed`; a normal exit without its replies `Protocol`.
-fn exit_failure(status: &ExitStatus) -> RenderFailure {
+/// `SIGXCPU` is `Cpu`, `SIGABRT` `Aborted`, a signal that asks a process to
+/// stop, or an exit before the child was set up, `Unavailable`, any other signal or a code other than 0 `Crashed`; a
+/// normal exit without its replies `Protocol`. A `SIGKILL` is `Unavailable`
+/// for a job, which tries again, so that a kill from outside (the kernel
+/// out of memory, an operator) is not stored as its document's error.
+fn exit_failure(status: &ExitStatus, slot: Slot) -> RenderFailure {
     if let Some(signal) = signal_of(status) {
         #[cfg(unix)]
         {
-            if signal == rustix::process::Signal::XCPU.as_raw() {
+            use rustix::process::Signal;
+            if signal == Signal::XCPU.as_raw() {
                 return RenderFailure::Cpu;
             }
-            if signal == rustix::process::Signal::ABORT.as_raw() {
+            if signal == Signal::ABORT.as_raw() {
                 return RenderFailure::Aborted;
             }
+            let stop = [Signal::TERM, Signal::INT, Signal::HUP];
+            if stop.iter().any(|s| signal == s.as_raw())
+                || (slot == Slot::Job && signal == Signal::KILL.as_raw())
+            {
+                tracing::warn!(slot = ?slot, signal, "a render worker was stopped from outside");
+                return RenderFailure::Unavailable;
+            }
         }
+        #[cfg(not(unix))]
+        let _ = slot;
         return RenderFailure::Crashed {
             detail: format!("signal {signal}"),
         };
     }
     match status.code() {
         Some(0) => RenderFailure::Protocol,
+        // It has not read its request yet.
+        Some(code) if [EXIT_ORPHANED, EXIT_SETUP].map(i32::from).contains(&code) => {
+            tracing::error!(code, "a render worker could not set itself up");
+            RenderFailure::Unavailable
+        }
         Some(code) => RenderFailure::Crashed {
             detail: format!("exit code {code}"),
         },
@@ -706,10 +805,11 @@ fn exit_failure(status: &ExitStatus) -> RenderFailure {
     }
 }
 
+/// How the child ended cannot be read, so nothing says that it was the
+/// document.
 fn unknown_exit() -> RenderFailure {
-    RenderFailure::Crashed {
-        detail: "an unknown exit".to_owned(),
-    }
+    tracing::error!("a render worker's exit could not be read");
+    RenderFailure::Unavailable
 }
 
 fn count_failure(reason: &'static str) {

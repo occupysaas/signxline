@@ -104,17 +104,19 @@ use crate::custom_fields::NewCustomField;
 use crate::error::{ApiError, unfinished};
 use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, PDF, PDF_CONTENT_TYPE, Received};
-use crate::json::{content_type_is, json_body, parse_json};
+use crate::json::{Body, content_type_is, json_body};
 use crate::model::{
     DocumentInput, EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary,
     EnvelopeUpdate, EnvelopeUpdateSummary, IncludeQuery, Includes, UpdateQuery, bool_text,
     date_time, envelope_uri, includes_tabs, opt_date_time,
 };
+use crate::names::RequestBody;
 use crate::prepare::{
     DocumentWork, PREPARE_ACTION, Preparation, PrepareMode, PrepareWork, PreparedInput, WriteInput,
     build_work, check_complete, invalid_on, plan_write,
 };
 use crate::recipients::NewRecipient;
+use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
@@ -148,9 +150,11 @@ pub async fn create_envelope(
 ) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
     let client_ip = client_ip(&req);
     let (raw, mut parts) = read_definition(req).await?;
-    let ignored = crate::fields::check_fields(&raw)?;
+    let body = Body::new(&raw, EnvelopeDefinition::CONTRACT)?;
+    let ignored = crate::fields::check_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let mut definition: EnvelopeDefinition = parse_json(&raw)?;
+    let mut definition: EnvelopeDefinition = body.parse()?;
+    drop(body);
     drop(raw);
     let signer_tabs = take_definition_tabs(definition.recipients.as_mut())?;
     let assigned = assigned_recipients(definition.documents.as_deref())?;
@@ -290,15 +294,16 @@ struct CheckedDefinition {
     envelope_id_stamping: bool,
 }
 
-/// `status` (`created` when absent, or `sent`; anything else is
-/// `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
+/// `status` (`created` when absent, or `sent`, in any case, D-0181; anything
+/// else is `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
 /// documents, recipients and custom fields. An absent `envelopeIdStamping`
 /// is `false`.
 fn check_definition(
     d: EnvelopeDefinition,
     converter: &dyn Converter,
 ) -> Result<CheckedDefinition, ApiError> {
-    let send = match d.status.as_deref() {
+    let status = d.status.map(|s| s.to_ascii_lowercase());
+    let send = match status.as_deref() {
         None | Some("created") => false,
         Some("sent") => true,
         Some(_) => return Err(ApiError::InvalidRequestParameter),
@@ -702,8 +707,7 @@ const MAX_SEND_BUDGET: u64 = 120;
 const CONVERT_BUDGET: u64 = 20;
 
 /// How long a send may convert and prepare: `api.send_budget_secs`, more for
-/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2). The
-/// prepare job keeps to the budget of a send that converts nothing.
+/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2).
 pub(crate) fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
     let more = CONVERT_BUDGET.saturating_mul(to_convert as u64);
     Duration::from_secs(
@@ -783,7 +787,8 @@ async fn convert(
 
 /// Runs the preparer on the work by `deadline`, the end of the send's
 /// budget ([`convert`]); running out of time is `UNABLE_TO_LOAD_DOCUMENT`
-/// with the first document's ID (D-0006), a refusal is the preparer's error.
+/// with the first document's ID (D-0006), unless no worker slot was free
+/// then, which is [`ApiError::Busy`]; a refusal is the preparer's error.
 /// A block (spec §9.2) fails at once, before the preparer runs. What it
 /// gives must answer the whole work ([`check_complete`]), else `500`.
 async fn prepare(
@@ -794,10 +799,14 @@ async fn prepare(
     if let Some((err, _document_id)) = &work.blocked {
         return Err(err.clone());
     }
-    let prepared = match timeout_at(deadline, state.preparer.prepare(work)).await {
+    let prepared = match run_until(deadline, state.preparer.prepare(work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, _document_id))) => return Err(err),
-        Err(_elapsed) => {
+        Err(OutOfTime::NoSlot) => {
+            tracing::warn!("no render slot came free within a send's budget");
+            return Err(ApiError::Busy);
+        }
+        Err(OutOfTime::Working) => {
             let document_id = work
                 .documents
                 .first()
@@ -1347,9 +1356,11 @@ pub async fn put_envelope(
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
-    let ignored = crate::fields::check_update_fields(&raw)?;
+    let body = Body::new(&raw, EnvelopeUpdate::CONTRACT)?;
+    let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let update = check_update(&query, parse_json(&raw)?)?;
+    let update = check_update(&query, body.parse()?)?;
+    drop(body);
 
     let writer = caller.writer();
     let target = Target::new(&state, &writer, envelope_id, client_ip);
@@ -1395,10 +1406,11 @@ struct Update {
     envelope_id_stamping: Option<bool>,
 }
 
-/// `status` is `created`, `sent` or `voided`, and goes with no resend, and
-/// `allowReassign` is only `false`, as on create; anything else is
-/// `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is the empty one, so
-/// that the core decides, in its order, which error a void gets.
+/// `status` is `created`, `sent` or `voided`, in any case (D-0181), and goes
+/// with no resend, and `allowReassign` is only `false`, as on create;
+/// anything else is `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is
+/// the empty one, so that the core decides, in its order, which error a void
+/// gets.
 fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
@@ -1410,7 +1422,8 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
         Some(raw) if raw.eq_ignore_ascii_case("false") => false,
         Some(_) => return Err(ApiError::InvalidRequestParameter),
     };
-    let action = match (body.status.as_deref(), resend) {
+    let status = body.status.map(|s| s.to_ascii_lowercase());
+    let action = match (status.as_deref(), resend) {
         (None, false) | (Some("created"), false) => None,
         (None, true) => Some(Action::Resend),
         (Some("sent"), false) => Some(Action::Send),
@@ -1421,7 +1434,7 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
     };
     Ok(Update {
         action,
-        expects_draft: body.status.is_some_and(|s| s == "created"),
+        expects_draft: status.is_some_and(|s| s == "created"),
         email_subject: body.email_subject,
         email_blurb: body.email_blurb,
         envelope_id_stamping: body.envelope_id_stamping,

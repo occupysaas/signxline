@@ -15,3 +15,7 @@ apps/signing-ui/dist/
 apps/signing-ui/dist-sample/
 /data/
 api/.cache/
+tests/conformance/.cache/
+/examples/secrets/
+# Written by scripts/notices.mjs, for the image.
+/licences/

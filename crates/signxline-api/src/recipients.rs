@@ -59,6 +59,7 @@ use axum::Json;
 use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{Query, RawPathParams, Request, State};
 use axum::http::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use signxline_core::envelope::{
@@ -74,13 +75,14 @@ use crate::envelopes::{
     transition_error,
 };
 use crate::error::{ApiError, ErrorDetails};
-use crate::fields::check_recipients_fields;
+use crate::fields::check_recipients_fields_of;
 use crate::guard::Caller;
-use crate::json::parse_json;
+use crate::json::{Body, parse_json};
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
     shown_id,
 };
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::tabs::{
     EnvelopeTabs, ParsedTabs, PlacedTabs, SentEnvelope, TOOLTIP_FIELD, check_request_count,
@@ -113,6 +115,10 @@ pub struct RecipientsInput<R = RecipientInput> {
     pub carbon_copies: Option<Vec<R>>,
     #[serde(default)]
     pub certified_deliveries: Option<Vec<R>>,
+}
+
+impl<R: DeserializeOwned + Default> RequestBody for RecipientsInput<R> {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
 }
 
 impl<R> RecipientsInput<R> {
@@ -315,8 +321,9 @@ pub struct RecipientsResponse<R = RecipientResponse> {
 
 /// One recipient as the contract's `signer`, `carbonCopy` and
 /// `certifiedDelivery` share it. `accessCode` is `"[omitted]"` when a code
-/// is set, and absent otherwise.
-#[derive(Debug, Serialize)]
+/// is set, and absent otherwise. `Debug` shows of `tabs`, which hold labels
+/// and values, only whether they are there.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientResponse {
     pub recipient_id: String,
@@ -347,6 +354,29 @@ pub struct RecipientResponse {
     /// absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Value>,
+}
+
+impl fmt::Debug for RecipientResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecipientResponse")
+            .field("recipient_id", &self.recipient_id)
+            .field("recipient_id_guid", &self.recipient_id_guid)
+            .field("recipient_type", &self.recipient_type)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("routing_order", &self.routing_order)
+            .field("status", &self.status)
+            .field("client_user_id", &self.client_user_id)
+            .field("access_code", &self.access_code)
+            .field("note", &self.note)
+            .field("email_notification", &self.email_notification)
+            .field("sent_date_time", &self.sent_date_time)
+            .field("delivered_date_time", &self.delivered_date_time)
+            .field("signed_date_time", &self.signed_date_time)
+            .field("declined_date_time", &self.declined_date_time)
+            .field("tabs", &self.tabs.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 /// A recipient of a request: as stored, or why it was not applied.
@@ -1104,8 +1134,9 @@ pub async fn remove_recipient(
 /// built is refused by name first.
 async fn read_recipients(req: Request) -> Result<RecipientsInput, ApiError> {
     let raw = optional_json_body(req).await?;
-    check_recipients_fields(&raw)?;
-    parse_json(&raw)
+    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    check_recipients_fields_of(&body)?;
+    body.parse()
 }
 
 /// A recipient of a request: the type of the list it came in, and its ID.
@@ -1634,6 +1665,31 @@ mod tests {
 
     fn signer(id: serde_json::Value) -> RecipientInput {
         input(json!({"recipientId": id, "name": "A", "email": "a@example.test"}))
+    }
+
+    #[test]
+    fn recipient_response_debug_hides_tabs() {
+        let recipient = RecipientResponse {
+            recipient_id: "1".to_owned(),
+            recipient_id_guid: String::new(),
+            recipient_type: "signer".to_owned(),
+            name: "A".to_owned(),
+            email: "a@example.test".to_owned(),
+            routing_order: "1".to_owned(),
+            status: "created".to_owned(),
+            client_user_id: None,
+            access_code: None,
+            note: None,
+            email_notification: None,
+            sent_date_time: None,
+            delivered_date_time: None,
+            signed_date_time: None,
+            declined_date_time: None,
+            tabs: Some(json!({"textTabs": [{"tabLabel": "MARKER", "value": "MARKER"}]})),
+        };
+        let shown = format!("{recipient:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(shown.contains("tabs: Some("), "{shown}");
     }
 
     #[test]

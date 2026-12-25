@@ -82,8 +82,13 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 7,
+        name: "tab_seq",
+        sql: include_str!("../../migrations/postgres/0007_tab_seq.sql"),
+    },
+    Migration {
+        version: 8,
         name: "signing",
-        sql: include_str!("../../migrations/postgres/0007_signing.sql"),
+        sql: include_str!("../../migrations/postgres/0008_signing.sql"),
     },
 ];
 
@@ -954,6 +959,29 @@ const SOURCE_COLUMNS: &str = "s.envelope_id, s.source_id, s.recipient_id, s.grou
 
 const IMAGE_COLUMNS: &str = "i.envelope_id, i.document_id, i.rendered_blob_id, i.page, i.width,
      i.height, i.blob_id";
+
+/// Sets the source `source` of the envelope `deleted` once no tab placed
+/// from it is left (spec §6.6). A detached tab is `fixed` and does not
+/// count.
+async fn delete_unplaced_source(
+    conn: &mut PgConnection,
+    envelope: EnvelopeId,
+    source: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE tab_anchor SET state = 'deleted'
+         WHERE envelope_id = $1 AND source_id = $2 AND state <> 'deleted'
+           AND NOT EXISTS (SELECT 1 FROM tab t
+                           WHERE t.envelope_id = tab_anchor.envelope_id
+                             AND t.origin = 'anchor'
+                             AND t.anchor_source_id = tab_anchor.source_id)",
+    )
+    .bind(envelope.to_string())
+    .bind(source)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
 
 /// Deletes the radio group `group` of the envelope once it has no radio
 /// and no source of it is `pending` or `placed` (spec §5.7). Only a row of
@@ -3176,29 +3204,32 @@ impl Tx for PgTx {
         .await?
         .rows_affected()
             == 1;
-        // The detached tab held its source's ID: the source and its other
-        // placed tabs take the new one, so no detached tab shares an ID
-        // with a source.
-        if let (true, Detach::Yes { new_source_id }, Some(old)) = (done, detach, source)
-            && old == t.tab_id.to_string()
-        {
-            sqlx::query(
-                "UPDATE tab_anchor SET source_id = $1 WHERE envelope_id = $2 AND source_id = $3",
-            )
-            .bind(new_source_id.to_string())
-            .bind(envelope.to_string())
-            .bind(&old)
-            .execute(&mut *self.tx)
-            .await?;
-            sqlx::query(
-                "UPDATE tab SET anchor_source_id = $1
-                 WHERE envelope_id = $2 AND anchor_source_id = $3",
-            )
-            .bind(new_source_id.to_string())
-            .bind(envelope.to_string())
-            .bind(&old)
-            .execute(&mut *self.tx)
-            .await?;
+        if let (true, Detach::Yes { new_source_id }, Some(old)) = (done, detach, source) {
+            // The detached tab held its source's ID: the source and its
+            // other placed tabs take the new one, so no detached tab shares
+            // an ID with a source.
+            let mut now = old.clone();
+            if old == t.tab_id.to_string() {
+                now = new_source_id.to_string();
+                sqlx::query(
+                    "UPDATE tab_anchor SET source_id = $1 WHERE envelope_id = $2 AND source_id = $3",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE tab SET anchor_source_id = $1
+                     WHERE envelope_id = $2 AND anchor_source_id = $3",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            delete_unplaced_source(&mut self.tx, envelope, &now).await?;
         }
         Ok(done)
     }
@@ -3246,20 +3277,7 @@ impl Tx for PgTx {
             return Ok(false);
         }
         if let Some(source) = source {
-            // No tab placed from the source is left: it is deleted. A
-            // detached tab is `fixed` and does not count.
-            sqlx::query(
-                "UPDATE tab_anchor SET state = 'deleted'
-                 WHERE envelope_id = $1 AND source_id = $2 AND state <> 'deleted'
-                   AND NOT EXISTS (SELECT 1 FROM tab t
-                                   WHERE t.envelope_id = tab_anchor.envelope_id
-                                     AND t.origin = 'anchor'
-                                     AND t.anchor_source_id = tab_anchor.source_id)",
-            )
-            .bind(envelope.to_string())
-            .bind(source)
-            .execute(&mut *self.tx)
-            .await?;
+            delete_unplaced_source(&mut self.tx, envelope, &source).await?;
         }
         if let Some(group) = parent {
             delete_empty_group(&mut self.tx, envelope, group).await?;
@@ -3394,7 +3412,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE tab_anchor SET fields = $5
-                 WHERE envelope_id = $2 AND source_id = $6 AND state = 'pending'
+                 WHERE envelope_id = $2 AND source_id = $6 AND state <> 'deleted'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             ),
@@ -3472,7 +3490,20 @@ impl Tx for PgTx {
         .bind(source_id.to_string())
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let done = done.rows_affected() == 1;
+        if done && state == SourceState::Absent {
+            let group: Option<String> = sqlx::query_scalar(
+                "SELECT group_tab_id FROM tab_anchor WHERE envelope_id = $1 AND source_id = $2",
+            )
+            .bind(envelope.to_string())
+            .bind(source_id.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+            if let Some(group) = group {
+                delete_empty_group(&mut self.tx, envelope, group).await?;
+            }
+        }
+        Ok(done)
     }
 
     async fn take_derived_blobs(

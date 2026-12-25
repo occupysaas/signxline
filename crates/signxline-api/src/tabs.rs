@@ -90,9 +90,9 @@ use signxline_core::tabs::numerical::{
     LocalePolicy, MAX_AMOUNT, MIN_AMOUNT, Numerical, NumericalInput, stored_text,
 };
 use signxline_core::tabs::{
-    Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_TABS_PER_ENVELOPE, MAX_TABS_PER_REQUEST,
-    Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule, Tab, TabContext,
-    TabError, TabInput, TabProps, TabType, Units, check_tab,
+    Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_ITEMS_IN_TAB, MAX_TABS_PER_ENVELOPE,
+    MAX_TABS_PER_REQUEST, Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule,
+    Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
@@ -107,8 +107,9 @@ use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{bool_text, opt_date_time, shown_id};
+use crate::names::{ContractType, RequestBody};
 use crate::prepare::{
-    AnchorSourceWork, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
+    AnchorSourceWork, Chosen, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
     check_complete, invalid_on,
 };
 use crate::recipients::{RecipientsInput, RecipientsResponse, checked_id, takes_tabs};
@@ -679,6 +680,7 @@ impl TabWrites {
                     required: tab.required,
                     tab_order: tab.tab_order,
                     props: tab.props.clone(),
+                    meets_field: false,
                 },
                 state: SourceState::Pending,
             }),
@@ -763,6 +765,7 @@ impl TabWrites {
                         required: radio.required,
                         tab_order: None,
                         props,
+                        meets_field: false,
                     },
                     state: SourceState::Pending,
                 }),
@@ -862,10 +865,11 @@ fn tab_error(e: TabError) -> ApiError {
     }
 }
 
-/// Whether `sent` is the `tabId` of a row or source as the API answers it,
-/// in any ASCII case (a client may send a GUID back upper-cased).
-fn is_id(id: TabId, sent: &str) -> bool {
-    id.to_string().eq_ignore_ascii_case(sent)
+/// The `tabId` `sent` names, in the hyphenated form the API answers and in
+/// any ASCII case (a client may send a GUID back upper-cased).
+fn parse_id(sent: &str) -> Option<TabId> {
+    // The other forms a UUID may be written in have other lengths.
+    (sent.len() == 36).then(|| sent.parse().ok()).flatten()
 }
 
 /// Whether the recipient `holder` already holds this item (plan reading 6):
@@ -879,18 +883,18 @@ fn is_id(id: TabId, sent: &str) -> bool {
 fn is_held(item: &TabItem, env: &EnvelopeTabs<'_>, holder: u32) -> bool {
     let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
     if item.tab_type != TabType::RadioGroup {
-        let Some(sent) = item.input.tab_id.as_deref() else {
+        let Some(sent) = item.input.tab_id.as_deref().and_then(parse_id) else {
             return false;
         };
         let own_tab = env
             .tabs
             .iter()
-            .any(|t| t.recipient_id == holder && is_id(t.tab_id, sent));
+            .any(|t| t.recipient_id == holder && t.tab_id == sent);
         let own_source = env
             .sources
             .iter()
             .filter(pending)
-            .any(|s| s.recipient_id == holder && is_id(s.source_id, sent));
+            .any(|s| s.recipient_id == holder && s.source_id == sent);
         return own_tab || own_source;
     }
     let Some(document) = item
@@ -911,22 +915,22 @@ fn is_held(item: &TabItem, env: &EnvelopeTabs<'_>, holder: u32) -> bool {
     let Some(group) = group else {
         return false;
     };
-    let of_group = |sent: &str| {
+    let of_group = |sent: TabId| {
         env.tabs
             .iter()
-            .any(|t| t.parent_tab_id == Some(group.tab_id) && is_id(t.tab_id, sent))
+            .any(|t| t.parent_tab_id == Some(group.tab_id) && t.tab_id == sent)
             || env
                 .sources
                 .iter()
                 .filter(pending)
-                .any(|s| s.group_tab_id == Some(group.tab_id) && is_id(s.source_id, sent))
+                .any(|s| s.group_tab_id == Some(group.tab_id) && s.source_id == sent)
     };
     !item.input.radios.is_empty()
         && item
             .input
             .radios
             .iter()
-            .all(|r| r.tab_id.as_deref().is_some_and(of_group))
+            .all(|r| r.tab_id.as_deref().and_then(parse_id).is_some_and(of_group))
 }
 
 /// The radio groups of `holder` among these rows, as (`groupName`,
@@ -1357,9 +1361,6 @@ pub(crate) async fn place_after_send(
                 page: p.page,
                 x: p.x,
                 y: p.y,
-                // No `tabLabel` matching after the send: no transform runs.
-                label: String::new(),
-                radio: t.tab_type == TabKind::Radio,
             });
         }
     }
@@ -1408,7 +1409,6 @@ pub(crate) async fn place_after_send(
             .map(|s| AnchorSourceWork {
                 source_id: s.source_id,
                 recipient_id: s.recipient_id,
-                label: String::new(),
                 spec: s.anchor.clone(),
             })
             .collect();
@@ -1418,7 +1418,8 @@ pub(crate) async fn place_after_send(
             sources,
             // Checked below, once the pages this call opened are kept.
             fixed: Vec::new(),
-            sender_labels: BTreeMap::new(),
+            // No `tabLabel` matching after the send: no transform runs.
+            senders: Vec::new(),
             recipients: Vec::new(),
             stored_tab_count: others,
             blocked: None,
@@ -1475,6 +1476,7 @@ pub(crate) async fn place_after_send(
                 .ok_or_else(|| fault("a tab of no document of the envelope"))?;
             opened.opened = Some(rows);
         }
+        let mut chosen = Chosen::of(&out.writes.tabs);
         for placed in &prepared.placed {
             let source = out
                 .writes
@@ -1509,7 +1511,7 @@ pub(crate) async fn place_after_send(
                 locked: source.fields.locked,
                 required: source.fields.required,
                 tab_order: source.fields.tab_order,
-                props: source.fields.props.clone(),
+                props: chosen.props(source),
                 seq: 0,
             });
             if !out.placed_sources.contains(&placed.source) {
@@ -2452,13 +2454,22 @@ struct TabCall {
     parsed: ParsedTabs,
 }
 
+/// The body of a tab write. Its names are in the contract's spelling
+/// ([`crate::names`], D-0180), and [`parse_tabs`] reads it.
+#[derive(Deserialize)]
+pub(crate) struct TabsBody(Value);
+
+impl RequestBody for TabsBody {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipientTabs;
+}
+
 impl TabCall {
     async fn read(params: &PathParams, req: Request) -> Result<TabCall, ApiError> {
         let envelope_id = path_envelope_id(params)?;
         let recipient = path_param(params, RECIPIENT_ID_PARAM)?.to_owned();
         let client_ip = client_ip(&req);
         let body = optional_json_body(req).await?;
-        let value: Value = parse_json(&body)?;
+        let TabsBody(value) = parse_json(&body)?;
         let parsed = parse_tabs(Some(&value))?;
         check_request_count(parsed.items.len())?;
         Ok(TabCall {
@@ -2845,41 +2856,72 @@ impl<'a> Found<'a> {
     }
 }
 
-/// A `tabId` as sent, when it is not empty.
-fn sent_id(raw: Option<&str>) -> Option<&str> {
-    raw.filter(|s| !s.is_empty())
+/// The stored tabs and the `pending` sources by ID, for the items of a
+/// `PUT` or `DELETE`.
+struct ById<'a> {
+    tabs: BTreeMap<TabId, &'a TabRow>,
+    sources: BTreeMap<TabId, &'a AnchorSourceRow>,
 }
 
-/// The tab of `holder` that a non-group item names by `tabId` in its own
-/// list (a tab of another type is not found): a row, else a `pending`
-/// source. A radio is only ever named through its group.
-fn find_tab<'a>(
-    tabs: &'a [TabRow],
-    sources: &'a [AnchorSourceRow],
-    holder: u32,
-    item: &TabItem,
-) -> Option<Found<'a>> {
-    let sent = sent_id(item.input.tab_id.as_deref())?;
-    let kind = TabKind::Tab(item.tab_type);
-    let row = tabs.iter().find(|t| {
-        t.recipient_id == holder
-            && t.tab_type == kind
-            && t.parent_tab_id.is_none()
-            && is_id(t.tab_id, sent)
-    });
-    if let Some(row) = row {
-        return Some(Found::Row(row));
+impl<'a> ById<'a> {
+    fn of(held: &'a Held) -> ById<'a> {
+        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+        ById {
+            tabs: held.tabs.iter().map(|t| (t.tab_id, t)).collect(),
+            sources: held
+                .sources
+                .iter()
+                .filter(pending)
+                .map(|s| (s.source_id, s))
+                .collect(),
+        }
     }
-    sources
-        .iter()
-        .find(|s| {
-            s.state == SourceState::Pending
-                && s.recipient_id == holder
-                && s.tab_type == kind
-                && s.group_tab_id.is_none()
-                && is_id(s.source_id, sent)
-        })
-        .map(Found::Source)
+
+    /// The tab of `holder` that a non-group item names by `tabId` in its
+    /// own list (a tab of another type is not found): a row, else a
+    /// `pending` source. A radio is only ever named through its group.
+    fn tab(&self, holder: u32, item: &TabItem) -> Option<Found<'a>> {
+        let id = parse_id(item.input.tab_id.as_deref()?)?;
+        let kind = TabKind::Tab(item.tab_type);
+        let row = self.tabs.get(&id).filter(|t| {
+            t.recipient_id == holder && t.tab_type == kind && t.parent_tab_id.is_none()
+        });
+        let source = || {
+            self.sources.get(&id).filter(|s| {
+                s.recipient_id == holder && s.tab_type == kind && s.group_tab_id.is_none()
+            })
+        };
+        row.map(|t| Found::Row(t))
+            .or_else(|| source().map(|s| Found::Source(s)))
+    }
+
+    /// The radio of `group` a radio of a group item names by `tabId`: a
+    /// row, else a `pending` anchored radio.
+    fn radio(&self, group: &TabRow, sent: Option<&str>) -> Option<Found<'a>> {
+        let id = parse_id(sent?)?;
+        let row = self
+            .tabs
+            .get(&id)
+            .filter(|t| t.tab_type == TabKind::Radio && t.parent_tab_id == Some(group.tab_id));
+        let source = || {
+            self.sources
+                .get(&id)
+                .filter(|s| s.group_tab_id == Some(group.tab_id))
+        };
+        row.map(|t| Found::Row(t))
+            .or_else(|| source().map(|s| Found::Source(s)))
+    }
+}
+
+/// Fails a group item of a `PUT` or `DELETE` that names more radios than a
+/// tab may have, as `check_tab` fails one of a `POST`.
+fn check_radio_count(item: &TabItem) -> Result<(), ApiError> {
+    if item.input.radios.len() > MAX_ITEMS_IN_TAB {
+        return Err(ApiError::InvalidParameterAt {
+            path: format!("{}.radios", item.path()),
+        });
+    }
+    Ok(())
 }
 
 /// The radio group of `holder` a group item names by its `groupName` (byte
@@ -2898,33 +2940,6 @@ fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a
             && t.document_id == Some(document)
             && t.props.group_name == name
     })
-}
-
-/// The radio of `group` a radio of a group item names by `tabId`: a row,
-/// else a `pending` anchored radio.
-fn find_radio<'a>(
-    tabs: &'a [TabRow],
-    sources: &'a [AnchorSourceRow],
-    group: &TabRow,
-    sent: Option<&str>,
-) -> Option<Found<'a>> {
-    let sent = sent_id(sent)?;
-    let row = tabs.iter().find(|t| {
-        t.tab_type == TabKind::Radio
-            && t.parent_tab_id == Some(group.tab_id)
-            && is_id(t.tab_id, sent)
-    });
-    if let Some(row) = row {
-        return Some(Found::Row(row));
-    }
-    sources
-        .iter()
-        .find(|s| {
-            s.state == SourceState::Pending
-                && s.group_tab_id == Some(group.tab_id)
-                && is_id(s.source_id, sent)
-        })
-        .map(Found::Source)
 }
 
 /// The details of the one audit event of a `PUT` or `DELETE`: the recipient
@@ -3003,13 +3018,17 @@ struct Opened {
 /// `yPosition`): those whose pages the check of the move needs.
 fn moved_onto(held: &Held, holder: u32, parsed: &ParsedTabs) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
+    let by_id = ById::of(held);
     for item in &parsed.items {
         if item.tab_type == TabType::RadioGroup {
+            if check_radio_count(item).is_err() {
+                continue;
+            }
             let Some(group) = find_group(&held.tabs, holder, item) else {
                 continue;
             };
             for radio in &item.input.radios {
-                let found = find_radio(&held.tabs, &held.sources, group, radio.tab_id.as_deref());
+                let found = by_id.radio(group, radio.tab_id.as_deref());
                 let moves = [&radio.page_number, &radio.x_position, &radio.y_position]
                     .into_iter()
                     .any(present_text);
@@ -3019,7 +3038,7 @@ fn moved_onto(held: &Held, holder: u32, parsed: &ParsedTabs) -> BTreeSet<u32> {
             }
             continue;
         }
-        let Some(Found::Row(row)) = find_tab(&held.tabs, &held.sources, holder, item) else {
+        let Some(Found::Row(row)) = by_id.tab(holder, item) else {
             continue;
         };
         let i = &item.input;
@@ -3371,6 +3390,7 @@ struct Put<'a> {
     open_errors: Option<&'a BTreeMap<u32, ApiError>>,
     draft: bool,
     held: &'a Held,
+    by_id: ById<'a>,
     /// The tabs and sources the items before named and changed (not those
     /// only deselected by another radio's choice): named again, they are
     /// `TAB_DOES_NOT_EXIST`.
@@ -3427,6 +3447,9 @@ impl Put<'_> {
             if !self.written.contains(&(row.tab_id, row.tab_type)) {
                 self.written.push((row.tab_id, row.tab_type));
             }
+            if detach == Detach::No {
+                self.edits.sources_updated.extend(self.first_match(&row));
+            }
             self.edits.updated.push((row, detach));
         }
         for source in staged.sources {
@@ -3441,9 +3464,42 @@ impl Put<'_> {
         }
     }
 
+    /// The source of `row`, when the row is its first match (it has the
+    /// source's ID), with the row's fields: a document change places the
+    /// tab again from them (D-0146).
+    fn first_match(&self, row: &TabRow) -> Option<AnchorSourceRow> {
+        let TabOrigin::Anchor { source_id } = row.origin else {
+            return None;
+        };
+        if source_id != row.tab_id {
+            return None;
+        }
+        let source = self
+            .held
+            .sources
+            .iter()
+            .find(|s| s.source_id == source_id)?;
+        Some(AnchorSourceRow {
+            fields: SourceFields {
+                width: row.position.map(|p| p.width),
+                height: row.position.map(|p| p.height),
+                label: row.label.clone(),
+                value: row.value.clone(),
+                locked: row.locked,
+                required: row.required,
+                tab_order: row.tab_order,
+                props: row.props.clone(),
+                meets_field: source.fields.meets_field,
+            },
+            ..source.clone()
+        })
+    }
+
     /// A non-group item: the tab it names, changed and checked again.
     fn tab(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
-        let found = find_tab(&self.held.tabs, &self.held.sources, self.holder, item)
+        let found = self
+            .by_id
+            .tab(self.holder, item)
             .filter(|f| !self.seen.contains(&f.id()))
             .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
         if item.bad_long_currency {
@@ -3464,10 +3520,22 @@ impl Put<'_> {
             input.y_position = None;
         }
         if t == TabType::InitialHere {
-            // Its stored size is scaled already: sized again from what is
-            // sent only.
-            input.width = item.input.width.clone();
-            input.height = item.input.height.clone();
+            // Its stored size is scaled already: sized again from the one
+            // before the scale.
+            // READING: a dimension sent as it is answered is unchanged, so
+            // that an echo of a read keeps the size.
+            let unscaled = shown.props.unscaled;
+            let side = |sent: &Option<String>, shown: Option<u32>, unscaled: Option<u32>| {
+                let echo = sent.as_deref().and_then(|s| s.parse().ok()) == shown;
+                match sent {
+                    Some(s) if !s.is_empty() && !(echo && unscaled.is_some()) => sent.clone(),
+                    _ => unscaled.map(|n| n.to_string()),
+                }
+            };
+            let (width, height) = shown.size.unzip();
+            let (old_width, old_height) = unscaled.unzip();
+            input.width = side(&item.input.width, width, old_width);
+            input.height = side(&item.input.height, height, old_height);
         }
         let tab = self.check_raw(t, &input, item.index).map_err(tab_error)?;
         let (width, height) = new_size(t, &tab, &item.input, shown.size)?;
@@ -3480,6 +3548,16 @@ impl Put<'_> {
             tab.value.clone()
         } else {
             shown.value.to_owned()
+        };
+        // READING: a value sent as it is stored changes nothing (an echo of
+        // a read), so one that a form field gave stays the field's. Two
+        // items of a list may share a value: the same one must be selected.
+        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        let props = TabProps {
+            from_field: shown.props.from_field
+                && value == shown.value
+                && item(&tab.props) == item(shown.props),
+            ..tab.props
         };
         let mut staged = Staged::default();
         match found {
@@ -3524,7 +3602,7 @@ impl Put<'_> {
                     locked: tab.locked,
                     required: tab.required,
                     tab_order: tab.tab_order,
-                    props: tab.props,
+                    props,
                     ..row.clone()
                 };
                 let transformed = matches!(row.origin, TabOrigin::Transform { .. });
@@ -3544,7 +3622,8 @@ impl Put<'_> {
                         locked: tab.locked,
                         required: tab.required,
                         tab_order: tab.tab_order,
-                        props: tab.props,
+                        props,
+                        meets_field: source.fields.meets_field,
                     },
                     ..source.clone()
                 };
@@ -3691,6 +3770,7 @@ impl Put<'_> {
     // a `PUT`, and its `groupName` and `documentId` cannot change, as they
     // name it.
     fn group(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
+        check_radio_count(item)?;
         let group = find_group(&self.held.tabs, self.holder, item)
             .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
         let mut staged = Staged::default();
@@ -3698,14 +3778,11 @@ impl Put<'_> {
         let mut listed: BTreeSet<TabId> = BTreeSet::new();
         let mut chosen: Vec<TabId> = Vec::new();
         for (j, sent) in item.input.radios.iter().enumerate() {
-            let found = find_radio(
-                &self.held.tabs,
-                &self.held.sources,
-                group,
-                sent.tab_id.as_deref(),
-            )
-            .filter(|f| !self.seen.contains(&f.id()) && !listed.contains(&f.id()))
-            .map(|f| self.latest(f));
+            let found = self
+                .by_id
+                .radio(group, sent.tab_id.as_deref())
+                .filter(|f| !self.seen.contains(&f.id()) && !listed.contains(&f.id()))
+                .map(|f| self.latest(f));
             let Some(found) = found else {
                 let path = format!("{}.radios[{j}]", item.path());
                 let error = ApiError::TabDoesNotExist { path };
@@ -3862,6 +3939,7 @@ fn put_change(
         open_errors: opened.map(|o| &o.errors),
         draft: fresh.envelope.status == EnvelopeStatus::Created,
         held,
+        by_id: ById::of(held),
         seen: BTreeSet::new(),
         edits: TabEdits::default(),
         written: Vec::new(),
@@ -3966,6 +4044,7 @@ fn delete_change(
     let holder = row.recipient_id;
     let guid = row.recipient_id_guid.to_string();
     let takes = takes_tabs(&fresh.state(), holder);
+    let by_id = ById::of(held);
     let mut deletes = Deletes::default();
     let mut answers = Vec::with_capacity(call.parsed.items.len());
     for item in &call.parsed.items {
@@ -3976,7 +4055,8 @@ fn delete_change(
         }
         let missing = ApiError::TabDoesNotExist { path: item.path() };
         if item.tab_type != TabType::RadioGroup {
-            let found = find_tab(&held.tabs, &held.sources, holder, item)
+            let found = by_id
+                .tab(holder, item)
                 .filter(|f| !deletes.seen.contains(&f.id()));
             match found {
                 Some(found) => {
@@ -3987,13 +4067,18 @@ fn delete_change(
             }
             continue;
         }
+        if let Err(e) = check_radio_count(item) {
+            answers.push(item_error(item, &e)?);
+            continue;
+        }
         let Some(group) = find_group(&held.tabs, holder, item) else {
             answers.push(item_error(item, &missing)?);
             continue;
         };
         let mut radios = Vec::with_capacity(item.input.radios.len());
         for (j, sent) in item.input.radios.iter().enumerate() {
-            let found = find_radio(&held.tabs, &held.sources, group, sent.tab_id.as_deref())
+            let found = by_id
+                .radio(group, sent.tab_id.as_deref())
                 .filter(|f| !deletes.seen.contains(&f.id()));
             match found {
                 Some(found) => {
@@ -4020,6 +4105,7 @@ mod tests {
     use signxline_core::tabs::{Alignment, Units};
 
     use super::*;
+    use crate::names::Shape;
 
     const MARKER: &str = "MARKER-7ab5-9b";
 
@@ -4051,6 +4137,113 @@ mod tests {
 
     fn fixed(x: u32) -> Value {
         json!({"documentId": "1", "pageNumber": "1", "xPosition": x.to_string(), "yPosition": "10"})
+    }
+
+    /// Every name of `value` in capitals.
+    fn in_capitals(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| (name.to_uppercase(), in_capitals(value)))
+                .collect(),
+            Value::Array(items) => items.iter().map(in_capitals).collect(),
+            other => other.clone(),
+        }
+    }
+
+    /// The body of a tab write, spelled in capitals.
+    fn parse_capitals(value: &Value) -> Result<ParsedTabs, ApiError> {
+        let TabsBody(value) = parse_json(in_capitals(value).to_string().as_bytes())?;
+        parse_tabs(Some(&value))
+    }
+
+    /// The type of the contract that the items of this list have.
+    fn items_of(object: ContractType, list: &str) -> ContractType {
+        match object.fields().iter().find(|(name, _)| *name == list) {
+            Some((_, Shape::List(items))) => *items,
+            other => panic!("{list} is {other:?} in the contract"),
+        }
+    }
+
+    /// An object with every plain field of the contract that is not refused,
+    /// each with a value of another length, which is what `Debug` shows.
+    fn all_plain(of: ContractType) -> Map<String, Value> {
+        let plain = of.fields().iter().enumerate();
+        plain
+            .filter(|(_, (name, shape))| {
+                *shape == Shape::Value && !REFUSED_TAB_FIELDS.contains(name)
+            })
+            .map(|(i, (name, _))| ((*name).to_owned(), json!("x".repeat(i + 1))))
+            .collect()
+    }
+
+    /// D-0180: each name that is read is the contract's, on one type of tab at
+    /// least, and it is found however it is spelled.
+    #[test]
+    fn names_are_read_in_any_case() {
+        let tabs = ContractType::EnvelopeRecipientTabs;
+        let mut never_read: Option<BTreeSet<String>> = None;
+        for tab_type in TabType::ALL {
+            let list = tab_type.list_name();
+            let of = items_of(tabs, list);
+            let mut item = all_plain(of);
+            for inner in ["radios", "listItems"] {
+                if of.fields().iter().any(|(name, _)| *name == inner) {
+                    let fields = all_plain(items_of(of, inner));
+                    item.insert(inner.to_owned(), json!([fields]));
+                }
+            }
+            if tab_type == TabType::Numerical {
+                let policy = all_plain(ContractType::LocalePolicyTab);
+                item.insert("localePolicy".to_owned(), json!(policy));
+            }
+            let body = json!({ list: [item] });
+            let usual = format!("{:#?}", parse(body.clone()).unwrap());
+            let capitals = format!("{:#?}", parse_capitals(&body).unwrap());
+            assert_eq!(usual, capitals, "{list}");
+            // What this type doesn't have. The names of the lines are enough:
+            // a radio's fields are a tab's too.
+            let none = usual.lines().filter(|line| line.contains("None"));
+            let none: BTreeSet<String> = none.map(|line| line.trim().to_owned()).collect();
+            never_read = Some(match never_read {
+                None => none,
+                Some(before) => &before & &none,
+            });
+        }
+        assert_eq!(never_read, Some(BTreeSet::new()));
+    }
+
+    /// D-0180: spelled in capitals, a refused list or field is refused too.
+    #[test]
+    fn refused_names_in_any_case() {
+        let tabs = ContractType::EnvelopeRecipientTabs;
+        for field in REFUSED_TAB_LISTS {
+            assert_eq!(
+                parse_capitals(&json!({ field: [{}] })).unwrap_err(),
+                ApiError::NotImplementedInThisRelease { field }
+            );
+        }
+        let mut tried = BTreeSet::new();
+        for tab_type in TabType::ALL {
+            let list = tab_type.list_name();
+            for (name, _) in items_of(tabs, list).fields() {
+                let Some(field) = REFUSED_TAB_FIELDS.into_iter().find(|f| f == name) else {
+                    continue;
+                };
+                tried.insert(field);
+                let value = if field == "senderRequired" {
+                    "true"
+                } else {
+                    "x"
+                };
+                assert_eq!(
+                    parse_capitals(&json!({ list: [{ field: value }] })).unwrap_err(),
+                    ApiError::NotImplementedInThisRelease { field },
+                    "{list}"
+                );
+            }
+        }
+        assert_eq!(tried, BTreeSet::from(REFUSED_TAB_FIELDS));
     }
 
     #[test]

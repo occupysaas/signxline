@@ -380,7 +380,7 @@ async fn status_other_than_created_or_sent_refused() {
         "delivered",
         "declined",
         "draft",
-        "Sent",
+        "sent ",
         "",
     ] {
         let body = json!({"status": status, "documents": [doc(1, &pdf(100))]});
@@ -651,6 +651,26 @@ async fn multipart_file_disposition() {
     assert_eq!(stored_documents(&e, id).await, vec![(1, one), (2, two)]);
 }
 
+/// The C# example's header, whose quote is never closed (D-0182).
+#[tokio::test]
+async fn multipart_unclosed_quote() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let (one, two) = (pdf(100), pdf(200));
+    let definition = json!({"documents": [listed(1), listed(3)]});
+    let parts: [(&str, &[u8]); 2] = [
+        ("file; filename=\"one.pdf;documentid=1", &one),
+        ("file; filename=\"two.pdf;documentid=3", &two),
+    ];
+    let (status, summary) = create_multipart(&e, &token, multipart(&definition, &parts)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = envelope_id(&summary);
+    assert_eq!(stored_documents(&e, id).await, vec![(1, one), (3, two)]);
+    for document in e.read_documents(id).await {
+        assert!(!document.name.contains("documentid"), "{}", document.name);
+    }
+}
+
 #[tokio::test]
 async fn request_debug_hides_bytes_and_code() {
     let content = format!("{MARKER}-content");
@@ -749,6 +769,10 @@ async fn refused_fields_name_the_field() {
     let token = e.token_a(&e.sender_a).await;
     for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
         for value in [json!([]), Value::Null] {
+            // On a recipient, `null` asks for nothing (tests/names.rs).
+            if i > 13 && value.is_null() {
+                continue;
+            }
             let mut body = json!({
                 "documents": [doc(1, &pdf(100))],
                 "recipients": {"signers": [signer(1)]},
@@ -1983,7 +2007,7 @@ async fn update_status_values() {
     let token = e.token_a(&e.sender_a).await;
     let draft = create_one(&e, &token, "created").await;
     let sent = create_one(&e, &token, "sent").await;
-    for status in ["completed", "delivered", "declined", "Sent", "draft", ""] {
+    for status in ["completed", "delivered", "declined", "sent ", "draft", ""] {
         let got = update(&e, &token, draft, "", &json!({"status": status})).await;
         assert_code(&got, "INVALID_REQUEST_PARAMETER");
     }

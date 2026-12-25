@@ -153,6 +153,14 @@ fn default_sizes() {
         ..fixed()
     };
     assert_eq!(size(TabType::InitialHere, &sent_scaled), (68, 23));
+    // 28.5 exactly, which binary fractions miss.
+    let half = TabInput {
+        width: s("50"),
+        height: s("50"),
+        scale_value: s("0.57"),
+        ..fixed()
+    };
+    assert_eq!(size(TabType::InitialHere, &half), (29, 29));
 
     let font = |v: &str| TabInput {
         font_size: s(v),

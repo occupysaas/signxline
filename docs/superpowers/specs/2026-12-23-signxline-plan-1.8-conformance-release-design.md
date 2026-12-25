@@ -32,8 +32,8 @@ changing only the configuration. Then make a server that people can install.
 
 - PHP and Ruby (2.6); scenarios beyond the 13
 - Changing example source
-- Publishing. The workflow is built and tested, but nothing goes to a registry
-  before the maintainer's trademark search (roadmap §9.1).
+- Publishing by itself. The workflow is built and tested, but nothing goes to a
+  registry before the maintainer approves the run.
 - The desktop app's releases (4.1)
 - Contact with any DocuSign service. Containers that run examples have no way
   out of their network.
@@ -186,14 +186,18 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 | b | Field names with capitals: `Status`, `Signers`, `Name`, `DocumentId`. signxline compares names exactly, so the document has no ID and the request is refused. | Node 11 | D-0180: names match in any case |
 | c | `Status` is `Sent`. signxline takes only `sent` and `created`. | Node 11, C# 10 and 11 | D-0181: this value matches in any case |
 | d | A quote that is never closed: `file; filename="a.pdf;documentid=3`. signxline finds no document ID. | C# 3 | D-0182, below |
-| e | The folder is looked up by name: `Sent Items` in C#, `Sent items` in Java, typed by the user in Node. signxline's folders have their IDs as names (D-0136). | Node, Java, C# 13 | D-0183: the names `Draft`, `Inbox`, `Sent Items`, `Recycle Bin`; IDs stay. Java's driver gives the name, which its page also allows. |
+| e | The folder is looked up by name: `Sent Items` in C#, `Sent items` in Java, typed by the user in Node. signxline's folders have their IDs as names (D-0136). | Node, Java, C# 13 | D-0183: the names `Draft`, `Inbox`, `Sent Items`, `Deleted Items` (as the reference page has them); IDs stay. Java's driver gives the name, which its page also allows. |
 | f | `certificate` in the list of documents | 7, 8 | Plan 1.6 spec §7 |
 
 - **D-0180.** Only names that the contract knows are matched, in one place that
   both the parser and the probe of refused fields (`fields.rs`) use. Names
-  chosen by callers are left alone. The same name twice in one object, in any
-  case, is refused while the text is read, before a map could drop one. So a
-  check and its use can't see different values.
+  chosen by callers are left alone. A name that one object has more than once,
+  in any case, is kept once if all its values are exactly the same, and refused
+  if one differs (amended by the maintainer on 2026-12-24: the Java SDK writes
+  some fields twice). This is done while the text is read, before a map could
+  drop one. So a check and its use can't see different values. A body may be
+  nested 1000 levels deep and hold 2,000,000 names and values. These limits
+  were set while building, not by the maintainer (D-0180).
 - **D-0182.** Only if a header's last quote is never closed, a final
   `;documentid=` with nothing but digits after it counts as the ID. In a correct
   header a semicolon inside quotes stays part of the name, as now.
@@ -242,29 +246,40 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 
 ### 7.2 Workflow
 
-A tag `server-v*` starts it. The tag must be on `main` and match the version in
-`Cargo.toml`.
+Changed by the maintainer on 2026-12-25: modelled after zeroauthy and
+salescompel, with a release branch. Before, a tag `server-v*` was to start it and
+make a draft.
 
-1. Build both images; run §6 on the `amd64` one, and a short signing on
-   `arm64`.
-2. Collect the image archives, checksums, a list of contents (SBOM) and all
-   licence texts.
-3. Make a **draft** release with the digests of the tested images. The
-   maintainer checks it, tries the sealed sample file in Adobe Reader (roadmap
-   §9.1), and publishes it.
+A push to `release`, or to `release-*` (such as `release-0.1`) for patches of older versions,
+starts `release.yml`. In a fork it publishes nothing. The version is that of the topmost heading of `CHANGELOG.md`, and
+must be the one in `Cargo.toml`. Without a version, or if its tag exists, it is a
+dry run that publishes nothing.
 
-Until the trademark search is done, a repository variable switches off step 3
-and the push to a registry. The images then exist only as files of the workflow
-run. As in the desktop workflow, actions are pinned by commit, and each job has
-only the rights it needs; only step 3 may write.
+1. Run the full suites on that commit (`ci.yml`), and build the program for both
+   platforms, each on a machine of its kind.
+2. Collect archives with the licence texts, and both images with provenance and a
+   list of contents (SBOM). Test both images with `scripts/test-image.sh`.
+3. Wait for a reviewer of the environment `production`.
+4. Push the tested images, byte for byte, to `ghcr.io/occupysaas/signxline`, and
+   attest them.
+5. Make the tag `v<version>` and the GitHub release, with the archives,
+   `SHA256SUMS`, and notes from the changelog and `.github/release-docker.md`.
+
+One version is published at a time, over all branches. A version with a hyphen is a
+pre-release and never "latest". `latest` and `<major>.<minor>` never go back to a
+lower version. The conformance
+harness (§6) and the short signing on `arm64` join step 1 when they can run
+without stand-ins. As in the desktop workflow, actions are pinned by commit, and
+each job has only the rights it needs; only steps 4 and 5 may write.
 
 ### 7.3 Before 1.0
 
 `docs/server-release.md` holds the steps for the maintainer, and what must be
-true before the first public release:
+true before 1.0. The first releases are previews (`0.x`, and versions with a
+hyphen) and wait for none of this. No release waits for a trademark search
+(maintainer, 2026-12-25, in place of roadmap §9.1):
 
-- the trademark search, and the review of the disclosure and certificate
-  wording (roadmap §9.1)
+- the review of the disclosure and certificate wording (roadmap §9.1)
 - the checks that other plans own are green **on the released commit**: the PDF
   corpus of at least 200 files and fuzzing (1.4a), size, speed and axe of the
   signing page (1.5), the validators (1.6)
@@ -318,7 +333,7 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 
 | ID | Decision |
 |---|---|
-| D-0180 | Field names match in any case; doubles refused (§5) |
+| D-0180 | Field names match in any case; a repeated name only with the same value (§5) |
 | D-0181 | The envelope's `status` in a request matches in any case (§5) |
 | D-0182 | The unclosed quote in a multipart header (§5) |
 | D-0183 | Names of the system folders (§5); amends D-0136 |
@@ -331,7 +346,8 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 2. **D-0180, names in any case:** yes.
 3. **D-0181, `Sent`:** yes.
 4. **D-0182, the unclosed quote:** yes, in this one form.
-5. **D-0183, folder names:** yes.
+5. **D-0183, folder names:** yes (the bin's name changed afterwards, see
+   D-0183).
 6. **D-0008,** a token request without `impersonation`: keep it.
 7. **EU DSS** may run in CI (`CLEAN_ROOM.md`, "Approved licences").
 

@@ -73,6 +73,12 @@ impl Contract {
         out
     }
 
+    /// The definition of each operation's JSON body: (operationId,
+    /// definition), sorted.
+    pub fn request_bodies(&self) -> Vec<(String, String)> {
+        crate::names::request_bodies(&self.document)
+    }
+
     fn operation(&self, operation_id: &str) -> Option<&Map<String, Value>> {
         self.document
             .get("paths")

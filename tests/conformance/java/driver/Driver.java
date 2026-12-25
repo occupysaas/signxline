@@ -1,0 +1,280 @@
+import com.docusign.common.WorkArguments;
+import com.docusign.controller.eSignature.examples.EG007ControllerEnvelopeGetDoc;
+import com.docusign.controller.eSignature.examples.EnvelopeHelpers;
+import com.docusign.controller.eSignature.services.AccessCodeAuthenticationService;
+import com.docusign.controller.eSignature.services.DeleteRestoreEnvelopeService;
+import com.docusign.controller.eSignature.services.EmbeddedSigningService;
+import com.docusign.controller.eSignature.services.EnvelopeCustomFieldValuesService;
+import com.docusign.controller.eSignature.services.EnvelopeDocsService;
+import com.docusign.controller.eSignature.services.EnvelopeInfoService;
+import com.docusign.controller.eSignature.services.EnvelopeRecipientsService;
+import com.docusign.controller.eSignature.services.GetTabValuesService;
+import com.docusign.controller.eSignature.services.ListEnvelopesServices;
+import com.docusign.controller.eSignature.services.SendBinaryDocsService;
+import com.docusign.controller.eSignature.services.SetTabValuesService;
+import com.docusign.controller.eSignature.services.SigningViaEmailService;
+import com.docusign.core.model.EnvelopeDocumentInfo;
+import com.docusign.core.model.Session;
+import com.docusign.core.model.User;
+import com.docusign.esign.api.EnvelopesApi;
+import com.docusign.esign.client.ApiClient;
+import com.docusign.esign.model.Folder;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
+import javax.servlet.http.HttpServletResponse;
+import org.springframework.ui.ModelMap;
+
+/**
+ * Calls one of DocuSign's Java examples, as its own page would:
+ *
+ *   driver <scenario> <json>
+ *
+ * The input and the output are those of ../../node/driver.js. The pages
+ * themselves aren't used, except for one: the others ask another site for a list
+ * of all examples, or need a person who has signed in.
+ */
+public final class Driver {
+    private final JsonNode given;
+    private final String account;
+    private final String envelopeId;
+    private final String email;
+    private final String name;
+    private final ApiClient client;
+    private final EnvelopesApi envelopes;
+    /**
+     * The SDK's own, which gives the names of the API and leaves out what an object
+     * doesn't have. It writes some fields twice, such as `xposition` beside
+     * `xPosition`, with the same value (D-0180).
+     */
+    private final ObjectMapper json;
+    private final ObjectNode answer;
+
+    private Driver(String text) throws Exception {
+        given = new ObjectMapper().readTree(text);
+        account = text("account");
+        envelopeId = text("envelopeId");
+        email = given.at("/signer/email").textValue();
+        name = given.at("/signer/name").textValue();
+        client = new ApiClient(text("basePath"));
+        client.addDefaultHeader("Authorization", "Bearer " + text("token"));
+        envelopes = new EnvelopesApi(client);
+        json = client.getObjectMapper();
+        answer = json.createObjectNode();
+        made(envelopeId);
+    }
+
+    /** What the harness gave, or null. */
+    private String text(String key) {
+        return given.path(key).textValue();
+    }
+
+    private void made(String envelopeId) {
+        if (envelopeId != null) {
+            answer.put("envelopeId", envelopeId);
+        }
+    }
+
+    private void view(String url) {
+        if (url != null) {
+            answer.put("url", url);
+        }
+    }
+
+    private void read(Object data) {
+        if (data != null) {
+            answer.set("data", json.valueToTree(data));
+        }
+    }
+
+    /** What the form of a page would hold. */
+    private WorkArguments form() {
+        WorkArguments args = new WorkArguments();
+        args.setSignerEmail(email);
+        args.setSignerName(name);
+        args.setCcEmail(given.at("/copy/email").textValue());
+        args.setCcName(given.at("/copy/name").textValue());
+        return args;
+    }
+
+    /** The root of the site that the signer returns to. */
+    private String pingUrl() {
+        return URI.create(text("returnUrl")).resolve("/").toString();
+    }
+
+    private void run(String scenario) throws Exception {
+        WorkArguments form = form();
+        switch (scenario) {
+            case "1": {
+                String clientId = "1000";
+                String made = EmbeddedSigningService.createEnvelope(client, account, EmbeddedSigningService.makeEnvelope(
+                        email, name, clientId, 20, 10, "World_Wide_Corp_lorem.pdf", "Lorem Ipsum"));
+                made(made);
+                view(EmbeddedSigningService.embeddedSigning(client, account, made,
+                        EmbeddedSigningService.makeRecipientViewRequest(email, name, clientId, text("returnUrl"), pingUrl())).getUrl());
+                break;
+            }
+            case "2":
+                made(SigningViaEmailService.signingViaEmail(envelopes, account, SigningViaEmailService.makeEnvelope(
+                        email, name, form.getCcEmail(), form.getCcName(), EnvelopeHelpers.ENVELOPE_STATUS_SENT, form))
+                        .getEnvelopeId());
+                break;
+            case "3":
+                // The text of the answer.
+                made(json.readTree(SendBinaryDocsService.sendBinaryDocs(form, name, email, form.getCcName(),
+                        form.getCcEmail(), text("basePath"), account, text("token"))).path("envelopeId").textValue());
+                break;
+            case "4":
+                read(ListEnvelopesServices.listEnvelopes(envelopes, account));
+                break;
+            case "5":
+                read(EnvelopeInfoService.envelopeInfo(envelopes, account, envelopeId));
+                break;
+            case "6":
+                read(EnvelopeRecipientsService.envelopeRecipients(envelopes, account, envelopeId));
+                break;
+            case "7":
+                read(EnvelopeDocsService.envelopeDocs(envelopes, account, envelopeId));
+                break;
+            case "8":
+                read(new Download().get());
+                break;
+            case "9":
+                read(GetTabValuesService.getTabValues(envelopes, account, envelopeId));
+                break;
+            case "10": {
+                String made = SetTabValuesService.createEnvelope(
+                        envelopes, account, SetTabValuesService.makeEnvelope(email, name)).getEnvelopeId();
+                made(made);
+                view(SetTabValuesService.createRecipientView(envelopes, account, made,
+                        SetTabValuesService.makeRecipientViewRequest(email, name, text("returnUrl"), pingUrl())).getUrl());
+                break;
+            }
+            case "11":
+                made(AccessCodeAuthenticationService.accessCodeAuthentication(envelopes, account,
+                        AccessCodeAuthenticationService.createEnvelope(name, email, text("accessCode"))).getEnvelopeId());
+                break;
+            case "12":
+                read(EnvelopeCustomFieldValuesService.envelopeCustomFieldValues(envelopes, account, envelopeId));
+                break;
+            case "13":
+                read(deleteOrRestore(text("folderName")));
+                break;
+            default:
+                throw new Refused("no driver for scenario " + scenario);
+        }
+    }
+
+    /** The example has two pages: one deletes, and one restores to a folder that the person names. */
+    private Object deleteOrRestore(String folderName) throws Exception {
+        if (folderName == null) {
+            return DeleteRestoreEnvelopeService.deleteEnvelope(client, account, envelopeId);
+        }
+        Folder folder = DeleteRestoreEnvelopeService.getFolderIdByName(
+                DeleteRestoreEnvelopeService.getFolders(client, account).getFolders(), folderName);
+        if (folder == null) {
+            throw new Refused("the example finds no folder " + folderName);
+        }
+        return DeleteRestoreEnvelopeService.moveEnvelopeToFolder(
+                client, account, envelopeId, folder.getFolderId(), DeleteRestoreEnvelopeService.RECYCLE_BIN_FOLDER_ID);
+    }
+
+    /**
+     * The page itself, which asks nobody else. Only it knows the name and the type
+     * of what it downloads; the service gives the bytes alone.
+     */
+    private final class Download extends EG007ControllerEnvelopeGetDoc {
+        Download() {
+            super(null, new Session(), new User());
+        }
+
+        ObjectNode get() throws Exception {
+            user.setAccessToken(text("token"));
+            session.setBasePath(text("basePath"));
+            session.setAccountId(account);
+            session.setEnvelopeId(envelopeId);
+            // What the page before has kept.
+            List<EnvelopeDocumentInfo> documents = new ArrayList<>();
+            for (JsonNode item : given.path("documents")) {
+                documents.add(new EnvelopeDocumentInfo(item.path("name").textValue(), item.path("type").textValue(),
+                        item.path("documentId").textValue()));
+            }
+            session.setEnvelopeDocuments(documents);
+            WorkArguments args = new WorkArguments();
+            args.setDocSelect(text("documentId"));
+
+            ObjectNode data = json.createObjectNode();
+            ByteArrayOutputStream content = new ByteArrayOutputStream();
+            doWork(args, new ModelMap(), response(data, content));
+            return data.put("base64", content.toByteArray());
+        }
+
+        /** Keeps what the page answers a browser. */
+        private HttpServletResponse response(ObjectNode data, ByteArrayOutputStream content) {
+            ServletOutputStream stream = new ServletOutputStream() {
+                @Override
+                public void write(int part) {
+                    content.write(part);
+                }
+
+                @Override
+                public boolean isReady() {
+                    return true;
+                }
+
+                @Override
+                public void setWriteListener(WriteListener listener) {
+                    throw new UnsupportedOperationException();
+                }
+            };
+            Class<?>[] types = {HttpServletResponse.class};
+            return (HttpServletResponse) Proxy.newProxyInstance(Driver.class.getClassLoader(), types, (self, method, args) -> {
+                switch (method.getName()) {
+                    case "getOutputStream":
+                        return stream;
+                    case "setContentType":
+                        data.put("mimetype", (String) args[0]);
+                        return null;
+                    case "setHeader":
+                        data.put("docName", ((String) args[1]).replaceFirst("^inline;filename=", ""));
+                        return null;
+                    case "setContentLength":
+                    case "flushBuffer":
+                        return null;
+                    default:
+                        throw new UnsupportedOperationException(method.getName());
+                }
+            });
+        }
+    }
+
+    /** What the driver itself has to say. */
+    private static final class Refused extends Exception {
+        Refused(String message) {
+            super(message);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ObjectNode said;
+        int status = 0;
+        try {
+            Driver driver = new Driver(args[1]);
+            driver.run(args[0]);
+            said = driver.answer;
+        } catch (Throwable error) {
+            // Also a class that can't be loaded, which is no Exception.
+            said = new ObjectMapper().createObjectNode().put("error", error instanceof Refused ? error.getMessage() : error.toString());
+            status = 1;
+        }
+        System.out.println(said);
+        System.exit(status);
+    }
+}

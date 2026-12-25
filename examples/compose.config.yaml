@@ -1,0 +1,23 @@
+# The server's configuration in examples/compose.yaml. It holds no secret:
+# those are files of their own, named here. The README ("Run with Docker")
+# shows how to make them.
+server:
+  listen: 0.0.0.0:8443
+  tls:
+    cert_file: /run/secrets/tls_cert
+    key_file: /run/secrets/tls_key
+store:
+  url: postgres://signxline@postgres:5432/signxline
+  password_file: /run/secrets/db_password
+blobs:
+  kind: disk
+  path: /data/blobs
+crypto:
+  master_key_file: /run/secrets/master_key
+# The names clients use, without scheme or port. Put your own here, and give
+# the server a certificate for them.
+hosts:
+  oauth: [localhost]
+  rest: [localhost]
+convert:
+  gotenberg_url: http://gotenberg:3000

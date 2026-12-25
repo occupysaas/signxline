@@ -721,17 +721,21 @@ changed and deleted under its new ID, and a `PUT` or `DELETE` of the
 detached tab's ID touches only that tab. A source is `pending` (not placed yet), `placed`,
 `absent` (not found, with `anchorIgnoreIfNotPresent`) or `deleted`: it
 becomes `deleted` when the caller deletes the last tab still placed from
-it, or deletes it while it is pending (§5.7); detaching a tab does not
-delete its source. A `deleted` source is never placed again.
+it, moves it (which detaches it), or deletes the source while it is pending
+(§5.7). A `deleted` source is never placed again.
 
 When a draft's documents change (a document added, replaced or deleted),
 every tab placed by an anchor is deleted and every source that is not
 `deleted` becomes unplaced (`pending`) again, so that the next
 preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
-`tabId`s; the first match takes the source's `tabId`, which no detached tab
-holds (above). Once the envelope is sent, documents cannot change, and no
-preparation moves a placed tab again. D-0146 records this.
+`tabId`s. The first match takes the source's `tabId`, which no detached tab
+holds (above); changes made to it are written to the source as well, so
+they stay, on every match placed again, except that a radio is selected
+on one match at most. When a form field has the label of a tab of an
+anchor, or of an absent one, the transformed tabs are made again too
+(§9.2), as the field may need its own tab then. Once the envelope is
+sent, documents cannot change, and no preparation moves a placed tab again. D-0146 records this.
 
 ## 7. `transformPdfFields`
 
@@ -821,13 +825,19 @@ choice's options.
   length to `maxLength`. The field's current value, when it has one, is the
   `value` instead (the page says the tab keeps the field's value); a check
   box or radio sets `selected`. The position and size are the widget's
-  bounds, rounded (§5.4). A widget without a name gets the type's name as
+  bounds, rounded (§5.4). A widget partly on its page is moved so that its
+  top-left corner is on it; one of a data field that rounds to zero size
+  makes no tab unless the field is required; a field of zero size that is
+  required or has a fragment, and a widget wholly off its page, fail the
+  document (D-0147). A widget without a name gets the type's name as
   `tabLabel`.
 - **A field whose name equals the `tabLabel` of a tab the sender gave**
   (case-sensitive, as the spec file's `transformPdfFields` and the public
   page say; the label as stored, so a tab sent without one matches by its
-  type's name, §5.6; transformed tabs are not the sender's) makes no tab
-  of its own. Its value is document text, untrusted, so it gets the
+  type's name, §5.6; an anchor source counts once, by its own label while
+  it is pending and by those of its tabs once placed, and not at all when
+  its anchor is not found; transformed tabs are
+  not the sender's) makes no tab of its own. Its value is document text, untrusted, so it gets the
   checks a value sent by the caller gets, and is never stored without
   them (D-0147). The first of these that applies decides:
   - two or more of the sender's tabs carry the label: the document fails
@@ -845,7 +855,10 @@ choice's options.
     the address shape; a `list` the `value` of one of its items, which then
     becomes the selected one). If it fails, the document fails with
     `INVALID_REQUEST_PARAMETER`, the message naming the document and never
-    the field; if it passes, it becomes that tab's `value`.
+    the field; if it passes, it becomes that tab's `value`. It stays the
+    field's value: when the transformed tabs are made again (§9.2), it is
+    taken back first and comes from the fields as they are then, unless
+    the caller changed it.
 - **Every other tab goes to one recipient:** the document's
   `assignTabsToRecipientId` (public pdf-transform page), else recipient `1`.
   That recipient must be a signer of the envelope; if `1` does not exist or
@@ -854,6 +867,9 @@ choice's options.
   `assignTabsToRecipientId` that names no signer fails the document with
   `INVALID_REQUEST_PARAMETER`. D-0147 records how the two sources were
   combined.
+- A field whose name, tooltip, value, options or on-state holds U+0000
+  fails the document with `INVALID_REQUEST_PARAMETER`, whichever database
+  is used.
 - Transformed tabs count toward the 10,000 of §5.3 and are checked like
   sent ones (a value that is not a number on a `number` tab fails the
   document).
@@ -1089,6 +1105,14 @@ written, whatever the preparer was.
   spec file's `envelope` has no `errorDetails`, §4). The next change clears it. A job error that is not the
   document's (the store, a worker that cannot start) is retried by the
   queue, not stored.
+- **The job's time.** `serve` runs the job in a worker pool of its own, with
+  as many workers as `job_workers`, so a job that runs has its slot and no
+  other kind of job waits for slow drafts. The jobs of one account share a
+  lane, and at most half of the workers, rounded up, run one lane. The send
+  budget does not hold for the job. Each document has its worker's limits,
+  whose error is stored; a draft that takes more than 15 minutes in all is
+  given up without an error and left to its send, or tried again if it was
+  waiting for a worker then.
 - Reads never wait for preparation: they answer what is stored.
 - **What a change clears.** This is the one place that says it; §6.6, §7.4
   and §7.5 describe the consequences.
@@ -1102,6 +1126,7 @@ written, whatever the preparer was.
   | Change on a draft | Clears |
   |---|---|
   | A document added, replaced or deleted (its bytes, `transformPdfFields` or `assignTabsToRecipientId` included) | that document's mark, its pages, working copy and transformed tabs; every anchor placement of the envelope (§6.6) |
+  | A document deleted, or one changed while a tab holds a value that a form field gave it (§7.3) or an anchor's tab, or an absent anchor, has the label of a form field | also the mark of every document with `transformPdfFields`: a deleted document may have held the sender's tab that a field of another one matched, the value has to come from the fields again, and the anchor, placed again, may leave the field or take it |
   | A tab that did not come from a transform (fixed or anchor) added or deleted, or its `tabLabel` or `value` changed, on an envelope with a document that has `transformPdfFields` | the mark of every such document, because `tabLabel` matching (§7.3) gives field values to sender tabs: its transformed tabs are made again, edits to them are lost and they get new `tabId`s (D-0147) |
   | A transformed tab changed or deleted by the caller | nothing: the change stands until a row above or below remakes the transformed tabs |
   | An anchor tab added | also its own source, which is pending |
@@ -1186,14 +1211,19 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
 
 - **Child:** `signxline render-worker`, a hidden subcommand that reads no
   configuration file and opens no store. Before it reads its request it:
-  sets a panic hook that prints nothing (1.4 design §3.4); on Linux, asks to
+  sets a panic hook that prints nothing (1.4 design §3.4); blocks
+  `SIGTERM`, `SIGINT` and `SIGHUP`, which whoever stops the server sends to
+  its children too (Ctrl-C, systemd); on Linux, asks to
   be killed when its parent dies (`PR_SET_PDEATHSIG`), then checks that
   `getppid()` is still the process ID the parent passed as an argument and
-  exits at once if not (the parent died before the `prctl`), and sets
+  exits at once if not (the parent died before the `prctl`), closes every
+  descriptor it inherited beside stdin, stdout and stderr, and sets
   `PR_SET_NO_NEW_PRIVS`; sets its resource limits, soft and hard alike so
   they cannot be raised: `RLIMIT_AS` (memory), `RLIMIT_CPU` (CPU time,
   hard one second above soft), `RLIMIT_FSIZE` 0 (it writes no file),
-  `RLIMIT_CORE` 0 and `RLIMIT_NOFILE` 16. The limits come as arguments
+  `RLIMIT_CORE` 0, `RLIMIT_NOFILE` 3 (it opens no file or socket) and
+  `RLIMIT_NPROC` 0 (it starts no process; the kernel does not hold root to
+  it). The limits come as arguments
   from the parent. It starts no threads and runs no async runtime.
 - **Parent:** a `RenderPool` in `apps/signxline` implements the
   `signxline-api` trait `Renderer` (§11). `PR_SET_PDEATHSIG` fires when the
@@ -1210,9 +1240,13 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
   the child from the running executable, an empty environment, the
   working directory `/`, stdin and stdout as pipes, stderr to `/dev/null`
   (a dependency's message could quote the document) and `kill_on_drop`.
-  Under the wall clock, which starts when the child is started, it writes
-  the request, closes stdin and reads the replies, and it kills the child
-  when the clock runs out.
+  Under the wall clock, which starts when the spawner is asked for the
+  child, it writes the request, closes stdin and reads the replies, and it
+  kills the child when the clock runs out. A child that is not started by
+  then, or got less than half of the time because its start took the rest,
+  is `Unavailable`: a slow start is not the document's fault. The spawner
+  passes over an order whose request has ended. The slot is free again once
+  the child is gone and reaped, also when the request was cancelled.
 - **The running executable.** On Linux the child is started from
   `/proc/self/exe`: executing that link runs the same file as the parent
   even after an upgrade renamed a new binary over it, whereas
@@ -1290,6 +1324,10 @@ refused), `B` frames raw bytes.
   own `serde` types in `apps/signxline`, built from and into the library's
   and the trait's types. The library stays without serialisation.
 
+The child flushes each reply before it runs the next call: when a limit or
+a crash ends it, the replies the parent has read tell which call was in
+flight, and so which error to answer (§7.1, §11.2).
+
 ### 10.3 Outcomes
 
 | What the parent sees | Outcome | Logged |
@@ -1300,15 +1338,18 @@ refused), `B` frames raw bytes.
 | Wall clock passed, killed by the parent | `Limit(Wall)` | warn |
 | Killed by `SIGABRT` | `Aborted`: Rust aborts both on an allocation that fails under `RLIMIT_AS` and on a stack overflow, and the parent cannot tell them apart | warn |
 | A frame over its cap (§10.2) | `TooLarge` | warn |
-| Any other exit or signal before `done`, a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
+| Killed by `SIGTERM`, `SIGINT` or `SIGHUP`, or, for the job, by a `SIGKILL` the parent did not send | `Unavailable`, `500`; the job tries again | warn, with the signal |
+| Exit code 3 or 4: the child found itself orphaned, or could not set a limit or guard, and read no request; or its exit cannot be read | `Unavailable`, `500`; the job tries again | error, with the code |
+| Any other exit or signal before `done`, for a send and a page request a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
 | A protocol fault after a normal exit | `Protocol`, answered as a server fault (`500`) | error |
-| The child cannot be started, or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
+| The child cannot be started, or not in time (§10.1), or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
 
 The child installs no handler for `SIGXCPU`, so with the default action it
 ends at the soft CPU limit. If it inherited an ignored or blocked
 `SIGXCPU`, it runs on to the hard limit and the kernel's `SIGKILL` ends it;
 the parent does not read the child's CPU time to tell that `SIGKILL`
-apart, so it is `Crashed`, still the document's fault (D-0149).
+apart, so it is `Crashed`, still the document's fault (D-0149), except for
+the job: it tries again, up to the queue's attempts, and stores nothing.
 
 No log line holds bytes of the document or of a reply. A limit, an abort, an
 oversized reply or a crash is the document's fault, never the server's: the request fails, the slot is
@@ -1331,8 +1372,11 @@ the others at start):
 
 The memory default leaves room for the 1 GiB of decoded content the stamp
 may hold (1.4 design §3.5) beside a 25 MB document. The CPU and wall limits
-are per child; the send budget of 1.3 still bounds a whole preparation, and
-waiting for a slot counts against it. The three kinds of slot are separate,
+are per child; the send budget of 1.3 still bounds a send's whole
+preparation, and waiting for a slot counts against it. A send that is
+waiting for a slot, or for a child to start in it, when its budget ends answers `503` with `Retry-After: 5`
+and no body, as a page request does (§8.4): the server was busy, and the
+document is not at fault (D-0149). The three kinds of slot are separate,
 so page requests and background jobs cannot hold the slots a send waits
 for. Each process (`api`, `worker`, `all`) has its own slots (a process
 without the API role starts no `send_workers` or `image_workers`; in the
@@ -1396,7 +1440,7 @@ Codes the public pages list, used with their meaning there:
 | Code | When |
 |---|---|
 | `PDF_VALIDATION_FAILED` | `PasswordRequired`, `UnsupportedEncryption`, `Malformed`, `NoPages`, `CannotRewrite`, `UnsupportedText` in the stamp check, `TooComplex`, `Internal` (and any variant the library adds later: its `PdfError` is `#[non_exhaustive]`, and the worker reports an unknown one as `Internal`), a worker limit, abort, oversized reply (`TooLarge`) or crash while opening or checking a document |
-| `UNABLE_TO_LOAD_DOCUMENT` | a signed document with `transformPdfFields` (§7.1); a preparation past the send budget (1.3, unchanged) |
+| `UNABLE_TO_LOAD_DOCUMENT` | a signed document with `transformPdfFields` (§7.1); a preparation past the send budget (1.3, unchanged), unless it was waiting for a slot (`503`, §10.4) |
 | `ANCHOR_TAG_PROCESSING_FAILURE` | the anchor search of a document fails or passes a limit (§6.4); `TooManyMatches` is `INVALID_REQUEST_PARAMETER` (§6.5), and so is `TooManyFields` (§10.2) |
 | `PAGE_IMAGE_NOT_FOUND` | no such page, or its render fails or passes a limit (§8.1) |
 | `DOCUMENT_DOES_NOT_EXIST`, `INVALID_RECIPIENT_ID`, `INVALID_REQUEST_PARAMETER`, `ENVELOPE_INVALID_STATUS`, `NOT_IMPLEMENTED_IN_THIS_RELEASE` | as 1.3 uses them |
@@ -1419,7 +1463,7 @@ signxline's own code, in D-0149, the matrix and `ALL_CODES`:
 Messages are signxline's own and name only IDs, the field path and the
 error kind ("exceeds the processing limits"), never an anchor string, a
 value or a field name of the document. Statuses follow D-0006 (`400`),
-plus `503` for §8.4.
+plus `503` for §8.4 and §10.4.
 
 ## 12. Data
 

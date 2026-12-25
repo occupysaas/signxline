@@ -394,11 +394,15 @@ fn label_matching() {
         out.values_for_sender,
         [("Agreement".to_owned(), "yes".to_owned())]
     );
+    assert_eq!(out.taken.iter().collect::<Vec<_>>(), ["Agreement"]);
+    let out = map_with(&[text("Agreement", None)], labels()).expect("transformed");
+    assert!(out.tabs.is_empty() && out.values_for_sender.is_empty());
+    assert_eq!(out.taken.len(), 1);
 
     let out = map_with(&[text("agreement", Some("yes"))], labels()).expect("transformed");
     assert_eq!(out.tabs.len(), 1);
     assert_eq!(out.tabs[0].label, "agreement");
-    assert!(out.values_for_sender.is_empty());
+    assert!(out.values_for_sender.is_empty() && out.taken.is_empty());
 }
 
 #[test]
@@ -605,6 +609,7 @@ fn transformed_debug_hides_values() {
     let mut out = map(&[text("MARKER-5", Some("MARKER-5"))]).expect("transformed");
     out.values_for_sender
         .push(("MARKER-5".to_owned(), "MARKER-5".to_owned()));
+    out.taken.insert("MARKER-5".to_owned());
     let shown = format!("{out:?}");
     assert!(!shown.contains("MARKER-5"), "{shown}");
 }
@@ -617,5 +622,61 @@ fn sender_tab_debug_hides_values() {
     };
     for shown in [format!("{tab:?}"), format!("{label:?}")] {
         assert!(!shown.contains("MARKER-6"), "{shown}");
+    }
+}
+
+/// Every text of a field a tab is made of, or a sender's tab takes, is
+/// looked at for U+0000; a field that makes no tab is not.
+#[test]
+fn nul_in_a_field_fails() {
+    let nul = || "a\0b".to_owned();
+    let mut tooltip = text("x", None);
+    tooltip.tooltip = Some(nul());
+    let mut default = text("x", None);
+    default.default_value = Some(nul());
+    let radio = FieldRecordKind::Radio {
+        on_state: nul(),
+        checked: false,
+    };
+    let choice = |option: (String, String)| FieldRecordKind::Choice {
+        options: vec![option],
+        combo: true,
+        multi_select: false,
+    };
+    let fields = [
+        text("a\0b", None),
+        text("x", Some("a\0b")),
+        tooltip,
+        default,
+        field("x_DocusignRadio", radio, None),
+        field("x", choice((nul(), String::new())), None),
+        field("x", choice((String::new(), nul())), None),
+    ];
+    for f in &fields {
+        assert_eq!(path(map(std::slice::from_ref(f))), "fields[0]", "{f:?}");
+    }
+    let taken = map_with(
+        &fields[1..2],
+        vec![("x", sender(TabType::Text, false, &[]))],
+    );
+    assert_eq!(path(taken), "fields[0]");
+    let mut hidden = text("a\0b", None);
+    hidden.hidden = true;
+    assert!(map(&[hidden]).unwrap().tabs.is_empty());
+}
+
+/// A widget without a size makes no tab, unless its field is required or
+/// asks for a tab type.
+#[test]
+fn widget_without_size() {
+    let mut plain = text("x", Some("v"));
+    plain.bounds.width = 0.4;
+    assert!(map(std::slice::from_ref(&plain)).unwrap().tabs.is_empty());
+    let mut required = plain.clone();
+    required.required = true;
+    let mut typed = plain;
+    typed.name = "x_DocusignSignHere".to_owned();
+    for f in [required, typed] {
+        assert_eq!(path(map(&[f])), "fields[0].width");
     }
 }

@@ -1,14 +1,13 @@
 // signxline SDK smoke kit, C# client: the JWT grant, userinfo, the envelope
 // calls of Plan 1.3 and the tab and page calls of Plan 1.4b through
 // DocuSign's C# SDK (DocuSign.eSign.dll, MIT), run as a test client against
-// signxline. While D-0007 accepts only
-// RS256, the grant is expected to be refused with invalid_grant, so the
-// envelope calls use an access token that the kit's plain-HTTP code flow got
-// (codeflow.py, `handoff`). Two result lines. The grant, one of:
-//   SMOKE csharp EXPECTED-REFUSAL invalid_grant  (what D-0007 expects; never a pass)
-//   SMOKE csharp UNEXPECTED-PASS                 (the grant succeeded)
-//   SMOKE csharp FAIL <reason>                   (anything else)
-// The envelope calls: `SMOKE csharp-envelopes PASS` or `... FAIL <reason>`.
+// signxline. The SDK names the grant's algorithm with a URI, which signxline
+// takes as RS256 (D-0007). The envelope calls use an access token that the
+// kit's plain-HTTP code flow got (codeflow.py, `handoff`), so their result
+// doesn't depend on the grant's.
+// Two result lines: `SMOKE csharp PASS` or `SMOKE csharp FAIL <reason>` for
+// the grant and userinfo, and the same with `csharp-envelopes` for the
+// envelope, tab and page calls.
 // It never prints a token or a key.
 
 using System;
@@ -33,8 +32,7 @@ namespace SdkSmoke
         private const string KeyFile = "/state/jwt/jwt.key";
         private const string TokenFile = "/handoff/access_token";
 
-        // The error code of an OAuth answer and of a REST answer. The grant's
-        // expected refusal counts only in the OAuth form.
+        // The error code of an OAuth answer and of a REST answer.
         private const string OAuthCode = "\"error\"\\s*:\\s*\"([a-z_]+)\"";
         private const string RestCode = "\"errorCode\"\\s*:\\s*\"([A-Za-z_]+)\"";
 
@@ -60,7 +58,7 @@ namespace SdkSmoke
             return grant != 0 ? grant : envelopes;
         }
 
-        /// The JWT grant (and userinfo, should it succeed), with its line.
+        /// The JWT grant and userinfo, with their line.
         private static int Grant(string clientId, string userId, string accountId)
         {
             try
@@ -79,37 +77,34 @@ namespace SdkSmoke
                 catch (Exception e)
                 {
                     var (status, error) = Describe(e);
-                    if (error == "invalid_grant")
-                    {
-                        Console.WriteLine($"jwt grant: refused, HTTP {status} invalid_grant (expected while D-0007 accepts RS256 only)");
-                        return Finish("EXPECTED-REFUSAL invalid_grant", 0);
-                    }
                     return Finish($"FAIL jwt grant: HTTP {status} {error}", 1);
                 }
 
-                // The grant succeeded, which D-0007 does not expect. Report what
-                // userinfo says, then UNEXPECTED-PASS.
-                Console.WriteLine("jwt grant: succeeded (an access token came back; not printed)");
                 if (string.IsNullOrEmpty(access))
                 {
-                    Console.WriteLine("jwt grant: no access_token could be read from the answer");
+                    return Finish("FAIL jwt grant: no access token in the answer", 1);
                 }
-                else
+                Console.WriteLine("jwt grant: ok (an access token came back; not printed)");
+
+                try
                 {
-                    try
+                    var info = api.GetUserInfo(access);
+                    if (FindString(info, "sub") != userId)
                     {
-                        var info = api.GetUserInfo(access);
-                        string sub = FindString(info, "sub");
-                        bool listed = JsonSerializer.Serialize(info, Fields).Contains(accountId);
-                        Console.WriteLine($"userinfo: sub is user A: {sub == userId}; seeded account listed: {listed}");
+                        return Finish("FAIL userinfo: sub is not user A", 1);
                     }
-                    catch (Exception e)
+                    if (!JsonSerializer.Serialize(info, Fields).Contains(accountId))
                     {
-                        var (status, error) = Describe(e);
-                        Console.WriteLine($"userinfo: failed, HTTP {status} {error}");
+                        return Finish("FAIL userinfo: the seeded account is not listed", 1);
                     }
                 }
-                return Finish("UNEXPECTED-PASS", 1);
+                catch (Exception e)
+                {
+                    var (status, error) = Describe(e);
+                    return Finish($"FAIL userinfo: HTTP {status} {error}", 1);
+                }
+                Console.WriteLine("userinfo: sub is user A, and the seeded account is listed");
+                return Finish("PASS", 0);
             }
             catch (Exception e)
             {
