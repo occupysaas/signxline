@@ -163,6 +163,17 @@ pub async fn on_postgres(test: impl Future<Output = ()>) {
     dropped.unwrap();
 }
 
+/// Runs one of several cases of a test, each with an environment of its own: on
+/// PostgreSQL in a schema of its own.
+#[allow(dead_code)]
+pub async fn apart(case: impl Future<Output = ()>) {
+    if POSTGRES.try_with(|_| ()).is_ok() {
+        Box::pin(on_postgres(case)).await;
+    } else {
+        case.await;
+    }
+}
+
 /// Runs `test` to its end, or to its panic, which is the error.
 async fn unwound(test: impl Future<Output = ()>) -> std::thread::Result<()> {
     let mut test = Box::pin(test);

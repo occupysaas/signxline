@@ -101,19 +101,22 @@ async fn finish_names_what_is_missing() {
 }
 async fn decline_before_and_after_continue() {
     for go in [false, true] {
-        let s = signing().await;
-        let id = s.sent(vec![signer(1, 1)]).await;
-        let b = s.enter("link", &s.invitation().await).await;
-        if go {
-            call(&s, &b, "/continue", Some(json!({}))).await;
-        }
-        let r = call(&s, &b, "/decline", Some(json!({"reason":"private reason"}))).await;
-        assert_eq!(r.body["step"], "declined", "{r:?}");
-        assert_eq!(
-            s.recipients(id).await[0].decline_reason.as_deref(),
-            Some("private reason")
-        );
-        assert!(!format!("{:?}", s.trail(id).await).contains("private reason"));
+        common::rest::apart(async {
+            let s = signing().await;
+            let id = s.sent(vec![signer(1, 1)]).await;
+            let b = s.enter("link", &s.invitation().await).await;
+            if go {
+                call(&s, &b, "/continue", Some(json!({}))).await;
+            }
+            let r = call(&s, &b, "/decline", Some(json!({"reason":"private reason"}))).await;
+            assert_eq!(r.body["step"], "declined", "{r:?}");
+            assert_eq!(
+                s.recipients(id).await[0].decline_reason.as_deref(),
+                Some("private reason")
+            );
+            assert!(!format!("{:?}", s.trail(id).await).contains("private reason"));
+        })
+        .await;
     }
 }
 async fn later_and_back() {
@@ -394,34 +397,37 @@ async fn save(s: &Signing, b: &Browser, f: &str, seq: u64, v: &str) -> Answer {
 
 async fn a_session_that_ended_meanwhile() {
     for op in 0..3 {
-        let (s, id, b, c) = setup(text()).await;
-        let grant = s.grant(&b).await;
-        let req = async {
-            match op {
-                0 => {
-                    call(
-                        &s,
-                        &b,
-                        "/finish",
-                        Some(json!({"revision":c["revision"],"values":{}})),
-                    )
-                    .await
+        common::rest::apart(async {
+            let (s, id, b, c) = setup(text()).await;
+            let grant = s.grant(&b).await;
+            let req = async {
+                match op {
+                    0 => {
+                        call(
+                            &s,
+                            &b,
+                            "/finish",
+                            Some(json!({"revision":c["revision"],"values":{}})),
+                        )
+                        .await
+                    }
+                    1 => save(&s, &b, c["fields"][0]["id"].as_str().unwrap(), 1, "bad").await,
+                    _ => upload(&s, &b, "signature", png(200)).await,
                 }
-                1 => save(&s, &b, c["fields"][0]["id"].as_str().unwrap(), 1, "bad").await,
-                _ => upload(&s, &b, "signature", png(200)).await,
-            }
-        };
-        let r = s
-            .after_commit(2, req, async {
-                assert_eq!(call(&s, &b, "/later", Some(json!({}))).await.status, 200)
-            })
-            .await;
-        assert_eq!(r.status, 401, "{r:?}");
-        assert!(s.recipients(id).await[0].signed_hash.is_none());
-        let mut tx = s.env.store.begin().await.unwrap();
-        assert!(tx.saved_answers(&grant.at).await.unwrap().is_empty());
-        assert!(tx.adopted_signatures(&grant.at).await.unwrap().is_empty());
-        tx.rollback().await.unwrap();
+            };
+            let r = s
+                .after_commit(2, req, async {
+                    assert_eq!(call(&s, &b, "/later", Some(json!({}))).await.status, 200)
+                })
+                .await;
+            assert_eq!(r.status, 401, "{r:?}");
+            assert!(s.recipients(id).await[0].signed_hash.is_none());
+            let mut tx = s.env.store.begin().await.unwrap();
+            assert!(tx.saved_answers(&grant.at).await.unwrap().is_empty());
+            assert!(tx.adopted_signatures(&grant.at).await.unwrap().is_empty());
+            tx.rollback().await.unwrap();
+        })
+        .await;
     }
 }
 
@@ -467,26 +473,29 @@ async fn two_devices() {
 
 async fn either_order() {
     for first in [true, false] {
-        let s = signing().await;
-        let id = s.sent(vec![signer(1, 1), signer(2, 2)]).await;
-        let b = s.enter("link", &s.invitation().await).await;
-        call(&s, &b, "/continue", Some(json!({}))).await;
-        let c = call(&s, &b, "/content", None).await.body;
-        let req = call(
-            &s,
-            &b,
-            "/finish",
-            Some(json!({"revision":c["revision"],"values":{}})),
-        );
-        if first {
-            assert_eq!(req.await.body["step"], "done");
-            s.void(id).await;
-        } else {
-            let r = s.after_commit(2, req, s.void(id)).await;
-            assert_eq!(r.body["step"], "voided", "{r:?}");
-        }
-        assert_eq!(s.recipients(id).await[0].signed_hash.is_some(), first);
-        assert_eq!(s.count(id, "completed").await, usize::from(first));
+        common::rest::apart(async {
+            let s = signing().await;
+            let id = s.sent(vec![signer(1, 1), signer(2, 2)]).await;
+            let b = s.enter("link", &s.invitation().await).await;
+            call(&s, &b, "/continue", Some(json!({}))).await;
+            let c = call(&s, &b, "/content", None).await.body;
+            let req = call(
+                &s,
+                &b,
+                "/finish",
+                Some(json!({"revision":c["revision"],"values":{}})),
+            );
+            if first {
+                assert_eq!(req.await.body["step"], "done");
+                s.void(id).await;
+            } else {
+                let r = s.after_commit(2, req, s.void(id)).await;
+                assert_eq!(r.body["step"], "voided", "{r:?}");
+            }
+            assert_eq!(s.recipients(id).await[0].signed_hash.is_some(), first);
+            assert_eq!(s.count(id, "completed").await, usize::from(first));
+        })
+        .await;
     }
 }
 async fn bad_worker_replies() {
@@ -541,43 +550,46 @@ async fn bad_worker_replies() {
 
 async fn another_signer_declines() {
     for first in [true, false] {
-        let s = signing().await;
-        let id = s.sent(vec![signer(1, 1), signer(2, 1)]).await;
-        let mut mails = s.mails().await;
-        mails.sort_by_key(|m| m.to.clone());
-        let b = s.enter("link", &common::token_in(&mails[0])).await;
-        let other = s.enter("link", &common::token_in(&mails[1])).await;
-        call(&s, &b, "/continue", Some(json!({}))).await;
-        let c = call(&s, &b, "/content", None).await.body;
-        let req = call(
-            &s,
-            &b,
-            "/finish",
-            Some(json!({"revision":c["revision"],"values":{}})),
-        );
-        let decline = async {
-            let r = call(
+        common::rest::apart(async {
+            let s = signing().await;
+            let id = s.sent(vec![signer(1, 1), signer(2, 1)]).await;
+            let mut mails = s.mails().await;
+            mails.sort_by_key(|m| m.to.clone());
+            let b = s.enter("link", &common::token_in(&mails[0])).await;
+            let other = s.enter("link", &common::token_in(&mails[1])).await;
+            call(&s, &b, "/continue", Some(json!({}))).await;
+            let c = call(&s, &b, "/content", None).await.body;
+            let req = call(
                 &s,
-                &other,
-                "/decline",
-                Some(json!({"reason":"secret reason"})),
-            )
-            .await;
-            assert_eq!(r.body["step"], "declined");
-        };
-        if first {
-            assert_eq!(req.await.body["step"], "done");
-            decline.await;
-        } else {
-            let r = s.after_commit(2, req, decline).await;
-            assert_eq!(r.body["step"], "declined", "{r:?}");
-        }
-        assert_eq!(s.recipients(id).await[0].signed_hash.is_some(), first);
-        let notices = s.mails().await;
-        assert!(notices.iter().any(|m| m.to.starts_with("admin")));
-        for m in notices {
-            assert_eq!(m.text.contains("secret reason"), m.to.starts_with("admin"));
-        }
+                &b,
+                "/finish",
+                Some(json!({"revision":c["revision"],"values":{}})),
+            );
+            let decline = async {
+                let r = call(
+                    &s,
+                    &other,
+                    "/decline",
+                    Some(json!({"reason":"secret reason"})),
+                )
+                .await;
+                assert_eq!(r.body["step"], "declined");
+            };
+            if first {
+                assert_eq!(req.await.body["step"], "done");
+                decline.await;
+            } else {
+                let r = s.after_commit(2, req, decline).await;
+                assert_eq!(r.body["step"], "declined", "{r:?}");
+            }
+            assert_eq!(s.recipients(id).await[0].signed_hash.is_some(), first);
+            let notices = s.mails().await;
+            assert!(notices.iter().any(|m| m.to.starts_with("admin")));
+            for m in notices {
+                assert_eq!(m.text.contains("secret reason"), m.to.starts_with("admin"));
+            }
+        })
+        .await;
     }
 }
 
