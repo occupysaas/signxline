@@ -196,6 +196,9 @@ pub(super) async fn delete_unused_blobs(
             "DELETE FROM blob WHERE account_id = ?1 AND id = ?2
                AND NOT EXISTS (SELECT 1 FROM document WHERE blob_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM document WHERE source_blob_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM document WHERE working_blob_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM page_image
+                               WHERE blob_id = ?2 OR rendered_blob_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM adopted_signature WHERE blob_id = ?2)",
         )
         .bind(account.to_string())

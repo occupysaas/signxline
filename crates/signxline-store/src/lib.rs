@@ -14,6 +14,7 @@ mod signing;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
+mod tabs;
 mod time_text;
 
 use std::collections::{BTreeSet, HashSet};
@@ -23,7 +24,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 
 use signxline_core::{
-    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, TabId, UserId,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -50,6 +51,10 @@ pub use signing::{
     DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
     MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
     SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
+};
+pub use tabs::{
+    AnchorSourceRow, Derived, Detach, DocumentPrepRow, EnvelopePrepRow, InsertPages, PageImageRow,
+    PageRow, Placed, SourceFields, SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
 };
 
 /// A database: SQLite or PostgreSQL.
@@ -142,6 +147,14 @@ pub trait Store: Send + Sync {
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect
 /// part is [`ConnectTx`], its signing part [`SigningTx`].
+///
+/// Visibility (an envelope is the account's and visible to the viewer) is
+/// checked by a method's first statement that touches the envelope's rows.
+/// Where a method of Plan 1.4b runs further statements after it (the page
+/// list's delete and insert in `keep_or_replace_pages`, the source and
+/// group writes of `delete_tab` and `delete_anchor_source`, the source-ID
+/// move of `update_tab`), those run only once that check passed, in the
+/// same transaction, and rely on it rather than repeating it.
 #[async_trait]
 pub trait Tx: ConnectTx + SigningTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
@@ -634,6 +647,267 @@ pub trait Tx: ConnectTx + SigningTx {
 
     // ------------------------------------------------------------- purge
 
+    // ------------------------------------------- preparation, pages and tabs
+    //
+    // Plan 1.4b (spec §12). Every method takes the account and the `Viewer`
+    // and checks in its first statement on the envelope's rows that the
+    // envelope is visible (the trait doc names the later statements of the
+    // same method that rely on it): an envelope of another account or
+    // another sender reads as absent and changes nothing. A row whose
+    // envelope differs from the call's is a `Db` error. None of these is a
+    // compare-and-set: the caller runs the envelope's in the same
+    // transaction.
+
+    /// The envelope's preparation state.
+    async fn envelope_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Option<EnvelopePrepRow>, StoreError>;
+    /// Writes the envelope's preparation state. False if it is not visible.
+    async fn set_envelope_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &EnvelopePrepRow,
+    ) -> Result<bool, StoreError>;
+    /// The preparation state of the envelope's documents, by order, then
+    /// document ID.
+    async fn document_preps(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<DocumentPrepRow>, StoreError>;
+    /// Writes the preparation state of the document with the row's ID, in
+    /// one `UPDATE` of its row (which locks it on PostgreSQL). False if
+    /// there is no such document, the envelope is not visible, or the
+    /// working copy is not a blob of the account or is the document's own
+    /// original. `Conflict` if the working copy already backs another
+    /// document's.
+    async fn set_document_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &DocumentPrepRow,
+    ) -> Result<bool, StoreError>;
+
+    /// The document's stored pages, by page number.
+    async fn pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<Vec<PageRow>, StoreError>;
+    /// Inside a preparation's transaction (spec §8.2, §9.1): keeps the
+    /// stored pages, and their `pageId`s, when their count and sizes (as
+    /// exact `f64`s) equal those of `pages`, and replaces them otherwise.
+    /// True when it replaced. False, and nothing changes, if the document
+    /// is not there or the envelope is not visible. Every row must name
+    /// `document_id`, the pages must be numbered 1 to n in order with
+    /// distinct `pageId`s, and there must be at least one (else a `Db`
+    /// error before any write). A row that clashes with a stored one is an
+    /// error, never skipped.
+    async fn keep_or_replace_pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        pages: &[PageRow],
+    ) -> Result<bool, StoreError>;
+    /// Stores the page list a read derived from `opened_blob` (spec §8.2),
+    /// only if that blob is still the document's current one (its working
+    /// copy, else its original) and the document has no page yet: one
+    /// conditional insert, `ON CONFLICT DO NOTHING`, with no version change
+    /// and no audit event. On PostgreSQL its condition locks the document
+    /// row (`FOR SHARE`). The list has the shape `keep_or_replace_pages`
+    /// asks for. [`InsertPages::Inserted`] only when every row was stored;
+    /// when none was (the condition was false, or on PostgreSQL the
+    /// primary key stopped each row of a list committed meanwhile), a
+    /// second statement tells [`InsertPages::ListExists`] from
+    /// [`InsertPages::BlobNotCurrent`]. Some rows but not all (a list mixed
+    /// with one committed meanwhile) is a `Db` error: the caller rolls
+    /// back, and no list is stored in part.
+    async fn insert_pages_if_none(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        opened_blob: BlobId,
+        pages: &[PageRow],
+    ) -> Result<InsertPages, StoreError>;
+    /// Deletes the document's page list; call it after the `UPDATE` of the
+    /// document row. Returns how many pages it deleted.
+    async fn delete_pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<u64, StoreError>;
+
+    /// The envelope's tabs that match `filter`, by `seq`.
+    async fn tabs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        filter: &TabFilter,
+    ) -> Result<Vec<TabRow>, StoreError>;
+    /// The recipient's radio group on `document_id` named `group_name`,
+    /// compared byte for byte (SQL `=` under the default collation, never a
+    /// case fold).
+    async fn find_radio_group(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+        group_name: &str,
+        document_id: u32,
+    ) -> Result<Option<TabRow>, StoreError>;
+    /// Inserts the tab with the next `seq` of the envelope, whatever the
+    /// row says. False if the envelope is not visible, or the row names a
+    /// group that is not a radio group of the envelope with the row's
+    /// recipient and document. `Conflict` on a repeated
+    /// `tab_id`. A row of the wrong shape (see [`TabRow`]) is a `Db` error.
+    async fn insert_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab: &TabRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes the document, position, label, value, flags, order and props
+    /// of the tab with the row's `tab_id`; its type, recipient, group,
+    /// origin and `seq` stay. With [`Detach::Yes`] an anchor-placed tab
+    /// becomes `fixed` without a source in the same statement, and when its
+    /// `tab_id` is its source's `source_id`, the source and its other
+    /// placed tabs move to `new_source_id` (spec §6.6). False if there is
+    /// no such tab, the stored tab's type, group or recipient is not the
+    /// row's, or the envelope is not visible.
+    async fn update_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab: &TabRow,
+        detach: Detach,
+    ) -> Result<bool, StoreError>;
+    /// Deletes the tab (a group with its radios). A tab placed from a
+    /// source that leaves no tab placed from it sets the source `deleted`;
+    /// a radio that leaves its group without radios deletes the group too,
+    /// unless a source of the group is still `pending` or `placed`. False
+    /// if there is no such tab or the envelope is not visible.
+    async fn delete_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+    ) -> Result<bool, StoreError>;
+    /// Deletes the placed tabs `placed` names (see [`Placed`]) and returns
+    /// how many.
+    async fn delete_placed_tabs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        placed: Placed,
+    ) -> Result<u64, StoreError>;
+
+    /// The envelope's anchor sources, by source ID.
+    async fn anchor_sources(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<AnchorSourceRow>, StoreError>;
+    /// False if the envelope is not visible, or the row names a group that
+    /// is not a radio group of the envelope. `Conflict` on a repeated
+    /// source ID.
+    async fn insert_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes the sent fields (not the anchor) of the `pending` source
+    /// `source_id`. False otherwise.
+    async fn update_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    /// Sets the `pending` source `source_id` `deleted`; for an anchored
+    /// radio, its group goes as `delete_tab` of its last radio would take
+    /// it. False if there is no such pending source.
+    async fn delete_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+    ) -> Result<bool, StoreError>;
+    /// Sets the source's state. A `deleted` source stays deleted: false.
+    async fn set_anchor_source_state(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        state: SourceState,
+    ) -> Result<bool, StoreError>;
+
+    /// First locks the document row (`FOR UPDATE` on PostgreSQL), then
+    /// deletes, in this order, the document's `page_image` rows, their
+    /// image `blob` rows, and for [`Derived::All`] the working copy's
+    /// column and `blob` row. Returns their metas (images, then the working
+    /// copy) for the caller to delete after the commit. Call it before any
+    /// write that deletes the document's blob or working copy. Nothing if
+    /// there is no such document or the envelope is not visible.
+    async fn take_derived_blobs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        derived: Derived,
+    ) -> Result<Vec<BlobMeta>, StoreError>;
+    /// The cached image of `page` of `rendered_blob` at `width` pixels.
+    async fn page_image(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        rendered_blob: BlobId,
+        page: u32,
+        width: u32,
+    ) -> Result<Option<PageImageRow>, StoreError>;
+    /// One conditional insert, `ON CONFLICT DO NOTHING`: only if the
+    /// row's `rendered_blob_id` is the document's current blob (its
+    /// condition locks the document row `FOR SHARE` on PostgreSQL) and its
+    /// `blob_id` is a blob of the account other than the document's
+    /// original and working copy. Insert the image's `blob` row before it;
+    /// on false, roll back.
+    async fn insert_page_image_if_current(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        image: &PageImageRow,
+    ) -> Result<bool, StoreError>;
+
     /// Purges the draft `envelope` of the account deleted at `deleted_at`
     /// (the purge job's payload), if it is due. In this transaction it reads
     /// the blob metas of the envelope's documents, then runs one conditional
@@ -647,8 +921,11 @@ pub trait Tx: ConnectTx + SigningTx {
     /// locks a child first may deadlock with a purge, and PostgreSQL then
     /// aborts one of the two (40P01), which changes nothing. If it deleted the
     /// envelope, its children went with it (cascade) and the documents'
-    /// `blob` rows are deleted too: `Purged` with their metas, for the
-    /// caller to delete the objects after the commit. Otherwise nothing
+    /// `blob` rows are deleted too, with those of their working copies and
+    /// cached page images, read after the documents' lock: `Purged` with
+    /// their metas (the documents' by document ID, then the working copies',
+    /// then the images'), for the caller to delete the objects after the
+    /// commit. Otherwise nothing
     /// changes: `NotDue` or `Gone` (see [`Purge`]). Audit events are never
     /// deleted.
     async fn purge_draft(

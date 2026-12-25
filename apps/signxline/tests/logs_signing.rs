@@ -19,6 +19,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use common::render_setup;
 use common::rest::{Rest, rest};
 use eml::Eml;
 use serde_json::{Value, json};
@@ -183,7 +184,7 @@ async fn the_way_in_logs_no_secret() {
     assert_eq!(mails.len(), 3);
     let tokens: Vec<_> = mails.iter().map(|mail| link_token(mail)).collect();
 
-    let http = router(e.app.clone());
+    let http = router(e.app.clone(), &render_setup());
     let view = view(&e, code).await;
     let sessions = "/signing/api/sessions";
     let mut secrets = Vec::new();

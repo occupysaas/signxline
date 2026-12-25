@@ -283,6 +283,9 @@ async fn lose_the_lease(e: &Rest, slow: &Slow, gate: &Arc<Gate>, answer: &'stati
         store: gate.clone(),
         blobs: e.app.blobs.clone(),
         keys: e.app.keys.clone(),
+        render_exe: e.app.render_exe.clone(),
+        build: e.app.build.clone(),
+        build_from: e.app.build_from.clone(),
     });
     let stop = CancellationToken::new();
     let pool = WorkerPool::new(app.clone(), mail_handlers(&app).unwrap(), 1);

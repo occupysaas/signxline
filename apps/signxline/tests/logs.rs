@@ -407,7 +407,7 @@ async fn full_flow_logs_no_secret() {
 
     // The full API router, as `serve` runs it, from one client address.
     let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
-    let http = router(app.clone()).layer(MockConnectInfo(peer));
+    let http = router(app.clone(), &common::render_setup()).layer(MockConnectInfo(peer));
 
     // The authorization request, with PKCE.
     let verifier = random::token().expose().to_owned();

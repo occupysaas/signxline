@@ -35,8 +35,8 @@ this page too.
 | `…/recipients/{rid}/tabs`, `…/documents/{docId}/tabs` | 1.4b | brief | |
 | `…/documents`, `…/documents/{docId}` | 1.3 | brief | |
 | `…/documents/combined`, `archive`, `certificate`, and `certificate=true` | 1.6 | brief | 1.3 answers "not in this release" until then |
-| `…/pages`, `…/pages/{n}/page_image` | 1.4b | brief | 1.4a renders the pixels |
-| `GET …/form_data` | 1.4b | proposed | 1.5 saves the values signers enter |
+| `…/pages`, `…/pages/{n}/page_image` | 1.4b | brief | 1.4a renders the pixels. 1.4b sends PNG only; WebP moves to 1.5, as the maintainer agreed on #6 (2026-12-24) |
+| `GET …/form_data` | 1.4b | spec | 1.5 saves the values signers enter. The maintainer gave it to 1.4b on #6 (2026-12-24) |
 | `…/custom_fields` | 1.3 | brief | |
 | `POST …/views/recipient` | 1.5 | brief | |
 | `/folders`, `/folders/{folderId}` | 1.3 | brief | |
@@ -52,13 +52,13 @@ this page too.
 | Reaching `delivered` and `declined`, and the `completed` of signers and certified deliveries (§6.1) | 1.5 | spec | |
 | Reaching the envelope's `completed`, and with it that of carbon copies (§6.1, §10) | 1.6 | spec | |
 | Correction after the send: recipients, void, resend (§6.1) | 1.3 | spec | |
-| Correction after the send: tabs of recipients who haven't acted (§6.1) | 1.4b | proposed | |
+| Correction after the send: tabs of recipients who haven't acted (§6.1) | 1.4b | spec | Only recipients still `created` (D-0145) |
 | Recycle bin, for drafts and for sent and completed envelopes (§6.1) | 1.3 | brief | |
 | Purge of deleted drafts (§6.1) | 1.3 | spec | |
 | Preparation: the hook, called on every send (§6.2) | 1.3 | spec | |
 | Preparation: page sizes, text and anchors; the `prepare_envelope` job for drafts and `preparation_error` (§6.2) | 1.4b | spec | 1.3 enforces the 30 s budget; 1.7 adds conversion and its extra time |
 | Preparation: converting documents before the other steps (§6.2, §7) | 1.7 | spec | See [anchors](#proposed-owners) |
-| Anchors on converted documents (§6.2, §8) | later of 1.4b and 1.7 | proposed | |
+| Anchors on converted documents (§6.2, §8) | 1.4b | spec | 1.7 merged first, so 1.4b connects the two steps |
 | Conversion of HTML, Word and Excel (§2.3, §7) | 1.7 | brief | |
 | Conversion of `txt`, `rtf`, `odt`, `pptx`, `png` and `jpg` (§2.3, §7) | 1.7 | spec | |
 | Opening PDFs, refusing encrypted and corrupt ones (§7) | 1.4b | spec | 1.4a has the checks; 1.4b returns the documented error |
@@ -67,14 +67,15 @@ this page too.
 | `transformPdfFields` (§7) | 1.4b | brief | 1.3 stores the flag; 1.4a reads and removes the fields |
 | `numericalTabs` and `localePolicy` (§8) | 1.4b | section | 1.5 applies the same rules to what a signer types |
 | Dates in `dateSignedTabs` (§8) | 1.6 | section | |
-| `envelopeIdStamping` (§2.3, §8) | 1.6 | spec | 1.4a draws the text; 1.4b accepts the field |
+| `envelopeIdStamping` (§2.3, §8) | 1.6 | spec | 1.4a draws the text; 1.4b stores and answers the field and checks that the stamp fits (D-0149) |
 | `accessCode` (§2.3, §9.1) | 1.3 | spec | 1.5 asks for it, limits attempts and locks the recipient |
 | `emailNotification` (§2.3) | 1.3 | spec | 1.5 uses it in the email |
 | `eventNotification` (§2.3, §11) | 1.7 | brief | |
 | Ignored and refused request fields, D-0005 (§2.3) | 1.3 | spec | Each later plan takes its own fields off the list |
 | Tables `envelope`, `document`, `recipient`, `custom_field`, `audit_event` (§4) | 1.3 | spec | 1.4b adds the page columns, 1.5 the signing columns |
-| `document.pdf_blob`, the working copy (§4, §7) | 1.4b | proposed | 1.7 fills it for converted documents |
-| Tables `tab` (1.4b), `adopted_signature` (1.5), `connect_config`, `hmac_key` and `connect_delivery` (1.7) (§4) | as named | proposed | |
+| `document.pdf_blob`, the working copy (§4, §7) | 1.4b | spec | 1.7 fills it for converted documents. 1.4b writes one only for a transformed document (D-0147) |
+| Table `tab` (§4) | 1.4b | spec | |
+| Tables `adopted_signature` (1.5), `connect_config`, `hmac_key` and `connect_delivery` (1.7) (§4) | as named | proposed | |
 
 ## Audit trail, signing, completion, Connect and email (§9 to §12)
 
@@ -99,7 +100,7 @@ this page too.
 | SSRF guard (§11) | 1.7 | section | |
 | Connect events for changes made by 1.5 and 1.6 (§11) | 1.7 | section | See [Connect events](#proposed-owners) |
 | The event `recipient-authenticationfailed` (§11) | later of 1.5 and 1.7 | proposed | |
-| Tabs in Connect payloads (§11) | later of 1.4b and 1.7 | proposed | |
+| Tabs in Connect payloads (§11) | 1.4b | spec | 1.7 merged first, so 1.4b adds them (D-0145) |
 | Signed documents and the certificate in Connect payloads (§11) | later of 1.6 and 1.7 | proposed | |
 
 ## Foundation, security and testing (§3 to §5, §13 to §15)
@@ -109,7 +110,8 @@ this page too.
 | Server roles, job queue, stores, blobs, encryption (§3, §4, §14) | 1.1 | brief | |
 | Health, readiness, metrics (§14) | 1.1 | brief | |
 | JSON logs and log redaction (§13, §14) | 1.1 | spec | Each plan redacts its own secrets |
-| Metrics for render times (1.4b) and Connect deliveries (1.7) (§14) | as named | proposed | |
+| Metrics for render times (§14) | 1.4b | spec | |
+| Metrics for Connect deliveries (§14) | 1.7 | proposed | |
 | `seed`: accounts, users, memberships (§5.4) | 1.1 | brief | |
 | `seed`: integration keys and consent (§5.4) | 1.2 | spec | |
 | `seed`: Connect configurations (§5.4) | 1.7 | spec | |
@@ -134,11 +136,13 @@ this page too.
 ## Proposed owners
 
 - **Form data:** the operation reads tabs, so it fits the plan that adds them.
-  Conformance scenario 9 (§1.1) needs it.
+  Conformance scenario 9 (§1.1) needs it. The maintainer gave it to 1.4b on
+  #6 (2026-12-24), so its row is no longer proposed.
 - **Anchors on converted documents:** 1.4b and 1.7 both need Plan 1.3 but not
   each other, so either can merge first. Anchors can only be found after
   conversion. The one that merges second connects the two steps and tests an
-  anchor in an HTML and a Word document (scenario 2).
+  anchor in an HTML and a Word document (scenario 2). 1.7 merged first, so
+  1.4b does it, and adds the tabs to Connect messages as well.
 - **The signer's copy:** it shows the values already entered, which takes the
   flattening of 1.6. The 1.5 brief lists §9, so this moves it from 1.5 to 1.6.
 - **`completed` and `downloaded` audit events:** the same move, because 1.6

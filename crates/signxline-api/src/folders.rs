@@ -41,7 +41,7 @@ use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{Action, Folder, apply};
-use signxline_store::{EnvelopeFilter, EnvelopeRow};
+use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
 use crate::envelopes::{
@@ -347,6 +347,7 @@ async fn check_moves(
             recipients: Vec::new(),
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            prep: EnvelopePrepRow::default(),
             session: None,
             signing_values: Vec::new(),
             adopted: Vec::new(),

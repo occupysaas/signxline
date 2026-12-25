@@ -24,6 +24,9 @@ url = { workspace = true, features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
+# The in-process renderer of the REST tests' environment.
+png.workspace = true
+signxline-pdf.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 # The environment of the REST tests, which these use too.

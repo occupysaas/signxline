@@ -13,8 +13,9 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::task::JoinError;
 
-/// Every code an [`ApiError`] answers with (spec §7.2): the nineteen the
-/// public pages list, then signxline's own nine (D-0006).
+/// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
+/// §11.2): the twenty-one the public pages list, the one a public DocuSign
+/// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
     "ENVELOPE_DOES_NOT_EXIST",
@@ -36,7 +37,12 @@ pub const ALL_CODES: &[&str] = &[
     "USER_AUTHENTICATION_FAILED",
     "USER_LACKS_PERMISSIONS",
     "RESOURCE_NOT_FOUND",
-    // signxline's own (D-0006).
+    "ANCHOR_TAG_PROCESSING_FAILURE",
+    "PAGE_IMAGE_NOT_FOUND",
+    // Shown by a public DocuSign repository (Plan 1.4b spec §6.4, §11.2).
+    "ANCHOR_TAB_STRING_NOT_FOUND",
+    // signxline's own (D-0006; Plan 1.4b spec §11.2).
+    "TAB_DOES_NOT_EXIST",
     "INVALID_REQUEST_BODY",
     "VOIDED_REASON_REQUIRED",
     "DUPLICATE_DOCUMENT_ID",
@@ -132,6 +138,22 @@ pub enum ApiError {
     /// `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field or the option
     /// (D-0005).
     NotImplementedInThisRelease { field: &'static str },
+    /// `ANCHOR_TAG_PROCESSING_FAILURE`: the anchor search of the document
+    /// failed or passed a limit (Plan 1.4b spec §6.4).
+    AnchorTagProcessingFailure { document_id: u32 },
+    /// `PAGE_IMAGE_NOT_FOUND`: no such page, or its render failed (Plan 1.4b
+    /// spec §8.1).
+    PageImageNotFound,
+    /// `ANCHOR_TAB_STRING_NOT_FOUND`: an anchor with no match, naming the
+    /// first document only, never the anchor string (Plan 1.4b spec §6.4).
+    AnchorTabStringNotFound { document_id: u32 },
+    /// `TAB_DOES_NOT_EXIST`: `path` is the item's path in the request
+    /// (`textTabs[2]`), never a `tabId` or `groupName` it sent (Plan 1.4b
+    /// spec §11.2).
+    TabDoesNotExist { path: String },
+    /// `INVALID_REQUEST_PARAMETER`, naming the field's path in the request
+    /// (`radioGroupTabs[0].value`), never its value (Plan 1.4b spec §5.3).
+    InvalidParameterAt { path: String },
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -186,6 +208,11 @@ impl ApiError {
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
             ApiError::RequestTooLarge => "REQUEST_TOO_LARGE",
             ApiError::NotImplementedInThisRelease { .. } => "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+            ApiError::AnchorTagProcessingFailure { .. } => "ANCHOR_TAG_PROCESSING_FAILURE",
+            ApiError::PageImageNotFound => "PAGE_IMAGE_NOT_FOUND",
+            ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
+            ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
+            ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::Internal => INTERNAL_CODE,
         }
     }
@@ -224,7 +251,12 @@ impl ApiError {
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
-            | ApiError::NotImplementedInThisRelease { .. } => StatusCode::BAD_REQUEST,
+            | ApiError::NotImplementedInThisRelease { .. }
+            | ApiError::AnchorTagProcessingFailure { .. }
+            | ApiError::PageImageNotFound
+            | ApiError::AnchorTabStringNotFound { .. }
+            | ApiError::TabDoesNotExist { .. }
+            | ApiError::InvalidParameterAt { .. } => StatusCode::BAD_REQUEST,
         }
     }
 
@@ -320,6 +352,19 @@ impl ApiError {
             }
             ApiError::NotImplementedInThisRelease { field } => {
                 format!("This release does not implement: {field}")
+            }
+            ApiError::AnchorTagProcessingFailure { document_id } => {
+                format!("The text of document {document_id} could not be searched for anchors.")
+            }
+            ApiError::PageImageNotFound => "The page image was not found.".to_owned(),
+            ApiError::AnchorTabStringNotFound { document_id } => {
+                format!("An anchor string was not found, from document {document_id} on.")
+            }
+            ApiError::TabDoesNotExist { path } => {
+                format!("The recipient does not hold this tab: {path}")
+            }
+            ApiError::InvalidParameterAt { path } => {
+                format!("A request parameter is missing or not valid: {path}")
             }
             ApiError::Internal => "The server could not complete the request.".to_owned(),
         }

@@ -57,7 +57,9 @@ impl Message<'_> {
     /// If it is still larger, the summary goes too, and
     /// `data.summaryOmitted` says so (D-0175). The flags are set too when a
     /// receiver began to ask for either after the event, whose snapshot then
-    /// lacks it.
+    /// lacks it. A receiver that asked for `tabs` and gets a summary without
+    /// them (stored without, because they did not fit, D-0145) gets
+    /// `data.tabsOmitted`; never beside `summaryOmitted`.
     pub fn body(
         &self,
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
@@ -67,22 +69,29 @@ impl Message<'_> {
         let wanted = self.settings.wants_documents();
         let listed = summary.is_some_and(|s| s.get("envelopeDocuments").is_some());
         let fits = |body: &Vec<u8>| body.len() as u64 <= max;
+        let tabs_omitted: &[&str] =
+            if self.settings.wants("tabs") && summary.is_some_and(lacks_tabs) {
+                &["tabsOmitted"]
+            } else {
+                &[]
+            };
         if wanted && listed && documents.is_some() {
-            let body = self.build(summary, documents, &[])?;
+            let body = self.build(summary, documents, tabs_omitted)?;
             if fits(&body) {
                 return Ok(body);
             }
         }
-        let omitted: &[&str] = if wanted { &["documentsOmitted"] } else { &[] };
+        let documents_omitted: &[&str] = if wanted { &["documentsOmitted"] } else { &[] };
         if summary.is_some() {
-            let body = self.build(summary, None, omitted)?;
+            let omitted = [documents_omitted, tabs_omitted].concat();
+            let body = self.build(summary, None, &omitted)?;
             if fits(&body) {
                 return Ok(body);
             }
         } else if !self.settings.wants_summary() {
-            return self.build(None, None, omitted);
+            return self.build(None, None, documents_omitted);
         }
-        let omitted = [omitted, &["summaryOmitted"]].concat();
+        let omitted = [documents_omitted, &["summaryOmitted"]].concat();
         self.build(None, None, &omitted)
     }
 
@@ -150,6 +159,9 @@ impl Message<'_> {
                 summary.remove(part);
             }
         }
+        if !settings.wants("tabs") {
+            remove_tabs(&mut summary);
+        }
         if let Some(documents) = documents
             && let Some(Value::Array(items)) = summary.get_mut("envelopeDocuments")
         {
@@ -161,5 +173,35 @@ impl Message<'_> {
             }
         }
         summary
+    }
+}
+
+/// Removes `tabs` from every recipient of every list in the summary's
+/// `recipients`, for a receiver that did not ask for them, or a snapshot that
+/// would not fit with them (D-0145).
+pub fn remove_tabs(summary: &mut Map<String, Value>) {
+    if let Some(Value::Object(recipients)) = summary.get_mut("recipients") {
+        for list in recipients.values_mut() {
+            if let Value::Array(items) = list {
+                for item in items {
+                    if let Value::Object(item) = item {
+                        item.remove("tabs");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a receiver that asked for `tabs` misses them in this snapshot: it
+/// has no `recipients`, or a signer without `tabs`. A snapshot stored with
+/// tabs gives every signer a `tabs` object, so no marker is needed.
+fn lacks_tabs(summary: &Value) -> bool {
+    match summary.get("recipients") {
+        None => true,
+        Some(recipients) => recipients
+            .get("signers")
+            .and_then(Value::as_array)
+            .is_some_and(|signers| signers.iter().any(|s| s.get("tabs").is_none())),
     }
 }

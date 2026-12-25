@@ -139,7 +139,9 @@ impl Running {
 async fn start_app(dir: &Path, tls: Option<TlsConfig>) -> Running {
     let mut config = common::config(dir);
     config.server.tls = tls;
-    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = Arc::new(app);
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = api.local_addr().unwrap();
@@ -232,7 +234,9 @@ async fn serve_refuses_unreadable_cert() {
         std::fs::create_dir(&case).unwrap();
         let mut config = common::config(&case);
         config.server.tls = Some(tls);
-        let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+        let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+        common::set_render_for_tests(&mut app);
+        let app = Arc::new(app);
         for role in [ServeRole::All, ServeRole::Api] {
             let err = signxline::server::serve(
                 app.clone(),
@@ -763,11 +767,11 @@ async fn bad_handshake_keeps_serving() {
 #[tokio::test]
 async fn plain_listener_off_loopback_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let app = Arc::new(
-        bootstrap(common::config(dir.path()), Boot::Migrate)
-            .await
-            .unwrap(),
-    );
+    let mut app = bootstrap(common::config(dir.path()), Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = Arc::new(app);
     let api = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let err = signxline::server::serve_with_listeners(

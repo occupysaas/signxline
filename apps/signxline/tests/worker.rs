@@ -1,5 +1,6 @@
 //! The worker pool: claims, runs, retries and graceful shutdown; the
-//! scheduled jobs and the jobs of the recycle bin and the blob store.
+//! scheduled jobs and the jobs of the recycle bin and the blob store; the
+//! prepare job of a draft under `serve`.
 
 mod common;
 
@@ -10,8 +11,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use signxline::App;
 use signxline::worker::{
-    CLEANUP_KIND, CONNECT_CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PURGE_KIND,
-    PurgeHandler, REPAIR_KIND, SWEEP_KIND, SweepHandler, WorkerPool, enqueue_cleanup,
+    CLEANUP_KIND, CONNECT_CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PREPARE_KIND,
+    PURGE_KIND, PurgeHandler, REPAIR_KIND, SWEEP_KIND, SweepHandler, WorkerPool, enqueue_cleanup,
     enqueue_sweep, handlers, next_cleanup_hour, next_period, next_sweep_day,
 };
 use signxline_core::envelope::{EnvelopeStatus, Folder};
@@ -608,4 +609,144 @@ async fn pool_runs_purge_and_sweep() {
     assert!(blob_row.is_none());
     assert!(!document_object.exists());
     assert!(!orphan_object.exists());
+}
+
+/// `serve` with the worker role runs the prepare job on the API's state
+/// (Plan 1.4b Task 10): a queued draft is prepared by the real render pool,
+/// which starts the `signxline` binary, under the build `test-build-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_runs_prepare_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let now = whole_millis(OffsetDateTime::now_utc());
+    let account = Account {
+        id: AccountId::new(),
+        name: "Account".to_owned(),
+        wrapped_key: app.keys.new_account_key().1,
+        settings: serde_json::json!({}),
+        created_at: now,
+    };
+    let user = User {
+        id: UserId::new(),
+        email: "sender@example.test".to_owned(),
+        name: "Sender".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: now,
+    };
+    let viewer = Viewer {
+        user: user.id,
+        admin: false,
+    };
+    let content = common::pdf_noting("prepared by the job");
+    let meta = app
+        .blobs
+        .put(&account, "application/pdf", &content)
+        .await
+        .unwrap();
+    let envelope = EnvelopeRow {
+        id: EnvelopeId::new(),
+        account_id: account.id,
+        sender_user_id: user.id,
+        status: EnvelopeStatus::Created,
+        version: 1,
+        folder: Folder::Draft,
+        deleted_at: None,
+        created_at: now,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+        voided_at: None,
+        last_status_at: now,
+        email_subject: String::new(),
+        email_blurb: String::new(),
+        current_routing_order: None,
+        voided_reason: None,
+        purge_state: "unpurged".to_owned(),
+        transform_pdf_fields: false,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.upsert_account(&account).await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    tx.upsert_membership(&Membership {
+        user_id: user.id,
+        account_id: account.id,
+        is_default: true,
+        role: Role::Sender,
+    })
+    .await
+    .unwrap();
+    tx.insert_envelope(account.id, &envelope).await.unwrap();
+    tx.insert_blob_meta(&meta).await.unwrap();
+    let document = DocumentRow {
+        envelope_id: envelope.id,
+        document_id: 1,
+        order: 1,
+        name: "doc1.pdf".to_owned(),
+        file_extension: "pdf".to_owned(),
+        blob_id: meta.id,
+        size: meta.size,
+        sha256: meta.sha256,
+        source: None,
+    };
+    assert!(
+        tx.insert_document(account.id, &viewer, envelope.id, &document)
+            .await
+            .unwrap()
+    );
+    let job_id = tx
+        .enqueue_job(NewJob {
+            kind: PREPARE_KIND.to_owned(),
+            payload: serde_json::json!({
+                "accountId": account.id.to_string(),
+                "envelopeId": envelope.id.to_string(),
+                "senderUserId": user.id.to_string(),
+                "version": 1,
+            }),
+            ..NewJob::default()
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let token = CancellationToken::new();
+    let run = tokio::spawn(signxline::server::serve(
+        app.clone(),
+        signxline::ServeRole::Worker,
+        handlers(&app.config.api),
+        token.clone(),
+    ));
+    // The render worker starts on the first request: up to a minute, and
+    // the first try that fails ends the wait with its error.
+    let mut job = app.store.get_job(job_id).await.unwrap().unwrap();
+    for _ in 0..600 {
+        if job.status == JobStatus::Done || job.last_error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        job = app.store.get_job(job_id).await.unwrap().unwrap();
+    }
+    token.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
+
+    let mut tx = app.store.begin().await.unwrap();
+    let preps = tx
+        .document_preps(account.id, &viewer, envelope.id)
+        .await
+        .unwrap();
+    let pages = tx.pages(account.id, &viewer, envelope.id, 1).await.unwrap();
+    let row = tx
+        .get_envelope(account.id, envelope.id, &viewer)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(preps[0].prepared_build.as_deref(), Some(common::TEST_BUILD));
+    assert_eq!(preps[0].page_count, Some(1));
+    let sizes: Vec<(u32, f64, f64)> = pages.iter().map(|p| (p.page, p.width, p.height)).collect();
+    assert_eq!(sizes, vec![(1, 612.0, 792.0)]);
+    assert_eq!(row.version, 2);
+    assert_eq!(row.status, EnvelopeStatus::Created);
 }

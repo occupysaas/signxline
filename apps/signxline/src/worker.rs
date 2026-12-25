@@ -17,7 +17,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use signxline_api::entry;
 use signxline_api::jobs::{self, JobFailure};
-use signxline_api::{ApiConfig, ApiError};
+use signxline_api::{ApiConfig, ApiError, ApiState};
 use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease};
 use signxline_core::JobId;
 use signxline_mail::Mailer;
@@ -53,6 +53,9 @@ const CLEANUP_DELAY: Duration = Duration::from_secs(60);
 /// The job kinds of the purge of a deleted draft and of the daily blob sweep
 /// (Plan 1.3 spec §8.3, §8.5).
 pub use signxline_api::jobs::{PURGE_KIND, SWEEP_KIND};
+
+/// The job kind of the preparation of a draft (Plan 1.4b spec §9.1).
+pub use signxline_api::jobs::PREPARE_KIND;
 
 /// How long after the start of each UTC day the pool enqueues the sweep of
 /// the day after it.
@@ -301,6 +304,23 @@ impl JobHandler for PurgeHandler {
         )
         .await
         .map_err(job_error)
+    }
+}
+
+/// Runs [`signxline_api::jobs::prepare_job`] on the job's payload: prepares
+/// a draft's documents ahead of its send (Plan 1.4b spec §9.1). It needs the
+/// API's state (its preparer, blob store and build), so `serve` adds it to
+/// the first pool with the state the API runs on ([`handlers`] has no state).
+pub struct PrepareHandler {
+    pub state: Arc<ApiState>,
+}
+
+#[async_trait]
+impl JobHandler for PrepareHandler {
+    async fn run(&self, _app: &App, job: &Job) -> Result<(), JobError> {
+        jobs::prepare_job(&self.state, &job.payload)
+            .await
+            .map_err(job_error)
     }
 }
 

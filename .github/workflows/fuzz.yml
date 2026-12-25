@@ -1,8 +1,8 @@
 name: Fuzz
 # Fuzzes signxline-pdf: one minute per target on pull requests that touch the
-# crate or this file, 15 minutes per target once a week. The nightly toolchain
-# is used in this workflow only. Runs on pull_request, so fork PRs get a
-# read-only token and no secrets.
+# crate or this file, 15 minutes per target once a week, shared by two jobs.
+# The nightly toolchain is used in this workflow only. Runs on pull_request,
+# so fork PRs get a read-only token and no secrets.
 
 on:
   pull_request:
@@ -30,6 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         target: [read, anchor, rewrite]
+        # Each job searches from another random start.
+        part: ${{ fromJSON(github.event_name == 'schedule' && '[1, 2]' || '[1]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,7 +53,7 @@ jobs:
         id: time
         run: |
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            echo "seconds=900" >> "$GITHUB_OUTPUT"
+            echo "seconds=450" >> "$GITHUB_OUTPUT"
           else
             echo "seconds=60" >> "$GITHUB_OUTPUT"
           fi

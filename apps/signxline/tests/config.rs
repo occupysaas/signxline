@@ -5,9 +5,9 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, SigningConfig,
-    TlsConfig, check_mail_config, check_serve_config, dev_http, email_config, load_config,
-    signing_config,
+    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, RenderConfig,
+    SigningConfig, TlsConfig, check_mail_config, check_render, check_serve_config, dev_http,
+    email_config, load_config, signing_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -537,6 +537,95 @@ fn api_section_loads() {
         jail.create_file("bad.yaml", "api:\n  document_max_byte: 1000\n")?;
         let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
         assert!(err.to_string().contains("document_max_byte"), "{err}");
+        Ok(())
+    });
+}
+
+/// Without a `render` section: the defaults of Plan 1.4b spec §10.4, which
+/// `check_render` accepts. A section that sets one key keeps the others.
+#[test]
+fn render_defaults() {
+    Jail::expect_with(|jail| {
+        jail.create_file("none.yaml", "store:\n  url: sqlite://x.db\n")?;
+        let cfg = load_config(Some("none.yaml".as_ref())).unwrap();
+        let render = cfg.render;
+        assert_eq!(render.send_workers, 2);
+        assert_eq!(render.job_workers, 1);
+        assert_eq!(render.image_workers, 2);
+        assert_eq!(render.memory_mib, 2048);
+        assert_eq!(render.prepare_cpu_secs, 20);
+        assert_eq!(render.prepare_wall_secs, 30);
+        assert_eq!(render.image_cpu_secs, 10);
+        assert_eq!(render.image_wall_secs, 15);
+        assert!(!render.allow_unenforced_memory_limit);
+        assert_eq!(render, RenderConfig::default());
+        check_render(&render).unwrap();
+
+        jail.create_file("c.yaml", "render:\n  memory_mib: 4096\n")?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.render.memory_mib, 4096);
+        assert_eq!(
+            cfg.render,
+            RenderConfig {
+                memory_mib: 4096,
+                ..RenderConfig::default()
+            }
+        );
+        Ok(())
+    });
+}
+
+/// Each key of `render`: the low edge minus one and the high edge plus
+/// one are refused, naming the key; both edges are accepted.
+#[test]
+fn render_ranges_checked() {
+    type Set = fn(&mut RenderConfig, u64);
+    let keys: [(&str, u64, u64, Set); 8] = [
+        ("render.send_workers", 1, 64, |c, v| {
+            c.send_workers = v as u32;
+        }),
+        ("render.job_workers", 1, 64, |c, v| {
+            c.job_workers = v as u32;
+        }),
+        ("render.image_workers", 1, 64, |c, v| {
+            c.image_workers = v as u32;
+        }),
+        ("render.memory_mib", 256, 65_536, |c, v| c.memory_mib = v),
+        ("render.prepare_cpu_secs", 1, 600, |c, v| {
+            c.prepare_cpu_secs = v;
+        }),
+        ("render.prepare_wall_secs", 1, 600, |c, v| {
+            c.prepare_wall_secs = v;
+        }),
+        ("render.image_cpu_secs", 1, 600, |c, v| c.image_cpu_secs = v),
+        ("render.image_wall_secs", 1, 600, |c, v| {
+            c.image_wall_secs = v;
+        }),
+    ];
+    let defaults = RenderConfig::default();
+    check_render(&defaults).unwrap();
+    for (key, low, high, set) in keys {
+        for bad in [low - 1, high + 1] {
+            let mut c = defaults;
+            set(&mut c, bad);
+            let err = check_render(&c).expect_err("out of range").to_string();
+            assert!(err.contains(key), "{key} = {bad}: {err}");
+            assert!(err.contains(&format!("{low} to {high}")), "{err}");
+        }
+        for good in [low, high] {
+            let mut c = defaults;
+            set(&mut c, good);
+            check_render(&c).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn render_unknown_key_errors() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "render:\n  send_worker: 3\n")?;
+        let err = load_config(Some("c.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("send_worker"), "{err}");
         Ok(())
     });
 }

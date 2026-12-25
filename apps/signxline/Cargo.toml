@@ -17,17 +17,20 @@ hyper.workspace = true
 hyper-util.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+png.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+sha2.workspace = true
 signxline-api.workspace = true
 signxline-connect.workspace = true
 signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-mail.workspace = true
 signxline-oauth.workspace = true
+signxline-pdf.workspace = true
 signxline-signing.workspace = true
 signxline-store.workspace = true
 thiserror.workspace = true
@@ -38,6 +41,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
