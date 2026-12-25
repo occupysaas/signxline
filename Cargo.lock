@@ -3469,6 +3469,7 @@ dependencies = [
  "signxline-core",
  "signxline-fonts",
  "thiserror",
+ "weezl 0.2.1",
 ]
 
 [[package]]

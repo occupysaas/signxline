@@ -60,6 +60,8 @@ applied. Page numbers start at 1.
 - `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are removed from all resources. Page
   images don't use them, but other viewers do, and could show something else. Colours of
   a colour-managed document may shift slightly.
+  Content or an image that uses one of the three by its name is `CannotRewrite`, since
+  viewers would show different colours then.
 - Page images show an annotation with whatever state the content of the page leaves,
   such as a clip or an open layer. A page that leaves one, and has annotations with
   an appearance, is `CannotRewrite`.
@@ -68,12 +70,22 @@ applied. Page numbers start at 1.
   back a state that it didn't save, or leaves a layer, a text or a clip open. A file
   that has such a one anywhere is `CannotRewrite`, whether a page uses it or not, since
   viewers don't agree on that either. That holds for `draw` and `stamp_all_pages` too.
-  All of this content together may take 128 MB when it is decoded (`TooComplex`).
+  All of this content together may take 128 MB when it is decoded (`TooComplex`), and
+  the content of all pages the same.
 - All content, that of pages too, has to be written by the letter of the standard where
-  viewers would find different operators otherwise: `-EMC` or `5f` is `CannotRewrite`,
-  and so is an operator that the standard doesn't have. An inline image has to be
-  complete, and one that starts with JPEG or LZW compression is refused. So is
-  content whose compressed data stops before its end.
+  viewers would find different operators otherwise. `-EMC` or `5f` is `CannotRewrite`,
+  and so is an operator that the standard doesn't have, or one with too few operands or
+  operands of the wrong kind. Compressed data has to say where it ends.
+- An inline image is accepted if all viewers surely find the same end: its size has to
+  follow from its own entries, and its data has to give exactly that many bytes and say
+  where it ends. These are `CannotRewrite`:
+  - one that has an entry twice, or by both its short and its long name
+  - one with JPEG compression, or with a colour space that is named in the resources
+  - `EI` and white space inside the data
+  - fax data in the content that isn't Group 4 with the mark at its end
+  - one inside a layer, one drawn more than 100,000 points large or far away, and one in a
+    form or a glyph that has marked content too: Ghostscript can take the data for
+    operators there
 
 So flatten a document before anybody looks at it, and render the page images from the
 result. Then `draw` completes the very file that signers saw.
@@ -113,10 +125,20 @@ document, so they can be logged.
 
 Run this crate in a separate process with limits on memory and time when the
 files aren't trusted. A panic in a dependency is returned as an error. A
-stack overflow, an endless loop or running out of memory can't be caught. The
-limits above bound the results, not the work or the memory: a compressed stream
-is decoded in full before its size is counted, so a small file can need far more
-memory than any limit.
+stack overflow, an endless loop or running out of memory can't be caught.
+
+`flatten`, `draw` and `stamp_all_pages` count the bytes of all content that they read,
+each step of a decoding, before they keep them: 128 MB for pages and 128 MB for what
+pages draw. Pages that share content count it each. The limit was chosen by measuring.
+A file of 330 KB that holds 132 MB of the slowest content that was found, many tiny
+inline images, took 12 s to draw on, and 132 MB of other content 2 to 7 s. That is an
+example, not a promise: a release build on a laptop with an Intel i7-12700H, with a load
+of 3 to 9 from other programs. The largest ordinary document that was found has 63 MB, on
+3,138 pages.
+
+For everything else the limits above bound the results, not the work or the memory: a
+compressed stream is decoded in full before its size is counted, so a small file can need
+far more memory than any limit.
 
 Opening a file can take very long too, even one that isn't damaged. hayro reads
 parts of a file again and again, and the time can grow with the square of the

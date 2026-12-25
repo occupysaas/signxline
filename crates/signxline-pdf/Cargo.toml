@@ -22,3 +22,4 @@ sha2.workspace = true
 signxline-core.workspace = true
 signxline-fonts.workspace = true
 thiserror.workspace = true
+weezl.workspace = true

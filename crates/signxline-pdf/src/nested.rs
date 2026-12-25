@@ -11,10 +11,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hayro_syntax::object as syntax;
 use hayro_syntax::xref::XRef;
-use lopdf::{DecompressError, Dictionary, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Object, ObjectId};
 
 use crate::PdfError;
-use crate::rewrite::{ends_as_it_began, hayro_id, paints, require};
+use crate::filters::{Filter, spend};
+use crate::rewrite::{ends_as_it_began, hayro_id, is_default_space, paints, require};
 
 /// How many bytes may be read and decoded, each step of a decoding counted.
 const MAX_NESTED: usize = 128 * 1024 * 1024;
@@ -30,6 +31,10 @@ enum Use {
     Names,
     Form,
     Annotation,
+    /// The appearances of an annotation: normal, rollover and down.
+    Looks,
+    /// One of `Looks`: content, or a list with content for each state.
+    Look,
     /// A page or a node of the page tree.
     Page,
     /// The content of a page, which `Layer::draw` looks at.
@@ -41,6 +46,7 @@ enum Use {
     Image,
     Fonts,
     Font,
+    Glyphs,
     States,
     State,
     SoftMask,
@@ -57,6 +63,7 @@ impl Use {
             (Use::Nothing, _) => NOTHING,
             (Use::Objects, _) => Use::Object,
             (Use::Fonts, _) => Use::Font,
+            (Use::Glyphs, _) => Use::Content,
             (Use::States, _) => Use::State,
             (Use::Patterns, _) => Use::Pattern,
 
@@ -80,12 +87,19 @@ impl Use {
                 | b"IDS"
                 | b"URLS"
                 | b"AlternatePresentations"
+                | b"XFAImages"
                 | b"Renditions",
             ) => NOTHING,
+
+            // Only a stream is run.
+            (Use::Object | Use::Content, _) => NOTHING,
 
             (Use::Form, b"Fields") => Use::Annotation,
             (Use::Form | Use::Annotation, b"DR") => Use::Resources,
             (Use::Form, b"XFA" | b"CO") => NOTHING,
+            (Use::Annotation, b"AP") => Use::Looks,
+            (Use::Looks, _) => Use::Look,
+            (Use::Look, _) => Use::Content,
             (Use::Annotation, b"Parent" | b"Kids" | b"Popup" | b"IRT") => Use::Annotation,
             (
                 Use::Annotation,
@@ -114,6 +128,7 @@ impl Use {
             (Use::Resources, b"ColorSpace" | b"Shading" | b"Properties" | b"ProcSet") => NOTHING,
 
             (Use::Font, b"DescendantFonts") => Use::Font,
+            (Use::Font, b"CharProcs") => Use::Glyphs,
             (
                 Use::Font,
                 b"Encoding" | b"ToUnicode" | b"FontDescriptor" | b"CIDSystemInfo" | b"CIDToGIDMap"
@@ -136,28 +151,36 @@ impl Use {
         }
     }
 
-    /// The use of an entry of a stream.
-    fn of_stream_entry(self, key: &[u8]) -> Use {
-        match key {
+    /// The uses of an entry of a stream. A viewer can take its dictionary for any other one.
+    /// If that is a list of names, each of them can be the name of content too.
+    fn of_stream_entry(self, key: &[u8]) -> [Use; 2] {
+        let listed = match self {
+            Use::Objects | Use::Looks | Use::Fonts | Use::Glyphs | Use::States | Use::Patterns => {
+                self.of_entry(key)
+            }
+            Use::Unknown => Use::Content,
+            _ => Use::Nothing,
+        };
+        let own = match key {
             b"Length" | b"Filter" | b"DecodeParms" | b"F" | b"FFilter" | b"FDecodeParms"
             | b"OC" | b"OPI" | b"Metadata" | b"PieceInfo" | b"AF" | b"Measure" | b"PtData" => {
                 Use::Nothing
             }
             b"ColorSpace" if self == Use::Image => Use::Nothing,
-            // A viewer can take the dictionary of a stream for any other one.
             _ if self.is_listed() => self.of_entry(key),
             b"Resources" => Use::Resources,
             b"ExtGState" => Use::State,
             b"Group" | b"Shading" | b"Ref" | b"PS" => Use::Nothing,
             _ => Use::Unknown,
-        }
+        };
+        [listed, own]
     }
 
     /// Whether `of_entry` knows entries of it.
     fn is_listed(self) -> bool {
         !matches!(
             self,
-            Use::Unknown | Use::PageContent | Use::Object | Use::Pattern | Use::Content
+            Use::Unknown | Use::PageContent | Use::Object | Use::Look | Use::Pattern | Use::Content
         )
     }
 
@@ -190,6 +213,7 @@ impl Nested {
 /// Checks all content of a file that other content could draw, each stream once. Nothing may
 /// be added to the file before.
 pub(crate) fn check(file: &lopdf::Document, xref: &XRef) -> Result<Nested, PdfError> {
+    require(!file.objects.values().any(names_default_space))?;
     let mut left = MAX_NESTED;
     let mut nested = Nested {
         paints: HashMap::new(),
@@ -204,6 +228,21 @@ pub(crate) fn check(file: &lopdf::Document, xref: &XRef) -> Result<Nested, PdfEr
         require(ends_as_it_began(content, &mut left)?)?;
     }
     Ok(nested)
+}
+
+/// Whether an image, a list of colours or anything else has the name of a colour space that
+/// `flatten` removes. Viewers don't agree on what they show then.
+fn names_default_space(object: &Object) -> bool {
+    match object {
+        Object::Name(name) => is_default_space(name),
+        Object::Array(items) => items.iter().any(names_default_space),
+        Object::Dictionary(dict) => dict.iter().any(|(_, value)| names_default_space(value)),
+        Object::Stream(stream) => stream
+            .dict
+            .iter()
+            .any(|(_, value)| names_default_space(value)),
+        _ => false,
+    }
 }
 
 /// Finds the streams. An object that is used in several ways is looked at for each.
@@ -246,7 +285,7 @@ fn streams(file: &lopdf::Document) -> BTreeSet<ObjectId> {
                 Object::Reference(id) => objects.push((*id, used)),
                 Object::Array(items) => pending.extend(items.iter().map(|item| (item, used))),
                 Object::Dictionary(dict) => {
-                    pending.extend(entries(dict, |key| used.of_entry(key)));
+                    pending.extend(entries(dict, |key| [used.of_entry(key)]));
                 }
                 _ => {}
             }
@@ -255,26 +294,13 @@ fn streams(file: &lopdf::Document) -> BTreeSet<ObjectId> {
     found
 }
 
-fn entries(
+fn entries<const N: usize>(
     dict: &Dictionary,
-    use_of: impl Fn(&[u8]) -> Use,
+    uses_of: impl Fn(&[u8]) -> [Use; N],
 ) -> impl Iterator<Item = (&Object, Use)> {
-    let entries = dict.iter().map(move |(key, value)| (value, use_of(key)));
+    let entries = dict.iter();
+    let entries = entries.flat_map(move |(key, value)| uses_of(key).map(|used| (value, used)));
     entries.filter(|(_, used)| *used != Use::Nothing)
-}
-
-/// Whether encoded data says where it ends.
-fn has_end(filter: &[u8], data: &[u8]) -> bool {
-    match filter {
-        b"ASCIIHexDecode" => data.trim_ascii_end().ends_with(b">"),
-        b"ASCII85Decode" => data.trim_ascii_end().ends_with(b"~>"),
-        // After the two bytes of the header. Viewers don't mind a wrong checksum.
-        b"FlateDecode" => data.get(2..).is_some_and(|data| {
-            let mut reader = flate2::bufread::DeflateDecoder::new(data);
-            std::io::copy(&mut reader, &mut std::io::sink()).is_ok()
-        }),
-        _ => true,
-    }
 }
 
 /// The data of a stream, or `None` if it can't be decoded, or if the two readers don't get the
@@ -285,63 +311,33 @@ pub(crate) fn decode(
     id: ObjectId,
     left: &mut usize,
 ) -> Result<Option<Vec<u8>>, PdfError> {
-    let Ok(Object::Stream(stream)) = file.get_object(id) else {
+    let Some(read) = xref.get::<syntax::Stream<'_>>(hayro_id(id)) else {
         return Ok(None);
     };
-    let dict = &stream.dict;
+    let dict = read.dict();
     // The data is in another file, or hayro takes the short names of inline images.
-    if dict.has(b"F") || dict.has(b"DP") {
+    if dict.contains_key("F") || dict.contains_key("DP") {
         return Ok(None);
     }
-    let list = |key: &[u8]| -> Vec<&Object> {
-        let resolve = |object| {
-            file.dereference(object)
-                .map_or(&Object::Null, |found| found.1)
-        };
-        match dict.get(key).map(resolve) {
-            Ok(Object::Array(items)) => items.iter().map(resolve).collect(),
-            Ok(Object::Null) | Err(_) => Vec::new(),
-            Ok(object) => vec![object],
-        }
+    let Some(filters) = Filter::list(dict, false, left)? else {
+        return Ok(None);
     };
-    let mut spend = |size: usize| {
-        *left = left.checked_sub(size).ok_or(PdfError::TooComplex)?;
-        Ok(*left)
-    };
-    let mut most = spend(stream.content.len())?;
-    let (filters, params) = (list(b"Filter"), list(b"DecodeParms"));
-    let mut data = stream.content.clone();
-    for (at, filter) in filters.into_iter().enumerate() {
-        let mut dict = Dictionary::new();
-        dict.set("Filter", filter.clone());
-        if let Some(Object::Dictionary(params)) = params.get(at) {
-            let mut own = Dictionary::new();
-            for (key, value) in params {
-                let value = file
-                    .dereference(value)
-                    .map_or(&Object::Null, |found| found.1);
-                own.set(key.clone(), value.clone());
-            }
-            dict.set("DecodeParms", own);
-        }
-        let encoded = Stream::new(dict, data);
-        data = match encoded.decompressed_content_with_limit(most) {
-            Ok(data) => data,
-            Err(lopdf::Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-                return Err(PdfError::TooComplex);
-            }
-            Err(_) => return Ok(None),
-        };
-        most = spend(data.len())?;
-        // Without an end, viewers give more or less of the last bytes.
-        if !filter
-            .as_name()
-            .is_ok_and(|filter| has_end(filter, &encoded.content))
-        {
-            return Ok(None);
+    let mut data = read.raw_data().into_owned();
+    spend(left, data.len())?;
+    // This is what is written.
+    let is_same = |object: &Object| matches!(object, Object::Stream(own) if own.content == data);
+    if !file.get_object(id).is_ok_and(is_same) {
+        return Ok(None);
+    }
+    for filter in &filters {
+        match filter.decode(data, left)? {
+            Some(decoded) => data = decoded,
+            None => return Ok(None),
         }
     }
-    let read = xref.get::<syntax::Stream<'_>>(hayro_id(id));
-    let read = read.and_then(|stream| stream.decoded_data().ok());
-    Ok(read.is_some_and(|read| *read == *data).then_some(data))
+    // hayro does the same steps, so it can't take more.
+    let decoded = read.decoded_data();
+    Ok(decoded
+        .is_ok_and(|decoded| *decoded == *data)
+        .then_some(data))
 }

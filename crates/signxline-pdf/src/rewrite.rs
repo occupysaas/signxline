@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::{ptr, vec};
 
-use hayro_syntax::content::UntypedIter;
+use hayro_interpret::kurbo::Affine;
+use hayro_syntax::content::{Instruction, UntypedIter};
 use hayro_syntax::object::array::ArrayIter;
 use hayro_syntax::object::{
     self as syntax, Array, Dict, FromBytes, MaybeRef, Name, ObjRef, ObjectIdentifier,
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::active::{Kind, LINK_ACTION, Rules};
 use crate::document::{Document, has_name};
+use crate::filters::spend;
 use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
 use crate::form;
 use crate::geometry::Frame;
@@ -46,12 +48,10 @@ const TOLERANCE: f64 = 0.5;
 /// the content of all pages. A small file can ask for any number of them.
 const MAX_ADDED: usize = 1_000_000;
 
-/// How many bytes the decoded content of one page may have. A page can list the
-/// same stream any number of times. This bounds what is searched, not the
-/// memory: each stream is decoded in full before its size is known.
-const MAX_PAGE_CONTENT: usize = 256 * 1024 * 1024;
-/// The same for all pages together, which can all list that stream.
-const MAX_CONTENT: usize = 1024 * 1024 * 1024;
+/// How many bytes the content of all pages may have, each step of a decoding counted. A
+/// page can list the same stream any number of times, and pages can share it. The README
+/// says how the number was chosen.
+const MAX_CONTENT: usize = 128 * 1024 * 1024;
 
 /// How many nodes of the page tree are looked at for inherited resources. lopdf
 /// doesn't find pages that are deeper.
@@ -1210,6 +1210,11 @@ pub(crate) fn plain_colors() -> Dictionary {
         .collect()
 }
 
+/// Whether a colour space has the name of one that replaces a colour of the device.
+pub(crate) fn is_default_space(name: &[u8]) -> bool {
+    DEFAULTS.iter().any(|(space, _)| space.as_bytes() == name)
+}
+
 const DEFAULTS: [(&str, &str); 3] = [
     ("DefaultGray", "DeviceGray"),
     ("DefaultRGB", "DeviceRGB"),
@@ -1222,6 +1227,10 @@ pub(crate) struct Layer {
     /// How many operators, and how much content of pages, may still be read.
     operators: usize,
     content: usize,
+    /// What was found for a list of streams, and how much content it has. Pages can share it.
+    /// It is counted once, but charged for each page, since hayro reads it for each when the
+    /// written file is checked.
+    wrappers: HashMap<Vec<ObjectId>, (Wrapper, usize)>,
 }
 
 impl Layer {
@@ -1235,6 +1244,7 @@ impl Layer {
             names,
             operators: MAX_ADDED,
             content: MAX_CONTENT,
+            wrappers: HashMap::new(),
         }
     }
 
@@ -1284,6 +1294,34 @@ impl Layer {
         Ok(stamp_content(frame, &name, text))
     }
 
+    /// Refuses a page whose content viewers don't read alike, as `draw` does.
+    pub(crate) fn check(
+        &mut self,
+        file: &lopdf::Document,
+        pdf: &Pdf,
+        page: &Page<'_>,
+    ) -> Result<(), PdfError> {
+        let streams = listed_streams(file, pdf.xref(), page.raw())?;
+        self.read(file, pdf, &streams).map(|_| ())
+    }
+
+    fn read(
+        &mut self,
+        file: &lopdf::Document,
+        pdf: &Pdf,
+        streams: &[ObjectId],
+    ) -> Result<Wrapper, PdfError> {
+        if let Some((wrapper, size)) = self.wrappers.get(streams) {
+            spend(&mut self.content, *size)?;
+            return Ok(*wrapper);
+        }
+        let before = self.content;
+        let wrapper = wrapper_for(file, pdf.xref(), streams, &mut self.content)?;
+        let found = (wrapper, before - self.content);
+        self.wrappers.insert(streams.to_vec(), found);
+        Ok(wrapper)
+    }
+
     /// Draws `drawing` after the content of a page, with the state that the page
     /// starts with. Returns the streams around the old content. Once for each page. A page
     /// that leaves more than it may is `CannotRewrite`. `nested::check` has to come first.
@@ -1299,7 +1337,7 @@ impl Layer {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
         let without_streams = self.operators.checked_sub(streams.len());
         self.operators = without_streams.ok_or(PdfError::TooComplex)?;
-        let wrapper = wrapper_for(file, pdf.xref(), &streams, &mut self.content)?;
+        let wrapper = self.read(file, pdf, &streams)?;
         let leaves_nothing = wrapper.before == 1 && wrapper.marks == 0;
         require(leaves == Leaves::Anything || leaves_nothing)?;
         let without_wrapper = self.operators.checked_sub(wrapper.operators());
@@ -1366,24 +1404,22 @@ fn wrapper_for(
     content_left: &mut usize,
 ) -> Result<Wrapper, PdfError> {
     let mut decoded: HashMap<ObjectId, Vec<u8>> = HashMap::new();
-    // Of this page, to decode it. A stream that is used again isn't decoded again.
-    let most = MAX_PAGE_CONTENT.min(*content_left);
-    let mut left = most;
     let mut size = 0_usize;
     for id in streams {
-        let data = match decoded.entry(*id) {
-            Entry::Occupied(data) => data.into_mut(),
+        // Decoding counts too. A stream that is used again isn't decoded again.
+        let more = match decoded.entry(*id) {
+            Entry::Occupied(data) => {
+                let more = data.get().len() + 1;
+                spend(content_left, more)?;
+                more
+            }
             Entry::Vacant(place) => {
-                let data = nested::decode(file, xref, *id, &mut left)?;
-                place.insert(data.ok_or(PdfError::CannotRewrite)?)
+                let data = nested::decode(file, xref, *id, content_left)?;
+                place.insert(data.ok_or(PdfError::CannotRewrite)?).len() + 1
             }
         };
-        size = size.saturating_add(data.len() + 1);
-        if size > most {
-            return Err(PdfError::TooComplex);
-        }
+        size += more;
     }
-    *content_left -= size.max(most - left);
 
     let mut content = Vec::with_capacity(size + Wrapper::MARK.len() + 1);
     let mut gaps = Vec::with_capacity(streams.len());
@@ -1399,7 +1435,7 @@ fn wrapper_for(
 /// What is written around the content of a page, so that what is drawn after it starts with
 /// the state the page started with. That includes the matrix, the clip, the
 /// colour and everything that changes how text is drawn.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Wrapper {
     /// The number of `q` before the content.
     before: usize,
@@ -1410,6 +1446,10 @@ struct Wrapper {
     /// The number of marked-content sequences that the content leaves open. One
     /// in a hidden layer would hide the stamp, and `Q` doesn't end it.
     marks: usize,
+    /// Whether the content ends marked content that it didn't begin.
+    ends_marks: bool,
+    /// Whether there are inline images.
+    has_images: bool,
     /// Whether a path is open. A clip that waits for its end would come into effect with
     /// what is drawn next.
     in_path: bool,
@@ -1419,9 +1459,17 @@ struct Wrapper {
 /// happens if it takes back a state that its user saved, or leaves something open. An error
 /// if hayro doesn't get to its end. Decoding its images counts towards what is `left`.
 pub(crate) fn ends_as_it_began(content: Vec<u8>, left: &mut usize) -> Result<bool, PdfError> {
+    const MARKS: [&[u8]; 3] = [b"BMC", b"BDC", b"EMC"];
+    let has_marks = content.windows(3).any(|word| MARKS.contains(&word));
     let end = Wrapper::new(content, &[], left)?;
+    // Ghostscript takes the data of an inline image for operators where its user hides it or
+    // makes it too large. Then a part of the data, or of a text after it, could begin a layer.
+    // It takes back everything else itself.
+    if end.has_images && has_marks {
+        return Ok(false);
+    }
     // States that it saves and leaves end with it.
-    Ok(end.before == 1 && end.marks == 0 && !end.in_text && !end.in_path)
+    Ok(end.before == 1 && end.marks == 0 && !end.ends_marks && !end.in_text && !end.in_path)
 }
 
 /// Whether there is an operator that can leave a mark.
@@ -1481,13 +1529,17 @@ impl Wrapper {
         // the start.
         let (mut below, mut depth) = (0, 0);
         let (mut in_text, mut marks, mut in_path) = (false, 0_usize, false);
+        let (mut ends_marks, mut has_images) = (false, false);
+        // How many marks were open where the outermost layer began.
+        let mut layer = None;
+        let mut frames = Frames::default();
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
         // Other viewers have to find the same operators.
         let mut tokens = Tokens::new(content, Wrapper::MARK);
         while let Some(instruction) = operators.next() {
             let operator: &[u8] = instruction.operator;
-            tokens.expect(operator)?;
+            tokens.expect(&instruction)?;
             at_end = operator == Wrapper::MARK;
             match operator {
                 // Without an `EI`, hayro gives no image and goes on inside its
@@ -1498,15 +1550,37 @@ impl Wrapper {
                     let Some(syntax::Object::Stream(image)) = image else {
                         return Err(PdfError::CannotRewrite);
                     };
+                    // Ghostscript takes the data for operators if the layer is hidden, or if
+                    // the image is too large for its numbers.
+                    require(layer.is_none() && frames.is_drawable())?;
+                    has_images = true;
                     tokens.skip_image(image, left)?;
                 }
                 b"q" => depth += 1,
-                b"Q" if depth == 0 => below += 1,
-                b"Q" => depth -= 1,
+                b"Q" => {
+                    if depth == 0 {
+                        below += 1;
+                        frames = Frames::default();
+                    } else {
+                        depth -= 1;
+                        frames.restore(depth);
+                    }
+                }
+                b"cm" => frames.concat(depth, &instruction),
                 b"BT" => in_text = true,
                 b"ET" => in_text = false,
-                b"BMC" | b"BDC" => marks += 1,
-                b"EMC" => marks = marks.saturating_sub(1),
+                b"BMC" | b"BDC" => {
+                    let is_layer = |operand: &syntax::Object<'_>| matches!(operand, syntax::Object::Name(tag) if **tag == *b"OC");
+                    if layer.is_none() && instruction.operands().any(is_layer) {
+                        layer = Some(marks);
+                    }
+                    marks += 1;
+                }
+                b"EMC" if marks == 0 => ends_marks = true,
+                b"EMC" => {
+                    marks -= 1;
+                    layer = layer.filter(|outside| *outside < marks);
+                }
                 b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" => in_path = true,
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" | b"n" => {
                     in_path = false;
@@ -1520,6 +1594,8 @@ impl Wrapper {
             after: depth + 1,
             in_text,
             marks,
+            ends_marks,
+            has_images,
             in_path,
         })
     }
@@ -1538,6 +1614,49 @@ impl Wrapper {
         let text = if self.in_text { "ET\n" } else { "" };
         let marks = "EMC\n".repeat(self.marks);
         format!("\n{path}{text}{marks}{}", "Q\n".repeat(self.after))
+    }
+}
+
+/// The matrices of content, for the depths of `q` where it changes them.
+#[derive(Default)]
+struct Frames(Vec<(usize, Affine)>);
+
+impl Frames {
+    fn last(&self) -> Affine {
+        self.0
+            .last()
+            .map_or(Affine::IDENTITY, |(_, matrix)| *matrix)
+    }
+
+    /// `depth` is what is left after a `Q`.
+    fn restore(&mut self, depth: usize) {
+        while self.0.last().is_some_and(|(changed, _)| *changed > depth) {
+            self.0.pop();
+        }
+    }
+
+    /// Six numbers, or more before them, come with a `cm`.
+    fn concat(&mut self, depth: usize, found: &Instruction<'_, '_>) {
+        let extra = found.operands().count().saturating_sub(6);
+        let mut parts = [0.0; 6];
+        for (part, operand) in parts.iter_mut().zip(found.operands().skip(extra)) {
+            if let syntax::Object::Number(number) = operand {
+                *part = number.as_f64();
+            }
+        }
+        let matrix = self.last() * Affine::new(parts);
+        match self.0.last_mut() {
+            Some((changed, last)) if *changed == depth => *last = matrix,
+            _ => self.0.push((depth, matrix)),
+        }
+    }
+
+    /// Whether a place in the unit square, where images are drawn, is so far away that a
+    /// viewer can't count its pixels.
+    fn is_drawable(&self) -> bool {
+        const FARTHEST: f64 = 100_000.0;
+        let [a, b, c, d, e, f] = self.last().as_coeffs().map(f64::abs);
+        a + c + e <= FARTHEST && b + d + f <= FARTHEST
     }
 }
 
@@ -2068,8 +2187,33 @@ mod tests {
         super::rewrite(pdf.data(), edit, |_| Ok(()))
     }
 
+    /// The charge is the same for each page, but the content is counted once.
+    #[test]
+    fn content_is_charged_for_each_page() {
+        let mut doc = common::document(&vec![page(&" ".repeat(900)); 3]);
+        let shared = common::page_mut(&mut doc, 1)
+            .get(b"Contents")
+            .expect("content")
+            .clone();
+        common::page_mut(&mut doc, 2).set("Contents", shared);
+        let draw = |content: usize| {
+            let pdf = open(doc.clone());
+            let mut file = lopdf::Document::load_mem(pdf.data().as_ref()).expect("the file");
+            let mut layer = Layer::new(pdf.data());
+            layer.content = content;
+            let ids: Vec<ObjectId> = file.page_iter().collect();
+            for (id, page) in ids.into_iter().zip(pdf.pages().iter()) {
+                let nothing = String::new();
+                layer.draw(&mut file, &pdf, id, page, nothing, Leaves::Anything)?;
+            }
+            Ok((layer.wrappers.len(), layer.content))
+        };
+        assert_eq!(draw(3 * 900), Ok((2, 0)));
+        assert_eq!(draw(3 * 900 - 1), Err(PdfError::TooComplex));
+    }
+
     fn wrapper(content: &[u8]) -> Result<Wrapper, PdfError> {
-        Wrapper::new(content.to_vec(), &[], &mut MAX_PAGE_CONTENT.clone())
+        Wrapper::new(content.to_vec(), &[], &mut MAX_CONTENT.clone())
     }
 
     #[test]
@@ -2096,21 +2240,25 @@ mod tests {
         assert!(image(&gray("/Fl"), &[&flate[..], b"\n"].concat()));
         assert!(!image(&gray("/Fl"), &flate[..flate.len() - 5]));
         assert!(!image(&gray("/Fl"), &[&flate[..], b"EIx"].concat()));
-        assert!(image(&gray("[/AHx /Fl]"), b"00 11>"));
+        let hex: String = flate.iter().map(|byte| format!("{byte:02x} ")).collect();
+        assert!(image(&gray("[/AHx /Fl]"), format!("{hex}>").as_bytes()));
+        assert!(!image(&gray("[/AHx /Fl]"), b"00 11>"));
         assert!(!image(&gray("/AHx"), b"00 11"));
         assert!(!image(&gray("/AHx"), b"00>11>"));
-        assert!(image(&gray("/A85"), b"abcde~>"));
+        assert!(image(&gray("/A85"), b"zzzz~>"));
+        // Fewer than the image needs, or more.
+        assert!(!image(&gray("/A85"), b"zzz~>"));
+        assert!(!image(&gray("/A85"), b"zzzzz~>"));
         assert!(!image(&gray("/A85"), b"abcde"));
         assert!(image(&gray("/RL"), &[241, 7, 128]));
         // The last byte is one of the data.
         assert!(!image(&gray("/RL"), &[1, 7, 128]));
-        // Not one that is compressed in a way that isn't looked at.
+        // Without the code for the end.
         assert!(!image(&gray("/LZW"), &[0x80, 0x0b, 0x60, 0x50]));
-        assert!(!image(&gray("/DCT"), &[0xff, 0xd8, 0xff, 0xd9]));
 
         // Two white rows, and then the end of the block.
         let fax = "/IM true /F /CCF /DP << /K -1 /Columns 8 >>";
-        assert!(image(fax, &[0b1100_0000, 0x00, 0x40, 0x04]));
+        assert!(image(fax, &[0b1100_0000, 0x04, 0x00, 0x40]));
         assert!(!image(fax, &[0b0010_0000]));
 
         assert!(image("/BPC 8 /CS /G", &[7; 16]));
@@ -2127,10 +2275,11 @@ mod tests {
         let data = encoder.finish().expect("the data");
         let start = b"BI /W 1000 /H 100 /BPC 8 /CS /G /F /Fl ID ";
         let content = [&start[..], &data, b" EI"].concat();
-        for (mut left, expected) in [(100_000, Ok(0)), (99_999, Err(PdfError::TooComplex))] {
-            let result = Wrapper::new(content.clone(), &[], &mut left);
-            assert_eq!(result.map(|_| left), expected);
-        }
+        let mut left = 200_000;
+        assert!(Wrapper::new(content.clone(), &[], &mut left).is_ok());
+        assert!((90_000..=100_000).contains(&left));
+        let result = Wrapper::new(content, &[], &mut left);
+        assert_eq!(result, Err(PdfError::TooComplex));
     }
 
     #[test]
@@ -2138,13 +2287,38 @@ mod tests {
         let join = |first: &str, second: &str| {
             let gaps = [first.len(), first.len() + 1 + second.len()];
             let content = format!("{first} {second} ").into_bytes();
-            Wrapper::new(content, &gaps, &mut MAX_PAGE_CONTENT.clone())
+            Wrapper::new(content, &gaps, &mut MAX_CONTENT.clone())
         };
         assert!(join("q 0 g", "Q 1 g").is_ok());
         // The comment hides nothing that counts.
         assert!(join("q 0 g % a", "1 g\nQ").is_ok());
         let refused = Err(PdfError::CannotRewrite);
         assert_eq!(join("q 0 g % a", "Q 1 g"), refused);
+    }
+
+    /// Ghostscript passes over an image that is hidden or too large, and takes its data for
+    /// operators.
+    #[test]
+    fn inline_images_are_drawn_by_all() {
+        let table = [
+            ("/A BMC I EMC", true),
+            ("/OC /A BDC EMC I", true),
+            ("/OC /A BDC I EMC", false),
+            ("/B BMC /OC /A BDC /C BMC EMC I EMC EMC", false),
+            ("/B BMC /OC /A BDC /C BMC EMC EMC I EMC", true),
+            ("300 0 0 -300 5000 9999 cm I", true),
+            ("0 0 0 0 0 0 cm I", true),
+            ("9999 0 0 9999 0 0 cm 9999 0 0 9999 0 0 cm I", false),
+            ("q 1 0 0 1 0 999999 cm I Q", false),
+            ("q 1 0 0 1 0 999999 cm q Q I Q", false),
+            ("q 1 0 0 1 0 999999 cm Q I", true),
+            ("1 0 0 1 0 999999 cm Q I", true),
+            ("q 1 0 0 1 0 999999 cm q 1 0 0 1 0 -999999 cm I Q Q", true),
+        ];
+        for (content, expected) in table {
+            let content = content.replace('I', "BI /W 1 /H 1 /BPC 8 /CS /G ID a EI");
+            assert_eq!(wrapper(content.as_bytes()).is_ok(), expected, "{content}");
+        }
     }
 
     fn number(text: &str) -> syntax::Number {
@@ -2189,6 +2363,8 @@ mod tests {
                 after,
                 in_text: false,
                 marks: 0,
+                ends_marks: false,
+                has_images: content.contains("BI"),
                 in_path: false,
             };
             assert_eq!(wrapper(content.as_bytes()), Ok(expected), "{content}");
@@ -2198,19 +2374,20 @@ mod tests {
     #[test]
     fn open_text_and_marks_are_ended() {
         let table = [
-            ("BT ET", false, 0),
-            ("BT", true, 0),
-            ("/A BMC /B <</C 1>> BDC EMC", false, 1),
-            ("/A BMC BT /B BMC", true, 2),
-            // It ends nothing.
-            ("EMC /A BMC", false, 1),
+            ("BT ET", false, 0, false),
+            ("BT", true, 0, false),
+            ("/A BMC /B <</C 1>> BDC EMC", false, 1, false),
+            ("/A BMC BT /B BMC", true, 2, false),
+            ("EMC /A BMC", false, 1, true),
         ];
-        for (content, in_text, marks) in table {
+        for (content, in_text, marks, ends_marks) in table {
             let expected = Wrapper {
                 before: 1,
                 after: 1,
                 in_text,
                 marks,
+                ends_marks,
+                has_images: false,
                 in_path: false,
             };
             assert_eq!(wrapper(content.as_bytes()), Ok(expected), "{content}");

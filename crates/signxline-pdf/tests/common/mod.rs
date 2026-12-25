@@ -174,7 +174,7 @@ pub fn add_filled_field(doc: &mut Document, page: u32, rect: [f64; 4], text: &st
 }
 
 /// Puts a text field on a page, with this form XObject as its appearance.
-pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) {
+pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) -> ObjectId {
     let widget = dictionary! {
         "FT" => "Tx",
         "T" => Object::string_literal("field"),
@@ -182,7 +182,7 @@ pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: Obj
         "Rect" => numbers(&rect),
         "AP" => dictionary! { "N" => appearance },
     };
-    add_field(doc, page, widget);
+    add_field(doc, page, widget)
 }
 
 /// Puts a widget with these entries on a page. Without a `/Rect` it is at
@@ -405,7 +405,7 @@ pub fn nest(doc: &mut Document, way: &str, content: &str) -> &'static str {
 
 /// Content that can change what is drawn after the content that uses it, in one viewer or
 /// another.
-pub const LEAVING: [&str; 22] = [
+pub const LEAVING: [&str; 25] = [
     "Q",
     "Q Q Q Q 0 0 1 1 re W n",
     "Q Q Q Q Q Q /Clear gs",
@@ -430,12 +430,16 @@ pub const LEAVING: [&str; 22] = [
     "/OC /Hidden BDC BI /W 1 /H 1 /BPC 8 /CS /G ID a EI 0 EI EMC",
     "/OC /Hidden BDC BI /W 100 /H 1 /BPC 8 /CS /G ID a EI EMC",
     "Unknown",
+    // Poppler doesn't see the end here, and other viewers end more than there is.
+    "/OC /Hidden BDC 1 cm EMC",
+    "/OC /Hidden BDC BI /W 1 /Width 9 /H 1 /BPC 8 /CS /G ID a EI EMC",
+    "/OC /Hidden BDC EMC EMC",
 ];
 
 /// Content that can't.
 pub const BALANCED: [&str; 6] = [
     "q q 0 0 1 1 re W n /Clear gs",
-    "/OC /Hidden BDC EMC EMC",
+    "/OC /Hidden BDC EMC",
     "BT 7 Tr ET q Q",
     "0 0 1 1 re W n 0 0 9 9 re f",
     "BI /W 1 /H 1 /BPC 8 /CS /G ID a EI % (",
