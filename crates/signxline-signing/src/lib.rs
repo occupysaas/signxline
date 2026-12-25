@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod assets;
+mod content;
 pub mod deliver;
 pub mod error;
 pub mod open;

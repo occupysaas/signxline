@@ -135,26 +135,7 @@ impl Visit {
             SignerView::Envelope(fresh) => fresh,
         };
         let recipient = signer(&self.writer, fresh)?;
-        let read_only = fresh.session.as_ref().is_some_and(|s| s.read_only);
-        let step = if read_only {
-            Step::ReadOnly
-        } else if fresh.envelope.status == EnvelopeStatus::Declined {
-            Step::Declined
-        } else if fresh.envelope.status == EnvelopeStatus::Voided {
-            Step::Voided
-        } else if recipient.status == RecipientStatus::Completed {
-            Step::Done
-        } else if self
-            .disclosure
-            .as_ref()
-            .is_some_and(disclosure::is_required)
-        {
-            Step::Disclosure
-        } else if recipient.status == RecipientStatus::Delivered {
-            Step::Fields
-        } else {
-            Step::Overview
-        };
+        let step = screen(fresh, recipient, self.disclosure.as_ref());
         let event = match step {
             Step::Done => Some("signing_complete"),
             Step::Declined if recipient.status == RecipientStatus::Declined => Some("decline"),
@@ -168,19 +149,34 @@ impl Visit {
         };
         let mut documents: Vec<_> = fresh.documents.iter().collect();
         documents.sort_by_key(|d| (d.order, d.document_id));
+        let mut listed = Vec::new();
+        for doc in documents {
+            let mut item = Document {
+                id: doc.document_id,
+                name: doc.name.clone(),
+                pages: None,
+                without_text: None,
+            };
+            if step == Step::Overview {
+                let (pages, text) =
+                    crate::content::pages(state, &self.writer, fresh, doc.document_id).await?;
+                item.pages = Some(pages.len());
+                item.without_text = Some(
+                    text.iter()
+                        .enumerate()
+                        .filter_map(|(n, t)| t.trim().is_empty().then_some(n + 1))
+                        .collect(),
+                );
+            }
+            listed.push(item);
+        }
         Ok(State {
             redirect,
             sender: Some(self.sender(state).await?),
             envelope: Some(Envelope {
                 subject: own_or(&recipient.email_subject, &fresh.envelope.email_subject),
                 message: own_or(&recipient.email_body, &fresh.envelope.email_blurb),
-                documents: documents
-                    .into_iter()
-                    .map(|d| Document {
-                        id: d.document_id,
-                        name: d.name.clone(),
-                    })
-                    .collect(),
+                documents: listed,
             }),
             ..only(step)
         })
@@ -238,6 +234,8 @@ pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
 /// after the access code. Before it, this is `wrong_step`, and nothing of the
 /// envelope reaches the handler.
 pub struct Signer {
+    pub(crate) step: Step,
+    pub(crate) disclosure: Option<disclosure::ConsumerDisclosure>,
     pub session: SigningSessionRow,
     pub writer: Writer,
     pub fresh: Fresh,
@@ -258,6 +256,8 @@ impl FromRequestParts<Arc<SigningState>> for Signer {
         let recipient = signer(&visit.writer, &fresh)?.clone();
         let session = fresh.session.clone().ok_or(SigningError::SessionOver)?;
         Ok(Signer {
+            step: screen(&fresh, &recipient, visit.disclosure.as_ref()),
+            disclosure: visit.disclosure,
             session,
             writer: visit.writer,
             fresh: *fresh,
@@ -334,4 +334,27 @@ fn preferred_language(headers: &HeaderMap) -> String {
         }
     }
     best
+}
+
+fn screen(
+    fresh: &Fresh,
+    recipient: &RecipientRow,
+    disclosure: Option<&disclosure::ConsumerDisclosure>,
+) -> Step {
+    let read_only = fresh.session.as_ref().is_some_and(|s| s.read_only);
+    if read_only {
+        Step::ReadOnly
+    } else if fresh.envelope.status == EnvelopeStatus::Declined {
+        Step::Declined
+    } else if fresh.envelope.status == EnvelopeStatus::Voided {
+        Step::Voided
+    } else if recipient.status == RecipientStatus::Completed {
+        Step::Done
+    } else if disclosure.is_some_and(disclosure::is_required) {
+        Step::Disclosure
+    } else if recipient.status == RecipientStatus::Delivered {
+        Step::Fields
+    } else {
+        Step::Overview
+    }
 }

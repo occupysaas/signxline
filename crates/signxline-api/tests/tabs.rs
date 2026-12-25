@@ -394,6 +394,7 @@ fn ok_reply(call: &Call) -> Result<Reply, PdfFailure> {
         Call::RemoveFormFields => Ok(Reply::Unchanged),
         Call::FindAnchors { queries, .. } => Ok(Reply::Matches(vec![Vec::new(); queries.len()])),
         Call::StampCheck { .. } => Ok(Reply::Stamped),
+        Call::Text => Ok(Reply::Text(vec![String::new()])),
         Call::Render { .. } => Err(PdfFailure::Internal),
     }
 }

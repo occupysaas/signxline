@@ -351,7 +351,7 @@ pub struct Fresh {
     /// are rows. Empty for a user.
     pub tabs: Vec<TabRow>,
     /// What the signer has saved so far, by field ID. Empty for a user.
-    pub signing_values: Vec<(Uuid, Value)>,
+    pub signing_values: Vec<(Uuid, u64, Option<Value>)>,
     /// The signer's adoptions, newest first. Empty for a user.
     pub adopted: Vec<AdoptedSignatureRow>,
 }
@@ -482,7 +482,7 @@ impl Fresh {
         let (tabs, signing_values, adopted) = match &target.writer.signer {
             Some(grant) => (
                 own_tabs(&mut *tx, target, grant.at.recipient).await?,
-                tx.signing_values(&grant.at).await.map_err(store_error)?,
+                tx.saved_answers(&grant.at).await.map_err(store_error)?,
                 tx.adopted_signatures(&grant.at)
                     .await
                     .map_err(store_error)?,
@@ -995,6 +995,18 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
+    /// Finish routing after the last certified delivery.
+    pub fn finalize_if_ready(&mut self, now: OffsetDateTime) -> Result<(), ApiError> {
+        use signxline_core::envelope::{Action, apply};
+        if self.state.all_acted() {
+            self.take(
+                apply(&self.state, &Action::Finalize, now)
+                    .map_err(|_| ApiError::EnvelopeInvalidStatus)?,
+            );
+        }
+        Ok(())
+    }
+
     /// Replay the permitted actions against this snapshot. A closure can
     /// supply both a state and arbitrary events, so check both before CAS.
     fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
@@ -1051,6 +1063,24 @@ impl<T> Change<T> {
         };
         if let Some(signing) = &self.signing {
             let r = &signing.recipient;
+            if row.disclosure != r.disclosure {
+                let expected = audit_effect(
+                    "disclosure_accepted",
+                    BTreeMap::from([("recipient_id".into(), recipient_id.to_string())]),
+                );
+                return row.disclosure.is_none()
+                    && r.disclosure.is_some()
+                    && row.status == RecipientStatus::Sent
+                    && signing.values.is_none()
+                    && signing.session == SessionChange::Keep
+                    && *r
+                        == (RecipientRow {
+                            disclosure: r.disclosure.clone(),
+                            ..row.clone()
+                        })
+                    && self.state == old
+                    && self.events == [(expected, old.status)];
+            }
             let allowed = RecipientRow {
                 delivery_ip: r.delivery_ip.clone(),
                 signing_ip: r.signing_ip.clone(),
@@ -1076,7 +1106,13 @@ impl<T> Change<T> {
                 return false;
             }
             apply(&old, action, target.now).is_ok_and(|next| {
-                let expected = Change::new(next, ());
+                let mut expected = Change::new(next, ());
+                if expected.state.all_acted()
+                    && matches!(action, Action::Delivered { .. })
+                    && expected.finalize_if_ready(target.now).is_err()
+                {
+                    return false;
+                }
                 self.state == expected.state && self.events == expected.events
             })
         })

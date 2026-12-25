@@ -855,10 +855,13 @@ impl SigningTx for SqliteTx {
         Ok(Save::Saved)
     }
 
-    async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError> {
+    async fn saved_answers(
+        &mut self,
+        at: &RecipientAt,
+    ) -> Result<Vec<(Uuid, u64, Option<Value>)>, StoreError> {
         sqlx::query(
-            "SELECT field_id, value FROM signing_value
-             WHERE recipient_guid = ?1 AND value IS NOT NULL
+            "SELECT field_id, seq, value FROM signing_value
+             WHERE recipient_guid = ?1
              ORDER BY field_id",
         )
         .bind(at.guid.to_string())
@@ -868,7 +871,10 @@ impl SigningTx for SqliteTx {
         .map(|r| {
             Ok((
                 id(&r.try_get::<String, _>("field_id")?)?,
-                json(&r.try_get::<String, _>("value")?)?,
+                u64_from_db(r.try_get("seq")?)?,
+                r.try_get::<Option<String>, _>("value")?
+                    .map(|v| json(&v))
+                    .transpose()?,
             ))
         })
         .collect()

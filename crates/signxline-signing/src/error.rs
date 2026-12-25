@@ -19,6 +19,7 @@ pub enum SigningError {
     WrongCode,
     /// The step isn't reached, or is over. The page asks for the state.
     WrongStep,
+    Busy,
     InvalidValue,
     MissingValues,
     BadImage,
@@ -47,6 +48,7 @@ impl SigningError {
             SigningError::SessionOver => (StatusCode::UNAUTHORIZED, "session_over"),
             SigningError::NoCookie => (StatusCode::UNAUTHORIZED, "no_cookie"),
             SigningError::WrongCode => (StatusCode::FORBIDDEN, "wrong_code"),
+            SigningError::Busy => (StatusCode::SERVICE_UNAVAILABLE, ""),
             SigningError::WrongStep => (StatusCode::CONFLICT, "wrong_step"),
             SigningError::InvalidValue => (StatusCode::BAD_REQUEST, "invalid_value"),
             SigningError::MissingValues => (StatusCode::BAD_REQUEST, "missing_values"),
@@ -80,6 +82,9 @@ impl From<WriteError> for SigningError {
 impl IntoResponse for SigningError {
     fn into_response(self) -> Response {
         let (status, code) = self.parts();
+        if matches!(self, SigningError::Busy) {
+            return signxline_api::pages::busy();
+        }
         if let SigningError::Fault(_) = self {
             return status.into_response();
         }

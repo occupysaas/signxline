@@ -344,6 +344,16 @@ mod child {
     }
 
     #[test]
+    fn page_text_round_trip() {
+        let (_, output) = exchange(&[Call::Text], &two_pages());
+        let [Reply::Text(text)] = output.replies.as_slice() else {
+            panic!()
+        };
+        assert_eq!(text, &["Hello/sn1/", "Hello/sn1/"]);
+        assert!(!format!("{output:?}").contains("/sn1/"));
+    }
+
+    #[test]
     fn round_trip_each_call() {
         let calls = vec![
             Call::Open,

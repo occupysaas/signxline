@@ -527,8 +527,20 @@ pub trait SigningTx: Send {
         seq: u64,
         value: Option<&Value>,
     ) -> Result<Save, StoreError>;
+    /// Each answer, including a clear, with its last sequence number.
+    async fn saved_answers(
+        &mut self,
+        at: &RecipientAt,
+    ) -> Result<Vec<(Uuid, u64, Option<Value>)>, StoreError>;
     /// The saved values by field ID, without the cleared ones.
-    async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
+    async fn signing_values(&mut self, at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError> {
+        Ok(self
+            .saved_answers(at)
+            .await?
+            .into_iter()
+            .filter_map(|(id, _, v)| v.map(|value| (id, value)))
+            .collect())
+    }
     /// Deletes the signer's saved values, the cleared ones too.
     async fn delete_signing_values(
         &mut self,

@@ -270,6 +270,21 @@ fn find_anchors(
 /// (`remove_form_fields` would always rewrite it).
 pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
     match call {
+        Call::Text => {
+            let mut remaining = 4usize << 20;
+            let mut pages = Vec::new();
+            for page in doc.text().map_err(failed)? {
+                let mut text = String::new();
+                for glyph in page.glyphs {
+                    remaining = remaining
+                        .checked_sub(glyph.text.len())
+                        .ok_or(PdfFailure::TooComplex)?;
+                    text.push_str(&glyph.text);
+                }
+                pages.push(text);
+            }
+            Ok(Reply::Text(pages))
+        }
         Call::Open => Ok(Reply::Pages(doc.pages().iter().map(page_box).collect())),
         Call::HasSignatures => doc.has_signatures().map(Reply::Signed).map_err(failed),
         Call::FormFields {

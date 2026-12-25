@@ -1984,3 +1984,18 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   retries of D-0176. A failing message holds back only the later events of its
   own envelope to that receiver.
 - **Rationale:** Losing events silently is the worse default.
+
+## D-0157: Defaults for fields on the signing page
+
+2026-12-25. The pinned MIT eSignature REST 2.1 schema used by
+`make api` gives no default for the flags below. These are signxline's
+choices when a sender omits a flag.
+
+- Signatures and initials are required unless the sender marks them optional.
+- Company, title, text, email, number, numerical, date, checkbox and list
+  fields start unlocked and optional. Honour explicit locks and requirements.
+  A prefilled value alone says nothing about whether it may be changed.
+- A radio group starts unlocked and optional. Keep an unselected group
+  distinct from a selection whose value is an empty string.
+- Full, first and last names, the recipient email address, signing date and
+  notes are read-only. The recipient has no answer to supply for them.

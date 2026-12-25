@@ -1526,6 +1526,8 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
     assert_eq!(s.save(&grant, field, 5, None).await, Save::Saved);
     assert_eq!(s.save(&grant, field, 4, text("late")).await, behind(5));
     assert_eq!(s.save(&grant, field, 5, Some(json!(null))).await, behind(5));
+    let saved = tx!(s, tx => tx.saved_answers(&grant.at));
+    assert_eq!(saved[1], (field, 5, None));
     assert_eq!(s.values(&grant.at).await, [(other, text("\u{0}").unwrap())]);
 
     // Two at once, in either order: the higher one stays.

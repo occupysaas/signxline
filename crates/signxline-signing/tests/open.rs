@@ -151,6 +151,11 @@ fn changing(id: &str) -> Vec<(Method, String)> {
         (Method::POST, "/signing/api/sessions".to_owned()),
         (
             Method::POST,
+            format!("/signing/api/sessions/{id}/disclosure"),
+        ),
+        (Method::POST, format!("/signing/api/sessions/{id}/continue")),
+        (
+            Method::POST,
             format!("/signing/api/sessions/{id}/access-code"),
         ),
     ]

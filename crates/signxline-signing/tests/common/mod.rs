@@ -19,9 +19,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rest::{CommitMode, Env, account_path, env_built, t0};
+use rest::{CommitMode, Env, account_path, env_pdf_with, t0};
 use serde_json::{Value, json};
-use signxline_api::ApiConfig;
 use signxline_api::jobs::JobFailure;
 use signxline_core::EnvelopeId;
 use signxline_core::audit::AuditRecord;
@@ -93,7 +92,7 @@ pub async fn signing() -> Signing {
 pub async fn signing_at(url: &str) -> Signing {
     let config = SigningConfig::new(Url::parse(url).unwrap());
     let idle = config.session_idle();
-    let env = env_built(ApiConfig::default(), |api| api.session_idle = idle).await;
+    let env = env_pdf_with(|api| api.session_idle = idle).await;
     let state = Arc::new(SigningState {
         api: env.api.clone(),
         config,
@@ -180,7 +179,7 @@ impl Signing {
             "documents": [{
                 "documentId": "1",
                 "name": "lease.pdf",
-                "documentBase64": STANDARD.encode(b"%PDF-1.7\n"),
+                "documentBase64": STANDARD.encode(rest::pdf::pdf(&[rest::pdf::Page::empty([0.,0.,612.,792.])])),
             }],
             "recipients": {"signers": signers},
         });
@@ -331,6 +330,7 @@ impl Signing {
         let mut req = Request::builder()
             .method(&method)
             .uri(path)
+            .header(header::USER_AGENT, "Test browser")
             .header(header::HOST, HOST);
         if method != Method::GET {
             req = req

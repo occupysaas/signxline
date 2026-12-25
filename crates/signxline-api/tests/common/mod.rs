@@ -1377,6 +1377,7 @@ fault_signing_tx! {
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
+    saved_answers(at:&RecipientAt)->Result<Vec<(Uuid,u64,Option<Value>)>,StoreError>;
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     fill_tabs(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, tabs: &[TabRow]) -> Result<Checked, StoreError>;

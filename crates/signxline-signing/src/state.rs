@@ -163,6 +163,10 @@ pub struct Envelope {
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Document {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<usize>,
+    #[serde(rename = "withoutText", skip_serializing_if = "Option::is_none")]
+    pub without_text: Option<Vec<usize>>,
     pub id: u32,
     pub name: String,
 }
@@ -247,6 +251,8 @@ fn debug_omits_private_data() {
         company: "private".into(),
     };
     let doc = Document {
+        pages: None,
+        without_text: None,
         id: 1,
         name: "private".into(),
     };
