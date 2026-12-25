@@ -969,13 +969,30 @@ pub(crate) fn areas(tabs: &[TabRow], pages: &[PageRow]) -> Areas {
         let others = boxes.iter().map(|(_, b)| *b).collect::<Vec<_>>();
         for (id, b) in boxes {
             let nearby = if b.width.is_some() { &[][..] } else { &others };
+            let size = (page.width as f32, page.height as f32);
             result.insert(
                 id,
-                layout::area(&b, nearby, (page.width as f32, page.height as f32)),
+                on_page(layout::area(&b, nearby, size), b.font_size, size),
             );
         }
     }
     result
+}
+
+/// A field that reaches past the end of its page moves back onto it, so that
+/// nothing of it is cut off. Only one larger than the page gets smaller.
+fn on_page(mut area: layout::Area, font_size: f32, page: (f32, f32)) -> layout::Area {
+    area.width = area.width.min(page.0);
+    area.x = area.x.min(page.0 - area.width);
+    if area.one_line {
+        // Its height is the rest of the page, which must hold the line.
+        area.y = area.y.min((page.1 - 1.2 * font_size).max(0.));
+        area.height = page.1 - area.y;
+    } else {
+        area.height = area.height.min(page.1);
+        area.y = area.y.min(page.1 - area.height);
+    }
+    area
 }
 
 fn layout_values(
@@ -1070,6 +1087,9 @@ pub(crate) async fn keep_values(
     filled: &[TabRow],
 ) -> Result<(), crate::ApiError> {
     use crate::envelopes::store_error;
+    if !t.state.preparer.trial() {
+        return Ok(());
+    }
     let mut values = vec![];
     let mut hashes = std::collections::BTreeSet::new();
     let fonts = &t.state.fonts;
@@ -1541,4 +1561,36 @@ pub fn date(settings: &signxline_store::DateSettings, at: OffsetDateTime) -> Res
         .replace("yyyy", &format!("{:04}", local.year()))
         .replace("MM", &format!("{:02}", local.month()))
         .replace("dd", &format!("{:02}", local.day())))
+}
+
+#[test]
+fn fields_stay_on_the_page() {
+    let area = |x, y, width, height, one_line| layout::Area {
+        x,
+        y,
+        width,
+        height,
+        one_line,
+    };
+    let page = (612., 792.);
+    for (given, wanted) in [
+        (
+            area(10., 20., 30., 40., false),
+            area(10., 20., 30., 40., false),
+        ),
+        (
+            area(600., 780., 140., 40., false),
+            area(472., 752., 140., 40., false),
+        ),
+        (
+            area(5., 5., 700., 900., false),
+            area(0., 0., 612., 792., false),
+        ),
+        (
+            area(300., 788., 312., 4., true),
+            area(300., 780., 312., 12., true),
+        ),
+    ] {
+        assert_eq!(on_page(given, 10., page), wanted);
+    }
 }

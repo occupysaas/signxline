@@ -90,7 +90,6 @@ export interface Field {
   /** A signed text as it is in the PDF: its lines and its size in points. */
   lines?: string[];
   size?: number;
-  area?: { x: number; y: number; width: number; height: number };
   id: string;
   kind: string;
   places: Place[];

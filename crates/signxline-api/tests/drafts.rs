@@ -936,13 +936,21 @@ async fn document_change_takes_working_copy() {
     all_ok(&e.run_jobs().await);
     let requests = e.renderer.requests();
     assert!(!requests.is_empty());
-    for request in &requests {
-        assert_eq!(request.document.to_vec(), fresh, "{request:?}");
+    // As it came, and then its flattened copy.
+    let flat = signxline_pdf::Document::open(fresh.clone())
+        .unwrap()
+        .flatten()
+        .unwrap()
+        .bytes;
+    assert_eq!(requests[0].document.to_vec(), fresh);
+    for request in &requests[1..] {
+        assert!(request.document.to_vec() == flat, "{request:?}");
     }
     let (status, got) = send(&e, &token, id).await;
     assert_eq!(status, StatusCode::OK, "{got}");
     for request in e.renderer.requests() {
-        assert_eq!(request.document.to_vec(), fresh, "{request:?}");
+        let sent = request.document.to_vec();
+        assert!(sent == fresh || sent == flat, "{request:?}");
     }
     let documents = e.read_documents(id).await;
     let one = documents.iter().find(|d| d.document_id == 1).unwrap();

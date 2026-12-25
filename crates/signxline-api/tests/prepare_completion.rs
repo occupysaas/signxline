@@ -4,7 +4,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, off_page_image, page_limit, tab_limit,}
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit,}
 
 async fn missing_glyph() {
     let e = env_pdf().await;
@@ -54,12 +54,24 @@ async fn refused(bytes: Vec<u8>, tabs: serde_json::Value) {
     assert_eq!(e.envelope_count().await, 0);
     assert_eq!(e.blob_count(), 0);
 }
-async fn off_page_image() {
-    refused(
-        pdf::two_pages(),
-        json!({"signHereTabs":[{"anchorString":"/sn1/"}]}),
-    )
-    .await;
+/// A field that reaches past the end of its page is moved back, not refused.
+async fn field_past_the_edge() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut one = person(1, 1);
+    one["tabs"] = json!({
+        "signHereTabs":[
+            {"anchorString":"/sn1/"},
+            {"documentId":"1","pageNumber":"1","xPosition":"600","yPosition":"780"}
+        ],
+        "checkboxTabs":[{"documentId":"1","pageNumber":"1","xPosition":"608","yPosition":"100"}],
+        "textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"300","yPosition":"788","value":"last line"}]
+    });
+    let body = json!({"status":"sent","documents":[inline_doc(1,&pdf::two_pages())],"recipients":{"signers":[one]}});
+    let id = e.create_envelope(&token, &body).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), id).await;
+    assert!(prep.unwrap().unwrap().completion_budget.unwrap() > 0);
 }
 async fn page_limit() {
     refused(

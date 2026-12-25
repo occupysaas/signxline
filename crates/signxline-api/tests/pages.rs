@@ -247,6 +247,14 @@ async fn original_of(e: &Env, id: EnvelopeId) -> BlobId {
     e.read_documents(id).await[0].blob_id
 }
 
+/// What the pages of a sent document are rendered from: its flattened copy.
+async fn rendered_of(e: &Env, id: EnvelopeId) -> BlobId {
+    let mut tx = e.store.begin().await.unwrap();
+    let preps = tx.document_preps(e.a.id, &e.admin_viewer(), id).await;
+    tx.rollback().await.unwrap();
+    preps.unwrap()[0].working_blob_id.unwrap()
+}
+
 /// A renderer that runs every request in process, as `LocalRenderer` does,
 /// and records it.
 fn local_scripted() -> Arc<ScriptedRenderer> {
@@ -784,7 +792,7 @@ async fn cache_height_mismatch_is_a_miss() {
     let e = env_reading(&renderer).await;
     let token = e.token_a(&e.sender_a).await;
     let id = sent(&e, &token, &letter_hello()).await;
-    let original = original_of(&e, id).await;
+    let rendered = rendered_of(&e, id).await;
     let fake = e
         .api
         .blobs
@@ -794,7 +802,7 @@ async fn cache_height_mismatch_is_a_miss() {
     let row = PageImageRow {
         envelope_id: id,
         document_id: 1,
-        rendered_blob_id: original,
+        rendered_blob_id: rendered,
         page: 1,
         width: 960,
         height: 999,
@@ -814,7 +822,7 @@ async fn cache_height_mismatch_is_a_miss() {
     assert_eq!(renderer.requests().len(), 1);
     assert_eq!(renderer.cache_reports(), vec![false]);
     // Its result is not inserted: the row is the one that was there.
-    assert_eq!(image_row(&e, id, original, 960).await, Some(row));
+    assert_eq!(image_row(&e, id, rendered, 960).await, Some(row));
 }
 
 #[tokio::test]
@@ -827,15 +835,15 @@ async fn cache_png_of_wrong_size_is_a_miss() {
         let e = env_reading(&renderer).await;
         let token = e.token_a(&e.sender_a).await;
         let id = sent(&e, &token, &letter_hello()).await;
-        let original = original_of(&e, id).await;
-        let row = cache_fake_image(&e, id, original, (960, 1242), fake).await;
+        let rendered = rendered_of(&e, id).await;
+        let row = cache_fake_image(&e, id, rendered, (960, 1242), fake).await;
 
         let got = image(&e, &token, id, "1", "?max_width=960").await;
         assert_eq!(assert_png(&got), (960, 1242));
         assert_ne!(got.2, fake, "the cached object was served");
         assert_eq!(renderer.requests().len(), 1);
         assert_eq!(renderer.cache_reports(), vec![false]);
-        assert_eq!(image_row(&e, id, original, 960).await, Some(row));
+        assert_eq!(image_row(&e, id, rendered, 960).await, Some(row));
     }
 }
 
@@ -848,7 +856,7 @@ async fn cache_key_holds_the_page() {
     let file = pdf(&[Page::with_text("one"), Page::with_text("two")]);
     let id = sent(&e, &token, &file).await;
     assert_eq!(pages_of(&e, id).await.len(), 2);
-    let original = original_of(&e, id).await;
+    let rendered = rendered_of(&e, id).await;
 
     let one = image(&e, &token, id, "1", "?max_width=960").await;
     assert_eq!(assert_png(&one), (960, 1242));
@@ -856,8 +864,8 @@ async fn cache_key_holds_the_page() {
     assert_eq!(assert_png(&two), (960, 1242));
     assert_eq!(renderer.requests().len(), 2);
     assert_ne!(one.2, two.2, "the two pages gave the same image");
-    let row_one = page_image_row(&e, id, original, 1, 960).await.unwrap();
-    let row_two = page_image_row(&e, id, original, 2, 960).await.unwrap();
+    let row_one = page_image_row(&e, id, rendered, 1, 960).await.unwrap();
+    let row_two = page_image_row(&e, id, rendered, 2, 960).await.unwrap();
     assert_eq!((row_one.page, row_two.page), (1, 2));
     assert_ne!(row_one.blob_id, row_two.blob_id);
 
