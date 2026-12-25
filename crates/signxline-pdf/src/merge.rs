@@ -67,13 +67,20 @@ impl Document {
     }
 }
 
+const MAX_PART_BYTES: usize = 256 * 1024 * 1024;
+
+fn remaining_after(left: usize, original: usize, rewritten: usize) -> Result<usize, PdfError> {
+    left.checked_sub(original.max(rewritten))
+        .ok_or(PdfError::TooComplex)
+}
+
 fn join(parts: &[Document]) -> Result<Vec<u8>, PdfError> {
     if parts.is_empty() {
         return Err(PdfError::NoPages);
     }
     // The normalised copies stay in memory for the comparison. Reserve room beyond
     // the envelope's 100 MB for values, fonts and the certificate.
-    let mut remaining = 256 * 1024 * 1024_usize;
+    let mut remaining = MAX_PART_BYTES;
     let work = Work::new();
     let mut target = Target::new();
     let mut copied = Vec::new();
@@ -95,9 +102,7 @@ fn join(parts: &[Document]) -> Result<Vec<u8>, PdfError> {
             Ok(Changes::Nothing)
         };
         let same = rewrite(&part.data, prepare, |_| Ok(()))?;
-        remaining = remaining
-            .checked_sub(same.len().max(original.len()))
-            .ok_or(PdfError::TooComplex)?;
+        remaining = remaining_after(remaining, original.len(), same.len())?;
         copied.push(target.add(same, &work)?);
     }
     let bytes = target.write(&hash.finalize()[..16])?;
@@ -274,11 +279,17 @@ fn add_bookmarks(file: &mut lopdf::Document, mut bookmarks: Vec<Bookmark>) -> Ob
     root
 }
 
-/// Count inline objects once and charge uses of indirect names before looking up
-/// types and actions. Both readers can allocate a fresh copy on each lookup.
+/// Check membership references before evaluating layer states. Charge uses of indirect
+/// names before looking up types and actions. Both readers can allocate a fresh copy
+/// on each lookup.
 fn count_objects(file: &lopdf::Document, work: &Work) -> Result<(), PdfError> {
+    let mut checked = HashSet::new();
     visit(file, |value| {
-        work.spend(ENTRY);
+        if let Object::Dictionary(dict) = value
+            && name(file, dict, b"Type") == Some(b"OCMD")
+        {
+            check_membership(file, dict, &mut checked)?;
+        }
         if let Object::Reference(id) = value
             && let Some(Object::Name(name)) = file.objects.get(id)
         {
@@ -288,10 +299,46 @@ fn count_objects(file: &lopdf::Document, work: &Work) -> Result<(), PdfError> {
     })
 }
 
+// A missing group can count as on. Replacing its reference with null can
+// change the result of a policy or expression. Follow shared arrays once.
+fn check_membership(
+    file: &lopdf::Document,
+    dict: &Dictionary,
+    checked: &mut HashSet<ObjectId>,
+) -> Result<(), PdfError> {
+    let mut pending: Vec<_> = [b"OCGs".as_slice(), b"VE"]
+        .into_iter()
+        .filter_map(|key| dict.get(key).ok())
+        .collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Object::Array(items) => pending.extend(items),
+            Object::Reference(id) if checked.insert(*id) => {
+                let object = file.objects.get(id).ok_or(PdfError::CannotRewrite)?;
+                require(kept(object, file)?)?;
+                if object.as_array().is_ok() {
+                    pending.push(object);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn kept(object: &Object, file: &lopdf::Document) -> Result<bool, PdfError> {
+    match object {
+        Object::Null => Ok(false),
+        Object::Reference(_) => Err(PdfError::CannotRewrite),
+        Object::Dictionary(dict) => Ok(!is_structure(&Seen { file, dict })),
+        _ => Ok(true),
+    }
+}
+
 /// Visits each object and what is written inside it, without following references.
 fn visit(
     file: &lopdf::Document,
-    check: impl Fn(&Object) -> Result<(), PdfError>,
+    mut check: impl FnMut(&Object) -> Result<(), PdfError>,
 ) -> Result<(), PdfError> {
     let mut pending = Vec::new();
     for root in file.objects.values() {
@@ -447,10 +494,8 @@ impl<'a> Part<'a> {
         }
         let file = self.source;
         let is_kept = match file.objects.get(&id) {
-            None | Some(Object::Null) => false,
-            Some(Object::Reference(_)) => return Err(PdfError::CannotRewrite),
-            Some(Object::Dictionary(dict)) => !is_structure(&Seen { file, dict }),
-            Some(_) => true,
+            Some(object) => kept(object, file)?,
+            None => false,
         };
         let copy = if is_kept {
             let copy = self.target.file.new_object_id();
@@ -1144,4 +1189,38 @@ impl<'a> Comparison<'a> {
 fn is_length(original: &Dict<'_>, copy: &Dict<'_>) -> bool {
     let has_number = |dict: &Dict<'_>| dict.get::<syntax::Number>("Length").is_some();
     has_number(original) && has_number(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_tags_do_not_exhaust_the_budget() {
+        let mut part = lopdf::Document::new();
+        let kids = vec![Object::Integer(0); 1024];
+        part.add_object(dictionary! { "Type" => "StructElem", "S" => "TR", "K" => kids });
+        let work = Work::new();
+        // Leave enough for two such parts if every direct value costs ENTRY.
+        assert!(work.spend(64 * 1024 * 1024 - 2100 * ENTRY));
+        for _ in 0..3 {
+            count_objects(&part, &work).unwrap();
+        }
+        assert!(work.spend(2099 * ENTRY));
+    }
+
+    #[test]
+    fn allowance_is_shared_across_parts() {
+        let mib = 1024 * 1024;
+        let left = remaining_after(MAX_PART_BYTES, 100 * mib, 120 * mib).unwrap();
+        assert_eq!(remaining_after(left, 136 * mib, 90 * mib), Ok(0));
+        assert_eq!(
+            remaining_after(left, 136 * mib + 1, 90 * mib),
+            Err(PdfError::TooComplex)
+        );
+        assert_eq!(
+            remaining_after(left, 0, 136 * mib + 1),
+            Err(PdfError::TooComplex)
+        );
+    }
 }

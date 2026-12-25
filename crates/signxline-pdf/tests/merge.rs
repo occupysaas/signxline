@@ -827,21 +827,25 @@ fn a_merged_file_can_be_drawn_on() {
 fn check_neighbours(files: impl Iterator<Item = (Line, Vec<u8>)>) {
     let (mut faults, mut pairs) = (Vec::new(), 0);
     let mut last: Option<(String, Document)> = None;
-    let mut skipped = 0;
+    let mut skipped = BTreeMap::new();
     for (line, bytes) in files {
         let path = line.path.clone();
         let next = corpus_support::without_panic_messages(&line, || {
-            let doc = Document::open(bytes).ok()?;
-            let flat = Document::open(doc.flatten().ok()?.bytes).expect("a flattened file");
-            if let Err(error) = flat.check_mergeable() {
-                faults.push(format!("{path}: {error:?}"));
-                return None;
-            }
-            Some((path, flat))
+            let doc = Document::open(bytes).map_err(|e| format!("open {e:?}"))?;
+            let flat = doc.flatten().map_err(|e| format!("flatten {e:?}"))?;
+            let flat = Document::open(flat.bytes).expect("a flattened file");
+            flat.check_mergeable().map_err(|e| format!("merge {e:?}"))?;
+            Ok::<_, String>(flat)
         });
-        let Some((path, flat)) = next else {
-            skipped += 1;
-            continue;
+        let flat = match next {
+            Ok(flat) => flat,
+            Err(reason) => {
+                if line.expected.finish == "ok" {
+                    faults.push(format!("{path}: {reason}"));
+                }
+                *skipped.entry(reason).or_insert(0usize) += 1;
+                continue;
+            }
         };
         if let Some((name, before)) = last {
             let parts = [before, flat];
@@ -861,7 +865,7 @@ fn check_neighbours(files: impl Iterator<Item = (Line, Vec<u8>)>) {
             last = Some((path, flat));
         }
     }
-    println!("{pairs} pairs, {skipped} inputs skipped");
+    println!("{pairs} pairs, skips by reason: {skipped:?}");
     assert!(faults.is_empty(), "{}", faults.join("\n"));
     assert!(pairs > 20, "{pairs} pairs");
 }
@@ -871,10 +875,24 @@ fn built_files() -> impl Iterator<Item = (Line, Vec<u8>)> {
         (BUILT, corpus_support::built::built_files()),
         (MUTATED, corpus_support::built::mutated_files()),
     ];
-    sets.into_iter().flat_map(|(set, files)| {
-        let files = files.into_iter();
-        files.map(move |(name, bytes)| (Line::made_in_code(set, &name), bytes))
-    })
+    let mut files: BTreeMap<_, _> = sets
+        .into_iter()
+        .flat_map(|(set, files)| {
+            files
+                .into_iter()
+                .map(move |(name, bytes)| ((set.to_owned(), name), bytes))
+        })
+        .collect();
+    let lines = corpus_support::read_manifest().expect("the manifest");
+    lines
+        .into_iter()
+        .filter(|line| !line.is_fetched())
+        .map(move |line| {
+            let bytes = files
+                .remove(&(line.set.clone(), line.path.clone()))
+                .expect("a generated file");
+            (line, bytes)
+        })
 }
 
 #[test]
@@ -882,20 +900,61 @@ fn neighbours_in_the_built_corpus() {
     check_neighbours(built_files());
 }
 
-#[test]
-#[ignore = "needs the fetched files in corpus/.cache"]
-fn neighbours_in_the_fetched_corpus() {
+fn fetched_share(share: usize) {
     let lines = corpus_support::read_manifest().expect("the manifest");
-    let lines = lines.into_iter().filter(Line::is_fetched);
-    // Include the pair across the boundary between generated and fetched files.
-    check_neighbours(built_files().chain(lines.map(|line| {
-        let bytes = corpus_support::load_fetched(&line).expect("the file");
-        (line, bytes)
-    })));
+    let lines: Vec<_> = lines.into_iter().filter(Line::is_fetched).collect();
+    // Share a required file at each boundary so every pair runs exactly once.
+    let boundary = |index| {
+        let start = index * lines.len() / 4;
+        start
+            + lines[start..]
+                .iter()
+                .position(|line| line.expected.finish == "ok")
+                .unwrap()
+    };
+    let start = if share == 0 { 0 } else { boundary(share) };
+    let end = if share == 3 {
+        lines.len()
+    } else {
+        boundary(share + 1) + 1
+    };
+    let fetched = lines[start..end].iter().map(|line| {
+        let bytes = corpus_support::load_fetched(line).expect("the file");
+        (line.clone(), bytes)
+    });
+    if share == 0 {
+        check_neighbours(built_files().chain(fetched));
+    } else {
+        check_neighbours(fetched);
+    }
 }
 
 #[test]
-fn automatic_rules_without_a_layer_list_apply_to_all_layers() {
+#[ignore = "needs the fetched files in corpus/.cache"]
+fn neighbours_in_the_fetched_corpus_1() {
+    fetched_share(0);
+}
+
+#[test]
+#[ignore = "needs the fetched files in corpus/.cache"]
+fn neighbours_in_the_fetched_corpus_2() {
+    fetched_share(1);
+}
+
+#[test]
+#[ignore = "needs the fetched files in corpus/.cache"]
+fn neighbours_in_the_fetched_corpus_3() {
+    fetched_share(2);
+}
+
+#[test]
+#[ignore = "needs the fetched files in corpus/.cache"]
+fn neighbours_in_the_fetched_corpus_4() {
+    fetched_share(3);
+}
+
+#[test]
+fn automatic_rules_without_a_layer_list_affect_no_layers() {
     let mut doc = document(&["One"]);
     let layer = add_layer(&mut doc, false);
     show_in_layer(&mut doc, layer, "Hidden");
@@ -909,10 +968,7 @@ fn automatic_rules_without_a_layer_list_apply_to_all_layers() {
     let view = properties.get_mut(b"D").unwrap().as_dict_mut().unwrap();
     let rule = dictionary! { "Event" => "Print", "Category" => vec!["Print".into()] };
     view.set("AS", vec![rule.into()]);
-    assert_eq!(
-        open(&doc).check_mergeable(),
-        Err(PdfError::LayersNotSupported)
-    );
+    read(&[&doc]);
 }
 
 #[test]
@@ -1028,4 +1084,82 @@ fn stream_length_does_not_leave_a_spare_object() {
     let id = doc.add_object(stream);
     page_mut(&mut doc, 1).set("Contents", id);
     merged(&[&doc]);
+}
+
+#[test]
+fn membership_cannot_lose_a_layer() {
+    for policy in ["AllOff", "AnyOff", "AnyOn"] {
+        for missing in [true, false] {
+            let mut doc = document(&["One"]);
+            let lost = if missing { (9999, 0) } else { page_id(&doc, 1) };
+            let mut groups = vec![Object::Reference(lost)];
+            if policy == "AnyOn" {
+                groups.push(add_layer(&mut doc, false).into());
+            }
+            let groups = doc.add_object(groups);
+            let membership =
+                doc.add_object(dictionary! { "Type" => "OCMD", "P" => policy, "OCGs" => groups });
+            show_in_layer(&mut doc, membership, "Group");
+            assert_eq!(
+                open(&doc).check_mergeable(),
+                Err(PdfError::CannotRewrite),
+                "{policy} {lost:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_links_keep_their_layer() {
+    let mut doc = document(&["One"]);
+    let layer = add_layer(&mut doc, false);
+    let mut item = link(action("URI", "URI", text("https://a.example/")));
+    item.set("OC", layer);
+    let id = doc.add_object(item);
+    add_annotation(&mut doc, 1, id);
+    let file = read(&[&doc]);
+    let oc = links(&file, 1)[0].get(b"OC").unwrap();
+    let props = file
+        .catalog()
+        .unwrap()
+        .get(b"OCProperties")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let view = props.get(b"D").unwrap().as_dict().unwrap();
+    assert_eq!(
+        view.get(b"OFF").unwrap().as_array().unwrap(),
+        std::slice::from_ref(oc)
+    );
+}
+
+#[test]
+fn newer_parts_raise_the_version() {
+    let mut doc = document(&["Two"]);
+    doc.version = "2.0".into();
+    assert_eq!(read(&[&document(&["One"]), &doc]).version, "2.0");
+}
+
+#[test]
+#[should_panic(expected = "required.pdf")]
+fn required_files_cannot_be_skipped() {
+    let mut line = Line::made_in_code(BUILT, "required.pdf");
+    line.expected.finish = "ok".into();
+    let bytes = common::save_classic(document(&["One"]));
+    let good = (0..22).map(|_| (Line::made_in_code(BUILT, "sample"), bytes.clone()));
+    check_neighbours(good.chain([(line, vec![])]));
+}
+
+#[test]
+fn visibility_expressions_cannot_lose_a_layer() {
+    for missing in [false, true] {
+        let mut doc = document(&["One"]);
+        let lost = if missing { (9999, 0) } else { page_id(&doc, 1) };
+        let nested = doc.add_object(vec!["Or".into(), Object::Reference(lost)]);
+        let membership = doc.add_object(
+            dictionary! { "Type" => "OCMD", "VE" => vec!["And".into(), nested.into()] },
+        );
+        show_in_layer(&mut doc, membership, "Expression");
+        assert_eq!(open(&doc).check_mergeable(), Err(PdfError::CannotRewrite));
+    }
 }
