@@ -731,8 +731,10 @@ preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
 `tabId`s. The first match takes the source's `tabId`, which no detached tab
 holds (above); changes made to it are written to the source as well, so
-they stay, on every match placed again. Once the envelope is sent, documents cannot change, and no
-preparation moves a placed tab again. D-0146 records this.
+they stay, on every match placed again. When a form field has the label of a tab of an
+anchor, or of an absent one, the transformed tabs are made again too
+(§9.2), as the field may need its own tab then. Once the envelope is
+sent, documents cannot change, and no preparation moves a placed tab again. D-0146 records this.
 
 ## 7. `transformPdfFields`
 
@@ -832,7 +834,8 @@ choice's options.
   (case-sensitive, as the spec file's `transformPdfFields` and the public
   page say; the label as stored, so a tab sent without one matches by its
   type's name, §5.6; an anchor source counts once, by its own label while
-  it is pending and by those of its tabs once placed; transformed tabs are
+  it is pending and by those of its tabs once placed, and not at all when
+  its anchor is not found; transformed tabs are
   not the sender's) makes no tab of its own. Its value is document text, untrusted, so it gets the
   checks a value sent by the caller gets, and is never stored without
   them (D-0147). The first of these that applies decides:
@@ -1114,7 +1117,7 @@ written, whatever the preparer was.
   | Change on a draft | Clears |
   |---|---|
   | A document added, replaced or deleted (its bytes, `transformPdfFields` or `assignTabsToRecipientId` included) | that document's mark, its pages, working copy and transformed tabs; every anchor placement of the envelope (§6.6) |
-  | A document deleted, or one changed while a tab holds a value that a form field gave it (§7.3) | also the mark of every document with `transformPdfFields`: a deleted document may have held the sender's tab that a field of another one matched, and the value has to come from the fields again |
+  | A document deleted, or one changed while a tab holds a value that a form field gave it (§7.3) or an anchor's tab, or an absent anchor, has the label of a form field | also the mark of every document with `transformPdfFields`: a deleted document may have held the sender's tab that a field of another one matched, the value has to come from the fields again, and the anchor, placed again, may leave the field or take it |
   | A tab that did not come from a transform (fixed or anchor) added or deleted, or its `tabLabel` or `value` changed, on an envelope with a document that has `transformPdfFields` | the mark of every such document, because `tabLabel` matching (§7.3) gives field values to sender tabs: its transformed tabs are made again, edits to them are lost and they get new `tabId`s (D-0147) |
   | A transformed tab changed or deleted by the caller | nothing: the change stands until a row above or below remakes the transformed tabs |
   | An anchor tab added | also its own source, which is pending |

@@ -1586,3 +1586,62 @@ async fn widgets_off_the_page_or_without_size() {
     let nothing = [72.0, 600.0, 72.0, 600.0];
     assert_eq!(spot(&at("a_DocusignSignHere", nothing)).await, Err(()));
 }
+
+/// How many tabs X the fields of document 1 made.
+async fn made_x(e: &Env, id: EnvelopeId) -> usize {
+    let tabs = made(&tabs_of(e, id).await);
+    tabs.iter().filter(|t| t.label == "X").count()
+}
+
+/// A field with the name of an optional anchor tab that is not found makes
+/// its own tab, whatever values the two have, in the first preparation and
+/// in each later one; so does one whose anchor a document change loses.
+#[tokio::test]
+async fn field_of_an_absent_anchor_makes_its_tab() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let anchor = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let other = pdf(&[Page::with_text("Nothing here")]);
+    for (field, sent) in [(None, ""), (Some("Ada"), ""), (Some("Ada"), "mine")] {
+        let tab = json!({
+            "anchorString": "/sn1/", "anchorIgnoreIfNotPresent": "true",
+            "tabLabel": "X", "value": sent,
+        });
+        let tabs = json!({"textTabs": [tab]});
+        let documents = |second: &[u8]| {
+            vec![
+                transformed(1, &one_field("X", field)),
+                inline_doc(2, second),
+            ]
+        };
+        // Sent at once.
+        let id = create(
+            &e,
+            &token,
+            &definition("sent", documents(&other), tabs.clone()),
+        )
+        .await;
+        assert_eq!(made_x(&e, id).await, 1, "{field:?} {sent}");
+
+        let id = create(&e, &token, &definition("created", documents(&other), tabs)).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(made_x(&e, id).await, 1, "{field:?} {sent}");
+        let more = json!({"signHereTabs": [fixed("300", "20")]});
+        let (_, got) = put_tabs(&e, &token, id, 1, more).await;
+        assert_eq!(update_codes(&got), vec![""]);
+        all_ok(&e.run_jobs().await);
+        assert_eq!(made_x(&e, id).await, 1);
+
+        // Found, and lost again.
+        for (bytes, expected) in [(&anchor, 0), (&other, 1)] {
+            let put = vec![inline_doc(2, bytes)];
+            change_documents(&e, &token, id, Method::PUT, put).await;
+            assert_eq!(made_x(&e, id).await, expected);
+            let placed = anchored(&tabs_of(&e, id).await).len();
+            assert_eq!(placed, 1 - expected);
+        }
+        let (status, got) = send(&e, &token, id).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(made_x(&e, id).await, 1);
+    }
+}

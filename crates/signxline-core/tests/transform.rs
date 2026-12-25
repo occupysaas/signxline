@@ -394,11 +394,15 @@ fn label_matching() {
         out.values_for_sender,
         [("Agreement".to_owned(), "yes".to_owned())]
     );
+    assert_eq!(out.taken.iter().collect::<Vec<_>>(), ["Agreement"]);
+    let out = map_with(&[text("Agreement", None)], labels()).expect("transformed");
+    assert!(out.tabs.is_empty() && out.values_for_sender.is_empty());
+    assert_eq!(out.taken.len(), 1);
 
     let out = map_with(&[text("agreement", Some("yes"))], labels()).expect("transformed");
     assert_eq!(out.tabs.len(), 1);
     assert_eq!(out.tabs[0].label, "agreement");
-    assert!(out.values_for_sender.is_empty());
+    assert!(out.values_for_sender.is_empty() && out.taken.is_empty());
 }
 
 #[test]
@@ -605,6 +609,7 @@ fn transformed_debug_hides_values() {
     let mut out = map(&[text("MARKER-5", Some("MARKER-5"))]).expect("transformed");
     out.values_for_sender
         .push(("MARKER-5".to_owned(), "MARKER-5".to_owned()));
+    out.taken.insert("MARKER-5".to_owned());
     let shown = format!("{out:?}");
     assert!(!shown.contains("MARKER-5"), "{shown}");
 }

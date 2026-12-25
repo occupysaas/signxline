@@ -8,7 +8,7 @@
 //! lengths only, and an error names a field by its index in the
 //! `form_fields` reply, never by its name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::{
@@ -247,7 +247,7 @@ pub struct SenderTab {
     /// The sender gave a value or, for a `list`, selected an item.
     pub has_value: bool,
     /// A `list`'s item values; else empty.
-    pub list_values: Vec<String>,
+    pub list_values: BTreeSet<String>,
 }
 
 impl fmt::Debug for SenderTab {
@@ -277,6 +277,9 @@ pub struct Transformed {
     /// Label and checked value for sender tabs without a value; for a
     /// `list`, the value of the item to select.
     pub values_for_sender: Vec<(String, String)>,
+    /// The labels that a field made no tab for, whether or not it gave a
+    /// value.
+    pub taken: BTreeSet<String>,
 }
 
 impl fmt::Debug for Transformed {
@@ -284,6 +287,7 @@ impl fmt::Debug for Transformed {
         f.debug_struct("Transformed")
             .field("tabs", &self.tabs)
             .field("values_for_sender", &self.values_for_sender.len())
+            .field("taken", &self.taken.len())
             .finish()
     }
 }
@@ -336,6 +340,7 @@ pub fn map_fields(
     let mut items = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut group_of: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut given: BTreeMap<&str, String> = BTreeMap::new();
 
     for (i, field) in fields.iter().enumerate() {
         // A signed document is refused before the transform (spec §7.1); a
@@ -362,13 +367,18 @@ pub fn map_fields(
             .get(field.name.as_str())
             .filter(|_| !field.name.is_empty());
         if let Some(label) = label {
+            out.taken.insert(field.name.clone());
             if let Some(value) = label_value(i, field, label)? {
-                match out.values_for_sender.iter().find(|(l, _)| *l == field.name) {
-                    Some((_, v)) if *v == value => {}
+                match given.get(field.name.as_str()) {
+                    Some(v) if *v == value => {}
                     // Two widgets of one name with different values: nothing
                     // says which one the tab takes.
                     Some(_) => return Err(invalid(i, ".value")),
-                    None => out.values_for_sender.push((field.name.clone(), value)),
+                    None => {
+                        out.values_for_sender
+                            .push((field.name.clone(), value.clone()));
+                        given.insert(&field.name, value);
+                    }
                 }
             }
             continue;

@@ -273,6 +273,10 @@ pub struct SourceFields {
     pub required: Option<bool>,
     pub tab_order: Option<u32>,
     pub props: TabProps,
+    /// A form field of a transformed document has the `tabLabel` of this
+    /// source or of a tab placed from it: a document change that places the
+    /// anchor again has the fields read again (D-0147).
+    pub meets_field: bool,
 }
 
 impl fmt::Debug for SourceFields {
@@ -284,6 +288,7 @@ impl fmt::Debug for SourceFields {
             .field("required", &self.required)
             .field("tab_order", &self.tab_order)
             .field("props", &format_args!(".."))
+            .field("meets_field", &self.meets_field)
             .finish()
     }
 }
@@ -727,6 +732,7 @@ pub(crate) fn fields_to_json(f: &SourceFields) -> Result<Value, StoreError> {
     m.insert("required".into(), json!(f.required));
     m.insert("tabOrder".into(), json!(f.tab_order));
     m.insert("props".into(), props_to_json(&f.props)?);
+    m.insert("meetsField".into(), json!(f.meets_field));
     Ok(Value::Object(m))
 }
 
@@ -740,6 +746,7 @@ pub(crate) fn fields_from_json(v: &Value) -> Result<SourceFields, StoreError> {
         required: opt_flag(v, "required")?,
         tab_order: opt_u32(v, "tabOrder")?,
         props: props_from_json(field(v, "props")?)?,
+        meets_field: added_flag(v, "meetsField")?,
     })
 }
 
@@ -800,6 +807,26 @@ mod tests {
             assert!(stored.as_object_mut().unwrap().remove(key).is_some());
         }
         assert!(props_from_json(&stored).unwrap() == empty);
+    }
+
+    #[test]
+    fn source_fields_roundtrip_through_json() {
+        let fields = SourceFields {
+            label: "l".into(),
+            meets_field: true,
+            ..SourceFields::default()
+        };
+        assert!(fields_from_json(&fields_to_json(&fields).unwrap()).unwrap() == fields);
+        // As rows were written before it was added.
+        let mut stored = fields_to_json(&fields).unwrap();
+        assert!(
+            stored
+                .as_object_mut()
+                .unwrap()
+                .remove("meetsField")
+                .is_some()
+        );
+        assert!(!fields_from_json(&stored).unwrap().meets_field);
     }
 
     #[test]

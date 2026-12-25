@@ -2736,6 +2736,51 @@ async fn field_value_fits_every_placed_list() {
     assert_eq!(prep.preparation_error, Some((BAD.to_owned(), 3)));
 }
 
+/// A field taken by the new label of an anchor's second match comes back
+/// when a document change places the anchor again under its own label. A
+/// document change that frees no field keeps the caller's changes to the
+/// transformed tabs.
+#[tokio::test]
+async fn field_comes_back_from_a_second_match() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "Y"}]});
+    let documents = vec![
+        form_x(1, ""),
+        inline_doc(2, &bytes),
+        inline_doc(3, &bytes),
+        inline_doc(4, &letter_hello()),
+    ];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let of_field = made(&tabs_of(&e, id).await)[0].clone();
+    let body = json!({"textTabs": [by_id(of_field.tab_id, json!({"value": "mine"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    replace_document(&e, &token, id, 4, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    assert_eq!(row_of(&rows, of_field.tab_id).unwrap().value, "mine");
+
+    let second = anchored(&rows)
+        .into_iter()
+        .find(|t| t.document_id == Some(3))
+        .unwrap();
+    let body = json!({"textTabs": [by_id(second.tab_id, json!({"tabLabel": "X"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    assert!(made(&tabs_of(&e, id).await).is_empty());
+    replace_document(&e, &token, id, 4, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    assert_eq!(made(&rows).len(), 1, "{rows:?}");
+    assert!(anchored(&rows).iter().all(|t| t.label == "Y"), "{rows:?}");
+}
+
 /// Of two items with one value, the one the caller selects stays selected,
 /// though the field had selected the other.
 #[tokio::test]

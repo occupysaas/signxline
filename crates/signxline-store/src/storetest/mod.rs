@@ -4530,6 +4530,7 @@ fn source_row(
             required: Some(true),
             tab_order: None,
             props: TabProps::default(),
+            meets_field: false,
         },
         state,
     }

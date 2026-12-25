@@ -677,6 +677,7 @@ impl TabWrites {
                     required: tab.required,
                     tab_order: tab.tab_order,
                     props: tab.props.clone(),
+                    meets_field: false,
                 },
                 state: SourceState::Pending,
             }),
@@ -759,6 +760,7 @@ impl TabWrites {
                         required: radio.required,
                         tab_order: None,
                         props,
+                        meets_field: false,
                     },
                     state: SourceState::Pending,
                 }),
@@ -1354,9 +1356,6 @@ pub(crate) async fn place_after_send(
                 page: p.page,
                 x: p.x,
                 y: p.y,
-                // No `tabLabel` matching after the send: no transform runs.
-                label: String::new(),
-                radio: t.tab_type == TabKind::Radio,
             });
         }
     }
@@ -1405,7 +1404,6 @@ pub(crate) async fn place_after_send(
             .map(|s| AnchorSourceWork {
                 source_id: s.source_id,
                 recipient_id: s.recipient_id,
-                label: String::new(),
                 spec: s.anchor.clone(),
             })
             .collect();
@@ -1415,8 +1413,8 @@ pub(crate) async fn place_after_send(
             sources,
             // Checked below, once the pages this call opened are kept.
             fixed: Vec::new(),
-            placed_labels: Vec::new(),
-            sender_labels: BTreeMap::new(),
+            // No `tabLabel` matching after the send: no transform runs.
+            senders: Vec::new(),
             recipients: Vec::new(),
             stored_tab_count: others,
             blocked: None,
@@ -3412,6 +3410,7 @@ impl Put<'_> {
                 required: row.required,
                 tab_order: row.tab_order,
                 props: row.props.clone(),
+                meets_field: source.fields.meets_field,
             },
             ..source.clone()
         })
@@ -3545,6 +3544,7 @@ impl Put<'_> {
                         required: tab.required,
                         tab_order: tab.tab_order,
                         props,
+                        meets_field: source.fields.meets_field,
                     },
                     ..source.clone()
                 };

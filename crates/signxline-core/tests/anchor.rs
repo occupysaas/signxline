@@ -3,7 +3,7 @@
 use signxline_core::TabId;
 use signxline_core::geometry::{PageBox, Rect};
 use signxline_core::tabs::anchor::{
-    AnchorError, AnchorQueryKey, AnchorSource, MatchBoxes, PlacedPosition, Resolved,
+    AnchorError, AnchorQueryKey, AnchorSource, MatchBoxes, PlacedPosition, Resolved, absent,
     anchor_sources, check_anchor_text, place, points_per_unit, queries, resolve,
 };
 use signxline_core::tabs::{
@@ -263,6 +263,30 @@ fn not_found_and_ignored() {
     let r = resolve(&both, &none, &pages(), 0).expect("resolved");
     assert!(r.placed.is_empty());
     assert_eq!(r.absent, vec![both[0].tab_id, both[1].tab_id]);
+}
+
+/// `absent` tells the same sources as `resolve`, before anything is placed.
+#[test]
+fn absent_agrees_with_resolve() {
+    let on_first = AnchorSpec {
+        only_document: Some(1),
+        ..ignoring("/x/")
+    };
+    let (anywhere, other) = (ignoring("/x/"), ignoring("/y/"));
+    let sources = [source(&on_first), source(&anywhere), source(&other)];
+    let second_only: PerDocument = vec![(1, vec![vec![], vec![]]), (2, vec![hits(1), vec![]])];
+    let r = resolve(&sources, &second_only, &pages(), 0).expect("resolved");
+    assert_eq!(r.absent, [sources[0].tab_id, sources[2].tab_id]);
+    let early = absent(&sources, &second_only).expect("absent");
+    assert_eq!(early, r.absent.into_iter().collect());
+
+    let required = spec("/x/");
+    let none: PerDocument = vec![(1, vec![vec![]])];
+    assert!(
+        absent(&[source(&required)], &none)
+            .expect("absent")
+            .is_empty()
+    );
 }
 
 #[test]

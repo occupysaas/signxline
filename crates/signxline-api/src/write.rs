@@ -83,7 +83,8 @@
 //!
 //! A document deleted clears the marks too, as one a sender's tab lay on
 //! may have taken a field's place, and so does a document added or replaced
-//! while a tab holds a value a form field gave it. With the marks go, after
+//! while a tab holds a value a form field gave it or an anchor has the label
+//! of a field. With the marks go, after
 //! the caller's edits, all values that fields gave.
 //!
 //! The metas taken are deleted after the commit, best effort. Every such
@@ -1064,11 +1065,13 @@ where
             .iter()
             .any(|w| matches!(w, DocumentWrite::Delete(_)));
         // And a document changed while a field's value is in a sender's
-        // tab: the fields left have to give it again.
+        // tab, or an anchor has a field's label: the fields left have to
+        // give the value again, and the anchors, placed again, may leave
+        // the field its own tab.
         let tabs_added = !change.tabs.is_empty()
             || change.tab_edits.clears_marks
             || deleted
-            || documents_change && holds_field_values(&mut *tx, target).await?;
+            || documents_change && depends_on_fields(&mut *tx, target).await?;
         let routing = routing_changed(&fresh.recipients, &change.state.recipients);
         remakes = tabs_added || routing;
         discard.extend(clear_transforms(&mut *tx, target, tabs_added, routing).await?);
@@ -1203,9 +1206,9 @@ async fn clear_transforms(
     Ok(taken)
 }
 
-/// The tabs and the sources (but the `deleted` ones) whose value came from
-/// a form field, as `tx` sees them.
-async fn field_values(
+/// The tabs whose value came from a form field, and the sources (but the
+/// `deleted` ones) with such a value or a field's label, as `tx` sees them.
+async fn of_fields(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
@@ -1221,13 +1224,15 @@ async fn field_values(
         .anchor_sources(account, &viewer, envelope_id)
         .await
         .map_err(store_error)?;
-    sources.retain(|s| s.state != SourceState::Deleted && s.fields.props.from_field);
+    sources.retain(|s| {
+        s.state != SourceState::Deleted && (s.fields.props.from_field || s.fields.meets_field)
+    });
     Ok((tabs, sources))
 }
 
-/// Whether [`field_values`] finds any.
-async fn holds_field_values(tx: &mut (dyn Tx + '_), target: &Target<'_>) -> Result<bool, ApiError> {
-    let (tabs, sources) = field_values(tx, target).await?;
+/// Whether [`of_fields`] finds any.
+async fn depends_on_fields(tx: &mut (dyn Tx + '_), target: &Target<'_>) -> Result<bool, ApiError> {
+    let (tabs, sources) = of_fields(tx, target).await?;
     Ok(!tabs.is_empty() || !sources.is_empty())
 }
 
@@ -1241,7 +1246,7 @@ async fn take_back_field_values(
     let account = target.account().id;
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
-    let (tabs, sources) = field_values(tx, target).await?;
+    let (tabs, sources) = of_fields(tx, target).await?;
     for mut tab in tabs {
         take_back_value(&mut tab.value, &mut tab.props);
         let written = tx
@@ -1251,7 +1256,13 @@ async fn take_back_field_values(
         done(written, "a field's value was not taken back")?;
     }
     for mut source in sources {
-        take_back_value(&mut source.fields.value, &mut source.fields.props);
+        if source.fields.props.from_field {
+            take_back_value(&mut source.fields.value, &mut source.fields.props);
+        }
+        // An absent source is not looked for again until a document changes.
+        if source.state != SourceState::Absent {
+            source.fields.meets_field = false;
+        }
         let written = tx
             .update_anchor_source(account, &viewer, envelope_id, source.source_id, &source)
             .await

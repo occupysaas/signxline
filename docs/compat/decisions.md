@@ -1387,7 +1387,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     new documents. Changes to the second and later matches are lost, and
     they get new `tabId`s. The first match takes its source's `tabId`, and
     changes to it are kept: they are stored on the source too, so the
-    matches placed again all take them. Once
+    matches placed again all take them. When a form field of a transformed
+    document has the `tabLabel` of such a tab or of a dropped anchor, the
+    transformed tabs are made again too, and the caller's changes to them
+    are lost, since the field may now need its own tab or have lost it
+    (D-0147). A change that touches no such field leaves them. Once
     the envelope is sent, documents cannot change and no preparation moves
     a placed tab.
 - **Rationale:** The auto-place page is followed where it speaks: every
@@ -1441,11 +1445,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     tooltip is dropped (D-0145).
   - **`tabLabel` matching.** A field whose name equals, in its exact case,
     the `tabLabel` of one of the sender's tabs (fixed tabs, anchor sources
-    not placed yet, and the tabs placed from the others, where the tabs of
-    one source with the same label count as one; transformed tabs are not
-    the sender's) makes no tab. Its value
-    is untrusted document text and is never stored without the check a
-    sent value gets. The first rule that applies decides:
+    not placed yet, except those dropped because their anchor is not
+    found, and the tabs placed from the others, where the tabs of one
+    source with the same label count as one; transformed tabs are not the
+    sender's) makes no tab. Its value is untrusted document text and is
+    never stored without the check a sent value gets. The first rule that
+    applies decides:
     - two or more of the sender's tabs carry the label: the document fails
       with `INVALID_REQUEST_PARAMETER`;
     - the tab's type takes no value from the sender (the nine of D-0145,
@@ -1509,7 +1514,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or deleted or its `tabLabel` or `value` changes. A deleted document
     may have held such a tab, so every transformed document is then made
     again; one added or replaced leaves the others as they are, unless a
-    field gave a sender's tab its value (above). The caller's own
+    field gave a sender's tab its value (above) or has the `tabLabel` of
+    an anchor's tab (D-0146). The caller's own
     changes to transformed tabs clear nothing: they last until such a
     remake, are then lost, and the tabs get new `tabId`s. A moved
     transformed tab stays transformed and is remade like the others. After
