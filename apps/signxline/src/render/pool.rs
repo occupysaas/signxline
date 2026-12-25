@@ -34,8 +34,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use signxline_api::render::{
-    Call, FileJob, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Renderer,
-    Slot, Space, waiting_for_slot,
+    Call, FileJob, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
+    Renderer, Slot, Space, waiting_for_slot,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
@@ -487,7 +487,7 @@ impl RenderPool {
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
         match tokio::time::timeout_at(deadline, super::finished::exchange(child, job, bytes)).await
         {
-            Ok(Some(result)) => result.map_err(|e| error(RenderFailure::Pdf(e))),
+            Ok(Some(result)) => result.map_err(refused_file),
             failure => {
                 let slot = self.file_slot(job.space == 0);
                 Err(self
@@ -774,7 +774,7 @@ impl Renderer for RenderPool {
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
         match tokio::time::timeout_at(deadline, super::finished::flatten(child, source)).await {
-            Ok(Some(flat)) => flat.map_err(|e| error(RenderFailure::Pdf(e))),
+            Ok(Some(flat)) => flat.map_err(refused_file),
             failure => {
                 let slot = self.file_slot(signxline_api::render::downloading());
                 Err(self
@@ -839,6 +839,16 @@ impl Renderer for RenderPool {
 }
 
 // ---------------------------------------------------------------- outcomes
+
+/// The PDF library refused to make or check a file, or a document of it.
+fn refused_file(failure: PdfFailure) -> RenderError {
+    count_failure("pdf");
+    tracing::info!(failure = ?failure, "the PDF library refused a file");
+    RenderError {
+        at: 0,
+        failure: RenderFailure::Pdf(failure),
+    }
+}
 
 /// A failure, the number of complete replies read before it, and for a
 /// protocol fault its kind.

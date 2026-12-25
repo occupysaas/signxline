@@ -380,12 +380,10 @@ def pdf(content, filters):
     xref = len(out)
     out += b"xref\n0 5\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
     return out + b"trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % xref
-# 2 GiB of drawing, packed twice into a few KB: no limit on the size of the
-# file or of one decoding step catches it.
-def drawing(mebibytes):
-    packer, chunk = zlib.compressobj(9), b"0 0 m 612 792 l S\n" * 58254
-    packed = b"".join(packer.compress(chunk) for _ in range(mebibytes)) + packer.flush()
-    return pdf(zlib.compress(packed, 9), b"/Filter[/FlateDecode/FlateDecode]")
+# A few KB that decode to a few MB, which no limit on sizes catches, but every line
+# of it fills the whole page.
+def drawing(lines):
+    return pdf(zlib.compress(b"0 0 612 792 re f\n" * lines, 9), b"/Filter/FlateDecode")
 def request(name, extension, content):
     return {"emailSubject": name, "status": "sent",
             "documents": [{"documentId": "1", "name": name, "fileExtension": extension,
@@ -394,8 +392,8 @@ def request(name, extension, content):
                                         "name": "A Signer", "email": "signer@example.test"}]}}
 for name, body in {"plain": request("plain", "pdf", pdf(b"0 0 m 100 100 l S", b"")),
                    "html": request("html", "html", b"<p>Hello</p>"),
-                   "hostile": request("hostile", "pdf", drawing(2048)),
-                   "small": request("small", "pdf", drawing(1))}.items():
+                   "hostile": request("hostile", "pdf", drawing(500000)),
+                   "small": request("small", "pdf", drawing(10))}.items():
     json.dump(body, open(f"{sys.argv[1]}/{name}.json", "w"))
 PY
 # create <request>: sets `status` and `envelope`. The request has an ID of its own
