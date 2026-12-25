@@ -2735,3 +2735,40 @@ async fn field_value_fits_every_placed_list() {
         .unwrap();
     assert_eq!(prep.preparation_error, Some((BAD.to_owned(), 3)));
 }
+
+/// Of two items with one value, the one the caller selects stays selected,
+/// though the field had selected the other.
+#[tokio::test]
+async fn callers_item_of_a_shared_value_stays() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = |second: &str| {
+        json!([
+            {"text": "First", "value": "A"},
+            {"text": "Second", "value": "A", "selected": second},
+        ])
+    };
+    let mut list = fixed("10", "20");
+    list["tabLabel"] = json!("X");
+    list["listItems"] = items("false");
+    let tabs = json!({"listTabs": [list]});
+    let id = e
+        .create_envelope(&token, &definition("created", vec![form_x(1, "A")], tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let selected =
+        |tab: &TabRow| -> Vec<bool> { tab.props.list_items.iter().map(|i| i.selected).collect() };
+    let row = tabs_of(&e, id).await.remove(0);
+    assert_eq!(selected(&row), [true, false]);
+    let change = by_id(row.tab_id, json!({"listItems": items("true")}));
+    let (_, got) = put_tabs(&e, &token, id, "1", &json!({"listTabs": [change]})).await;
+    assert_eq!(codes(&got, "listTabs"), vec![""]);
+    let op = ("Documents_PutDocuments", Method::PUT);
+    let body = json!({"documents": [form_x(1, "A")]});
+    let (status, got) = e
+        .on_envelope(op, id, "/documents", &token, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    all_ok(&e.run_jobs().await);
+    assert_eq!(selected(&tabs_of(&e, id).await[0]), [false, true]);
+}

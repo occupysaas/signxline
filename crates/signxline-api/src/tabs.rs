@@ -3472,9 +3472,13 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's.
+        // a read), so one that a form field gave stays the field's. Two
+        // items of a list may share a value: the same one must be selected.
+        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
         let props = TabProps {
-            from_field: shown.props.from_field && value == shown.value,
+            from_field: shown.props.from_field
+                && value == shown.value
+                && item(&tab.props) == item(shown.props),
             ..tab.props
         };
         let mut staged = Staged::default();

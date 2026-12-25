@@ -1462,7 +1462,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     the transformed tabs are made again (below) it is taken back first, a
     list's selection too, and comes from the fields there are then. A
     value the caller gives the tab makes it the sender's; one sent
-    unchanged does not.
+    unchanged does not, unless it selects another item of a list with the
+    same `value`.
   - **U+0000** in a field's name, tooltip, value, options or on-state fails
     the document with `INVALID_REQUEST_PARAMETER`: PostgreSQL cannot store
     it, and both databases answer alike.
