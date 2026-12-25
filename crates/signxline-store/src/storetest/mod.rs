@@ -160,6 +160,7 @@ const CASES: &[(&str, Case)] = cases![
     retransform_takes_old_working_copy,
     page_image_insert_races_document_change,
     tab_detached_from_source,
+    group_of_absent_radios_deleted,
     pages_insert_races_preparation,
     anchor_source_lifecycle,
     tab_rows_debug_hides_values,
@@ -6747,6 +6748,37 @@ async fn radio_group_never_anchor_placed(store: Arc<dyn Store>) {
     );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, ids).await, [with_seq(&group, 1)]);
+}
+
+/// A group whose anchored radios are all set `absent` goes with the last
+/// one, and only then; one with a radio of its own stays.
+async fn group_of_absent_radios_deleted(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let ids = ids(&c);
+    let (a, v, e) = ids;
+    let empty = radio_group(e, 1, 1, "G");
+    let kept = radio_group(e, 1, 1, "H");
+    let one = radio(&kept, 1, TabOrigin::Fixed);
+    let source =
+        |group: &TabRow| source_row(e, Some(group.tab_id), TabKind::Radio, SourceState::Pending);
+    let (s1, s2, s3) = (source(&empty), source(&empty), source(&kept));
+    put_tabs(&store, ids, &[&empty, &kept, &one]).await;
+    put_sources(&store, ids, &[&s1, &s2, &s3]).await;
+    for (source, left) in [(&s1, 3), (&s3, 3), (&s2, 2)] {
+        let mut tx = store.begin().await.unwrap();
+        assert!(
+            tx.set_anchor_source_state(a, &v, e, source.source_id, SourceState::Absent)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(read_tabs(&store, ids).await.len(), left);
+    }
+    assert_eq!(
+        read_tabs(&store, ids).await,
+        [with_seq(&kept, 2), with_seq(&one, 3)]
+    );
 }
 
 /// `update_tab` changes only a stored tab of the row's type, group and

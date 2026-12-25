@@ -839,6 +839,9 @@ pub trait Tx: ConnectTx {
         source_id: TabId,
     ) -> Result<bool, StoreError>;
     /// Sets the source's state. A `deleted` source stays deleted: false.
+    /// An anchored radio set `absent` takes its group, and with it the
+    /// group's sources, when the group has no radio and no `pending` or
+    /// `placed` source left.
     async fn set_anchor_source_state(
         &mut self,
         account: AccountId,

@@ -1361,7 +1361,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `ANCHOR_TAB_STRING_NOT_FOUND` (D-0149), naming its group's document for
     an anchored radio and the envelope's first document otherwise, unless
     it has `anchorIgnoreIfNotPresent`; such a tab is dropped and not
-    answered. This differs from deciding per query only when an anchored
+    answered, and a radio group left without any radio is deleted. This differs from deciding per query only when an anchored
     radio shares its query with a tab that searches other documents (a tab
     of another kind, or a radio of a group on another document): the radio
     may be found nowhere in its group's document while the other tab is

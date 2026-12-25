@@ -2647,3 +2647,24 @@ async fn initial_here_size_stays() {
         assert_eq!(sizes().await, expected, "{change}");
     }
 }
+
+/// A group whose anchored radios are all absent goes with them, so it is
+/// neither answered nor in the way of a new group of its name.
+#[tokio::test]
+async fn group_of_absent_radios_goes() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let absent = |text: &str| json!({"anchorString": text, "anchorIgnoreIfNotPresent": "true", "value": text});
+    let radios = json!([absent("/nope/"), absent("/nada/")]);
+    let tabs = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    assert!(tabs_of(&e, id).await.is_empty());
+    let radios = json!([radio("1", "10", "10", "a"), radio("1", "40", "10", "b")]);
+    let body = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let (_, got) = post_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "radioGroupTabs"), vec![""]);
+}

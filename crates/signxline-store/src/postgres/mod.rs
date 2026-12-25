@@ -3397,7 +3397,20 @@ impl Tx for PgTx {
         .bind(source_id.to_string())
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let done = done.rows_affected() == 1;
+        if done && state == SourceState::Absent {
+            let group: Option<String> = sqlx::query_scalar(
+                "SELECT group_tab_id FROM tab_anchor WHERE envelope_id = $1 AND source_id = $2",
+            )
+            .bind(envelope.to_string())
+            .bind(source_id.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+            if let Some(group) = group {
+                delete_empty_group(&mut self.tx, envelope, group).await?;
+            }
+        }
+        Ok(done)
     }
 
     async fn take_derived_blobs(
