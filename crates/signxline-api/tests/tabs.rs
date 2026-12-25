@@ -2571,3 +2571,33 @@ async fn first_match_edit_outlives_a_document_change() {
     assert!(radios.contains(&("a", Some(false))), "{radios:?}");
     assert!(radios.contains(&("c", Some(true))), "{radios:?}");
 }
+
+/// A value the caller gives replaces the one a field gave, for good; the
+/// field's value sent back unchanged stays the field's.
+#[tokio::test]
+async fn callers_value_outlives_a_fields() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    for (sent, kept) in [("mine", "mine"), ("Ada", "Bob")] {
+        let mut tab = fixed("10", "20");
+        tab["tabLabel"] = json!("X");
+        let tabs = json!({"textTabs": [tab]});
+        let id = e
+            .create_envelope(&token, &definition("created", vec![form_x(1, "Ada")], tabs))
+            .await;
+        all_ok(&e.run_jobs().await);
+        let row = tabs_of(&e, id).await.remove(0);
+        assert_eq!(row.value, "Ada");
+        let body = json!({"textTabs": [by_id(row.tab_id, json!({"value": sent}))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(codes(&got, "textTabs"), vec![""]);
+        let body = json!({"documents": [form_x(1, "Bob")]});
+        let op = ("Documents_PutDocuments", Method::PUT);
+        let (status, got) = e
+            .on_envelope(op, id, "/documents", &token, Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        all_ok(&e.run_jobs().await);
+        assert_eq!(tabs_of(&e, id).await[0].value, kept);
+    }
+}

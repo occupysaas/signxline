@@ -847,7 +847,10 @@ choice's options.
     the address shape; a `list` the `value` of one of its items, which then
     becomes the selected one). If it fails, the document fails with
     `INVALID_REQUEST_PARAMETER`, the message naming the document and never
-    the field; if it passes, it becomes that tab's `value`.
+    the field; if it passes, it becomes that tab's `value`. It stays the
+    field's value: when the transformed tabs are made again (§9.2), it is
+    taken back first and comes from the fields as they are then, unless
+    the caller changed it.
 - **Every other tab goes to one recipient:** the document's
   `assignTabsToRecipientId` (public pdf-transform page), else recipient `1`.
   That recipient must be a signer of the envelope; if `1` does not exist or
@@ -1104,6 +1107,7 @@ written, whatever the preparer was.
   | Change on a draft | Clears |
   |---|---|
   | A document added, replaced or deleted (its bytes, `transformPdfFields` or `assignTabsToRecipientId` included) | that document's mark, its pages, working copy and transformed tabs; every anchor placement of the envelope (§6.6) |
+  | A document deleted, or one changed while a tab holds a value that a form field gave it (§7.3) | also the mark of every document with `transformPdfFields`: a deleted document may have held the sender's tab that a field of another one matched, and the value has to come from the fields again |
   | A tab that did not come from a transform (fixed or anchor) added or deleted, or its `tabLabel` or `value` changed, on an envelope with a document that has `transformPdfFields` | the mark of every such document, because `tabLabel` matching (§7.3) gives field values to sender tabs: its transformed tabs are made again, edits to them are lost and they get new `tabId`s (D-0147) |
   | A transformed tab changed or deleted by the caller | nothing: the change stands until a row above or below remakes the transformed tabs |
   | An anchor tab added | also its own source, which is pending |

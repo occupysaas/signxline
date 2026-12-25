@@ -1451,6 +1451,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       gets (a list's must be the `value` of one of its items, which is
       then selected); if it fails, the document fails, the message naming
       the document and never the field.
+  - **A value a field gave** is the field's, not the sender's: whenever
+    the transformed tabs are made again (below) it is taken back first, a
+    list's selection too, and comes from the fields there are then. A
+    value the caller gives the tab makes it the sender's; one sent
+    unchanged does not.
   - **Conflicting values.** Two widgets of one name that give a sender's
     tab different values fail the document, as nothing says which one the
     tab takes, and so do two documents that would give one sender's tab two
@@ -1485,7 +1490,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     the documents or the recipients change (a recipient added or deleted,
     or its `routingOrder` changed; a recipient change deletes them at
     once), and whenever a tab that did not come from a transform is added
-    or deleted or its `tabLabel` or `value` changes. The caller's own
+    or deleted or its `tabLabel` or `value` changes. A deleted document
+    may have held such a tab, so every transformed document is then made
+    again; one added or replaced leaves the others as they are, unless a
+    field gave a sender's tab its value (above). The caller's own
     changes to transformed tabs clear nothing: they last until such a
     remake, are then lost, and the tabs get new `tabId`s. A moved
     transformed tab stays transformed and is remade like the others. After

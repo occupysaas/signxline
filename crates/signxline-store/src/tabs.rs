@@ -472,6 +472,14 @@ fn opt_flag(v: &Value, key: &str) -> Result<Option<bool>, StoreError> {
     }
 }
 
+/// A flag that rows written before it was added do not have: false there.
+fn added_flag(v: &Value, key: &str) -> Result<bool, StoreError> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(b) => b.as_bool().ok_or_else(bad),
+    }
+}
+
 fn opt_u32(v: &Value, key: &str) -> Result<Option<u32>, StoreError> {
     match field(v, key)? {
         Value::Null => Ok(None),
@@ -539,6 +547,7 @@ pub(crate) fn props_to_json(p: &TabProps) -> Result<Value, StoreError> {
         "bold": p.bold,
         "maxLength": p.max_length,
         "numerical": p.numerical.as_ref().map(numerical_to_json),
+        "fromField": p.from_field,
     }))
 }
 
@@ -582,6 +591,7 @@ pub(crate) fn props_from_json(v: &Value) -> Result<TabProps, StoreError> {
         bold: opt_flag(v, "bold")?,
         max_length: opt_u32(v, "maxLength")?,
         numerical,
+        from_field: added_flag(v, "fromField")?,
     })
 }
 
@@ -760,6 +770,7 @@ mod tests {
                 positive_format: POSITIVE_FORMATS[1],
                 negative_format: NEGATIVE_FORMATS[2],
             }),
+            from_field: true,
         }
     }
 
@@ -770,7 +781,11 @@ mod tests {
         let back: Value = serde_json::from_str(&props_to_json(&p).unwrap().to_string()).unwrap();
         assert!(props_from_json(&back).unwrap() == p);
         let empty = TabProps::default();
-        assert!(props_from_json(&props_to_json(&empty).unwrap()).unwrap() == empty);
+        let mut stored = props_to_json(&empty).unwrap();
+        assert!(props_from_json(&stored).unwrap() == empty);
+        // As rows were written before the flag was added.
+        stored.as_object_mut().unwrap().remove("fromField");
+        assert!(props_from_json(&stored).unwrap() == empty);
     }
 
     #[test]

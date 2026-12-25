@@ -1249,8 +1249,9 @@ fn transformed_rows(
     Ok(rows)
 }
 
-/// Gives a sender tab of `tab_type` the value `value`: for a `list`, the
-/// item with that value is selected and every other one is not.
+/// Gives a sender tab of `tab_type` the value `value` of a form field: for
+/// a `list`, the item with that value is selected and every other one is
+/// not.
 fn set_value(
     tab_type: TabKind,
     value: &str,
@@ -1268,7 +1269,18 @@ fn set_value(
         }
     }
     *row_value = value.to_owned();
+    props.from_field = true;
     Ok(())
+}
+
+/// Takes the value a form field gave ([`set_value`]) back: a `list` then
+/// has no item selected.
+pub(crate) fn take_back_value(row_value: &mut String, props: &mut TabProps) {
+    row_value.clear();
+    for item in &mut props.list_items {
+        item.selected = false;
+    }
+    props.from_field = false;
 }
 
 /// The rows a preparation writes (spec §9.1 step 4), after

@@ -770,6 +770,10 @@ pub struct TabProps {
     pub max_length: Option<u32>,
     /// `numerical`: the checked amounts and locale policy.
     pub numerical: Option<Numerical>,
+    /// The value came from a form field of a transformed document
+    /// (`tabLabel` matching), not from the sender: it goes when that field
+    /// is read again (D-0147).
+    pub from_field: bool,
 }
 
 impl fmt::Debug for TabProps {
@@ -788,6 +792,7 @@ impl fmt::Debug for TabProps {
             .field("bold", &self.bold)
             .field("max_length", &self.max_length)
             .field("numerical", &self.numerical)
+            .field("from_field", &self.from_field)
             .finish()
     }
 }

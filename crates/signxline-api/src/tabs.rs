@@ -3447,6 +3447,12 @@ impl Put<'_> {
         } else {
             shown.value.to_owned()
         };
+        // READING: a value sent as it is stored changes nothing (an echo of
+        // a read), so one that a form field gave stays the field's.
+        let props = TabProps {
+            from_field: shown.props.from_field && value == shown.value,
+            ..tab.props
+        };
         let mut staged = Staged::default();
         match found {
             Found::Row(row) => {
@@ -3490,7 +3496,7 @@ impl Put<'_> {
                     locked: tab.locked,
                     required: tab.required,
                     tab_order: tab.tab_order,
-                    props: tab.props,
+                    props,
                     ..row.clone()
                 };
                 let transformed = matches!(row.origin, TabOrigin::Transform { .. });
@@ -3510,7 +3516,7 @@ impl Put<'_> {
                         locked: tab.locked,
                         required: tab.required,
                         tab_order: tab.tab_order,
-                        props: tab.props,
+                        props,
                     },
                     ..source.clone()
                 };
