@@ -120,6 +120,7 @@ const SOURCE_FILE = /\.(asm|c|cc|cpp|h|hpp|inc|inl|js|m|mm|rs|s|swift|ts)$/i;
 const PHRASES = new Map([
   ["MIT", "Permission is hereby granted, free of charge"],
   ["BSD-3-Clause", "Redistribution and use in source and binary forms"],
+  ["ISC", "Permission to use, copy, modify, and/or distribute this software for any"],
 ]);
 
 // What a template has where a name or a year belongs. The text of Apache-2.0 has
@@ -139,7 +140,7 @@ function cleanText(text) {
 }
 
 // The text of a file. The message of an error has the name.
-function readText(folder, name) {
+export function readText(folder, name) {
   try {
     const path = join(folder, name);
     const stat = statSync(path);
@@ -215,7 +216,7 @@ function readInnerTexts({ name, folder }) {
 }
 
 // Throws if the text can't be the whole one.
-function checkText(text) {
+export function checkText(text) {
   if (text === "") {
     throw new Error("a licence text is empty");
   }
@@ -487,24 +488,8 @@ function compare(a, b) {
   return Number(a > b) - Number(a < b);
 }
 
-// The content of THIRD-PARTY.txt. Takes signxline's own licence text, the version of
-// Rust, and the packages. The same packages in another order give the same text.
-export function makeNotices({ licence, rustVersion, packages }) {
-  // The packages of each text.
-  const users = new Map([[licence, new Set()]]);
-  for (const entry of packages) {
-    const label = oneLine(`${nameOf(entry)} (${entry.licence}${entry.isNpm ? ", npm" : ""})`);
-    for (const text of entry.texts) {
-      users.set(text, (users.get(text) ?? new Set()).add(label));
-    }
-  }
-  const own = ["signxline (Apache-2.0)", ...[...users.get(licence)].sort()];
-  users.delete(licence);
-  const others = [...users]
-    .map(([text, labels]) => ({ heading: wrap([...labels].sort()), text }))
-    .sort((a, b) => compare(a.heading, b.heading) || compare(a.text, b.text));
-
-  const introduction = `Licences of the signxline desktop app
+function introduce(rustVersion) {
+  return `Licences of the signxline desktop app
 
 signxline is licensed under the Apache License, Version 2.0. That is
 the first text below.
@@ -523,17 +508,37 @@ The app also contains the standard library of Rust ${rustVersion}.
 Its notices are in the file RUST-STANDARD-LIBRARY.html, which comes
 with the app.
 `;
+}
+
+// The content of THIRD-PARTY.txt. Takes signxline's own licence text, the version of
+// Rust, and the packages. The same packages in another order give the same text. The
+// server's list begins with another introduction (scripts/notices.mjs).
+export function makeNotices({ licence, rustVersion, packages, introduction = introduce(rustVersion) }) {
+  // The packages of each text.
+  const users = new Map([[licence, new Set()]]);
+  for (const entry of packages) {
+    const label = oneLine(`${nameOf(entry)} (${entry.licence}${entry.isNpm ? ", npm" : ""})`);
+    for (const text of entry.texts) {
+      users.set(text, (users.get(text) ?? new Set()).add(label));
+    }
+  }
+  const own = ["signxline (Apache-2.0)", ...[...users.get(licence)].sort()];
+  users.delete(licence);
+  const others = [...users]
+    .map(([text, labels]) => ({ heading: wrap([...labels].sort()), text }))
+    .sort((a, b) => compare(a.heading, b.heading) || compare(a.text, b.text));
+
   const sections = [{ heading: wrap(own), text: licence }, ...others].map(
     ({ heading, text }) => `\n${RULE}\n${heading}\n${RULE}\n\n${text}\n`,
   );
   return introduction + sections.join("");
 }
 
-// What the program prints. It runs in `src-tauri`, so that the toolchain in
-// `rust-toolchain.toml` counts.
-function run(command, args) {
+// What the program prints. It runs in a folder of the repository, so that the toolchain
+// in `rust-toolchain.toml` counts.
+export function run(command, args, folder = SRC_TAURI) {
   const { error, status, signal, stdout, stderr } = spawnSync(command, args, {
-    cwd: SRC_TAURI,
+    cwd: folder,
     encoding: "utf8",
     windowsHide: true,
   });
@@ -547,7 +552,8 @@ function run(command, args) {
   return stdout;
 }
 
-function runCargoAbout() {
+// The JSON of cargo-about for the crate in this folder, which has an `about.toml`.
+export function runCargoAbout(folderOfCrate = SRC_TAURI) {
   const cargo = process.env.CARGO || "cargo";
   let version;
   try {
@@ -562,7 +568,7 @@ function runCargoAbout() {
   try {
     const file = join(folder, "about.json");
     const how = ["-c", "about.toml", "--locked", "--offline", "--fail", "--format", "json"];
-    run(cargo, ["about", "generate", ...how, "-o", file]);
+    run(cargo, ["about", "generate", ...how, "-o", file], folderOfCrate);
     return JSON.parse(decodeUtf8(readFileSync(file)));
   } finally {
     rmSync(folder, { recursive: true, force: true });

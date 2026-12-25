@@ -1,0 +1,31 @@
+# What cargo-about lists for `scripts/notices.mjs`.
+
+# The licences that deny.toml allows, so that nothing gets into the list that
+# `make deny` would refuse. If a package leaves the choice, the first one here
+# is taken, so the order counts.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "NCSA",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "W3C",
+    "APAFML",
+    "MPL-2.0",
+    "OFL-1.1", # fonts only
+]
+
+# The platforms of a release, so that one list is right for both.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+# Build scripts and what they use run on the building computer only.
+ignore-build-dependencies = true
+# The same is true of the tests.
+ignore-dev-dependencies = true

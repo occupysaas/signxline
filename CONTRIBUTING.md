@@ -22,10 +22,12 @@ changes and what every contribution must agree to.
 - **cargo-deny**, for the licence and advisory checks:
   `cargo install --locked cargo-deny`.
 - **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`), and Docker 28
-  or later for `make test-convert`.
+  or later for `make test-convert` and the `conformance` commands.
 - **make**.
 
-Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
+The `conformance` commands also need Node 22.12 or later, and Linux;
+Podman must run without root for them. Otherwise only the desktop app in
+`apps/desktop` needs more: Node 22.12 or later, on
 Linux the development packages of GTK and WebKitGTK, and `cargo-about` to make
 packages. [`apps/desktop/README.md`](apps/desktop/README.md) has the list for
 each platform. The server and its checks need none of it.
@@ -39,8 +41,13 @@ each platform. The server and its checks need none of it.
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
+| `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. |
+| `scripts/check-release.sh` | Checks that `CHANGELOG.md`, `Cargo.toml` and the lock files name the same version, and says what a push to `release` would publish ([how releases are made](docs/server-release.md)) |
+| `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
+| `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
+| `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python` and with `LANG=java` |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
-| `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
+| `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
 | `make deny` | `cargo deny check` (licences, advisories, sources) |
 | `make desktop-dev` | Runs the desktop app, with live reload of its page |
@@ -170,6 +177,12 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 5. Open a pull request against `main` and complete the template, including
    the clean-room checklist. Write `Closes #<issue>` in it, so merging
    closes the item's issue.
+
+### The changelog
+
+If your change matters to people who run the server or write programs for it, add
+a line under "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md), in plain words. The
+maintainer makes [releases](docs/server-release.md) from the branch `release`.
 
 ### Migration numbers
 

@@ -47,6 +47,7 @@ use crate::fields::asks;
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{bool_text, check_count, opt_str_or_bool, opt_str_or_num};
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::write::{Fresh, Target};
 
@@ -196,7 +197,7 @@ fn first(fields: &[(bool, &'static str)]) -> Option<&'static str> {
 /// they ask for something.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ConfigInput {
+pub(crate) struct ConfigInput {
     #[serde(default, deserialize_with = "opt_str_or_num")]
     connect_id: Option<String>,
     #[serde(default)]
@@ -264,6 +265,10 @@ struct ConfigInput {
     group_ids: bool,
     #[serde(default, deserialize_with = "asks")]
     integrator_managed: bool,
+}
+
+impl RequestBody for ConfigInput {
+    const CONTRACT: ContractType = ContractType::ConnectCustomConfiguration;
 }
 
 impl ConfigInput {

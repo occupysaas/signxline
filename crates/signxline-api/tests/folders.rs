@@ -143,12 +143,12 @@ async fn folders_list() {
     assert_eq!(
         got,
         vec![
-            ("draft", "draft", "draft", "/folders/draft"),
-            ("inbox", "inbox", "inbox", "/folders/inbox"),
-            ("sentitems", "sentitems", "sentitems", "/folders/sentitems"),
+            ("draft", "Draft", "draft", "/folders/draft"),
+            ("inbox", "Inbox", "inbox", "/folders/inbox"),
+            ("sentitems", "Sent Items", "sentitems", "/folders/sentitems"),
             (
                 "recyclebin",
-                "recyclebin",
+                "Deleted Items",
                 "recyclebin",
                 "/folders/recyclebin"
             ),
@@ -228,6 +228,20 @@ async fn folder_items_visible_only() {
             "INVALID_REQUEST_PARAMETER",
         );
     }
+}
+
+/// A folder is addressed by its ID, never by its name (D-0183).
+#[tokio::test]
+async fn move_by_name_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &sent()).await;
+    for name in ["Deleted%20Items", "Sent%20Items", "Recycle%20Bin"] {
+        let got = move_to(&e, &token, name, &[id.to_string()]).await;
+        assert_code(&got, "FOLDER_DOES_NOT_EXIST");
+    }
+    moved(&e, &token, "recyclebin", &[id]).await;
+    assert_eq!(listed(&e, &token, "recyclebin").await, ids(&[id]));
 }
 
 #[tokio::test]

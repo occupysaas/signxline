@@ -8,7 +8,7 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 |---------|--------|-------|
 | Storage drivers: SQLite, PostgreSQL 15+ | Implemented | Plan 1.1. One shared test suite runs on both. Not an API surface: the storage behind every API. |
 | OAuth: authorization code grant with PKCE, refresh, `/oauth/userinfo` | Implemented | Plan 1.2. Built-in users sign in with a password and, optionally, a TOTP code (enrolled by the command line, D-0125). Refresh tokens rotate; reusing one revokes its family (D-0123). |
-| OAuth: JWT bearer grant (RFC 7523) | Implemented, differs | Plan 1.2. The header `alg` must be `RS256`; the C# SDK's alias URI is refused with `invalid_grant` until it is confirmed (D-0007). `impersonation` need not be in the requested scope, but the user's consent must cover it; an assertion valid for more than 7200 s is refused (D-0008). |
+| OAuth: JWT bearer grant (RFC 7523) | Implemented, differs | Plan 1.2. The header `alg` must be `RS256` or the C# SDK's URI for it, `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (D-0007). `impersonation` need not be in the requested scope, but the user's consent must cover it; an assertion valid for more than 7200 s is refused (D-0008). |
 | OAuth: implicit grant, client credentials grant | Not offered | D-0121. `response_type=token` redirects with `unsupported_response_type`; other grant types get `unsupported_grant_type`. |
 | OAuth: hosts | Differs | `/oauth/*` and `/logout` answer only on configured OAuth hosts; other hosts get `404` (D-0120). |
 | OAuth: scopes | Differs | `signature`, `impersonation` and `extended` are recognised; every other scope, `openid` and `cors` included, is accepted, left out of the token and logged (D-0124). No 24-hour refresh variant for single-page apps (D-0123). |
@@ -33,7 +33,7 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | Envelopes from before Plan 1.4b | Differs | Their tabs were ignored, so they have none. A draft is prepared at its next change or its send; a draft that asked for `transformPdfFields` and has a document cannot be sent (`INVALID_REQUEST_PARAMETER` on its first document) until its documents are sent again, as Plan 1.3 did not keep which document asked. A sent envelope keeps its forms as they are, and `GET …/documents` answers a document's `pages` only once a read has stored them (D-0147, D-0149). |
 | PDF worker: platforms | Differs | Linux is the platform: every limit of the worker applies. On macOS and other Unix systems the memory limit is not enforced, and on Windows only the wall clock bounds a child; `serve` starts there only with `render.allow_unenforced_memory_limit` set. Outside Linux, once the binary has changed on disk the server starts no worker child, so renders and sends fail with `500` until a restart; a replacement between the process's start and the hashing at start goes unseen (D-0149). |
 | Custom fields | Implemented | Text and list fields, until the envelope is final (D-0135). The documented length of a value is not checked. |
-| Folders and recycle bin | Partly implemented | Four system folders whose IDs are their names, and no user folders. `inbox` holds only envelopes restored to it (D-0136). Deleted drafts are purged after 30 days by default. `fromFolderId`, and filters of the folder items other than paging, are ignored (D-0004, D-0005). |
+| Folders and recycle bin | Partly implemented | Four system folders and no user folders. Their IDs are `draft`, `inbox`, `sentitems` and `recyclebin`; their names are those of the reference page (D-0183). `inbox` holds only envelopes restored to it (D-0136). Deleted drafts are purged after 30 days by default. `fromFolderId`, and filters of the folder items other than paging, are ignored (D-0004, D-0005). |
 | Audit events | Implemented, differs | signxline's own actions and messages. Events are kept without limit, also after a draft is purged, with the acting user's name and client address (D-0137). |
 | Consumer disclosure | Implemented, differs | Stored per account and language, with a placeholder in English. The text is to be shown as text, where DocuSign's is HTML. `esignText` is stored without `custom`, `mustAgreeToEsign` as written, and `browser` is not a language code (D-0138). |
 | Connect: configurations | Implemented, differs | Plan 1.7. For the account's admins only. JSON SIM only; SOAP, XML, OAuth, mutual TLS, `password`, `pausePublish`, `groupIds` and `integratorManaged` are refused by name. Some fields and `includeData` entries have no effect; D-0171 lists them. `PUT` changes only the fields it is given. At most 20 per account (D-0171). Logs, failures and the retry queue are not offered. |
@@ -52,3 +52,14 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | Error `REQUEST_TOO_LARGE` | signxline's own | D-0006. A document, envelope or request body over its limit (`413`). |
 | Error `NOT_IMPLEMENTED_IN_THIS_RELEASE` | signxline's own | D-0006. A refused field (D-0005), or a download that comes with Plan 1.6. |
 | Error `TAB_DOES_NOT_EXIST` | signxline's own | D-0149. A `PUT` or `DELETE` of a `tabId`, or of a radio group's `groupName` and `documentId`, that the recipient does not hold, or of a radio the named group does not hold (on that radio). |
+
+## DocuSign's example programs
+
+The 13 scenarios in Node, Python, Java and C#, with DocuSign's example code
+unchanged (`tests/conformance`). Only `make conformance-matrix` writes the block
+below, and only from a full run of the pinned examples. A cell that is not
+`pass` has its reason under the table.
+
+<!-- conformance:begin -->
+No full run has been made yet, so nothing is said about any scenario.
+<!-- conformance:end -->

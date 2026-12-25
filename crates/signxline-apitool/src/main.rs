@@ -1,13 +1,15 @@
-//! `signxline-apitool extract` writes the contract; `signxline-apitool check`
-//! confirms that a committed contract is what `extract` writes (exit 1 with
-//! one line per difference, exit 2 on an error).
+//! `signxline-apitool extract` writes the contract and the table of its field
+//! names; `signxline-apitool check` confirms that the committed files are what
+//! `extract` writes (exit 1 with one line per difference, exit 2 on an error).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
-use signxline_apitool::{OperationRef, Provenance, check, extract, parse_operations, to_yaml};
+use signxline_apitool::{
+    OperationRef, Provenance, check, extract, parse_operations, request_names, to_yaml,
+};
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Writes the contract from the spec file and the operations list.
+    /// Writes the contract from the spec file and the operations list, and the
+    /// table of the field names of its request bodies.
     Extract {
         #[arg(long)]
         spec: PathBuf,
@@ -29,9 +32,11 @@ enum Command {
         operations: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        names: PathBuf,
     },
-    /// Lists every difference between the committed contract and what
-    /// `extract` writes.
+    /// Lists every difference between the committed files and what `extract`
+    /// writes.
     Check {
         #[arg(long)]
         spec: PathBuf,
@@ -39,6 +44,8 @@ enum Command {
         operations: PathBuf,
         #[arg(long)]
         contract: PathBuf,
+        #[arg(long)]
+        names: PathBuf,
     },
 }
 
@@ -65,19 +72,22 @@ fn run(cli: Cli) -> Result<Vec<String>, String> {
             spec,
             operations,
             out,
+            names,
         } => {
             let spec = read_spec(&spec)?;
             let ops = read_operations(&operations)?;
             let contract = extract(&spec, &ops, &provenance).map_err(|e| e.to_string())?;
             let yaml = to_yaml(&contract).map_err(|e| e.to_string())?;
-            std::fs::write(&out, yaml)
-                .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+            let table = request_names(&contract).map_err(|e| e.to_string())?;
+            write(&out, &yaml)?;
+            write(&names, &table)?;
             Ok(Vec::new())
         }
         Command::Check {
             spec,
             operations,
             contract,
+            names,
         } => {
             let spec = read_spec(&spec)?;
             let ops = read_operations(&operations)?;
@@ -97,9 +107,19 @@ fn run(cli: Cli) -> Result<Vec<String>, String> {
                     ));
                 }
             }
+            if request_names(&committed).map_err(|e| e.to_string())? != read(&names)? {
+                differences.push(format!(
+                    "{}: not byte-identical to what extract writes",
+                    names.display()
+                ));
+            }
             Ok(differences)
         }
     }
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn read(path: &Path) -> Result<String, String> {

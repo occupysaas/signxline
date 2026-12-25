@@ -374,7 +374,8 @@ pub fn multipart_error(err: MultipartError) -> ApiError {
 /// The `documentid` parameter of the part's one `Content-Disposition`, when
 /// its disposition is `form-data` or `file` (in any case) and the parameter
 /// (its name in any case, its value quoted or not) is there once and is a
-/// valid caller ID.
+/// valid caller ID. It may follow a quote that is never closed
+/// ([`split_params`]).
 pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
     let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
@@ -405,7 +406,8 @@ pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
 
 /// The `filename` parameter (its name in any case, its value quoted or not)
 /// of a request's own `Content-Disposition`; none without the header or the
-/// parameter, or when it is empty. Two headers or two such parameters, or a
+/// parameter, or when it is empty. A quote that is never closed is not part
+/// of the name (D-0182). Two headers or two such parameters, or a
 /// value that is not UTF-8, are `INVALID_REQUEST_PARAMETER`: which name is
 /// meant cannot be told.
 pub fn request_file_name(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
@@ -428,13 +430,17 @@ pub fn request_file_name(headers: &HeaderMap) -> Result<Option<String>, ApiError
             if found.is_some() {
                 return Err(ApiError::InvalidRequestParameter);
             }
-            found = Some(unquote(value.trim()));
+            let value = value.trim();
+            found = Some(unclosed(value).map_or_else(|| unquote(value), unescape));
         }
     }
     Ok(found.filter(|name| !name.is_empty()))
 }
 
-/// `text` split at each `;` that is not inside a quoted string.
+/// `text` split at each `;` that is not inside a quoted string. If its last
+/// quote is never closed, a `;documentid=` with nothing but digits after it
+/// ends that string (D-0182): a published C# example sends
+/// `file; filename="a.pdf;documentid=3`.
 fn split_params(text: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0;
@@ -452,7 +458,16 @@ fn split_params(text: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    items.push(&text[start..]);
+    let last = &text[start..];
+    let id = last
+        .rsplit_once(";documentid=")
+        .filter(|(_, id)| quoted && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    if let Some((before, _)) = id {
+        items.push(before);
+        items.push(&last[before.len() + 1..]);
+    } else {
+        items.push(last);
+    }
     items
 }
 
@@ -464,6 +479,25 @@ fn unquote(value: &str) -> String {
     else {
         return value.to_owned();
     };
+    unescape(inner)
+}
+
+/// What follows the quote that opens `value`, if no other quote closes it.
+fn unclosed(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('"')?;
+    let mut escaped = false;
+    for c in inner.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return None,
+            _ => {}
+        }
+    }
+    Some(inner)
+}
+
+fn unescape(inner: &str) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut escaped = false;
     for c in inner.chars() {
@@ -548,6 +582,26 @@ mod tests {
             ("form-data; documentid=abc", None),
             ("form-data; documentid=", None),
             ("documentid=1", None),
+            // The last quote is never closed (D-0182).
+            ("file; filename=\"a.pdf;documentid=3", Some(3)),
+            ("file; filename=\"a;documentid=1;documentid=2", Some(2)),
+            ("file; name=\"x\"; filename=\"a.pdf;documentid=3", Some(3)),
+            ("file; filename=\"a\\\";documentid=3", Some(3)),
+            ("file; filename=\"a;documentid=x", None),
+            ("file; filename=\"a;documentid=", None),
+            ("file; filename=\"a;documentid=+3", None),
+            ("file; filename=\"a;documentid=3 ", None),
+            ("file; filename=\"a;documentid=0", None),
+            ("file; filename=\"a;documentid=99999999999", None),
+            ("file; filename=\"a documentid=3", None),
+            ("file; documentid=1; filename=\"a;documentid=3", None),
+            ("attachment; filename=\"a.pdf;documentid=3", None),
+            // It is closed: the name may say what it likes.
+            (
+                "file; filename=\"a;documentid=9.pdf\";documentid=3",
+                Some(3),
+            ),
+            ("file; filename=\"a;documentid=9\"", None),
         ] {
             assert_eq!(part_document_id(&disposition(value)), expected, "{value}");
         }
@@ -569,6 +623,15 @@ mod tests {
             ("file; filename=\"\"", Ok(None)),
             ("file; documentid=1", Ok(None)),
             ("filename=a.pdf", Ok(None)),
+            // The last quote is never closed (D-0182): neither it nor the ID
+            // after it is in the name.
+            ("file; filename=\"a.pdf;documentid=3", Ok(Some("a.pdf"))),
+            ("file; filename=\"a.pdf", Ok(Some("a.pdf"))),
+            ("file; filename=\"a\\\"b\\\"", Ok(Some("a\"b\""))),
+            ("file; filename=\"", Ok(None)),
+            // It is closed, or no quote opens the name: nothing is stripped.
+            ("file; filename=\"a\"b.pdf", Ok(Some("\"a\"b.pdf"))),
+            ("file; filename=a\"b.pdf", Ok(Some("a\"b.pdf"))),
             (
                 "file; filename=a.pdf; filename=b.pdf",
                 Err(ApiError::InvalidRequestParameter),

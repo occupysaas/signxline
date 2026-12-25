@@ -3162,6 +3162,7 @@ dependencies = [
  "nix",
  "png",
  "rcgen",
+ "reqwest",
  "rustix",
  "rustls",
  "serde",
@@ -3186,6 +3187,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "uuid",
 ]
 
@@ -3196,6 +3198,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "memchr",
  "png",
  "serde",
  "serde_json",

@@ -194,7 +194,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `recycle_on_void` has no description. `PUT /envelopes/status` takes one
   of `from_date`, `envelope_ids` and `transaction_ids`. Most filters of
   the folder items are marked as reserved. No page says what a server that
-  lacks a feature should answer.
+  lacks a feature should answer. For `null` in a field of a recipient:
+  `docusign/code-examples-node` commit `079c5eb2`, under
+  `lib/eSignature/examples/`: `accessCodeAuthentication.js` line 97 and
+  `kbaAuthentication.js` line 97.
 - **Decision:** A documented field whose omission would change what is
   signed, who signs or how a signer is checked is refused with
   `NOT_IMPLEMENTED_IN_THIS_RELEASE`, which names the field. Every
@@ -209,7 +212,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `phoneAuthentication`, `smsAuthentication`,
     `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
-    All of the above count as sent whatever their value, `null` included.
+    All of the above count as sent whatever their value, an empty one too.
+    `null` counts as sent at the top level and in a recipient type. In a
+    field of a recipient it counts as not sent: it asks for no check, so
+    leaving it out drops nothing. Two published examples send
+    `smsAuthentication` as `null` beside the check that they do ask for.
   - **Refused only when the value asks for something.** `null`, `false`, an
     empty list or object, and a text that is blank or says `false` ask for
     nothing, so leaving them out changes nothing and they are accepted: a
@@ -350,15 +357,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0007: JWT header alg alias for RS256
 
-- **Status:** Proposed by Plan 1.2's brief ("Decisions needed"), not
-  confirmed, and not built. The public documentation does not mention the
-  alias, and CLEAN_ROOM ("Confirm before building") asks for behaviour
-  learned only from SDK code to be confirmed before it is built. The
-  maintainer was asked on #3 (2026-12-16); while that waits, the
-  contributor's ruling of 2026-12-16 lets Plan 1.2 go ahead without the
-  alias (Decision). The pull request says so and that #3 is open.
-  **The maintainer decided on 2026-12-23 to accept the alias. Plan 1.8 builds
-  it and rewrites this entry.**
+- **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
+  It rests on that decision: no public page read settles the point.
+- **History:** Plan 1.2's brief ("Decisions needed") proposed the alias. The
+  public documentation did not mention it, and CLEAN_ROOM ("Confirm before
+  building") asks for behaviour learned only from SDK code to be confirmed
+  before it is built. The maintainer was asked on #3 (2026-12-16). While
+  that waited, the contributor's ruling of 2026-12-16 let Plan 1.2 go ahead
+  without the alias: `RS256` only, and the C# URI refused with
+  `invalid_grant`, as Plan 1.2 built it.
 - **Context:** The C# SDK labels its RS256 JWT with the header
   `alg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (the
   System.IdentityModel URI). The signature verified as RSASSA-PKCS1-v1_5 with
@@ -372,14 +379,25 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   2026-12-15: the JWT header names the type `JWT` and the algorithm
   RS256, which a service integration should always use; the page says
   nothing about any other value of `alg`.
-- **Decision:** The JWT grant accepts only the header `alg` `RS256`. The
-  C# URI is refused with `invalid_grant`, as are `none` and every other
-  value. The alias can be added if the maintainer confirms it.
-- **Rationale:** The alias was seen only in the C# SDK's traffic, so
-  CLEAN_ROOM asks for confirmation before it is built. The cost is known:
-  until then, the C# SDK's JWT grant is refused, as Spike D showed it
-  sends the URI. The alias would be the same algorithm, so adding it later
-  widens acceptance only slightly.
+  Added 2026-12-23: the SDK's source is public and MIT-licensed, unlike
+  what the lines above say. `docusign/docusign-esign-csharp-client`, tag
+  `v8.5.0` (commit `96c0443c`),
+  `sdk/src/DocuSign.eSign/Client/DocuSignClient.cs` lines 1100 and 1194,
+  signs the assertion with `SecurityAlgorithms.RsaSha256Signature`, the .NET
+  name whose value is that URI. Read 2026-12-23: the eSignature and
+  `/platform/auth` pages of developers.docusign.com, among them
+  `/platform/auth/jwt-get-token/`, and the published OpenAPI files of all
+  APIs (`docusign/OpenAPI-Specifications` commit `858a3ae5`). None names the
+  URI. A search of the support site and blog showed no page that does.
+- **Decision:** The JWT grant accepts the header `alg` `RS256` and, as
+  another name for it, exactly
+  `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`. The signature is
+  checked as RS256 in both cases. Every other value, `none` included, stays
+  `invalid_grant`.
+- **Rationale:** The alias is the same algorithm, so it widens acceptance
+  only slightly. Without it the C# SDK's JWT grant is refused, as Spike D
+  showed. The JWT page tells an integrator to use `RS256`; it does not say
+  what the server does with another name for it.
 
 ## D-0008: JWT grant: impersonation not required in the request; consent, assertion and token lifetimes
 
@@ -810,7 +828,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0136: Four system folders, named by their type
 
-- **Status:** Decided (Plan 1.3).
+- **Status:** Decided (Plan 1.3). D-0183 changes the folders' `name`, from
+  Plan 1.8 on.
 - **Context:** Folders are needed for the recycle bin only.
 - **Sources:** developers.docusign.com
   `/docs/esign-rest-api/reference/folders/folders/list/` and
@@ -1979,3 +1998,226 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   retries of D-0176. A failing message holds back only the later events of its
   own envelope to that receiver.
 - **Rationale:** Losing events silently is the worse default.
+
+## D-0180: Field names in a request match in any case
+
+- **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
+  Amended by the maintainer on 2026-12-24: a repeated name with the same
+  value is accepted. Both rest on these decisions: no public page read
+  states how names are matched, or what a repeated one does.
+- **Context:** Three Node examples write request fields with a capital
+  (`Status`, `Signers`, `Name`, `DocumentId` and others), and the SDK sends
+  them as written. signxline compares names exactly, so it finds no document
+  ID and refuses the request. The Java SDK 6.4.0 writes some fields twice,
+  under two spellings and with the same value, such as `"xposition":"75"`
+  and `"xPosition":"75"`. Its model classes annotate a private field with the
+  contract's name, and Jackson also takes a name from the getter. Tried with
+  the SDK's own mapper, these are doubled: `xPosition` and `yPosition` in 44
+  classes, `xFrameOptions` and `xFrameOptionsAllowFromUrl` of the two view
+  requests, `uSigState` of envelopes and templates, `iBAN` and
+  `eNoteConfigured`. When every repeated name was refused, no Java program
+  could set a tab's position.
+- **Sources:** `docusign/code-examples-node` commit `079c5eb2`, under
+  `lib/eSignature/examples/`: `accessCodeAuthentication.js` lines 61 to 102,
+  `smsAuthentication.js` 57 to 101, `kbaAuthentication.js` 61 to 102.
+  developers.docusign.com, read 2026-12-23:
+  `/docs/esign-rest-api/how-to/knowledge-based-authentication/` and
+  `…/require-access-code-recipient/` show the same Node code, capitals
+  included. Their raw JSON requests, and the API reference, write the names
+  in camelCase. No page read, and no published OpenAPI file of any API
+  (`docusign/OpenAPI-Specifications` commit `858a3ae5`), says whether case
+  matters in a field name. A search of the support site and blog showed no
+  page that does. For the repeats: `docusign/docusign-esign-java-client`
+  commit `c4aee209` (tag `v6.4.0`), under
+  `src/main/java/com/docusign/esign/`: `model/SignHere.java` lines 285 and
+  2648, `model/EnvelopeDefinition.java` 299 and 2780,
+  `model/RecipientViewRequest.java` 69 and 549, `client/JSON.java`. That an
+  SDK sends this confirms nothing about how DocuSign treats it.
+- **Decision:** A name that the contract knows matches in any case. It is
+  done in one place, which both the parser and the probe of refused fields
+  use. Names chosen by callers are left alone. A name that one object has
+  more than once is kept once if all its values are exactly the same, and
+  the request is refused if one differs. This too is done there, while the
+  text is read. The same means the same type and content: `"75"` and `75`
+  differ, and so do `1` and `1.0`. Strings are compared by their text, not
+  by how it is escaped. Objects have the same names with the same values in
+  any order, lists the same items in the same order, after this rule was
+  applied inside them. In an object of the contract,
+  names that differ in case only are the same name, also where the contract
+  has no such field. In a map whose keys the caller chooses, and below a
+  field the contract doesn't have, only exactly equal names are. This holds
+  in fields that nobody reads too. The error is that of a body that is no
+  valid JSON, and quotes no value. Two exceptions, decided by the maintainer
+  on 2026-12-24:
+  - Between two values, names that the contract doesn't know are compared as
+    they are spelled. So a request is refused if two values differ only in
+    the case of such a name, which is the safe side.
+  - A name without a text (half of a surrogate pair, or no valid UTF-8) can
+    stay repeated. Every reader refuses such a name, so only an object that
+    nobody reads can have one.
+- **Limits:** Set while this was built, not decided by the maintainer: a
+  JSON body may be nested 1000 levels deep and hold 2,000,000 names and
+  values, each object and each list counted twice. Both are counted while
+  the text is read, and reading ends at the first one too many, with the
+  same error as for a body that is no valid JSON. No page read and no
+  published specification has a code for such a request. A document's base64
+  is one value, so the limits don't touch it.
+  - The levels: the parser goes 128 deep in what it reads, but skips any
+    depth in fields that nobody reads. So a body of more than 1000 levels
+    there was accepted before and is refused now.
+  - The number: DocuSign's page on limits names 100 recipients, 3000 anchor
+    tabs and 500 custom fields. With these, 1000 documents, and every plain
+    field of the contract in each, a request needs under a quarter of it. It
+    still passes if each tab also has all its metadata objects.
+    (developers.docusign.com, `/docs/esign-rest-api/esign101/rules-and-limits/`,
+    read 2026-12-24. It limits a request by its size, about 36 MB, and names
+    no limit of values or levels.)
+- **Tabs** (Plan 1.4b): their names match in the same way, in a create, with a
+  recipient and in the calls for tabs alone, and so do the refused tab lists
+  and fields (D-0145). As everywhere, this holds where the contract has the
+  name. A few refused fields are looked for on every tab, also where the
+  contract's type of tab doesn't have them; there they are found only as
+  they are spelled in the contract, and are unknown fields otherwise.
+- **Rationale:** The published how-to code only works if such names are
+  taken. What comes out of that one place has each name once, but for the
+  second exception, and every reader reads that: the probe of refused
+  fields, the log of ignored ones and the parser. So a check and its use
+  still can't see different values, and which of the equal ones is kept
+  doesn't matter. For a body of `n` bytes, comparing looks at a fixed
+  multiple of `n` bytes, and at up to `log n` times as many to sort names,
+  however often names repeat, however long they are and however deep. Memory
+  is a fixed multiple of `n`.
+
+## D-0181: The envelope's status in a request matches in any case
+
+- **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
+  Public pages show `Sent` in requests. Other spellings rest on the
+  maintainer's decision.
+- **Context:** Examples in all four languages send `"status": "Sent"`.
+  signxline takes only `sent` and `created`.
+- **Sources:**
+  - `docusign/code-examples-node` commit `079c5eb2`,
+    `lib/eSignature/examples/`: `accessCodeAuthentication.js:61`,
+    `smsAuthentication.js:57`, `kbaAuthentication.js:61`,
+    `idvAuthentication.js:110`, `phoneAuthentication.js:112`.
+  - `docusign/code-examples-csharp` commit `523695c8`,
+    `launcher-csharp/eSignature/Examples/`: `RecipientAuthAccessCode.cs:40`,
+    `RecipientAuthKBA.cs:39`, `RecipientAuthIDV.cs:65`,
+    `RecipientAuthPhone.cs:66`.
+  - `docusign/code-examples-java` commit `e9aa39ed`,
+    `src/main/java/com/docusign/controller/eSignature/services/IdvAuthenticationService.java:73`.
+  - `docusign/code-examples-python` commit `1795aa63`,
+    `app/eSignature/examples/eg032_pause_signature_workflow.py:29`.
+  - developers.docusign.com, read 2026-12-23:
+    `/docs/esign-rest-api/how-to/knowledge-based-authentication/` and
+    `…/require-access-code-recipient/` send `"status": "Sent"` in their raw
+    JSON requests.
+    `/docs/esign-rest-api/reference/envelopes/envelopes/create/` lists the
+    values as `created` and `sent`, and says nothing about case. So do the
+    published OpenAPI files (commit `858a3ae5`).
+- **Decision:** The envelope's `status` in a request is read in any case.
+  Responses stay lowercase.
+- **Rationale:** The published requests show that `Sent` is meant to work,
+  and the two values can't be confused.
+
+## D-0182: An unclosed quote in a multipart part's header
+
+- **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
+  It rests on that decision: no public page read covers such a request.
+- **Context:** One C# example never closes the quote around the file name:
+  `file; filename="a.pdf;documentid=3`. signxline reads the rest of the line
+  as the name and finds no document ID.
+- **Sources:** `docusign/code-examples-csharp` commit `523695c8`,
+  `launcher-csharp/eSignature/Examples/CreateEnvelopeWithMultipleDocumentTypes.cs:108`.
+  developers.docusign.com, read 2026-12-23:
+  `/docs/esign-rest-api/how-to/send-binary/` and
+  `/docs/esign-rest-api/esign101/rules-and-limits/requests/` say how to send
+  documents as parts; where they quote the file name, they close the quote.
+  The reference page of Envelopes:create and the published OpenAPI files
+  (commit `858a3ae5`) do not say how a broken header is read. The page of
+  EnvelopeDocuments:get shows an unbalanced quote around the `documentid`
+  of a response header, which is not this case. A search of the support site
+  and blog showed no page on it.
+- **Decision:** Only if a header's last quote is never closed, a final
+  `;documentid=` with nothing but digits after it counts as the document ID,
+  and not as part of the name. The unclosed quote is not part of the name
+  either, with or without such an ID. In a correct header a semicolon inside
+  quotes stays part of the name.
+- **Rationale:** It takes the one broken form that is known and changes
+  nothing for a correct header.
+
+## D-0183: Names of the system folders
+
+- **Status:** Built in Plan 1.8. Rests on the reference page. On 2026-12-23
+  the maintainer accepted new display names, with `Recycle Bin` for the bin.
+  The page contradicts that one name, so `Deleted Items` was chosen under the
+  maintainer's standing instruction to follow what DocuSign publishes. The
+  maintainer has been told, but has not confirmed this name.
+- **Context:** The examples look up a folder by its name. signxline's system
+  folders have their IDs as names (D-0136). The proposal was `Draft`,
+  `Inbox`, `Sent Items` and `Recycle Bin`, with the IDs unchanged.
+- **Sources:**
+  - `docusign/code-examples-csharp` commit `523695c8`,
+    `launcher-csharp/eSignature/Controllers/DeleteRestoreEnvelope.cs:21`
+    (`Sent Items`) and `…/Examples/DeleteRestoreEnvelope.cs:143` (exact
+    comparison).
+  - `docusign/code-examples-java` commit `e9aa39ed`, under
+    `src/main/java/com/docusign/controller/eSignature/`:
+    `examples/EG045ControllerDeleteRestoreEnvelope.java:30` (`Sent items`)
+    and `services/DeleteRestoreEnvelopeService.java:91` (exact comparison).
+  - `docusign/code-examples-node` commit `079c5eb2`,
+    `lib/eSignature/getData.js:17`, and `docusign/code-examples-python`
+    commit `1795aa63`, `app/eSignature/utils.py:3`, compare in any case.
+  - developers.docusign.com, read 2026-12-23:
+    `/docs/esign-rest-api/reference/folders/folders/list/`: the example
+    responses name the system folders `Draft`, `Inbox`, `Sent Items` and,
+    for the type `recyclebin`, **`Deleted Items`**. The same text is in
+    `esignature.rest.swagger-v2.1.json` (commit `858a3ae5`, line 12048).
+    `/docs/esign-rest-api/how-to/delete-restore-envelope/` calls the default
+    folders Inbox, Sent Items and Recycle Bin in its prose.
+  - The public blog post
+    https://www.docusign.com/blog/developers/common-api-tasks-delete-and-undelete-envelope,
+    read 2026-12-23, calls the folder "Recycle Bin" in its text, but its
+    code finds it by the `name` `Deleted Items`.
+- **Finding:** `Draft`, `Inbox` and `Sent Items` are confirmed as `name`
+  values by the reference page. For the recycle bin the page shows the
+  `name` `Deleted Items`; "Recycle Bin" is what the prose calls the folder.
+- **Decision:** The `name`s are `Draft`, `Inbox`, `Sent Items` and
+  `Deleted Items`. The `folderId`s and `type`s stay `draft`, `inbox`,
+  `sentitems` and `recyclebin`.
+- **Rationale:** These are the names in the reference page's responses, and a
+  program that looks a folder up by name finds it. None of the examples looks
+  for the bin by name; they use `recyclebin`. Java's default, `Sent items`,
+  differs in case from the page and still needs the name given.
+
+## D-0185: The Docker image
+
+- **Status:** signxline's own choice; built in Plan 1.8. No DocuSign behaviour
+  is involved.
+- **Context:** The conformance harness and the release use one image (Plan 1.8
+  spec §7.1). People start it from a published example, so its defaults decide
+  how safely it runs.
+- **Decision:**
+  - Base: Debian 13 (`trixie-slim`), pinned by digest like the image that
+    compiles. For `linux/amd64` and `linux/arm64`; both are compiled on the
+    machine's own platform, not emulated. Two builds of one commit are not
+    the same bit for bit: the compiler's packages and the CA certificates in the
+    image come from Debian's live mirror, and nothing pins them to a day. So a
+    release publishes the very image that was tested, and builds none after that.
+  - Published as `ghcr.io/occupysaas/signxline` from the branch `release` (the
+    maintainer, 2026-12-25; Plan 1.8 spec §7.2), with the tag `<version>`.
+    `latest` and `<major>.<minor>` are never a pre-release, and never go back.
+  - User 10001, without a name. The root can be read-only and all capabilities
+    dropped. `/data` is the only place it writes to.
+  - The configuration is `/etc/signxline/config.yaml`. The one inside sets
+    `server.listen` to `0.0.0.0:8443`, and SQLite and documents in `/data`.
+    The mode stays `prod`. Without a master key and a certificate it refuses to
+    start: there is no default key, password, account or certificate.
+  - The health check is `signxline healthcheck`, which asks `/readyz` on the
+    address of the configuration. It doesn't check the certificate, which is
+    for the public name; it asks its own machine and sends nothing.
+  - `store.password_file` takes the database password from a file, so that the
+    example needs none in a configuration file or environment variable.
+- **Rationale:** The image has no `curl`, and a fixed address in the health
+  check would be wrong for whoever changes `server.listen` or runs in dev
+  mode.

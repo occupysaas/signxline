@@ -1,0 +1,21 @@
+# The configuration of the server under test. `run.mjs` puts the files it names
+# beside it, new for each run.
+server:
+  listen: 0.0.0.0:443
+  # One of the examples has an `http` return address, which only this mode takes.
+  mode: dev
+  tls:
+    cert_file: /run/conformance/tls.crt
+    key_file: /run/conformance/tls.key
+store:
+  url: sqlite:///data/signxline.db?mode=rwc
+blobs:
+  kind: disk
+  path: /data/blobs
+crypto:
+  master_key_file: /run/conformance/master_key
+hosts:
+  oauth: [account-d.docusign.com]
+  rest: [demo.docusign.net]
+convert:
+  gotenberg_url: http://gotenberg:3000

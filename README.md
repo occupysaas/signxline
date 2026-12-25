@@ -32,11 +32,13 @@ by plan:
 - Plan 1.3 (contract and envelopes) is built. The REST API
   (`/restapi/v2.1`) creates, sends, voids and lists envelopes, with their
   recipients, documents, custom fields, folders and audit events, and keeps
-  the account's consumer disclosure. The DocuSign SDKs for Node, Python and
-  Java sign in, create a draft, send it, read it and its contents, and move
-  it to the recycle bin and back ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md));
-  the C# SDK does so with a token from another client (D-0007). Nobody can sign yet: there is no signing page
-  and no email. [The matrix](docs/compat/matrix.md) lists what differs.
+  the account's consumer disclosure. The DocuSign SDKs for Node, Python,
+  Java and C# get a token with the JWT grant, create a draft, send it, read
+  it and its contents, and move it to the recycle bin and back
+  ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). In that check the C#
+  envelope calls use a token from the authorization code grant, not the SDK's
+  own. Nobody can sign yet: there is no signing page and no email.
+  [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
   account or for one envelope; their JSON messages are signed, kept in order
   and tried again. With a Gotenberg sidecar, HTML, Office and image files are
@@ -54,6 +56,11 @@ can't open or sign documents yet, and there is no release of it.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
+
+**Releases** of the server are made from the branch `release`
+([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in
+each and what doesn't yet. A version with a hyphen, such as `0.1.0-rc.1`, is a
+preview.
 
 Nothing here is ready for production use.
 
@@ -91,6 +98,83 @@ To try OAuth locally, seed an integration key and a consent with
 `examples/seed-oauth.yaml`; its comments show how to add a throwaway RSA
 key for the JWT grant.
 
+## Run with Docker
+
+[`examples/compose.yaml`](examples/compose.yaml) runs the server with
+PostgreSQL and Gotenberg on one machine. You need Docker 28 or later with
+Compose, and nothing else. Each
+[release](https://github.com/occupysaas/signxline/releases) has an image: to use
+it, `export SIGNXLINE_IMAGE=ghcr.io/occupysaas/signxline:<version>`, with the
+examples of the same version. Or build it, which compiles the server and takes a
+while:
+
+```bash
+docker build -t signxline .
+```
+
+Then make the secrets, each a file of its own, and start everything:
+
+<!-- scripts/test-image.sh runs the blocks between these two comments as they are. -->
+```bash
+cd examples
+mkdir -m 700 secrets && (
+  docker compose run --rm -T setup keys generate-master > secrets/master_key
+  head -c 24 /dev/urandom | base64 > secrets/db_password
+  head -c 24 /dev/urandom | base64 > secrets/admin_password
+  docker compose run --rm -T certificate | tar -xf - -C secrets
+  chmod 444 secrets/*
+)
+chmod a+r compose.config.yaml
+docker compose up -d
+curl --cacert secrets/ca.crt --fail --retry 150 --retry-delay 2 --retry-all-errors \
+  --retry-max-time 300 --max-time 10 https://localhost:8443/readyz
+```
+
+If one of these commands failed the first time, and only while there is no data
+yet, run `docker compose down -v`, delete `secrets` and start again: on a real
+installation the same steps destroy the documents, the database and the key.
+
+The `curl` command waits up to five minutes and then answers
+`{"blobs":"ok","store":"ok"}`. Add an account and a
+user, whose password is the one in `secrets/admin_password`:
+
+```bash
+account=$(docker compose run --rm -T server account create --name "Example Co")
+docker compose run --rm -T server user create --email admin@example.test --name "Example Admin" \
+  --account "$account" --role admin --password-stdin < secrets/admin_password
+```
+<!-- end of what scripts/test-image.sh runs -->
+
+- **Keep `secrets/master_key` safe, and apart from the backups.** Without it
+  nobody can read the stored documents, so the commands make secrets only when
+  there is no `secrets` folder yet. The folder is closed to other users;
+  the files in it are readable, as the programs in the containers run as users
+  of their own.
+- The certificate is for `localhost` and for trying things out. For a real
+  name put your certificate and key in `secrets/tls.crt` and `secrets/tls.key`,
+  the name in `hosts` in `examples/compose.config.yaml`, and change `ports` in
+  `examples/compose.yaml`: SDKs are told `https://` and the name, without a
+  port, so clients must reach the server on port 443.
+- `docker compose down` stops everything and keeps the data. With `-v` it
+  deletes the database and the documents too.
+- With Podman: `export BUILDAH_FORMAT=docker
+  COMPOSE_FILE=compose.yaml:compose.podman.yaml` before the commands. Its own
+  image format has no health check, and it has no isolated gateway. Compose
+  needs its socket: `systemctl --user start podman.socket`.
+- With SELinux, containers can't read the files in `secrets/` until they are
+  labelled for them: `chcon -t container_file_t secrets/*` after the `chmod`.
+  The configuration file is labelled by its mount. This example was not yet run
+  on a machine with SELinux, nor with Docker's user namespaces
+  (`userns-remap`).
+
+The image runs as user 10001, also with a read-only root and without any
+capability; it writes to `/data` only. A folder of the host that you mount there
+must belong to that user. The configuration is `/etc/signxline/config.yaml`:
+mount your own over it. `docker run --rm signxline <command>` runs any other
+command. The health check is `signxline healthcheck`, which asks for `/readyz`;
+a server with the role `worker` listens on nothing, so switch the check off for
+it.
+
 ## Operations notes
 
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
@@ -123,13 +207,19 @@ key for the JWT grant.
   still hold connections for up to `server.request_timeout_secs`, so put
   a proxy with per-client limits in front of a listener exposed to the
   internet.
+- **Database password.** `store.password_file` names a file with the password
+  for a PostgreSQL `store.url` that has none. So it is in no configuration file
+  and no environment variable.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
   documents (`send_budget_secs`, 30; more when it converts, see below). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
-  needs, plus 1 MiB, so plan the memory for several at once. The worker
+  needs, plus 1 MiB, so plan the memory for several at once. Reading its
+  JSON can take up to about 800 MB on top with these defaults. A JSON body
+  may hold 2,000,000 names and values, objects and lists counted twice, and
+  be nested 1000 levels deep; these two are fixed. The worker
   purges deleted drafts, so a deployment without a process of role `worker`
   or `all` keeps them.
 - **PDF worker.** Every PDF is opened, searched and rendered in a child
@@ -226,6 +316,9 @@ key for the JWT grant.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
 - [apps/desktop/README.md](apps/desktop/README.md): building and changing the
   desktop app.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release.
+- [docs/server-release.md](docs/server-release.md): how the maintainer
+  releases the server.
 - [docs/desktop-release.md](docs/desktop-release.md): how the maintainer
   releases the desktop app.
 

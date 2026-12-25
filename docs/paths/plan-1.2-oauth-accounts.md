@@ -36,7 +36,7 @@ Likely to touch:
 
 ## Decisions needed
 
-- None listed in the design. Already decided and binding here: D-0001 (host mapping) and D-0009 (ECDSA for access-token signing; RSA only to verify JWT-grant assertions). Not settled: D-0007 (RS256 alias) and D-0008 (impersonation scope); their entries in [`docs/compat/decisions.md`](../compat/decisions.md) say what is built and what is still open.
+- None listed in the design. Already decided and binding here: D-0001 (host mapping) and D-0009 (ECDSA for access-token signing; RSA only to verify JWT-grant assertions). Settled by the maintainer on 2026-12-23: D-0007 (another name for RS256; built in Plan 1.8) and D-0008 (`impersonation` need not be in the request). Their entries are in [`docs/compat/decisions.md`](../compat/decisions.md).
 
 ## Decision IDs
 

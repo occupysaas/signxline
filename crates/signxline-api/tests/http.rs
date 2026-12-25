@@ -15,7 +15,10 @@ use axum::{Json, Router};
 use common::{OAUTH_HOST, account_path, env, error_code};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use signxline_api::{ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ROUTES, de_str_or_num};
+use signxline_api::{
+    ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ContractType, ROUTES, RequestBody,
+    de_str_or_num,
+};
 use signxline_oauth::AuthError;
 use signxline_store::Role;
 use tower::ServiceExt;
@@ -580,6 +583,10 @@ async fn error_codes_listed() {
 struct Probe {
     documents: Vec<ProbeDocument>,
     recipients: ProbeRecipients,
+}
+
+impl RequestBody for Probe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,27 @@
+name: Release check
+# CHANGELOG.md, Cargo.toml and the lock files must name the same version
+# (scripts/check-release.sh), so that a push to `release` doesn't fail for that.
+# Runs on pull_request, so fork PRs get a read-only token and no secrets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the scripts
+        run: |
+          bash scripts/check-release_test.sh
+          bash scripts/release-tags_test.sh
+          node --test scripts/notices.test.mjs
+      - name: Check the version
+        run: ./scripts/check-release.sh

@@ -58,6 +58,7 @@ use axum::Json;
 use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{Query, RawPathParams, Request, State};
 use axum::http::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use signxline_core::envelope::{
@@ -73,13 +74,14 @@ use crate::envelopes::{
     transition_error,
 };
 use crate::error::{ApiError, ErrorDetails};
-use crate::fields::check_recipients_fields;
+use crate::fields::check_recipients_fields_of;
 use crate::guard::Caller;
-use crate::json::parse_json;
+use crate::json::{Body, parse_json};
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
     shown_id,
 };
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::tabs::{
     EnvelopeTabs, ParsedTabs, PlacedTabs, SentEnvelope, TOOLTIP_FIELD, check_request_count,
@@ -112,6 +114,10 @@ pub struct RecipientsInput<R = RecipientInput> {
     pub carbon_copies: Option<Vec<R>>,
     #[serde(default)]
     pub certified_deliveries: Option<Vec<R>>,
+}
+
+impl<R: DeserializeOwned + Default> RequestBody for RecipientsInput<R> {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
 }
 
 impl<R> RecipientsInput<R> {
@@ -1118,8 +1124,9 @@ pub async fn remove_recipient(
 /// built is refused by name first.
 async fn read_recipients(req: Request) -> Result<RecipientsInput, ApiError> {
     let raw = optional_json_body(req).await?;
-    check_recipients_fields(&raw)?;
-    parse_json(&raw)
+    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    check_recipients_fields_of(&body)?;
+    body.parse()
 }
 
 /// A recipient of a request: the type of the list it came in, and its ID.

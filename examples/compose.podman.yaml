@@ -1,0 +1,7 @@
+# For Podman only, which has no isolated gateway:
+#   export COMPOSE_FILE=compose.yaml:compose.podman.yaml
+# The network still has no way out. What Gotenberg can reach besides signxline
+# is what the gateway's own address serves.
+networks:
+  convert:
+    driver_opts: !reset {}

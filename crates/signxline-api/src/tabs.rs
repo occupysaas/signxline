@@ -107,6 +107,7 @@ use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{bool_text, opt_date_time, shown_id};
+use crate::names::{ContractType, RequestBody};
 use crate::prepare::{
     AnchorSourceWork, Chosen, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
     check_complete, invalid_on,
@@ -2413,13 +2414,22 @@ struct TabCall {
     parsed: ParsedTabs,
 }
 
+/// The body of a tab write. Its names are in the contract's spelling
+/// ([`crate::names`], D-0180), and [`parse_tabs`] reads it.
+#[derive(Deserialize)]
+pub(crate) struct TabsBody(Value);
+
+impl RequestBody for TabsBody {
+    const CONTRACT: ContractType = ContractType::EnvelopeRecipientTabs;
+}
+
 impl TabCall {
     async fn read(params: &PathParams, req: Request) -> Result<TabCall, ApiError> {
         let envelope_id = path_envelope_id(params)?;
         let recipient = path_param(params, RECIPIENT_ID_PARAM)?.to_owned();
         let client_ip = client_ip(&req);
         let body = optional_json_body(req).await?;
-        let value: Value = parse_json(&body)?;
+        let TabsBody(value) = parse_json(&body)?;
         let parsed = parse_tabs(Some(&value))?;
         check_request_count(parsed.items.len())?;
         Ok(TabCall {
@@ -4026,6 +4036,7 @@ mod tests {
     use signxline_core::tabs::{Alignment, Units};
 
     use super::*;
+    use crate::names::Shape;
 
     const MARKER: &str = "MARKER-7ab5-9b";
 
@@ -4057,6 +4068,113 @@ mod tests {
 
     fn fixed(x: u32) -> Value {
         json!({"documentId": "1", "pageNumber": "1", "xPosition": x.to_string(), "yPosition": "10"})
+    }
+
+    /// Every name of `value` in capitals.
+    fn in_capitals(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| (name.to_uppercase(), in_capitals(value)))
+                .collect(),
+            Value::Array(items) => items.iter().map(in_capitals).collect(),
+            other => other.clone(),
+        }
+    }
+
+    /// The body of a tab write, spelled in capitals.
+    fn parse_capitals(value: &Value) -> Result<ParsedTabs, ApiError> {
+        let TabsBody(value) = parse_json(in_capitals(value).to_string().as_bytes())?;
+        parse_tabs(Some(&value))
+    }
+
+    /// The type of the contract that the items of this list have.
+    fn items_of(object: ContractType, list: &str) -> ContractType {
+        match object.fields().iter().find(|(name, _)| *name == list) {
+            Some((_, Shape::List(items))) => *items,
+            other => panic!("{list} is {other:?} in the contract"),
+        }
+    }
+
+    /// An object with every plain field of the contract that is not refused,
+    /// each with a value of another length, which is what `Debug` shows.
+    fn all_plain(of: ContractType) -> Map<String, Value> {
+        let plain = of.fields().iter().enumerate();
+        plain
+            .filter(|(_, (name, shape))| {
+                *shape == Shape::Value && !REFUSED_TAB_FIELDS.contains(name)
+            })
+            .map(|(i, (name, _))| ((*name).to_owned(), json!("x".repeat(i + 1))))
+            .collect()
+    }
+
+    /// D-0180: each name that is read is the contract's, on one type of tab at
+    /// least, and it is found however it is spelled.
+    #[test]
+    fn names_are_read_in_any_case() {
+        let tabs = ContractType::EnvelopeRecipientTabs;
+        let mut never_read: Option<BTreeSet<String>> = None;
+        for tab_type in TabType::ALL {
+            let list = tab_type.list_name();
+            let of = items_of(tabs, list);
+            let mut item = all_plain(of);
+            for inner in ["radios", "listItems"] {
+                if of.fields().iter().any(|(name, _)| *name == inner) {
+                    let fields = all_plain(items_of(of, inner));
+                    item.insert(inner.to_owned(), json!([fields]));
+                }
+            }
+            if tab_type == TabType::Numerical {
+                let policy = all_plain(ContractType::LocalePolicyTab);
+                item.insert("localePolicy".to_owned(), json!(policy));
+            }
+            let body = json!({ list: [item] });
+            let usual = format!("{:#?}", parse(body.clone()).unwrap());
+            let capitals = format!("{:#?}", parse_capitals(&body).unwrap());
+            assert_eq!(usual, capitals, "{list}");
+            // What this type doesn't have. The names of the lines are enough:
+            // a radio's fields are a tab's too.
+            let none = usual.lines().filter(|line| line.contains("None"));
+            let none: BTreeSet<String> = none.map(|line| line.trim().to_owned()).collect();
+            never_read = Some(match never_read {
+                None => none,
+                Some(before) => &before & &none,
+            });
+        }
+        assert_eq!(never_read, Some(BTreeSet::new()));
+    }
+
+    /// D-0180: spelled in capitals, a refused list or field is refused too.
+    #[test]
+    fn refused_names_in_any_case() {
+        let tabs = ContractType::EnvelopeRecipientTabs;
+        for field in REFUSED_TAB_LISTS {
+            assert_eq!(
+                parse_capitals(&json!({ field: [{}] })).unwrap_err(),
+                ApiError::NotImplementedInThisRelease { field }
+            );
+        }
+        let mut tried = BTreeSet::new();
+        for tab_type in TabType::ALL {
+            let list = tab_type.list_name();
+            for (name, _) in items_of(tabs, list).fields() {
+                let Some(field) = REFUSED_TAB_FIELDS.into_iter().find(|f| f == name) else {
+                    continue;
+                };
+                tried.insert(field);
+                let value = if field == "senderRequired" {
+                    "true"
+                } else {
+                    "x"
+                };
+                assert_eq!(
+                    parse_capitals(&json!({ list: [{ field: value }] })).unwrap_err(),
+                    ApiError::NotImplementedInThisRelease { field },
+                    "{list}"
+                );
+            }
+        }
+        assert_eq!(tried, BTreeSet::from(REFUSED_TAB_FIELDS));
     }
 
     #[test]

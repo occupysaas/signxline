@@ -137,7 +137,7 @@ impl Blobs {
         let store: Arc<dyn ObjectStore> = match cfg {
             BlobConfig::Disk { path } => {
                 std::fs::create_dir_all(path).map_err(|e| {
-                    BlobError::Backend(format!("cannot create the blob directory: {e}"))
+                    BlobError::Backend(format!("cannot create {}: {e}", path.display()))
                 })?;
                 Arc::new(LocalFileSystem::new_with_prefix(path)?)
             }

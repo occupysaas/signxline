@@ -31,6 +31,9 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ServeRole::All)]
         role: ServeRole,
     },
+    /// Exits with 0 if the server of this configuration, on this machine, is
+    /// ready to serve. Needs no database or master key.
+    Healthcheck,
     /// Applies pending database migrations.
     Migrate,
     /// Creates or updates accounts, users and memberships from a YAML file.
@@ -336,6 +339,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
     let config = load_config(cli.config.as_deref()).map_err(Failure::startup)?;
     let runtime = tokio::runtime::Runtime::new().map_err(Failure::other)?;
     runtime.block_on(async move {
+        if let Command::Healthcheck = cli.command {
+            return crate::healthcheck::check(&config.server)
+                .await
+                .map_err(|e| Failure::other(format!("{e:#}")));
+        }
         let boot = match cli.command {
             Command::Migrate => Boot::Migrate,
             _ => Boot::Use,
@@ -461,6 +469,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             Command::Version
+            | Command::Healthcheck
             | Command::Dev { .. }
             | Command::RenderWorker { .. }
             | Command::Keys {
