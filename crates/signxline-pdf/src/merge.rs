@@ -285,7 +285,12 @@ fn add_bookmarks(file: &mut lopdf::Document, mut bookmarks: Vec<Bookmark>) -> Ob
 fn count_objects(file: &lopdf::Document, work: &Work) -> Result<(), PdfError> {
     let mut checked = HashSet::new();
     visit(file, |value| {
-        if let Object::Dictionary(dict) = value
+        let dict = match value {
+            Object::Dictionary(dict) => Some(dict),
+            Object::Stream(stream) => Some(&stream.dict),
+            _ => None,
+        };
+        if let Some(dict) = dict
             && name(file, dict, b"Type") == Some(b"OCMD")
         {
             check_membership(file, dict, &mut checked)?;
