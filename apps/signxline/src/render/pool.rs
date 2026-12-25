@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use signxline_api::render::{
     Call, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Renderer, Slot,
+    waiting_for_slot,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
@@ -441,7 +442,9 @@ impl RenderPool {
 
     /// A slot of this kind. An `Image` request that waits longer than
     /// `image_wall_secs` is `Busy`; the others wait as long as their caller
-    /// does (the send budget bounds a send).
+    /// does. The send budget bounds a send, which learns from
+    /// [`waiting_for_slot`] that it was waiting when that ran out; a job has
+    /// its slot at once, as `serve` runs no more of them than there are.
     async fn acquire(&self, slot: Slot) -> Result<OwnedSemaphorePermit, RenderFailure> {
         let Some(semaphore) = self.semaphore(slot) else {
             tracing::error!(slot = ?slot, "this process has no render slots of this kind");
@@ -462,7 +465,7 @@ impl RenderPool {
                 }
             }
         } else {
-            wait.await
+            waiting_for_slot(wait).await
         };
         acquired.map_err(|_| RenderFailure::Unavailable)
     }

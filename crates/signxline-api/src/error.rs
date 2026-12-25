@@ -8,7 +8,7 @@
 use std::fmt;
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
@@ -50,13 +50,13 @@ pub const ALL_CODES: &[&str] = &[
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
 ];
 
-/// The code [`ApiError::Internal`] reports through [`ApiError::code`]. It
-/// is never sent (a server fault answers `500` with an empty body) and is
-/// not in [`ALL_CODES`].
+/// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
+/// [`ApiError::code`]. It is never sent (they answer `500` and `503` with an
+/// empty body) and is not in [`ALL_CODES`].
 pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 
 /// An error of the REST API (spec §7.2): one variant per code, plus
-/// [`ApiError::Internal`]. `INVALID_REQUEST_BODY` has two variants, one per
+/// [`ApiError::Internal`] and [`ApiError::Busy`]. `INVALID_REQUEST_BODY` has two variants, one per
 /// status (`400`, `415`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
@@ -138,6 +138,9 @@ pub enum ApiError {
     /// `INVALID_REQUEST_PARAMETER`, naming the field's path in the request
     /// (`radioGroupTabs[0].value`), never its value (Plan 1.4b spec §5.3).
     InvalidParameterAt { path: String },
+    /// No render worker slot was free in time: `503` with `Retry-After` and
+    /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
+    Busy,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -154,8 +157,8 @@ impl ApiError {
         ApiError::Internal
     }
 
-    /// The `errorCode` (spec §7.2). [`ApiError::Internal`] gives
-    /// [`INTERNAL_CODE`], which is never sent.
+    /// The `errorCode` (spec §7.2). [`ApiError::Internal`] and
+    /// [`ApiError::Busy`] give [`INTERNAL_CODE`], which is never sent.
     pub fn code(&self) -> &'static str {
         match self {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
@@ -192,12 +195,12 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
-            ApiError::Internal => INTERNAL_CODE,
+            ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
 
-    /// The status (spec §7.1): `401`, `403`, `404`, `413`, `415` and `500`
-    /// where the spec names them, `400` for every other code.
+    /// The status (spec §7.1): `401`, `403`, `404`, `413`, `415`, `500`
+    /// and `503` where the specs name them, `400` for every other code.
     pub fn status(&self) -> StatusCode {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
@@ -205,6 +208,7 @@ impl ApiError {
             ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
             | ApiError::EnvelopeInvalidStatus
@@ -328,7 +332,9 @@ impl ApiError {
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
             }
-            ApiError::Internal => "The server could not complete the request.".to_owned(),
+            ApiError::Busy | ApiError::Internal => {
+                "The server could not complete the request.".to_owned()
+            }
         }
     }
 }
@@ -361,8 +367,8 @@ impl ErrorDetails {
     /// What an answer says of an item that failed with `error`. A server
     /// fault is never one item's error: it comes back as the call's.
     pub(crate) fn of_item(error: &ApiError) -> Result<ErrorDetails, ApiError> {
-        if *error == ApiError::Internal {
-            return Err(ApiError::Internal);
+        if matches!(error, ApiError::Busy | ApiError::Internal) {
+            return Err(error.clone());
         }
         Ok(ErrorDetails::new(error))
     }
@@ -370,8 +376,12 @@ impl ErrorDetails {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if self == ApiError::Internal {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        match self {
+            ApiError::Internal => return self.status().into_response(),
+            ApiError::Busy => {
+                return (self.status(), [(header::RETRY_AFTER, "5")]).into_response();
+            }
+            _ => {}
         }
         (self.status(), Json(ErrorDetails::new(&self))).into_response()
     }

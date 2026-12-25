@@ -1089,6 +1089,13 @@ written, whatever the preparer was.
   spec file's `envelope` has no `errorDetails`, §4). The next change clears it. A job error that is not the
   document's (the store, a worker that cannot start) is retried by the
   queue, not stored.
+- **The job's time.** `serve` runs the job in a worker pool of its own, with
+  as many workers as `job_workers`, so a job that runs has its slot and no
+  other kind of job waits for slow drafts. The jobs of one account share a
+  lane, and at most half of the workers, rounded up, run one lane. The send
+  budget does not hold for the job. Each document has its worker's limits,
+  whose error is stored; a draft that takes more than 15 minutes in all is
+  given up without an error and left to its send.
 - Reads never wait for preparation: they answer what is stored.
 - **What a change clears.** This is the one place that says it; §6.6, §7.4
   and §7.5 describe the consequences.
@@ -1346,8 +1353,11 @@ the others at start):
 
 The memory default leaves room for the 1 GiB of decoded content the stamp
 may hold (1.4 design §3.5) beside a 25 MB document. The CPU and wall limits
-are per child; the send budget of 1.3 still bounds a whole preparation, and
-waiting for a slot counts against it. The three kinds of slot are separate,
+are per child; the send budget of 1.3 still bounds a send's whole
+preparation, and waiting for a slot counts against it. A send that is
+waiting for a slot when its budget ends answers `503` with `Retry-After: 5`
+and no body, as a page request does (§8.4): the server was busy, and the
+document is not at fault (D-0149). The three kinds of slot are separate,
 so page requests and background jobs cannot hold the slots a send waits
 for. Each process (`api`, `worker`, `all`) has its own slots (a process
 without the API role starts no `send_workers` or `image_workers`; in the
@@ -1411,7 +1421,7 @@ Codes the public pages list, used with their meaning there:
 | Code | When |
 |---|---|
 | `PDF_VALIDATION_FAILED` | `PasswordRequired`, `UnsupportedEncryption`, `Malformed`, `NoPages`, `CannotRewrite`, `UnsupportedText` in the stamp check, `TooComplex`, `Internal` (and any variant the library adds later: its `PdfError` is `#[non_exhaustive]`, and the worker reports an unknown one as `Internal`), a worker limit, abort, oversized reply (`TooLarge`) or crash while opening or checking a document |
-| `UNABLE_TO_LOAD_DOCUMENT` | a signed document with `transformPdfFields` (§7.1); a preparation past the send budget (1.3, unchanged) |
+| `UNABLE_TO_LOAD_DOCUMENT` | a signed document with `transformPdfFields` (§7.1); a preparation past the send budget (1.3, unchanged), unless it was waiting for a slot (`503`, §10.4) |
 | `ANCHOR_TAG_PROCESSING_FAILURE` | the anchor search of a document fails or passes a limit (§6.4); `TooManyMatches` is `INVALID_REQUEST_PARAMETER` (§6.5), and so is `TooManyFields` (§10.2) |
 | `PAGE_IMAGE_NOT_FOUND` | no such page, or its render fails or passes a limit (§8.1) |
 | `DOCUMENT_DOES_NOT_EXIST`, `INVALID_RECIPIENT_ID`, `INVALID_REQUEST_PARAMETER`, `ENVELOPE_INVALID_STATUS`, `NOT_IMPLEMENTED_IN_THIS_RELEASE` | as 1.3 uses them |
@@ -1434,7 +1444,7 @@ signxline's own code, in D-0149, the matrix and `ALL_CODES`:
 Messages are signxline's own and name only IDs, the field path and the
 error kind ("exceeds the processing limits"), never an anchor string, a
 value or a field name of the document. Statuses follow D-0006 (`400`),
-plus `503` for §8.4.
+plus `503` for §8.4 and §10.4.
 
 ## 12. Data
 

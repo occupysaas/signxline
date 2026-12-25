@@ -228,8 +228,8 @@ impl JobHandler for PurgeHandler {
 
 /// Runs [`signxline_api::jobs::prepare_job`] on the job's payload: prepares
 /// a draft's documents ahead of its send (Plan 1.4b spec §9.1). It needs the
-/// API's state (its preparer, blob store and build), so `serve` adds it to
-/// the first pool with the state the API runs on ([`handlers`] has no state).
+/// API's state (its preparer, blob store and build), so `serve` makes it,
+/// with the state the API runs on ([`handlers`] has no state).
 pub struct PrepareHandler {
     pub state: Arc<ApiState>,
 }
@@ -335,7 +335,7 @@ fn store_error(e: StoreError) -> JobError {
     JobError::Retry(format!("store: {e}"))
 }
 
-/// The handlers of `serve`'s second pool, of `connect.workers` workers: it
+/// The handlers of `serve`'s last pool, of `connect.workers` workers: it
 /// sends webhook messages and does nothing else.
 pub fn connect_handlers(
     config: &ConnectConfig,

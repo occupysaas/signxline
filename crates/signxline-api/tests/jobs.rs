@@ -21,7 +21,8 @@ use common::{
 };
 use serde_json::{Value, json};
 use signxline_api::jobs::{
-    JobFailure, PREPARE_KIND, PURGE_KIND, draft_retention, prepare_job, purge, sweep,
+    JobFailure, PREPARE_KIND, PURGE_KIND, draft_retention, prepare_job, prepare_job_within, purge,
+    sweep,
 };
 use signxline_api::prepare::WorkerPreparer;
 use signxline_api::render::{Call, PdfFailure, RenderError, RenderFailure, Renderer, Reply};
@@ -515,6 +516,42 @@ async fn protocol_failure_is_retried_not_stored() {
     // Both failures were met.
     assert!(calls.load(Ordering::SeqCst) >= 2);
     assert_eq!(prepare_events(&e, id).await, 0);
+}
+
+/// A preparation that never ends is given up at its budget, for good: the
+/// send prepares the draft, and trying again would only hold the slot.
+#[tokio::test]
+async fn preparation_past_the_jobs_budget_is_not_retried() {
+    let renderer = ScriptedRenderer::by_call(ok_reply);
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &prepare_draft(json!({}))).await;
+    renderer.before_next(std::future::pending());
+    let payload = prepare_payloads(&e).remove(0);
+    let budget = StdDuration::from_millis(100);
+    let got = prepare_job_within(&e.api, &payload, budget).await;
+    assert!(matches!(got, Err(JobFailure::Permanent(_))), "{got:?}");
+    assert_eq!(stored_error(&e, id).await, None);
+    assert_eq!(e.read_envelope(id).await.version, 1);
+}
+
+/// The jobs of one account's drafts share a lane, so that they cannot take
+/// every worker.
+#[tokio::test]
+async fn prepare_jobs_have_their_accounts_lane() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    for _ in 0..2 {
+        e.create_envelope(&token, &prepare_draft(json!({}))).await;
+    }
+    let lanes: Vec<Option<String>> = e
+        .faults
+        .enqueued(PREPARE_KIND)
+        .into_iter()
+        .map(|(_, job)| job.lane)
+        .collect();
+    let lane = Some(format!("prepare:{}", e.a.id));
+    assert_eq!(lanes, vec![lane.clone(), lane]);
 }
 
 /// A recipient added while the job's worker request runs: the job's

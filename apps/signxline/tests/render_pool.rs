@@ -34,8 +34,8 @@ use signxline::render::protocol::{
     WINDOW_IMAGE_CAP, WireReply, done_reply, ok_reply, png_size, rewrite_cap,
 };
 use signxline_api::render::{
-    Call, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
-    Renderer, Reply, Slot,
+    Call, OutOfTime, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput,
+    RenderRequest, Renderer, Reply, Slot, run_until,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
@@ -1530,4 +1530,28 @@ async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
     }
     let starts = starts.lock().unwrap();
     assert!(starts.iter().all(|(_, left)| !left), "{starts:?}");
+}
+
+/// A send that waits for a slot when its time runs out says so, and one
+/// whose child runs then does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_time_tells_a_wait_for_a_slot() {
+    scripts();
+    let config = RenderConfig {
+        send_workers: 1,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("sleeper")));
+    let soon = || tokio::time::Instant::now() + Duration::from_secs(1);
+    let run = || pool.run(fake_request(vec![Call::Open]));
+    let held = pool.hold_slot(Slot::Send);
+    assert_eq!(
+        run_until(soon(), run()).await.err(),
+        Some(OutOfTime::NoSlot)
+    );
+    drop(held);
+    assert_eq!(
+        run_until(soon(), run()).await.err(),
+        Some(OutOfTime::Working)
+    );
 }
