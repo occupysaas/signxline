@@ -4,7 +4,8 @@
  *
  *                                              light    dark
  *   --text on --background                     15.90   14.36
- *   --accent on --background (focus ring)       7.29    9.87
+ *   --accent on --background, and reversed      7.29    9.87
+ *   --danger on --background, and reversed      6.53    8.33
  *   --border on --background                    4.54    5.85
  */
 :root {
@@ -12,6 +13,7 @@
   --background: #ffffff;
   --text: #222222;
   --accent: #0055aa;
+  --danger: #b3261e;
   --border: #767676;
 
   background: var(--background);
@@ -26,6 +28,7 @@
     --background: #1e1e1e;
     --text: #eeeeee;
     --accent: #99ccff;
+    --danger: #ff9d94;
     --border: #999999;
   }
 }
@@ -47,8 +50,16 @@ body {
   outline-offset: 2px;
 }
 
+/* A heading takes the focus so that reading starts there. It isn't a control. */
+[tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
 .top {
   /* In line with the text of `main`. */
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
   padding: 0.75rem max(1rem, 50% - 29rem);
   border-bottom: 1px solid var(--border);
   font-weight: 600;
@@ -68,4 +79,146 @@ h1 {
 
 p {
   margin: 0.5rem 0;
+}
+
+.wait {
+  font-weight: normal;
+}
+
+h2 {
+  margin: 1rem 0 0.25rem;
+  font-size: 1.125rem;
+  line-height: 1.25;
+}
+
+dialog h2 {
+  margin-top: 0;
+  font-size: 1.25rem;
+}
+
+/* Lines are short enough to read on a wide screen too. */
+main :is(p, dl, ul, form, .given),
+dialog .given {
+  max-width: 40rem;
+}
+
+dl {
+  margin: 0.5rem 0;
+}
+
+dt,
+label {
+  display: block;
+  margin-top: 0.75rem;
+  font-weight: 600;
+}
+
+dd {
+  margin: 0;
+}
+
+ul {
+  margin: 0.25rem 0 1rem;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+a {
+  color: var(--accent);
+}
+
+/* Text of others, with its own line breaks, and set apart from the page's own. */
+.given {
+  padding-inline-start: 0.75rem;
+  border-inline-start: 3px solid var(--border);
+  white-space: pre-wrap;
+}
+
+time {
+  white-space: nowrap;
+}
+
+.hint {
+  margin: 0;
+  font-size: 0.9375rem;
+}
+
+.error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* At 16 px or more, an iPhone doesn't zoom into a field. */
+input,
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 3rem;
+  margin: 0.25rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--background);
+  color: var(--text);
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
+}
+
+[aria-invalid] {
+  border: 2px solid var(--danger);
+}
+
+button {
+  min-height: 3rem;
+  padding: 0.5rem 1.25rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.25rem;
+  background: var(--background);
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.main {
+  margin-top: 0.75rem;
+  background: var(--accent);
+  color: var(--background);
+}
+
+button.danger {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+button.quiet {
+  padding: 0.5rem 0;
+  border-color: transparent;
+  text-decoration: underline;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.75rem;
+}
+
+.buttons .second {
+  margin-top: 0.75rem;
+}
+
+/* One hand on a phone: the main button is as wide as the screen. */
+@media (max-width: 30rem) {
+  button.main,
+  .buttons .second {
+    width: 100%;
+  }
 }

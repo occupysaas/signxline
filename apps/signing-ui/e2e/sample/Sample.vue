@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref } from "vue";
 
-import App from "../../src/App.vue";
+import Shell from "../../src/parts/Shell.vue";
 import fieldsUrl from "./fields.json?url";
 import pageUrl from "./page.png";
 
@@ -50,7 +50,7 @@ function place(field: Field) {
 </script>
 
 <template>
-  <App>
+  <Shell>
     <template v-if="page">
       <h1>{{ page.name }}</h1>
       <div class="page">
@@ -66,7 +66,7 @@ function place(field: Field) {
       <p role="status">{{ filled }} of {{ page.fields.length }} fields filled in</p>
     </template>
     <p v-else>Loading…</p>
-  </App>
+  </Shell>
 </template>
 
 <style scoped>
