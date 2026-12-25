@@ -6,6 +6,10 @@
 # the platform of the image, so nothing has to be emulated: the last stage
 # only copies files. Podman builds it too, with BUILDAH_FORMAT=docker, since
 # its own image format has no health check.
+#
+# An image that is given to others must have the licence texts of the packages
+# in the program: `node scripts/notices.mjs licences` before the build, as
+# .github/workflows/release.yml does it.
 
 # --- The signing app: no stage yet. It comes with Plan 1.8, Task 11.
 
@@ -42,6 +46,7 @@ RUN --mount=type=cache,id=signxline-cargo,target=/usr/local/cargo/registry \
 	cp "target/$(cat /target)/release/signxline" /image/usr/local/bin/; \
 	rm -r target; \
 	cp LICENSE NOTICE /image/usr/share/doc/signxline/; \
+	if [ -d licences ]; then cp -r licences /image/usr/share/doc/signxline/; fi; \
 	cp /etc/ssl/certs/ca-certificates.crt /image/etc/ssl/certs/; \
 	chmod 0700 /image/data; \
 	chown 10001:10001 /image/data

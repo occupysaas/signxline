@@ -6,6 +6,7 @@
 !Cargo.lock
 !LICENSE
 !NOTICE
+!licences
 !apps/signxline
 !crates
 crates/*/fuzz
