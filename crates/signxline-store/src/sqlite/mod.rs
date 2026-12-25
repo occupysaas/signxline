@@ -80,6 +80,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "pdf_server",
         sql: include_str!("../../migrations/sqlite/0006_pdf_server.sql"),
     },
+    Migration {
+        version: 7,
+        name: "tab_seq",
+        sql: include_str!("../../migrations/sqlite/0007_tab_seq.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
