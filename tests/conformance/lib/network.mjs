@@ -157,7 +157,7 @@ export async function probeAgainst(project, servers, control) {
       const tried = addresses.map(({ address }) => address).join(", ");
       throw new Error(
         `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}\n` +
-          "Likely causes: a firewall on this machine, or an older Podman.",
+          "Likely causes: no address on this machine, as while its network is down, a firewall on this machine, or an older Podman.",
       );
     }
   }

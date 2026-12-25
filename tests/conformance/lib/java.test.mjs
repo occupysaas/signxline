@@ -241,5 +241,9 @@ test("Java's driver", async (t) => {
     assert.equal(refused.status, 1);
     assert.match(refused.error, /404.*ENVELOPE_DOES_NOT_EXIST/);
     assert.deepEqual(Object.keys(refused), ["status", "error"]);
+    // One that can't be loaded isn't an exception, but an error of Java.
+    const example = "com/docusign/controller/eSignature/services/GetTabValuesService";
+    assert.equal(run(["rm", `/build/main/${example}.class`]).status, 0);
+    assert.deepEqual(answer("9", {}, {}), { status: 1, error: `java.lang.NoClassDefFoundError: ${example}` });
   });
 });

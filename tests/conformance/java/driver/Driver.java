@@ -49,7 +49,11 @@ public final class Driver {
     private final String name;
     private final ApiClient client;
     private final EnvelopesApi envelopes;
-    /** The SDK's own, which gives the names of the API and leaves out what an object doesn't have. */
+    /**
+     * The SDK's own, which gives the names of the API and leaves out what an object
+     * doesn't have. It writes some fields twice, such as `xposition` beside
+     * `xPosition`, with the same value (D-0180).
+     */
     private final ObjectMapper json;
     private final ObjectNode answer;
 
@@ -265,7 +269,8 @@ public final class Driver {
             Driver driver = new Driver(args[1]);
             driver.run(args[0]);
             said = driver.answer;
-        } catch (Exception error) {
+        } catch (Throwable error) {
+            // Also a class that can't be loaded, which is no Exception.
             said = new ObjectMapper().createObjectNode().put("error", error instanceof Refused ? error.getMessage() : error.toString());
             status = 1;
         }
