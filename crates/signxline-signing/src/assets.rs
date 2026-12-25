@@ -73,6 +73,11 @@ fn file(app: Option<&App>, name: &str, asked: &HeaderMap) -> Response {
         (header::CONTENT_TYPE, content_type(name)),
         // Another content has another name.
         (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        // For a file that is opened by itself, as an SVG can be.
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
     ];
     let Some(gzip) = file.gzip else {
         return (headers, file.plain).into_response();

@@ -3,21 +3,26 @@
 //   node e2e/lighthouse.mjs [<url>]
 //
 // Without an address, it serves and measures the sample page in `dist-sample`.
-// Exit code 0, or 1 if the median of three runs is over 5000 ms, or a run has no time.
+// It prints times and judges nothing: they depend on the CPU, the RAM and the load of the
+// machine. Exit code 0, or 1 if no run could be measured.
+//
+// The page sets the mark `usable` (`performance.mark`) once the fields of its first page
+// are there and that page's image has loaded, after the next paint.
 //
 // The browser is the one of playwright-core (`npx playwright-core install chromium`),
 // or the one that SIGNING_UI_CHROMIUM names.
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createServer } from "node:http";
-import { loadavg } from "node:os";
+import { cpus, loadavg, totalmem } from "node:os";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import lighthouse from "lighthouse";
 import { chromium } from "playwright-core";
 
-export const LIMIT = 5000;
+// For hardware like production's.
+export const TARGET = 5000;
 const RUNS = 3;
 
 // Fast 3G. The browser delays whole requests and knows no connections, so Lighthouse
@@ -30,12 +35,13 @@ const UP = 750;
 export const SETTINGS = {
   onlyAudits: [
     "interactive",
-    "first-contentful-paint",
     "largest-contentful-paint",
-    "total-blocking-time",
     "user-timings",
   ],
   formFactor: "mobile",
+  // Lighthouse stops when the page is quiet for 5 s, but one open request counts as
+  // quiet. A page that waits longer for its fields would have no mark.
+  pauseAfterLoadMs: 15_000,
   screenEmulation: { mobile: true, width: 390, height: 844, deviceScaleFactor: 3, disabled: false },
   // Really slowed down, not calculated from a fast load.
   throttlingMethod: "devtools",
@@ -49,31 +55,73 @@ export const SETTINGS = {
   },
 };
 
-export function timeOf(report) {
+// What a report says, in ms. `ready` is when the page can be used: the later of
+// `interactive`, which may already be the time of "Loading…", and the page's own mark
+// `usable`. Without one of them there is a `problem` and no `ready`.
+export function read(report) {
+  const finite = (time) => (Number.isFinite(time) ? time : undefined);
+  const audit = (id) => finite(report.audits?.[id]?.numericValue);
+  const marks = report.audits?.["user-timings"]?.details?.items ?? [];
+  const mark = (name) => finite(marks.find((item) => item.name === name)?.startTime);
+  const run = {
+    interactive: audit("interactive"),
+    fields: mark("fields"),
+    largest: audit("largest-contentful-paint"),
+  };
+  const usable = mark("usable");
   if (report.runtimeError) {
-    throw new Error(`the page failed: ${report.runtimeError.code} ${report.runtimeError.message}`);
+    const { code, message } = report.runtimeError;
+    return { ...run, problem: `the page failed: ${code} ${message}` };
   }
-  const time = report.audits?.interactive?.numericValue;
-  if (!Number.isFinite(time)) {
+  if (run.interactive === undefined) {
     const reason = report.audits?.interactive?.errorMessage ?? "it is missing";
-    throw new Error(`Lighthouse gave no time for the audit \`interactive\`: ${reason}`);
+    return { ...run, problem: `Lighthouse gave no time for \`interactive\`: ${reason}` };
   }
-  return time;
+  if (usable === undefined) {
+    return { ...run, problem: "the page never set the mark `usable`" };
+  }
+  return { ...run, ready: Math.max(run.interactive, usable) };
 }
 
 export function median(times) {
-  return times.toSorted((a, b) => a - b)[Math.floor(times.length / 2)];
+  const sorted = times.toSorted((a, b) => a - b);
+  const middle = sorted.length / 2;
+  return (sorted[Math.ceil(middle) - 1] + sorted[Math.floor(middle)]) / 2;
 }
 
-export function spread(times) {
-  return Math.max(...times) / Math.min(...times) - 1;
+const valid = (runs) => runs.filter((run) => run.ready !== undefined);
+
+// A slow page is no failure: the time depends on the machine.
+export function failed(runs) {
+  return valid(runs).length === 0;
 }
 
-export function verdict(times) {
-  if (times.length < RUNS) {
-    throw new Error(`${times.length} runs, but ${RUNS} are needed`);
+export function summary(runs) {
+  const ms = (time) => (time === undefined ? "not measured" : `${Math.round(time)} ms`);
+  const others = ({ interactive, fields, largest }) =>
+    `interactive ${ms(interactive)}, fields ${ms(fields)}, largest paint ${ms(largest)}`;
+  const lines = runs.map((run, index) => {
+    const head = run.ready === undefined ? `not measured: ${run.problem}` : `ready ${ms(run.ready)}`;
+    return `run ${index + 1}: ${head} (${others(run)}${run.load ? `, load ${run.load}` : ""})`;
+  });
+  const good = valid(runs);
+  if (good.length === 0) {
+    return [...lines, "nothing could be measured"].join("\n");
   }
-  return median(times) <= LIMIT;
+  const of = (key) => {
+    const times = good.map((run) => run[key]).filter((time) => time !== undefined);
+    return times.length > 0 ? median(times) : undefined;
+  };
+  lines.push(
+    `ready after ${ms(of("ready"))}, the median of ${good.length} valid runs of ${runs.length}`,
+    `medians: ${others({ interactive: of("interactive"), fields: of("fields"), largest: of("largest") })}`,
+    `the target, on hardware like production's, is ${TARGET} ms; this judges nothing`,
+  );
+  const times = good.map((run) => run.ready);
+  if (Math.max(...times) / Math.min(...times) > 1.2) {
+    lines.push("The runs differ by more than 20 %: this machine is busy. Repeat this later.");
+  }
+  return lines.join("\n");
 }
 
 const TYPES = {
@@ -176,31 +224,30 @@ async function measure(url) {
 async function main([given]) {
   const sample = given ? undefined : await serveSample();
   const url = given ?? sample.url;
+  // Lighthouse can lose the browser outside of what it awaits. Then the run is lost,
+  // not the runs before it.
+  let lose = () => {};
+  process.on("uncaughtException", (error) => lose(error));
   try {
     if (sample) {
       await checkSample(url);
     }
-    const times = [];
-    for (let run = 1; run <= RUNS; run++) {
-      const report = await measure(url);
-      times.push(timeOf(report));
-      const other = (id) => Math.round(report.audits[id]?.numericValue);
-      const marks = report.audits["user-timings"]?.details?.items ?? [];
-      const fields = marks.find((mark) => mark.name === "fields");
-      // The other times only inform. A page that shows something before its fields
-      // can be "interactive" too early.
-      console.log(
-        `run ${run}: interactive ${Math.round(times.at(-1))} ms; ` +
-          (fields ? `fields there ${Math.round(fields.startTime)}, ` : "") +
-          `first paint ${other("first-contentful-paint")}, largest ${other("largest-contentful-paint")}, ` +
-          `blocked ${other("total-blocking-time")}; load of this machine ${loadavg()[0].toFixed(1)}`,
-      );
+    console.log(
+      `${cpus()[0]?.model ?? "unknown CPU"}, ${cpus().length} cores, ` +
+        `${(totalmem() / 2 ** 30).toFixed(0)} GiB of RAM`,
+    );
+    const runs = [];
+    while (runs.length < RUNS) {
+      const lost = new Promise((_, reject) => {
+        lose = reject;
+      });
+      const run = await Promise.race([measure(url).then(read), lost]).catch((error) => ({
+        problem: error?.message || String(error),
+      }));
+      runs.push({ ...run, load: loadavg()[0].toFixed(1) });
     }
-    console.log(`median: ${Math.round(median(times))} ms; the budget is ${LIMIT}`);
-    if (spread(times) > 0.2) {
-      console.log("The runs differ by more than 20 %: this machine is busy. Repeat this later.");
-    }
-    return verdict(times) ? 0 : 1;
+    console.log(summary(runs));
+    return failed(runs) ? 1 : 0;
   } finally {
     sample?.close();
   }

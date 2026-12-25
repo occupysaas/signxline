@@ -13,7 +13,7 @@
     "check": "vue-tsc --noEmit",
     "test": "vitest run && node --test \"e2e/*.test.mjs\"",
     "budget": "node e2e/budget.mjs",
-    "lighthouse": "node e2e/lighthouse.mjs"
+    "speed": "node e2e/lighthouse.mjs"
   },
   "dependencies": {
     "vue": "3.5.47"

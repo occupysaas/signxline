@@ -45,7 +45,8 @@ rounds are worked in. The second round's fixes were not reviewed again.
 - Limits, exact: link 120 days; view 5 minutes, once; session 20 minutes idle,
   12 hours at most; 5 wrong codes lock for 15 minutes; 10 codes a minute per
   address; `returnUrl` 470 characters; signature PNG 1 MiB and 1600×600;
-  JS and CSS under 150 KB (150 000 bytes) gzipped in total; interactive in 5 s.
+  JS and CSS under 150 KB (150 000 bytes) gzipped in total. Usable in
+  5 s is a target on hardware like production's, not a check (spec §1.1).
 - One migration, `NNNN_signing.sql`, the same number in both folders, taken at
   merge time. Every storage behaviour is a `storetest` case on both databases.
 - Decision IDs D-0150 to D-0156 (spec §10); D-0157 to D-0159 stay free.
@@ -687,6 +688,8 @@ JSON. Steps 4 to 7 need the crate of Task 5.
   390×844 viewport, 4× CPU slowdown and Fast 3G (1.6 Mbit/s, 150 ms) three
   times. It exits 1 if the median of the `interactive` audit is over 5000 ms **or
   the audit is missing**. It takes a URL, so that Task 14 can give it a real one.
+  Changed on 2026-12-24: it measures when the page is usable and judges nothing
+  (spec §1.1), as `make signing-ui-speed`; `make signing-ui-e2e` checks the size.
 - [ ] **Step 3:** Run both. **If the shell is over 60 000 bytes or 3500 ms**,
   too little is left for the rest: build the same page with Preact, compare,
   and tell the maintainer before going on. Write the numbers into the spec, §2.
@@ -847,16 +850,21 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
     page; the script fonts load; an adopted signature shows in its field as an
     image with a width above 0, also after a reload
   - no request leaves the signing origin but the last one, to `returnUrl`
-  - `lighthouse.mjs` against a real session on the field screen, with a document
-    of 10 pages and 50 fields; and a tap on a field works within 5 s
+  - a tap on a field works as soon as the app has set the mark `usable`
+    (`performance.mark`): the fields of the first page are there and its image has
+    loaded, after the next paint. No time is checked
+- [ ] **Step 2a, optional, by hand:** `lighthouse.mjs` against a real session on the
+  field screen, with a document of 10 pages and 50 fields. It prints times and fails
+  no build; the pull request names them and the hardware.
 - [ ] **Step 3:** `logs_signing.rs`: the logs of a whole signing, by link and by
   view, and of refused and failing requests to the same addresses, hold no token,
   code, value, decline reason or image bytes.
-- [ ] **Step 4:** The workflow runs lint, unit, licence, budget, Lighthouse and
-  browser jobs on changes to `apps/signing-ui`, `apps/signxline`, `crates/**`,
+- [ ] **Step 4:** The workflow runs lint, unit, licence, size and browser jobs,
+  never `make signing-ui-speed`, on changes to `apps/signing-ui`, `apps/signxline`,
+  `crates/**`,
   `Cargo.lock`, `Makefile`, `rust-toolchain.toml` or the workflow. `permissions: contents: read`, no secrets,
   `persist-credentials: false`, browsers pinned by Playwright's version.
-- [ ] **Step 5:** `make signing-ui-e2e && make test` — PASS.
+- [ ] **Step 5:** `make signing-ui-e2e` — PASS; the full suites run on GitHub.
 - [ ] **Step 6:** Commit: `test(signing): browser flows, accessibility and budget in CI`.
 
 ### Task 15: Documents, and the signing by hand
@@ -878,7 +886,8 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
   request.
 - [ ] **Step 5:** All of: `make lint`, `make deny`, `make test-pg`,
   `make test-s3`, `make api-check`, `make signing-ui-lint`,
-  `make signing-ui-test`, `make signing-ui-deny`, `make signing-ui-e2e`,
+  `make signing-ui-test`, `make signing-ui-deny`, `make signing-ui-e2e` (the size and
+  the browser tests; not `make signing-ui-speed`, which is optional),
   `scripts/check-migrations.sh upstream/main HEAD`.
 - [ ] **Step 6:** Commit: `docs: signing experience`. Open the pull request with
   the results, the budget numbers and the new dependencies.

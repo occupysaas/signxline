@@ -100,6 +100,10 @@ async fn files_of_the_page() {
         );
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; frame-ancestors 'none'"
+        );
         let (status, headers, packed) = get(&s, HOST, file, true).await;
         assert_eq!(status, StatusCode::OK, "{file}");
         assert_eq!(headers[header::CONTENT_ENCODING], "gzip");

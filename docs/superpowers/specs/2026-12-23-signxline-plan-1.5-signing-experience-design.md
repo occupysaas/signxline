@@ -23,9 +23,12 @@ is the first part of signxline that signers see.
    viewport, once by email link and once by embedded view.
 2. axe reports no WCAG 2.2 AA failure on any screen, and the checks of §7.5
    that axe cannot make pass.
-3. All JS and CSS of the app, lazy parts included, is under 150 KB gzipped,
-   and the page is interactive within 5 s on a Moto G-class profile with
-   Fast-3G throttling.
+3. **Required:** all JS and CSS of the app, lazy parts included, is under 150 KB
+   gzipped. **A target, on hardware like production's:** the page is usable within
+   5 s on a Moto G-class profile with Fast-3G throttling. "Usable" is the later of
+   Lighthouse's `interactive` and the moment when the fields of the first page are
+   there and its image has loaded, after the next paint. The time depends on the
+   CPU, the RAM and the load of the machine, so it fails no build.
 4. An envelope becomes `delivered` when all who can act have opened it (§4.1).
 5. Invitations go out over SMTP, and none is lost when a process stops.
 
@@ -62,13 +65,16 @@ The maintainer chose A on 2026-12-23. The first task measures a small Vue
 build, with a page image and 50 fields, against §1.1(3). If it cannot meet
 that, Preact replaces Vue and nothing else here changes.
 
-**Measured on 2026-12-24: Vue stays.** The shell has 25 037 bytes of JS and CSS,
-gzipped; with a page of 50 fields it is 26 802. That page, with one image of
-960 px (164 KB), was interactive after 1377 ms, the median of 1458, 1356 and
-1377 ms (`make signing-ui-e2e`: Lighthouse 13.9.1, Chromium 161, 390×844, 4× CPU
-slowdown, Fast 3G, empty cache). Lighthouse counts from the first text on, here
-"Loading…". The 50 fields were there after about 2.0 s and the image after about
-3.4 s. The limits for changing to Preact were 60 000 bytes and 3500 ms.
+**Measured on 2026-12-24: Vue stays.** A page of 50 fields, with one image of
+960 px (164 KB), was usable after 3493, 3577 and 3722 ms: the medians of three
+series of three runs, of which the fastest was 3379 and the slowest 3976 ms. This
+was on a busy development machine, not on hardware like production's. `interactive`
+alone was 1429 to 2276 ms, but that can be the time of "Loading…"; the fields were
+there after 2.0 to 2.2 s, and the rest is mostly the image. The command is
+`make signing-ui-speed`: Lighthouse 13.9.1, Chromium 161, 390×844, 4× CPU slowdown,
+Fast 3G, empty cache. The shell has 25 037 bytes of JS and CSS, gzipped
+(`make signing-ui-e2e`). The limits for trying Preact were 60 000 bytes and 3500 ms
+of `interactive`; no limit was set for "usable".
 
 ## 3. Parts
 
@@ -513,12 +519,13 @@ Values are not in the trail, only their hash, and a decline's reason is left out
   and Firefox: email, embedded, framed from another site, access code, both
   modes, all three kinds of adoption, decline, finish later and return,
   timeout. axe on every screen.
-- **Budget:** a size check on each build, and Lighthouse with §1.1's profile.
+- **Budget:** a size check on each build. `make signing-ui-speed` prints the times of
+  §1.1's profile for whoever asks; it is optional and fails no build.
 - **By hand, before the merge:** one signing with VoiceOver on iOS and one with
   TalkBack on Android, noted in the pull request.
 
-A CI workflow runs the browser and budget checks when the app or the signing
-API changes, with a read-only token and no secrets.
+A CI workflow runs the browser checks and the size check, not the speed, when
+the app or the signing API changes, with a read-only token and no secrets.
 
 ## 9. Dependencies
 

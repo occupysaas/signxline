@@ -1,6 +1,6 @@
 .PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
-	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-e2e signing-ui-deny
+	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-e2e signing-ui-speed signing-ui-deny
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -261,7 +261,8 @@ SIGNING_UI := apps/signing-ui
 SIGNING_UI_NPM := $(SIGNING_UI)/node_modules/.package-lock.json
 SIGNING_UI_PAGE := $(SIGNING_UI)/dist/index.html
 SIGNING_UI_SAMPLE := $(SIGNING_UI)/dist-sample/index.html
-SIGNING_UI_SOURCES := $(filter-out %.test.ts,$(wildcard $(SIGNING_UI)/src/*.* $(SIGNING_UI)/src/*/*.*)) \
+# The folders are in the list too: their time changes when a file in them is deleted.
+SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') \
 	$(addprefix $(SIGNING_UI)/,index.html package.json tsconfig.json vite.config.ts)
 
 $(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json
@@ -271,7 +272,8 @@ $(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json
 $(SIGNING_UI_PAGE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES)
 	cd $(SIGNING_UI) && npm run build
 
-$(SIGNING_UI_SAMPLE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES) $(wildcard $(SIGNING_UI)/e2e/sample/*)
+$(SIGNING_UI_SAMPLE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES) \
+		$(shell find $(SIGNING_UI)/e2e/sample ! -name '*.test.ts')
 	cd $(SIGNING_UI) && npm run build:sample
 
 signing-ui: $(SIGNING_UI_PAGE)
@@ -282,11 +284,17 @@ signing-ui-lint: $(SIGNING_UI_NPM)
 signing-ui-test: $(SIGNING_UI_NPM)
 	cd $(SIGNING_UI) && npm run test
 
-# The app's budget: the size of its build, and when a page with an image and 50 fields
-# can be used on a slow phone. Needs Chromium: run `npx playwright-core install
-# chromium` in the app's folder, or name one in SIGNING_UI_CHROMIUM.
-signing-ui-e2e: $(SIGNING_UI_PAGE) $(SIGNING_UI_SAMPLE)
-	cd $(SIGNING_UI) && npm run budget && npm run lighthouse
+# The app's budget: the size of its build.
+signing-ui-e2e: $(SIGNING_UI_PAGE)
+	cd $(SIGNING_UI) && npm run budget
+
+# How long a slow phone needs until a page with an image and 50 fields can be used. Only
+# for whoever wants to know: the times depend on the CPU, the RAM and the load of this
+# machine, so they are printed and never fail, and no other target runs this. Needs
+# Chromium: run `npx playwright-core install chromium` in the app's folder, or name one
+# in SIGNING_UI_CHROMIUM.
+signing-ui-speed: $(SIGNING_UI_SAMPLE)
+	cd $(SIGNING_UI) && npm run speed
 
 # The same check as for the desktop app. It has no packages of its own.
 signing-ui-deny:

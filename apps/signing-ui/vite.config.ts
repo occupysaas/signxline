@@ -40,6 +40,6 @@ export default defineConfig({
   },
   test: {
     environment: "happy-dom",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "e2e/sample/*.test.ts"],
   },
 });

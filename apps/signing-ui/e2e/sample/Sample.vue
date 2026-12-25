@@ -30,9 +30,14 @@ const filled = computed(() => Object.values(values).filter((value) => value !== 
 onMounted(async () => {
   page.value = await (await fetch(fieldsUrl)).json();
   await nextTick();
-  // `interactive` can be the time of "Loading…", so this is measured as well.
   performance.mark("fields");
 });
+
+// The image is in the page only together with the fields, so they are there as well.
+function usable() {
+  // A frame's callback comes before its paint, and the timer after it.
+  requestAnimationFrame(() => setTimeout(() => performance.mark("usable")));
+}
 
 function place(field: Field) {
   return {
@@ -49,7 +54,7 @@ function place(field: Field) {
     <template v-if="page">
       <h1>{{ page.name }}</h1>
       <div class="page">
-        <img :src="pageUrl" :width="page.width" :height="page.height" alt="Page 1 of 1" />
+        <img :src="pageUrl" :width="page.width" :height="page.height" alt="Page 1 of 1" @load="usable" />
         <input
           v-for="field in page.fields"
           :key="field.id"

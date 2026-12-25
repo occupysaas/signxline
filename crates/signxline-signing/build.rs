@@ -9,13 +9,13 @@ use std::{env, fs, io};
 fn main() -> io::Result<()> {
     let app = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../apps/signing-ui");
     let dist = app.join("dist");
+    // Cargo watches this folder. One that isn't there counts as changed at every build,
+    // so an empty one is made; git ignores it. If that fails, only time is lost.
+    let _ = fs::create_dir_all(&dist);
+    println!("cargo::rerun-if-changed={}", dist.display());
     let table = if dist.join("index.html").is_file() {
-        println!("cargo::rerun-if-changed={}", dist.display());
         table(&dist)?
     } else {
-        // Of a path that isn't there, cargo thinks that it has always changed, and
-        // would build this crate again each time. So it watches the folder around it.
-        println!("cargo::rerun-if-changed={}", app.display());
         if env::var("PROFILE").unwrap() == "release" {
             println!(
                 "cargo::error=the signing app is not built: run `make signing-ui` first \
