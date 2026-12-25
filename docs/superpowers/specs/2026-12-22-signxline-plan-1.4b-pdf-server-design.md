@@ -1215,9 +1215,13 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
   the child from the running executable, an empty environment, the
   working directory `/`, stdin and stdout as pipes, stderr to `/dev/null`
   (a dependency's message could quote the document) and `kill_on_drop`.
-  Under the wall clock, which starts when the child is started, it writes
-  the request, closes stdin and reads the replies, and it kills the child
-  when the clock runs out.
+  Under the wall clock, which starts when the spawner is asked for the
+  child, it writes the request, closes stdin and reads the replies, and it
+  kills the child when the clock runs out. A child that is not started by
+  then, or got less than half of the time because its start took the rest,
+  is `Unavailable`: a slow start is not the document's fault. The spawner
+  passes over an order whose request has ended. The slot is free again once
+  the child is gone and reaped, also when the request was cancelled.
 - **The running executable.** On Linux the child is started from
   `/proc/self/exe`: executing that link runs the same file as the parent
   even after an upgrade renamed a new binary over it, whereas
@@ -1312,7 +1316,7 @@ flight, and so which error to answer (§7.1, §11.2).
 | Killed by `SIGTERM`, `SIGINT` or `SIGHUP`, or, for the job, by a `SIGKILL` the parent did not send | `Unavailable`, `500`; the job tries again | warn, with the signal |
 | Any other exit or signal before `done`, for a send and a page request a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
 | A protocol fault after a normal exit | `Protocol`, answered as a server fault (`500`) | error |
-| The child cannot be started, or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
+| The child cannot be started, or not in time (§10.1), or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
 
 The child installs no handler for `SIGXCPU`, so with the default action it
 ends at the soft CPU limit. If it inherited an ignored or blocked

@@ -192,6 +192,11 @@ fn script_texts() -> Vec<(&'static str, String)> {
         ),
         ("open_then_9", fake(printf(&pages_reply()) + "exit 9\n")),
         ("sigkill", fake("kill -9 $$\n".to_owned())),
+        // Copies zeros for ever, through a buffer of 256 MiB.
+        (
+            "hog",
+            fake("exec /bin/dd if=/dev/zero of=/dev/null bs=268435456\n".to_owned()),
+        ),
         ("sigterm", fake("kill -TERM $$\n".to_owned())),
         ("sigint", fake("kill -INT $$\n".to_owned())),
         ("sighup", fake("kill -HUP $$\n".to_owned())),
@@ -1413,4 +1418,116 @@ async fn metrics_labels_hold_no_ids() {
         text.contains("signxline_page_image_cache_total{result=\"miss\"}"),
         "{text}"
     );
+}
+
+/// The start of a child counts against the wall clock, and one that takes
+/// too long is the server's fault. The orders that waited behind it, whose
+/// requests are gone, start no child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_start_ends_in_time() {
+    scripts();
+    let pool = real_pool(RenderConfig {
+        prepare_wall_secs: 1,
+        image_wall_secs: 1,
+        ..RenderConfig::default()
+    });
+    let started = Arc::new(Mutex::new(0));
+    // The hook runs on the spawner's thread: the first start is stuck until
+    // `release` is dropped, by a failed assertion too.
+    let (release, stuck) = std::sync::mpsc::channel::<()>();
+    let stuck = Mutex::new(stuck);
+    let count = started.clone();
+    pool.on_spawn(Box::new(move |_| {
+        *count.lock().unwrap() += 1;
+        let _ = stuck.lock().unwrap().recv();
+    }));
+    let prepare = |slot| {
+        let mut wanted = fake_request(vec![Call::Open]);
+        wanted.slot = slot;
+        wanted
+    };
+    for wanted in [prepare(Slot::Send), prepare(Slot::Job), normal()] {
+        let ended = tokio::time::timeout(HANG, pool.run(wanted)).await;
+        let error = failure(ended.expect("the request ends by itself"));
+        assert_eq!(error.failure, RenderFailure::Unavailable);
+        assert_eq!(error.at, 0);
+    }
+    drop(release);
+    // The spawner takes the orders in turn, so the two before this one were
+    // passed over once it is served.
+    let mut tries = 1;
+    let served = async {
+        while pool.run(prepare(Slot::Job)).await.is_err() {
+            tries += 1;
+        }
+    };
+    tokio::time::timeout(HANG, served).await.expect("served");
+    assert!(
+        *started.lock().unwrap() <= 1 + tries,
+        "{started:?} children"
+    );
+}
+
+/// A child that had less than half of the wall clock, because its start
+/// took the rest, is not held against the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_start_is_not_the_documents_fault() {
+    scripts();
+    let pool = pool_over(
+        RenderConfig {
+            prepare_wall_secs: 3,
+            ..fake_config()
+        },
+        WorkerExe::given(script("sleeper")),
+    );
+    pool.on_spawn(Box::new(|_| std::thread::sleep(Duration::from_secs(2))));
+    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    assert_eq!(error.failure, RenderFailure::Unavailable);
+}
+
+/// A cancelled request gives its slot back only once its child is gone and
+/// reaped, so the slots bound the children that run. This child holds
+/// memory, which the kernel takes a while to give back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
+    scripts();
+    let config = RenderConfig {
+        send_workers: 1,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("hog")));
+    // Each child's process ID, and whether the one before was still there.
+    let starts = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
+    let seen = starts.clone();
+    pool.on_spawn(Box::new(move |pid| {
+        let mut starts = seen.lock().unwrap();
+        let before = starts.last().map(|(pid, _)| format!("/proc/{pid}"));
+        starts.push((pid, before.is_some_and(|path| Path::new(&path).exists())));
+    }));
+    let resident = |pid: u32| {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+        let pages = statm.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok());
+        pages.unwrap_or(0) * 4096
+    };
+    for round in 1..=3 {
+        let running = pool.clone();
+        let request =
+            tokio::spawn(async move { running.run(fake_request(vec![Call::Open])).await });
+        let started = Instant::now();
+        loop {
+            let last = starts.lock().unwrap().get(round - 1).copied();
+            if last.is_some_and(|(pid, _)| resident(pid) > 200_000_000) {
+                break;
+            }
+            assert!(
+                started.elapsed() <= HANG,
+                "the child did not fill its memory"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        request.abort();
+        let _ = request.await;
+    }
+    let starts = starts.lock().unwrap();
+    assert!(starts.iter().all(|(_, left)| !left), "{starts:?}");
 }
