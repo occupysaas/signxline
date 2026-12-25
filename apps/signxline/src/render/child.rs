@@ -172,6 +172,9 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), u8> {
     let Ok(Frame::Json(json)) = read_frame_sync(input, REQUEST_CAP) else {
         return Err(EXIT_REQUEST);
     };
+    if json == super::finished::START {
+        return super::finished::serve(input, output).ok_or(EXIT_REQUEST);
+    }
     let request: WireRequest = serde_json::from_slice(&json).map_err(|_| EXIT_REQUEST)?;
     if request.v != PROTOCOL_VERSION {
         return Err(EXIT_REQUEST);

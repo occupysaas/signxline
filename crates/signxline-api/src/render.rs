@@ -20,11 +20,48 @@ use signxline_core::tabs::anchor::{AnchorQueryKey, MatchBoxes};
 use signxline_core::tabs::transform::FieldRecord;
 use tokio::time::{Instant, timeout_at};
 
+pub use signxline_pdf::{Drawn, Meta, Space};
+
+/// All inputs for one file, including a trial at send time.
+pub struct FileJob {
+    pub parts: Vec<Part>,
+    pub fonts: Vec<Vec<u8>>,
+    pub meta: Meta,
+    pub at: time::OffsetDateTime,
+    pub space: usize,
+}
+
+pub enum Part {
+    Document {
+        source: Vec<u8>,
+        items: Vec<Drawn>,
+    },
+    /// Already laid out, including the certificate’s own archival metadata.
+    Certificate(Vec<u8>),
+}
+
 /// Runs requests on documents, each in a fresh worker.
 #[async_trait]
 pub trait Renderer: Send + Sync {
     /// Runs the calls of one request in order, stopping at the first error.
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError>;
+
+    /// Build in memory. A send trial can discard the result.
+    async fn make_file(&self, _job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
+
+    /// Rebuild in a fresh process. Compare the returned space with the first
+    /// one before sealing this exact buffer.
+    async fn verify_file(&self, _job: &FileJob, _bytes: &[u8]) -> Result<Space, RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
 
     /// A page-image cache hit (`true`) or miss, for the metric of spec
     /// §10.6. The default counts nothing.

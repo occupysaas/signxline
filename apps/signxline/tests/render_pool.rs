@@ -1586,3 +1586,96 @@ async fn out_of_time_tells_a_wait_for_a_slot() {
         Some(OutOfTime::Working)
     );
 }
+
+#[tokio::test]
+async fn finished_files() {
+    use signxline_api::render::{FileJob, Part};
+    let pool = real_pool(RenderConfig::default());
+    let part = |x| Part::Document {
+        source: pdf::pdf(&[pdf::Page::with_text("same").append(&format!("{x} 10 20 20 re f"))]),
+        items: vec![],
+    };
+    let mut job = FileJob {
+        parts: vec![part(5), part(50)],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: Some([1; 32]),
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    let (bytes, s) = pool.make_file(&job).await.unwrap();
+    assert_eq!(
+        pool.make_file(&job).await.unwrap(),
+        (bytes.clone(), s.clone())
+    );
+    assert_eq!(pool.verify_file(&job, &bytes).await.unwrap(), s);
+    for name in ["sigkill", "stamped"] {
+        assert!(fake_pool(name).verify_file(&job, &bytes).await.is_err());
+    }
+    assert!(
+        bytes
+            .windows(b"<signxline:auditHash>".len())
+            .any(|w| w == b"<signxline:auditHash>")
+    );
+    for suffix in [b"/JavaScript".as_slice(), b"<000000>"] {
+        let mut changed = bytes.clone();
+        changed.extend_from_slice(suffix);
+        assert!(pool.verify_file(&job, &changed).await.is_err());
+    }
+    // Point a well-sized range at different zeros.
+    let mut decoy = bytes.clone();
+    decoy.extend_from_slice(&bytes[s.contents.clone()]);
+    let range = format!("[0 {:10} {:10} {:10}]", bytes.len(), decoy.len(), 0);
+    decoy[s.byte_range.clone()].copy_from_slice(range.as_bytes());
+    assert!(pool.verify_file(&job, &decoy).await.is_err());
+    job.parts.reverse();
+    let swapped = pool.make_file(&job).await.unwrap().0;
+    job.parts.reverse();
+    assert!(pool.verify_file(&job, &swapped).await.is_err());
+    let last = job.parts.pop().unwrap();
+    let short = pool.make_file(&job).await.unwrap().0;
+    job.parts.push(last);
+    assert!(pool.verify_file(&job, &short).await.is_err());
+    let tiny = real_pool(RenderConfig {
+        memory_mib: 1,
+        ..Default::default()
+    });
+    assert!(tiny.verify_file(&job, &bytes).await.is_err());
+    let mut png = vec![];
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[0; 3])
+        .unwrap();
+    let image = signxline_pdf::Drawn::Image {
+        page: 1,
+        area: signxline_core::layout::Area {
+            x: 40.,
+            y: 40.,
+            width: 30.,
+            height: 30.,
+            one_line: false,
+        },
+        png,
+    };
+    job.parts = vec![Part::Document {
+        source: pdf::letter(),
+        items: vec![image],
+    }];
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    job.fonts
+        .push(fonts.bytes(&fonts.chain("Arial", false)[0]).to_vec());
+    let (pictured, space) = pool.make_file(&job).await.unwrap();
+    assert_eq!(pool.verify_file(&job, &pictured).await.unwrap(), space);
+    job.parts = vec![Part::Certificate(pdf::letter())];
+    let (certificate, space) = pool.make_file(&job).await.unwrap();
+    assert_eq!(pool.verify_file(&job, &certificate).await.unwrap(), space);
+    job.space = 131073;
+    assert!(pool.make_file(&job).await.is_err());
+    assert_normal(&pool).await;
+}

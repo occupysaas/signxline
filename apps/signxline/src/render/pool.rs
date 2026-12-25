@@ -34,8 +34,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use signxline_api::render::{
-    Call, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Renderer, Slot,
-    waiting_for_slot,
+    Call, FileJob, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Renderer,
+    Slot, Space, waiting_for_slot,
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
@@ -375,6 +375,45 @@ pub struct RenderPool {
 }
 
 impl RenderPool {
+    async fn file(
+        &self,
+        job: &FileJob,
+        bytes: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Space), RenderError> {
+        let error = |failure| RenderError { at: 0, failure };
+        // A wall deadline alone cannot bound the memory used by a file.
+        if !cfg!(unix) {
+            return Err(error(RenderFailure::Unavailable));
+        }
+        let slot = if self.job.is_some() {
+            Slot::Job
+        } else {
+            Slot::Send
+        };
+        let permit = self.acquire(slot).await.map_err(error)?;
+        let (cpu, wall) = self.limits(RenderKind::Prepare);
+        let deadline = Instant::now() + Duration::from_secs(wall);
+        let mut running = self
+            .start_child(cpu, false, permit, deadline)
+            .await
+            .map_err(|_| error(RenderFailure::Unavailable))?;
+        let child = running
+            .child()
+            .ok_or_else(|| error(RenderFailure::Unavailable))?;
+        match tokio::time::timeout_at(deadline, super::finished::exchange(child, job, bytes)).await
+        {
+            Ok(Some(result)) => Ok(result),
+            failure => {
+                end(child).await;
+                Err(error(if failure.is_err() {
+                    RenderFailure::Wall
+                } else {
+                    RenderFailure::Protocol
+                }))
+            }
+        }
+    }
+
     /// A pool with the slots of `role`: `Worker` has no `Send` or `Image`
     /// slots, `Api` no `Job` slots. `document_max_bytes` sets the cap of a
     /// rewritten document. Must be called inside a Tokio runtime, whose
@@ -633,6 +672,13 @@ impl RenderPool {
 
 #[async_trait]
 impl Renderer for RenderPool {
+    async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
+        self.file(job, None).await
+    }
+    async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError> {
+        self.file(job, Some(bytes)).await.map(|(_, s)| s)
+    }
+
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
         let kind = request.kind.label();
         let slot = request.slot;

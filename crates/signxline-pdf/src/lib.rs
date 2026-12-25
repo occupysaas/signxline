@@ -29,6 +29,8 @@ mod nested;
 mod overlay;
 mod page_tree;
 mod render;
+mod space;
+pub use space::Space;
 mod rewrite;
 mod text;
 mod tokens;

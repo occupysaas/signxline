@@ -13,5 +13,6 @@
 pub mod child;
 pub mod config;
 pub mod convert;
+mod finished;
 pub mod pool;
 pub mod protocol;

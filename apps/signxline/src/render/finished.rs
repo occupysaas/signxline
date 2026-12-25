@@ -1,0 +1,199 @@
+//! File exchange. The header lists the parts. Binary frames follow in
+//! order: fonts, then each source and its PNGs, then the candidate if any.
+use super::protocol::{
+    Frame, REQUEST_CAP, TAG_BYTES, TAG_JSON, read_frame_sync, read_frame_tagged, write_frame,
+    write_frame_async,
+};
+use signxline_api::render::{Drawn, FileJob, Meta, Part, Space};
+use signxline_fonts::Fonts;
+use signxline_pdf::{Document, RenderSize, merge};
+use std::io::{Read, Write};
+use time::OffsetDateTime;
+use tokio::process::Child;
+
+pub(super) const START: &[u8] = br#"{"file":1}"#;
+const CAP: u64 = 256 << 20;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header<T> {
+    verify: bool,
+    fonts: usize,
+    // None denotes the certificate, which is already drawn.
+    parts: Vec<Option<T>>,
+    meta: Meta,
+    seconds: i64,
+    space: usize,
+}
+
+pub(super) async fn exchange(
+    child: &mut Child,
+    job: &FileJob,
+    candidate: Option<&[u8]>,
+) -> Option<(Vec<u8>, Space)> {
+    let mut input = child.stdin.take()?;
+    let mut output = child.stdout.take()?;
+    let mut frames: Vec<&[u8]> = job.fonts.iter().map(Vec::as_slice).collect();
+    let mut parts = vec![];
+    for part in &job.parts {
+        match part {
+            Part::Certificate(pdf) => {
+                frames.push(pdf);
+                parts.push(None);
+            }
+            Part::Document { source, items } => {
+                frames.push(source);
+                for item in items {
+                    if let Drawn::Image { png, .. } = item {
+                        frames.push(png);
+                    }
+                }
+                parts.push(Some(items));
+            }
+        }
+    }
+    frames.extend(candidate);
+    let header = Header {
+        verify: candidate.is_some(),
+        fonts: job.fonts.len(),
+        parts,
+        meta: job.meta.clone(),
+        seconds: job.at.unix_timestamp(),
+        space: job.space,
+    };
+    let json = serde_json::to_vec(&header).ok()?;
+    if json.len() as u64 > REQUEST_CAP {
+        return None;
+    }
+    for body in [START, &json] {
+        write_frame_async(&mut input, TAG_JSON, body).await.ok()?;
+    }
+    for frame in frames {
+        if frame.len() as u64 > CAP {
+            return None;
+        }
+        write_frame_async(&mut input, TAG_BYTES, frame).await.ok()?;
+    }
+    drop(input);
+    let Frame::Json(json) = read_frame_tagged(&mut output, 512, TAG_JSON).await.ok()? else {
+        return None;
+    };
+    let space: Space = serde_json::from_slice(&json).ok()?;
+    let bytes = if candidate.is_none() {
+        let Frame::Bytes(pdf) = read_frame_tagged(&mut output, CAP, TAG_BYTES).await.ok()? else {
+            return None;
+        };
+        pdf
+    } else {
+        vec![]
+    };
+    let pdf = candidate.unwrap_or(&bytes);
+    let gap = pdf
+        .get(space.contents.clone())?
+        .strip_prefix(b"<")?
+        .strip_suffix(b">")?;
+    let expected = format!(
+        "[0 {:10} {:10} {:10}]",
+        space.contents.start,
+        space.contents.end,
+        pdf.len() - space.contents.end
+    );
+    if gap.is_empty()
+        || gap.len() != job.space.checked_mul(2)?
+        || gap.iter().any(|b| *b != b'0')
+        || pdf.get(space.byte_range.clone())? != expected.as_bytes()
+    {
+        return None;
+    }
+    if tokio::io::AsyncReadExt::read(&mut output, &mut [0])
+        .await
+        .ok()?
+        != 0
+        || !child.wait().await.ok()?.success()
+    {
+        return None;
+    }
+    Some((bytes, space))
+}
+
+pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()> {
+    let Frame::Json(json) = read_frame_sync(input, REQUEST_CAP).ok()? else {
+        return None;
+    };
+    let header: Header<Vec<Drawn>> = serde_json::from_slice(&json).ok()?;
+    let mut binary = || match read_frame_sync(input, CAP).ok()? {
+        Frame::Bytes(b) => Some(b),
+        _ => None,
+    };
+    let files = (0..header.fonts)
+        .map(|_| binary())
+        .collect::<Option<Vec<_>>>()?;
+    let fonts = Fonts::load(None).ok()?.with(files).ok()?;
+    let mut parts = vec![];
+    for part in header.parts {
+        let source = binary()?;
+        let pdf = if let Some(mut items) = part {
+            for item in &mut items {
+                if let Drawn::Image { png, .. } = item {
+                    *png = binary()?;
+                }
+            }
+            Document::open(source)
+                .ok()?
+                .draw(&items, &fonts, &header.meta)
+                .ok()?
+        } else {
+            source
+        };
+        parts.push(Document::open(pdf).ok()?);
+    }
+    let combined;
+    let document = match parts.as_slice() {
+        [] => return None,
+        [one] => one,
+        _ => {
+            // Merge drops the parts' metadata. Restore the envelope and audit
+            // hash without stamping the pages a second time.
+            let merged = Document::open(merge(&parts).ok()?).ok()?;
+            let meta = Meta {
+                stamp: false,
+                ..header.meta
+            };
+            combined = Document::open(merged.draw(&[], &fonts, &meta).ok()?).ok()?;
+            &combined
+        }
+    };
+    let at = OffsetDateTime::from_unix_timestamp(header.seconds).ok()?;
+    let (bytes, space) = document.with_space(header.space, at).ok()?;
+    let space = if header.verify {
+        let candidate = binary()?;
+        if candidate != bytes {
+            return None;
+        }
+        let finished = Document::open(candidate).ok()?;
+        if parts.len() > 1 {
+            let mut pages = finished.pages().iter();
+            for part in &parts {
+                for page in part.pages() {
+                    let size = RenderSize::Width(256);
+                    if part.render(page.number, size).ok()?
+                        != finished.render(pages.next()?.number, size).ok()?
+                    {
+                        return None;
+                    }
+                }
+            }
+            if pages.next().is_some() {
+                return None;
+            }
+        }
+        finished.find_space().ok()?
+    } else {
+        space
+    };
+    write_frame(output, TAG_JSON, &serde_json::to_vec(&space).ok()?).ok()?;
+    if !header.verify {
+        write_frame(output, TAG_BYTES, &bytes).ok()?;
+    }
+    output.flush().ok()
+}

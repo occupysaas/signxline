@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+signxline-pdf.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["json", "multipart"] }
 base64.workspace = true
@@ -33,9 +34,6 @@ tokio = { workspace = true, features = ["test-util"] }
 signxline-apitool.workspace = true
 # A schema for each test that also runs on PostgreSQL.
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
-# The in-process renderer of the tests (`tests/common/renderer.rs`), which
-# runs the app's `render/convert.rs` (plan 1.4b, "Global Constraints").
-signxline-pdf.workspace = true
 png.workspace = true
 tempfile.workspace = true
 tower.workspace = true

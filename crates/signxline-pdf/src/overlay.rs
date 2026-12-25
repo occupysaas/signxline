@@ -46,12 +46,17 @@ const SLACK: f32 = 0.01;
 const TOLERANCE: f64 = 0.05;
 
 /// A value to draw. Page numbers start at 1. Positions are those of the displayed page.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Drawn {
     /// Lines that were laid out in this area, with the fonts they are drawn with.
     Text { page: u32, area: Area, laid: Laid },
     /// A PNG, whole and undistorted, at the bottom left of the area.
-    Image { page: u32, area: Area, png: Vec<u8> },
+    Image {
+        page: u32,
+        area: Area,
+        #[serde(skip)]
+        png: Vec<u8>,
+    },
     /// A box, with a mark in it if it is chosen.
     Check { page: u32, area: Area, on: bool },
     /// A circle, with a dot in it if it is chosen.
@@ -85,7 +90,7 @@ impl fmt::Debug for Drawn {
 }
 
 /// What the file says about the envelope that it belongs to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub envelope_id: String,
     /// The hash of the audit trail, once that is complete.
