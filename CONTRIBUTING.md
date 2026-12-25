@@ -68,6 +68,12 @@ GitHub Actions. While you work, run the tests of what you change, for example
 the CI workflow on it, in your fork too, once Actions are enabled there.
 Other branches get the same checks with their pull request.
 
+Each job should take less than 15 minutes. When one comes close, split it
+into jobs that run side by side, or find out what makes it slow, before you
+add to it. A new kind of suite gets a job of its own. This is a rule for
+planning: the `timeout-minutes` of a job is higher, and only ends one that
+hangs.
+
 ### Tests that depend on speed
 
 How long something takes depends on the processor, the memory and what else
