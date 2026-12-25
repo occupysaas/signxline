@@ -1482,10 +1482,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `list` whose items are the field's options; a value that is not among
     them selects nothing and is lost.
   - **Widgets.** A transformed tab keeps its widget's position and size,
-    rounded, and is checked as a sent tab is: a widget whose size rounds to
-    0 or more than 10,000 pixels, or whose top-left corner is not on its
-    page (also slightly off it), fails the whole document with
-    `INVALID_REQUEST_PARAMETER`.
+    rounded, and is checked as a sent tab is.
+    - A widget partly on its page whose top-left corner is not on it is
+      moved so that the corner is, and keeps its size.
+    - A widget whose size rounds to zero makes no tab, and its field is
+      removed like the others, unless the field is required or its name
+      asks for a tab type (such as `DocusignSignHere`).
+    - Such a field of zero size, a size over 10,000 pixels, and a widget
+      wholly off its page fail the whole document with
+      `INVALID_REQUEST_PARAMETER`.
   - **Signed documents** are refused with `UNABLE_TO_LOAD_DOCUMENT`,
     whatever a later call of the same worker request answers.
   - **Working copy.** Only a transformed document gets a working copy, kept
@@ -1515,11 +1520,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** The public page is followed where it speaks, as the
   maintainer chose. Comparing `eSign` in any case would turn ordinary field
   names into typed tabs that then fail on their values. A form field's text
-  is checked like anything a caller sends, because it is untrusted. A
-  widget of zero size, or one slightly off its page, fails the whole
-  document like any other tab (design §5.3, §5.4); skipping data fields of
-  zero area, which show nothing, was considered and is left to the
-  maintainer.
+  is checked like anything a caller sends, because it is untrusted. What
+  happens to widgets off their page or without a size is our choice, not
+  taken from a DocuSign source: real forms have fields a point over the
+  edge, and empty data fields that show nothing, and neither should stop an
+  envelope. A field that somebody has to fill or sign is never dropped
+  silently.
 
 ## D-0148: Page images
 

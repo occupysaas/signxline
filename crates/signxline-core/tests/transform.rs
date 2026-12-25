@@ -659,3 +659,19 @@ fn nul_in_a_field_fails() {
     hidden.hidden = true;
     assert!(map(&[hidden]).unwrap().tabs.is_empty());
 }
+
+/// A widget without a size makes no tab, unless its field is required or
+/// asks for a tab type.
+#[test]
+fn widget_without_size() {
+    let mut plain = text("x", Some("v"));
+    plain.bounds.width = 0.4;
+    assert!(map(std::slice::from_ref(&plain)).unwrap().tabs.is_empty());
+    let mut required = plain.clone();
+    required.required = true;
+    let mut typed = plain;
+    typed.name = "x_DocusignSignHere".to_owned();
+    for f in [required, typed] {
+        assert_eq!(path(map(&[f])), "fields[0].width");
+    }
+}

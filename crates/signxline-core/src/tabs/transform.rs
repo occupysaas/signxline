@@ -319,7 +319,9 @@ enum Item {
 /// make none; a signed signature field is `Invalid`. A field whose name is
 /// a key of `sender_labels` makes no tab: its value goes to the sender's
 /// tab, after the check a sent value of that type gets (D-0147). Every tab
-/// is checked as a sent one is, and keeps its widget's size.
+/// is checked as a sent one is, and keeps its widget's size; a widget whose
+/// size rounds to zero makes none if its field has no fragment and is not
+/// required.
 ///
 /// Errors are found in two passes, labels and fragments first, then the
 /// tab checks: with several failing fields, the error answered need not be
@@ -369,6 +371,12 @@ pub fn map_fields(
                     None => out.values_for_sender.push((field.name.clone(), value)),
                 }
             }
+            continue;
+        }
+        // READING: a data field that rounds to no size shows nothing, so it
+        // makes no tab, unless it has to be filled (D-0147).
+        let empty = round_px(field.bounds.width) == 0 || round_px(field.bounds.height) == 0;
+        if empty && found == Fragment::None && !field.required {
             continue;
         }
         let (tab_type, optional) = match found {

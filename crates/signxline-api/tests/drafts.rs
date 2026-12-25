@@ -1539,3 +1539,50 @@ async fn field_text_with_nul_fails_the_document() {
         assert!(made(&tabs_of(&e, id).await).is_empty());
     }
 }
+
+/// Widgets partly off their page, wholly off it, and without a size
+/// (D-0147).
+#[tokio::test]
+async fn widgets_off_the_page_or_without_size() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    // The page is 612 x 792 points, its origin at the bottom left here.
+    let at = |name: &str, rect: [f64; 4]| {
+        Doc::new(vec![Page::with_text("Hello")])
+            .field(text_field(name, 1, rect, None))
+            .build()
+    };
+    let spot = async |bytes: &[u8]| {
+        let definition = definition("created", vec![transformed(1, bytes)], json!({}));
+        let id = create(&e, &token, &definition).await;
+        all_ok(&e.run_jobs().await);
+        if let Some(error) = envelope_prep(&e, id).await.preparation_error {
+            assert_eq!(error, (BAD.to_owned(), 1));
+            return Err(());
+        }
+        let tabs = made(&tabs_of(&e, id).await);
+        let spots: Vec<_> = tabs
+            .iter()
+            .map(|t| t.position.unwrap())
+            .map(|p| (p.x, p.y, p.width, p.height))
+            .collect();
+        Ok(spots)
+    };
+    for (rect, expected) in [
+        // Over the left and the top edge: the corner moves, the size stays.
+        ([-5.0, 600.0, 95.0, 620.0], Ok(vec![(0, 172, 100, 20)])),
+        ([72.0, 780.0, 172.0, 800.0], Ok(vec![(72, 0, 100, 20)])),
+        // A corner on the page that rounds off it.
+        ([611.7, 600.0, 711.7, 620.0], Ok(vec![(611, 172, 100, 20)])),
+        // Beside the page.
+        ([-120.0, 600.0, -20.0, 620.0], Err(())),
+        ([620.0, 600.0, 720.0, 620.0], Err(())),
+        // No size.
+        ([72.0, 600.0, 72.0, 620.0], Ok(vec![])),
+        ([72.0, 600.0, 172.0, 600.2], Ok(vec![])),
+    ] {
+        assert_eq!(spot(&at("plain", rect)).await, expected, "{rect:?}");
+    }
+    let nothing = [72.0, 600.0, 72.0, 600.0];
+    assert_eq!(spot(&at("a_DocusignSignHere", nothing)).await, Err(()));
+}

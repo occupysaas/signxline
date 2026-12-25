@@ -822,7 +822,11 @@ choice's options.
   length to `maxLength`. The field's current value, when it has one, is the
   `value` instead (the page says the tab keeps the field's value); a check
   box or radio sets `selected`. The position and size are the widget's
-  bounds, rounded (§5.4). A widget without a name gets the type's name as
+  bounds, rounded (§5.4). A widget partly on its page is moved so that its
+  top-left corner is on it; one of a data field that rounds to zero size
+  makes no tab unless the field is required; a field of zero size that is
+  required or has a fragment, and a widget wholly off its page, fail the
+  document (D-0147). A widget without a name gets the type's name as
   `tabLabel`.
 - **A field whose name equals the `tabLabel` of a tab the sender gave**
   (case-sensitive, as the spec file's `transformPdfFields` and the public

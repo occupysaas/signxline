@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
-use signxline_core::geometry::{PageBox, on_page};
+use signxline_core::geometry::{PageBox, on_page, onto_page};
 use signxline_core::tabs::anchor::{
     AnchorError, AnchorSource, MatchBoxes, PlacedAnchor, queries, resolve,
 };
@@ -760,12 +760,23 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
         };
         // The recipient is decided below, only when there are tabs (brief
         // point 4); it is no input of the mapping's checks.
-        let mapped = map_fields(document_id, fields, &work.sender_labels, 0)
+        let pages = pages_of.get(&document_id).map_or(&[][..], Vec::as_slice);
+        // A widget partly on its page keeps its tab (D-0147).
+        let fields: Vec<FieldRecord> = fields
+            .iter()
+            .cloned()
+            .map(|mut field| {
+                if let Some(page) = pages.iter().find(|p| p.number == field.page) {
+                    field.bounds = onto_page(field.bounds, page);
+                }
+                field
+            })
+            .collect();
+        let mapped = map_fields(document_id, &fields, &work.sender_labels, 0)
             .map_err(|e| (transform_error(e, document_id), document_id))?;
         if !mapped.tabs.is_empty() {
             transform_recipient(doc.assign_to, &work.recipients)
                 .map_err(|e| (transform_error(e, document_id), document_id))?;
-            let pages = pages_of.get(&document_id).map_or(&[][..], Vec::as_slice);
             // READING: a transformed tab is checked against its page as a
             // fixed one is (fail closed).
             if !tabs_on_pages(&mapped.tabs, pages) {
