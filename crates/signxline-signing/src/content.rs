@@ -314,16 +314,16 @@ pub(crate) async fn content(
 
 fn place(f: &Fresh, tab: &TabRow) -> Option<Place> {
     let p = tab.position?;
+    let area = f.areas.get(&tab.tab_id.0);
     Some(Place {
         document: tab.document_id?,
         page: p.page,
-        x: p.x as f64,
-        y: p.y as f64,
-        width: f
-            .areas
-            .get(&tab.tab_id.0)
-            .map_or(p.width.into(), |a| a.width.into()),
-        height: p.height.into(),
+        x: area.map_or(p.x as f64, |a| a.x.into()),
+        y: area.map_or(p.y as f64, |a| a.y.into()),
+        width: area.map_or(p.width.into(), |a| a.width.into()),
+        height: area
+            .filter(|a| !a.one_line)
+            .map_or(p.height.into(), |a| a.height.into()),
         option: (tab.tab_type == TabKind::Radio).then(|| tab.tab_id.to_string()),
     })
 }
@@ -529,9 +529,6 @@ fn wire(f: &Fresh, placed: &[PlacedField], signed: bool) -> Result<(Vec<Value>, 
             "id": field.id, "kind": field.kind.type_name(), "places": places,
             "label": p.label, "required": field.required, "locked": field.locked
         });
-        if let Some(area) = f.areas.get(&field.id) {
-            item["area"] = json!(area);
-        }
         if let Some(saved) = f.laid.iter().find(|v| v.tab.0 == field.id) {
             item["lines"] = json!(
                 saved
@@ -542,7 +539,6 @@ fn wire(f: &Fresh, placed: &[PlacedField], signed: bool) -> Result<(Vec<Value>, 
                     .collect::<Vec<_>>()
             );
             item["size"] = json!(saved.laid.size);
-            item["area"] = json!(saved.area);
         }
         if field.kind == Kind::List {
             item["options"] = Value::Array(

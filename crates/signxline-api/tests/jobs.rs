@@ -634,9 +634,9 @@ async fn job_of_an_old_version_ends() {
 
     e.renderer.clear();
     assert_eq!(e.run_jobs().await, vec![Ok(()), Ok(())]);
-    // One worker request for the one document, made only by the job of
-    // version 2.
-    assert_eq!(e.renderer.requests().len(), 1);
+    // Two worker requests for the one document, as it came and flattened,
+    // made only by the job of version 2.
+    assert_eq!(e.renderer.requests().len(), 2);
     assert_eq!(prepare_events(&e, id).await, 1);
     assert_eq!(mark(&e, id).await.as_deref(), Some(TEST_BUILD));
     assert_eq!(e.read_envelope(id).await.version, 3);

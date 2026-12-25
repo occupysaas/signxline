@@ -29,6 +29,8 @@ test("first paint with fields and image is usable", async ({ page, server }) => 
   const { x, y, delta, hit } = JSON.parse((await mark.jsonValue())!);
   expect(delta).toBeLessThanOrEqual(2);
   expect(hit).toBe(true);
+  // The contract stays readable under an empty field.
+  await expect(page.getByRole("textbox")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await page.touchscreen.tap(x, y);
   await expect(page.getByRole("textbox")).toBeFocused();
 });

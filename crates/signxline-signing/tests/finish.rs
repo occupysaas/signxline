@@ -1069,8 +1069,7 @@ async fn required_radio() {
 
 async fn unprintable_fields() {
     let (s, envelope, b, c) = setup(text()).await;
-    assert_eq!(c["fields"][0]["area"]["one_line"], true);
-    assert_eq!(c["fields"][0]["area"]["width"].as_f64(), Some(602.0));
+    assert_eq!(c["fields"][0]["places"][0]["width"].as_f64(), Some(602.0));
     let id = c["fields"][0]["id"].as_str().unwrap();
     for value in ["\u{10ffff}".to_owned(), "W".repeat(240)] {
         let r = call(

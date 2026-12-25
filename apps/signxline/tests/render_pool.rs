@@ -138,12 +138,12 @@ fn zeros(count: u64, spaces: bool) -> String {
 const STAY: &str = "exec /bin/sleep 600\n";
 
 /// The first lines of a script: `--probe` exits 0; with `fake`, any CPU
-/// limit but [`FAKE_CPU`] starts the real binary in its place. The pool's
+/// limit but a multiple of [`FAKE_CPU`] starts the real binary in its place. The pool's
 /// arguments are `render-worker --parent P --memory-mib M --cpu-secs C`.
 fn prelude(fake: bool) -> String {
     let mut text = String::from("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n");
     if fake {
-        let _ = writeln!(text, "[ \"$7\" = {FAKE_CPU} ] || exec '{EXE}' \"$@\"");
+        let _ = writeln!(text, "[ $(($7 % {FAKE_CPU})) = 0 ] || exec '{EXE}' \"$@\"");
     }
     text
 }
@@ -198,6 +198,9 @@ fn script_texts() -> Vec<(&'static str, String)> {
         ),
         ("open_then_9", fake(printf(&pages_reply()) + "exit 9\n")),
         ("sigkill", fake("kill -9 $$\n".to_owned())),
+        ("sigxcpu", fake("kill -XCPU $$\n".to_owned())),
+        ("sigabrt", fake("kill -ABRT $$\n".to_owned())),
+        ("exit_9", fake("exit 9\n".to_owned())),
         // The real child, told of a parent that is not its own.
         (
             "orphaned",
@@ -1815,7 +1818,9 @@ async fn completion_at_every_limit() {
     let pool = real_pool(RenderConfig::default());
     let fonts = signxline_fonts::Fonts::load(None).unwrap();
     let chain = fonts.chain("Arial", false);
-    let value = "W".repeat(signxline_core::tabs::MAX_VALUE_BYTES);
+    // A document may show 2,000,000 glyphs, so 2,500 fields can't all have the
+    // longest value. The send refuses more, as the end of this test checks.
+    let value = "W".repeat(790);
     let mut png = vec![];
     let mut encoder = png::Encoder::new(&mut png, 1600, 600);
     encoder.set_color(png::ColorType::Rgba);
@@ -1956,6 +1961,44 @@ async fn completion_at_every_limit() {
     finish(&job).await;
     job.parts.append(&mut documents);
     finish(&job).await;
+}
+
+/// A limit is the file's fault, and trying again would not help. A crash is not.
+#[tokio::test]
+async fn file_worker_ends() {
+    use signxline_api::render::{FileJob, Part};
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![Part::Certificate(pdf::letter())],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    for (name, wanted) in [
+        ("sigxcpu", RenderFailure::Cpu),
+        ("sigabrt", RenderFailure::Aborted),
+    ] {
+        let pool = fake_pool(name);
+        assert_eq!(pool.make_file(&job).await.unwrap_err().failure, wanted);
+        assert_eq!(
+            pool.verify_file(&job, b"%PDF-").await.unwrap_err().failure,
+            wanted
+        );
+        assert_eq!(
+            pool.flatten(&pdf::letter()).await.unwrap_err().failure,
+            wanted
+        );
+    }
+    let pool = fake_pool("exit_9");
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Crashed { .. }
+    ));
 }
 
 #[tokio::test]

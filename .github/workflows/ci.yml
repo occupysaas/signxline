@@ -54,9 +54,20 @@ jobs:
             target
           key: clippy-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
-  test-sqlite:
+  sqlite:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each part takes under 15 minutes. A new crate goes to `rest` by itself.
+        include:
+          - part: server
+            crates: -p signxline
+          - part: api
+            crates: -p signxline-api
+          - part: rest
+            crates: --workspace --exclude signxline --exclude signxline-api
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -69,12 +80,12 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
-      - run: cargo test --workspace
+      - run: cargo test ${{ matrix.crates }}
       # Only from main, which all other branches can read.
-      - if: github.ref == 'refs/heads/main'
+      - if: github.ref == 'refs/heads/main' && matrix.part == 'server'
         run: scripts/prune-target.sh target
       - name: Keep the compiled dependencies
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && matrix.part == 'server'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -82,6 +93,16 @@ jobs:
             ~/.cargo/registry/index
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+  # The name that the rules of main require. It passes only if every part has.
+  test-sqlite:
+    needs: sqlite
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.sqlite.result }}
 
   # The PDFs of signxline-pdf that aren't in the repository: fetched at pinned
   # commits, checked by SHA-256, and run.
@@ -95,9 +116,20 @@ jobs:
       - run: rustup show
       - run: make test-corpus
 
-  test-postgres:
+  postgres:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each part takes under 15 minutes. A new crate goes to `rest` by itself.
+        include:
+          - part: server
+            crates: -p signxline
+          - part: api
+            crates: -p signxline-api
+          - part: rest
+            crates: --workspace --exclude signxline --exclude signxline-api
     services:
       postgres:
         image: postgres:15
@@ -115,7 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      # test-sqlite keeps them, for both.
+      # sqlite keeps them, for both.
       - name: Compiled dependencies
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -125,7 +157,17 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
-      - run: cargo test --workspace
+      - run: cargo test ${{ matrix.crates }}
+
+  # The name that the rules of main require. It passes only if every part has.
+  test-postgres:
+    needs: postgres
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.postgres.result }}
 
   test-s3:
     runs-on: ubuntu-latest
