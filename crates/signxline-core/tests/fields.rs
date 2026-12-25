@@ -76,6 +76,7 @@ fn values_as_json() {
     for (value, json) in [
         (text("Ana"), r#""Ana""#.to_owned()),
         (text("true"), r#""true""#.to_owned()),
+        (Value::Clear, "null".to_owned()),
         (Value::Checked(true), "true".to_owned()),
         (
             Value::Adopted(id(7)),
@@ -86,14 +87,7 @@ fn values_as_json() {
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), value);
     }
     let with_more = format!(r#"{{"adopted":"{adopted}","more":1}}"#);
-    for bad in [
-        "null",
-        "1",
-        "[]",
-        "{}",
-        r#"{"adopted":"x"}"#,
-        with_more.as_str(),
-    ] {
+    for bad in ["1", "[]", "{}", r#"{"adopted":"x"}"#, with_more.as_str()] {
         assert!(serde_json::from_str::<Value>(bad).is_err(), "{bad}");
     }
 }
@@ -561,4 +555,18 @@ fn revision_includes_only_display_changes() {
     let renamed = hash(&list);
     list.label.push('!');
     assert_ne!(renamed, hash(&list));
+}
+
+#[test]
+fn clear_is_distinct_from_an_empty_option() {
+    let clear: Value = serde_json::from_str("null").unwrap();
+    let mut list = field(FieldKind::List);
+    list.options.push(String::new());
+    let hash = |v| signed_hash(&[0; 32], &BTreeMap::from([(list.id, v)]), &BTreeMap::new());
+    assert_ne!(hash(clear.clone()), hash(text("")));
+    assert!(missing(&[list.clone()], &BTreeMap::from([(list.id, text(""))])).is_empty());
+    assert_eq!(
+        missing(&[list.clone()], &BTreeMap::from([(list.id, clear)])),
+        [list.id]
+    );
 }

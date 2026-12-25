@@ -57,6 +57,7 @@ pub enum Slot {
 /// One call on the document of a request (spec §10.2).
 #[derive(Clone, PartialEq)]
 pub enum Call {
+    Signature,
     Text,
     /// The page list.
     Open,
@@ -92,6 +93,7 @@ impl Call {
     /// The call's name on the wire, for logs.
     pub fn name(&self) -> &'static str {
         match self {
+            Call::Signature => "signature",
             Call::Text => "text",
             Call::Open => "open",
             Call::HasSignatures => "has_signatures",
@@ -109,9 +111,11 @@ impl Call {
 impl fmt::Debug for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Call::Text | Call::Open | Call::HasSignatures | Call::RemoveFormFields => {
-                f.write_str(self.name())
-            }
+            Call::Signature
+            | Call::Text
+            | Call::Open
+            | Call::HasSignatures
+            | Call::RemoveFormFields => f.write_str(self.name()),
             Call::FormFields {
                 max_fields,
                 max_reply_bytes,

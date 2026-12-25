@@ -6,14 +6,17 @@
 //! in no log, error or `Debug` output.
 
 pub mod access;
+mod adoption;
 pub mod assets;
 mod content;
 pub mod deliver;
 pub mod error;
+mod finish;
 pub mod open;
 pub mod routes;
 pub mod session;
 pub mod state;
+mod values;
 
 pub use error::SigningError;
 pub use routes::router;

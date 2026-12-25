@@ -35,6 +35,26 @@ pub fn router(state: Arc<SigningState>) -> Router {
     // Every route of one session belongs here.
     let session = Router::new()
         .route(
+            "/signing/api/sessions/{id}/signatures/{image}",
+            get(crate::adoption::read).post(crate::adoption::adopt),
+        )
+        .route(
+            "/signing/api/sessions/{id}/values/{field}",
+            axum::routing::put(crate::values::save),
+        )
+        .route(
+            "/signing/api/sessions/{id}/finish",
+            post(crate::finish::finish).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/signing/api/sessions/{id}/later",
+            post(crate::finish::later),
+        )
+        .route(
+            "/signing/api/sessions/{id}/decline",
+            post(crate::finish::decline),
+        )
+        .route(
             "/signing/api/sessions/{id}/disclosure",
             get(crate::content::disclosure).post(crate::content::accept),
         )

@@ -1999,3 +1999,17 @@ choices when a sender omits a flag.
   distinct from a selection whose value is an empty string.
 - Full, first and last names, the recipient email address, signing date and
   notes are read-only. The recipient has no answer to supply for them.
+
+## D-0158: Tab status after a recipient acts
+
+- **Date:** 2026-12-25
+- **Source:** Published eSignature REST v2.1 specification pinned in
+  api/README.md, definitions signHere, initialHere, text, checkbox and
+  radio, property `status`.
+  The schema specifies a string without enumerating values. The spellings
+  below are local compatibility choices.
+- **Decision:** Amend D-0005 and D-0145. A recipient's committed finish
+  makes their placed tabs `signed`, including optional fields left empty.
+  The recipient who declines has `declined` tabs. Saving drafts and adopting
+  an image leave the tabs `active`. A radio group has no status of its own.
+  The server derives this property and ignores a caller's value.

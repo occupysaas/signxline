@@ -1016,6 +1016,8 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    /// Inject a fault on the nth write of a finish (zero disables it).
+    pub fail_write: AtomicUsize,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
@@ -1049,8 +1051,19 @@ pub struct Faults {
 }
 
 impl Faults {
+    fn writing(&self) -> Result<(), StoreError> {
+        if self
+            .fail_write
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            return Err(StoreError::Db("injected write fault".into()));
+        }
+        Ok(())
+    }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            fail_write: AtomicUsize::new(0),
             after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
@@ -1191,6 +1204,7 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*
@@ -1217,6 +1231,7 @@ macro_rules! fault_tx {
                 envelope: &EnvelopeRow,
                 expected: u64,
             ) -> Result<bool, StoreError> {
+                self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
                     self.faults.lose_updates.store(left - 1, Ordering::SeqCst);
@@ -1228,6 +1243,7 @@ macro_rules! fault_tx {
             }
 
             async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
+                self.faults.writing()?;
                 let id = self.inner.enqueue_job(job.clone()).await?;
                 self.faults
                     .enqueued
@@ -1335,6 +1351,7 @@ macro_rules! fault_signing_tx {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(m.clone());
+                self.faults.writing()?;
                 self.inner.insert_mail(m).await
             }
 
@@ -1349,6 +1366,7 @@ macro_rules! fault_signing_tx {
 
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*

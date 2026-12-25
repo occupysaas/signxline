@@ -1462,6 +1462,24 @@ where
     let retention = crate::jobs::draft_retention(&target.state.config);
     let mut events = Vec::with_capacity(change.events.len());
     let mut connect_events = Vec::new();
+    // Derive audit entries from the unique images actually signed, under
+    // the same lock as the fill. Never audit an abandoned adoption.
+    if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
+        for adoption in &fresh.adopted {
+            if values
+                .values()
+                .any(|v| matches!(v,fields::Value::Adopted(id) if *id==adoption.id))
+            {
+                events.push((
+                    audit_effect(
+                        "signature_adopted",
+                        BTreeMap::from([("method".into(), adoption.method.clone())]),
+                    ),
+                    fresh.envelope.status,
+                ));
+            }
+        }
+    }
     for (effect, status) in change.events {
         match effect {
             Effect::SchedulePurge { deleted_at } => {

@@ -76,6 +76,8 @@ impl Field {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
+    /// JSON null, distinct from choosing an option whose value is "".
+    Clear,
     Text(String),
     Checked(bool),
     /// The ID of an adopted signature or adopted initials.
@@ -87,6 +89,7 @@ impl fmt::Debug for Value {
     /// Prints the type, never the value.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Clear => "Clear",
             Self::Text(_) => "Text(***)",
             Self::Checked(_) => "Checked(***)",
             Self::Adopted(_) => "Adopted(***)",
@@ -194,6 +197,7 @@ pub fn check(field: &Field, value: &Value) -> Result<(), ValueError> {
         };
     }
     match (field.kind, value) {
+        (_, Value::Clear) => Ok(()),
         (FieldKind::SignHere | FieldKind::InitialHere, Value::Adopted(_))
         | (FieldKind::Checkbox, Value::Checked(_)) => Ok(()),
         (FieldKind::SignHere | FieldKind::InitialHere | FieldKind::Checkbox, _) => {
@@ -280,6 +284,12 @@ fn is_date(text: &str) -> bool {
 /// missing; an unchecked checkbox and a blank text are no value.
 pub fn missing(fields: &[Field], values: &BTreeMap<Uuid, Value>) -> Vec<Uuid> {
     let filled = |field: &Field| match values.get(&field.id) {
+        Some(Value::Text(text))
+            if matches!(field.kind, FieldKind::RadioGroup | FieldKind::List) =>
+        {
+            field.options.contains(text)
+        }
+        Some(Value::Clear) => false,
         Some(Value::Text(text)) => !text.trim().is_empty(),
         Some(Value::Checked(checked)) => *checked,
         Some(Value::Adopted(_)) => true,
@@ -386,6 +396,7 @@ impl Encoder {
 
     fn value(&mut self, value: &Value) {
         match value {
+            Value::Clear => self.number(3),
             Value::Text(text) => {
                 self.number(0);
                 self.bytes(text.as_bytes());

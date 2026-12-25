@@ -90,9 +90,16 @@ pub async fn signing() -> Signing {
 }
 
 pub async fn signing_at(url: &str) -> Signing {
+    signing_with(url, |_| {}).await
+}
+pub async fn signing_with(url: &str, change: impl FnOnce(&mut signxline_api::ApiState)) -> Signing {
     let config = SigningConfig::new(Url::parse(url).unwrap());
     let idle = config.session_idle();
-    let env = env_pdf_with(|api| api.session_idle = idle).await;
+    let env = env_pdf_with(|api| {
+        api.session_idle = idle;
+        change(api);
+    })
+    .await;
     let state = Arc::new(SigningState {
         api: env.api.clone(),
         config,

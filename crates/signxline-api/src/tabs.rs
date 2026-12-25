@@ -1584,9 +1584,6 @@ pub const DELETE_TABS_ACTION: &str = "delete_tabs";
 const RECIPIENT_ID_PARAM: &str = "recipientId";
 const DOCUMENT_ID_PARAM: &str = "documentId";
 
-/// The `status` every stored tab answers.
-// READING: no tab is signed or filled before signing is built, so every
-// stored tab, placed or not, is `active`.
 const ACTIVE: &str = "active";
 
 /// Every tab row and anchor source of the envelope, as `caller` may see
@@ -1977,12 +1974,12 @@ fn tabs_object(
     scope: Scope<'_>,
     tabs: &[TabRow],
     sources: &[AnchorSourceRow],
-    guids: &BTreeMap<u32, String>,
+    guids: &BTreeMap<u32, (String, &'static str)>,
 ) -> Result<Map<String, Value>, ApiError> {
     let guid = |recipient_id: u32| {
         guids
             .get(&recipient_id)
-            .map(String::as_str)
+            .map(|(guid, _)| guid.as_str())
             .ok_or_else(|| ApiError::internal("tabs", &"a tab of no recipient"))
     };
     let of_recipient = |id: u32| scope.recipient.is_none_or(|r| r == id);
@@ -2003,11 +2000,9 @@ fn tabs_object(
         for row in rows {
             if t != TabType::RadioGroup {
                 if on_pages(row.position) {
-                    list.push(tab_json(
-                        t,
-                        &Shown::row(row, sources),
-                        guid(row.recipient_id)?,
-                    ));
+                    let mut tab = tab_json(t, &Shown::row(row, sources), guid(row.recipient_id)?);
+                    tab["status"] = Value::from(guids[&row.recipient_id].1);
+                    list.push(tab);
                 }
                 continue;
             }
@@ -2027,7 +2022,11 @@ fn tabs_object(
                 );
             }
             if !radios.is_empty() {
-                list.push(group_json(row, guid(row.recipient_id)?, radios));
+                let guid = guid(row.recipient_id)?;
+                for radio in &mut radios {
+                    radio["status"] = Value::from(guids[&row.recipient_id].1);
+                }
+                list.push(group_json(row, guid, radios));
             }
         }
         // A source not placed lies on no document yet.
@@ -2049,9 +2048,23 @@ fn tabs_object(
 }
 
 /// Each recipient's `recipientIdGuid`, by `recipientId`.
-fn guids_of(rows: &[RecipientRow]) -> BTreeMap<u32, String> {
+fn guids_of(rows: &[RecipientRow]) -> BTreeMap<u32, (String, &'static str)> {
+    use signxline_core::envelope::RecipientStatus;
+
     rows.iter()
-        .map(|r| (r.recipient_id, r.recipient_id_guid.to_string()))
+        .map(|r| {
+            (
+                r.recipient_id,
+                (
+                    r.recipient_id_guid.to_string(),
+                    match r.status {
+                        RecipientStatus::Completed => "signed",
+                        RecipientStatus::Declined => "declined",
+                        _ => ACTIVE,
+                    },
+                ),
+            )
+        })
         .collect()
 }
 

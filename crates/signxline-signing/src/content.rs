@@ -30,7 +30,7 @@ use signxline_store::{TabKind, TabRow};
 use std::{collections::BTreeMap, sync::Arc};
 use time::format_description::well_known::Rfc3339;
 
-fn hex(bytes: [u8; 32]) -> String {
+pub(crate) fn hex(bytes: [u8; 32]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -272,7 +272,7 @@ pub(crate) async fn content(
         adopted[if a.initials { "initials" } else { "signature" }] = json!(a.id);
     }
     let now = state.api.oauth.clock.now();
-    let placed = project(&s, now.date(), &hashes);
+    let placed = project(&s.fresh, &s.recipient, now.date(), &hashes);
     let revision = hex(signxline_core::fields::content_revision(&hashes, &placed));
     let (fields, values) = wire(&s.fresh, &placed)?;
     Ok(Json(
@@ -295,10 +295,14 @@ fn place(tab: &TabRow) -> Option<Place> {
 
 /// Project once. The wire representation and revision must agree even
 /// when option labels change without a change to the submitted values.
-fn project(s: &Signer, date: time::Date, docs: &[(u32, [u8; 32])]) -> Vec<PlacedField> {
+pub(crate) fn project(
+    f: &Fresh,
+    recipient: &signxline_store::RecipientRow,
+    date: time::Date,
+    docs: &[(u32, [u8; 32])],
+) -> Vec<PlacedField> {
     let mut result = vec![];
-    let tabs = &s.fresh.tabs;
-    let recipient = &s.recipient;
+    let tabs = &f.tabs;
     let mut children = BTreeMap::new();
     for tab in tabs
         .iter()

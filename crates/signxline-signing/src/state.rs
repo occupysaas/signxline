@@ -115,6 +115,7 @@ pub struct SigningState {
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Waiting,
+    Later,
     AccessCode,
     Locked,
     Disclosure,

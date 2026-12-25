@@ -351,7 +351,10 @@ fn last_signature_waits_for_finalize() {
     // Nobody can act on a draft or a final envelope.
     assert!(!EnvelopeState::draft(true, vec![cc(1, 1)]).all_acted());
     let reason = "r".to_owned();
-    assert!(!step(&s, Action::Void { reason }, 3).all_acted());
+    assert_eq!(
+        err(&s, Action::Void { reason }),
+        TransitionError::CannotVoidInvalidState
+    );
     assert!(!step(&s, Action::Finalize, 3).all_acted());
 }
 
@@ -498,6 +501,10 @@ fn void_only_sent_or_delivered() {
     assert!(apply(&single, &void(), t(2)).is_ok());
 
     let completed = step(&single, Action::Completed { recipient_id: 1 }, 2);
+    assert_eq!(
+        err(&completed, void()),
+        TransitionError::CannotVoidInvalidState
+    );
     let completed = step(&completed, Action::Finalize, 2);
     assert_eq!(completed.status, EnvelopeStatus::Completed);
     let declined = step(&single, Action::Declined { recipient_id: 1 }, 2);

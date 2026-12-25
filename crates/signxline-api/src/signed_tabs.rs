@@ -42,9 +42,24 @@ pub(crate) fn filled(
             return Err(fault("a value of a single radio"));
         };
         let mut row = tab.clone();
+        let clear = matches!(value, Value::Clear);
+        let empty = Value::Text(String::new());
+        let value = if clear {
+            match tab_type {
+                TabType::RadioGroup => {
+                    out.extend(radios(own, tab, None)?);
+                    continue;
+                }
+                TabType::Checkbox => &Value::Checked(false),
+                TabType::SignHere | TabType::InitialHere => continue,
+                _ => &empty,
+            }
+        } else {
+            value
+        };
         match (tab_type, value) {
             (TabType::RadioGroup, Value::Text(chosen)) => {
-                out.extend(radios(own, tab, chosen)?);
+                out.extend(radios(own, tab, Some(chosen))?);
                 continue;
             }
             (TabType::Checkbox, Value::Checked(checked)) => {
@@ -53,7 +68,11 @@ pub(crate) fn filled(
             }
             (TabType::List, Value::Text(chosen)) => {
                 row.original_value = Some(tab.value.clone());
-                let at = place_of(row.props.list_items.iter().map(|i| &i.value), chosen)?;
+                let at = if clear {
+                    None
+                } else {
+                    place_of(row.props.list_items.iter().map(|i| &i.value), chosen)?
+                };
                 for (i, item) in row.props.list_items.iter_mut().enumerate() {
                     item.selected = Some(i) == at;
                 }
@@ -74,7 +93,7 @@ pub(crate) fn filled(
                 row.value = adoption.to_string();
             }
             (TabType::SignHere | TabType::InitialHere | TabType::Checkbox, _)
-            | (_, Value::Checked(_) | Value::Adopted(_)) => {
+            | (_, Value::Clear | Value::Checked(_) | Value::Adopted(_)) => {
                 return Err(fault("a value of the wrong type"));
             }
             (_, Value::Text(text)) => {
@@ -89,13 +108,16 @@ pub(crate) fn filled(
 
 /// The radios of `group`, `chosen` selected: of two with the same value, the
 /// first.
-fn radios(own: &[TabRow], group: &TabRow, chosen: &str) -> Result<Vec<TabRow>, ApiError> {
+fn radios(own: &[TabRow], group: &TabRow, chosen: Option<&str>) -> Result<Vec<TabRow>, ApiError> {
     let mut radios: Vec<TabRow> = own
         .iter()
         .filter(|t| t.parent_tab_id == Some(group.tab_id))
         .cloned()
         .collect();
-    let at = place_of(radios.iter().map(|r| &r.value), chosen)?;
+    let at = chosen
+        .map(|v| place_of(radios.iter().map(|r| &r.value), v))
+        .transpose()?
+        .flatten();
     for (i, radio) in radios.iter_mut().enumerate() {
         radio.original_value = Some(checked_text(radio.props.selected.unwrap_or(false)));
         radio.props.selected = Some(Some(i) == at);

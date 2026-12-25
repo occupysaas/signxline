@@ -192,6 +192,7 @@ enum SpawnFailure {
 
 /// One child to start, with the CPU-time limit of its request.
 struct SpawnOrder {
+    signature: bool,
     cpu_secs: u64,
     reply: oneshot::Sender<Result<Child, SpawnFailure>>,
 }
@@ -211,7 +212,16 @@ fn start_spawner(
             let _entered = handle.enter();
             let parent = std::process::id();
             while let Ok(order) = received.recv() {
-                let result = spawn_child(&exe, parent, memory_mib, order.cpu_secs);
+                let result = spawn_child(
+                    &exe,
+                    parent,
+                    if order.signature {
+                        memory_mib.min(256)
+                    } else {
+                        memory_mib
+                    },
+                    order.cpu_secs,
+                );
                 if let Ok(child) = &result
                     && let Some(pid) = child.id()
                     && let Ok(guard) = hook.read()
@@ -415,13 +425,17 @@ impl RenderPool {
     }
 
     /// Asks the spawner for a child.
-    async fn start_child(&self, cpu_secs: u64) -> Result<Child, SpawnFailure> {
+    async fn start_child(&self, cpu_secs: u64, signature: bool) -> Result<Child, SpawnFailure> {
         let Some(spawner) = &self.spawner else {
             return Err(SpawnFailure::NoSpawner);
         };
         let (reply, answer) = oneshot::channel();
         spawner
-            .send(SpawnOrder { cpu_secs, reply })
+            .send(SpawnOrder {
+                cpu_secs,
+                reply,
+                signature,
+            })
             .map_err(|_| SpawnFailure::NoSpawner)?;
         answer.await.map_err(|_| SpawnFailure::NoSpawner)?
     }
@@ -429,7 +443,13 @@ impl RenderPool {
     /// One child, from its start to its end, under the wall clock.
     async fn exchange(&self, request: &RenderRequest, json: &[u8]) -> Result<RenderOutput, Failed> {
         let (cpu_secs, wall_secs) = self.limits(request.kind);
-        let mut child = match self.start_child(cpu_secs).await {
+        let signature = request.calls == [Call::Signature];
+        let (cpu_secs, wall_secs) = if signature {
+            (cpu_secs.min(10), wall_secs.min(10))
+        } else {
+            (cpu_secs, wall_secs)
+        };
+        let mut child = match self.start_child(cpu_secs, signature).await {
             Ok(child) => child,
             Err(failure) => {
                 log_spawn_failure(failure);

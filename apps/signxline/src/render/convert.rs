@@ -270,6 +270,7 @@ fn find_anchors(
 /// (`remove_form_fields` would always rewrite it).
 pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
     match call {
+        Call::Signature => Err(PdfFailure::Malformed),
         Call::Text => {
             let mut remaining = 4usize << 20;
             let mut pages = Vec::new();
@@ -329,4 +330,50 @@ pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
             })
         }
     }
+}
+
+/// Only the worker decodes untrusted images. Keep straight alpha and the
+/// original samples, including 16-bit channels. Expand indexed transparency.
+pub fn signature(bytes: &[u8]) -> Result<Reply, PdfFailure> {
+    let bad = PdfFailure::Malformed;
+    if bytes.len() > 1024 * 1024 {
+        return Err(bad);
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().map_err(|_| bad)?;
+    let info = reader.info();
+    if info.animation_control.is_some() || info.width > 1600 || info.height > 600 {
+        return Err(bad);
+    }
+    let mut data = vec![0; reader.output_buffer_size().ok_or(bad)?];
+    let frame = reader.next_frame(&mut data).map_err(|_| bad)?;
+    reader.finish().map_err(|_| bad)?;
+    let pixels = &data[..frame.buffer_size()];
+    if matches!(
+        frame.color_type,
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+    ) {
+        let size = if frame.bit_depth == png::BitDepth::Sixteen {
+            2
+        } else {
+            1
+        };
+        if pixels
+            .chunks_exact(frame.color_type.samples() * size)
+            .all(|p| p[p.len() - size..].iter().all(|b| *b == 0))
+        {
+            return Err(bad);
+        }
+    }
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
+    encoder.set_color(frame.color_type);
+    encoder.set_depth(frame.bit_depth);
+    let mut writer = encoder.write_header().map_err(|_| bad)?;
+    writer.write_image_data(pixels).map_err(|_| bad)?;
+    writer.finish().map_err(|_| bad)?;
+    Ok(Reply::Rewritten(output.into()))
 }

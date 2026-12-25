@@ -198,7 +198,7 @@ impl Visit {
     }
 
     /// Where the page goes with `event`, if a view opened it.
-    async fn redirect(
+    pub(crate) async fn redirect(
         &self,
         state: &SigningState,
         event: &str,
@@ -336,7 +336,7 @@ fn preferred_language(headers: &HeaderMap) -> String {
     best
 }
 
-fn screen(
+pub(crate) fn screen(
     fresh: &Fresh,
     recipient: &RecipientRow,
     disclosure: Option<&disclosure::ConsumerDisclosure>,

@@ -142,7 +142,17 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), u8> {
 /// Runs the calls in order on one document, stopping at the first error,
 /// then writes `done`. A document that does not open fails the first call.
 fn run_calls(document: Vec<u8>, calls: &[Call], output: &mut impl Write) -> Result<(), u8> {
-    if !calls.is_empty() {
+    if calls == [Call::Signature] {
+        match convert::signature(&document) {
+            Ok(reply) => {
+                let (wire, bytes) = ok_reply(&reply);
+                write_json(output, &wire)?;
+                write_frame(output, TAG_BYTES, bytes.ok_or(EXIT_OUTPUT)?)
+                    .map_err(|_| EXIT_OUTPUT)?;
+            }
+            Err(e) => write_json(output, &err_reply(e))?,
+        }
+    } else if !calls.is_empty() {
         match convert::open(document) {
             Err(failure) => write_json(output, &err_reply(failure))?,
             Ok(mut doc) => {
@@ -202,6 +212,40 @@ mod tests {
         Ok(decoder.finish().expect("done"))
     }
 
+    #[test]
+    fn signature_pixels_survive() {
+        let wire: super::super::protocol::WireCall =
+            serde_json::from_str(r#""signature""#).unwrap();
+        let calls = [Call::from(wire)];
+        for alpha in [0, 128] {
+            let mut png = Vec::new();
+            {
+                let mut e = png::Encoder::new(&mut png, 1, 1);
+                e.set_color(png::ColorType::Rgba);
+                e.add_text_chunk("private".into(), "comment".into())
+                    .unwrap();
+                e.write_header()
+                    .unwrap()
+                    .write_image_data(&[10, 20, 30, alpha])
+                    .unwrap();
+            }
+            let out = answer(&calls, &request(&calls, PROTOCOL_VERSION, &png)).unwrap();
+            if alpha == 0 {
+                assert!(out.error.is_some());
+                continue;
+            }
+            let [signxline_api::render::Reply::Rewritten(bytes)] = out.replies.as_slice() else {
+                panic!("no signature")
+            };
+            assert!(!bytes.windows(4).any(|s| s == b"tEXt"));
+            let mut r = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = [0; 4];
+            r.next_frame(&mut pixels).unwrap();
+            assert_eq!(pixels, [10, 20, 30, alpha]);
+        }
+    }
     #[test]
     fn no_calls_answer_done_only() {
         let output = answer(&[], &request(&[], PROTOCOL_VERSION, b"not a pdf")).unwrap();

@@ -294,6 +294,7 @@ impl fmt::Debug for WireRequest {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireCall {
+    Signature,
     Text,
     Open,
     HasSignatures,
@@ -354,6 +355,7 @@ pub struct WireRule {
 impl fmt::Debug for WireCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            WireCall::Signature => f.write_str("signature"),
             WireCall::Text => f.write_str("text"),
             WireCall::Open => f.write_str("open"),
             WireCall::HasSignatures => f.write_str("has_signatures"),
@@ -432,6 +434,7 @@ impl From<WireQuery> for AnchorQueryKey {
 impl From<&Call> for WireCall {
     fn from(call: &Call) -> Self {
         match call {
+            Call::Signature => WireCall::Signature,
             Call::Text => WireCall::Text,
             Call::Open => WireCall::Open,
             Call::HasSignatures => WireCall::HasSignatures,
@@ -466,6 +469,7 @@ impl From<&Call> for WireCall {
 impl From<WireCall> for Call {
     fn from(call: WireCall) -> Self {
         match call {
+            WireCall::Signature => Call::Signature,
             WireCall::Text => Call::Text,
             WireCall::Open => Call::Open,
             WireCall::HasSignatures => Call::HasSignatures,
@@ -1105,7 +1109,7 @@ impl<'a> Decoder<'a> {
                 Reply::Fields(fields.into_iter().map(FieldRecord::from).collect())
             }
             (Call::RemoveFormFields, WireOk::Unchanged) => Reply::Unchanged,
-            (Call::RemoveFormFields, WireOk::Rewritten) => {
+            (Call::Signature | Call::RemoveFormFields, WireOk::Rewritten) => {
                 self.pending = Some(Pending::Rewritten);
                 return Ok(());
             }
