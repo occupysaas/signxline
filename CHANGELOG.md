@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to the signxline server are recorded here. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
+follow [Semantic Versioning](https://semver.org/). Before `1.0` a minor version
+may change things that others rely on; this file then says so.
+
+The desktop app has versions and releases of its own.
+
+## [Unreleased]
+
+signxline is a server that programs written for the DocuSign eSignature REST
+API v2.1 can use with their SDK unchanged. This is a preview for trying out
+that API. **Nobody can sign with it yet**, and it is not ready for production.
+
+### What works
+
+- **Sign-in for programs and people.** OAuth 2.0 with the authorization code
+  grant (PKCE), refresh and the JWT grant, `/oauth/userinfo`, passwords and
+  one-time codes (TOTP).
+- **Envelopes.** Create, send, list and void envelopes with their documents,
+  recipients, custom fields, folders and audit events. DocuSign's SDKs for Node,
+  Python, Java and C# were tried with these calls.
+- **Fields.** 18 types of tab, placed by position or by the text they
+  belong to (anchors), and the form fields of a PDF as tabs. Pages, pictures of
+  pages and form data can be read.
+- **Webhooks (Connect).** For an account or for one envelope, as JSON, signed
+  with HMAC, in order, and tried again if the receiver fails.
+- **Conversion.** HTML, Word, Excel, PowerPoint, text and pictures become PDFs,
+  with a [Gotenberg](https://gotenberg.dev) server beside signxline.
+- **Running it.** One program or a container image for Linux on amd64 and arm64,
+  with SQLite or PostgreSQL, documents on disk or in S3, and encryption of the
+  stored documents. PDFs are read in a process of their own with limits on
+  memory and time.
+
+### What doesn't work yet
+
+- **Signing.** There is no signing page and no embedded signing. So an envelope
+  that was sent stays open until it is voided.
+- **Email.** signxline sends none, also not to the recipients of an envelope.
+- **Completed envelopes.** There are no sealed documents, no certificate of
+  completion, and no combined or zipped download.
+- **Templates, bulk send, signing groups** and further parts of the API. A
+  request that needs one is refused with an error that names the field, unless
+  the [list of differences](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md)
+  says that it is ignored.
+- **A web interface.** Accounts, users and integration keys are made with
+  commands of the server.
