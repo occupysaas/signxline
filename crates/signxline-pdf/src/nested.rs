@@ -14,7 +14,7 @@ use hayro_syntax::xref::XRef;
 use lopdf::{Dictionary, Object, ObjectId};
 
 use crate::PdfError;
-use crate::colors::inline_device;
+use crate::colors::{Spaces, inline_device};
 use crate::filters::{Filter, spend};
 use crate::rewrite::{ends_as_it_began, hayro_id, is_default_space, paints, require};
 
@@ -233,7 +233,14 @@ pub(crate) fn check(file: &lopdf::Document, xref: &XRef) -> Result<Nested, PdfEr
             continue;
         };
         nested.paints.insert(id, paints(&content));
-        require(ends_as_it_began(content, renames_device, &mut left)?)?;
+        // Without colour spaces of its own, it is refused if it names one. Viewers may look for
+        // it in different places.
+        let own = xref.get::<syntax::Stream<'_>>(hayro_id(id));
+        let own = own.and_then(|own| own.dict().get::<syntax::Dict<'_>>("Resources"));
+        let own = own.and_then(|own| own.get::<syntax::Dict<'_>>("ColorSpace"));
+        let mut spaces = Spaces::new(file, xref, own.unwrap_or_default(), None);
+        let is_balanced = ends_as_it_began(content, renames_device, &mut spaces, &mut left)?;
+        require(is_balanced)?;
     }
     Ok(nested)
 }

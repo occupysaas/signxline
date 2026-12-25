@@ -76,11 +76,17 @@ applied. Page numbers start at 1.
   viewers would find different operators otherwise. `-EMC` or `5f` is `CannotRewrite`,
   and so is an operator that the standard doesn't have, or one with too few operands or
   operands of the wrong kind. Compressed data has to say where it ends.
+- `sc`, `scn`, `SC` and `SCN` need exactly as many numbers as the colour space has parts,
+  and the name of a pattern where it is one for patterns. Otherwise the page images can
+  leave out what other viewers show, and it is `CannotRewrite`. So is a colour in a space
+  that isn't in the resources of the page, or in those of the form itself. A form that
+  sets a colour before it chooses a space may only set one number, a gray.
 - An inline image is accepted if all viewers surely find the same end: its size has to
   follow from its own entries, and its data has to give exactly that many bytes and say
   where it ends. These are `CannotRewrite`:
   - one that has an entry twice, or by both its short and its long name
-  - one with JPEG compression, or with a colour space that is named in the resources
+  - one with JPEG compression, or with a colour space that a page names in its resources but
+    that viewers may not read alike, and any named one outside of page content
   - `EI` and white space inside the data, or `EI` after the last byte that the image needs
   - fax data in the content that isn't Group 4 with the mark at its end
   - one inside a layer, one drawn more than 100,000 points large or far away, and one in a

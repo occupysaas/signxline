@@ -20,8 +20,7 @@ use crate::active::{self, ENTRY, Kind, LINK_ACTION, Look, Rules, Seen, Work};
 use crate::annotations::{Appearances, Shown, is_hidden};
 use crate::layers::Off;
 use crate::rewrite::{
-    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, replaces_colors,
-    require, rewrite,
+    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, require, rewrite,
 };
 use crate::xmp::{self, Claim};
 use crate::{PdfError, form, layers, nested};
@@ -511,12 +510,9 @@ fn draw_annotations(
     let pages: Vec<ObjectId> = file.page_iter().collect();
     for (id, page) in pages.into_iter().zip(pdf.pages().iter()) {
         edits.wrappers.push(None);
-        // The colours that it names are taken out of its resources.
-        if replaces_colors(page) {
-            layer.check(file, pdf, page)?;
-        }
         let list = form::annotations(pdf.xref(), page.raw());
         let Some(list) = list.map_err(|_| PdfError::CannotRewrite)? else {
+            layer.check(file, pdf, page)?;
             let page = file.get_dictionary_mut(id).map_err(damaged)?;
             page.remove(b"Annots");
             continue;
@@ -552,7 +548,10 @@ fn draw_annotations(
         left = left
             .checked_sub(plan.drawn.len())
             .ok_or(PdfError::TooComplex)?;
-        if !plan.drawn.is_empty() {
+        if plan.drawn.is_empty() {
+            // Signers look at this page too.
+            layer.check(file, pdf, page)?;
+        } else {
             // Page images show an appearance with whatever state the page leaves, and here
             // it is drawn with the state that the page starts with. They show no borders.
             let has_forms = plan

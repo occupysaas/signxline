@@ -180,8 +180,10 @@ only those two run.
    shift slightly against the original. A document whose content or images use one of
    the three by its name is refused. Signers see and sign the result.
    Content that viewers could read in different ways is refused at the send too, also if
-   no page uses it: operators without their operands, compressed data without an end, and
-   inline images whose end isn't certain. The crate's README lists the rules.
+   no page uses it: operators without their operands, colours with more or fewer parts than
+   their colour space has, compressed data without an end, and inline images whose end isn't
+   certain. A wrong number of parts can hide a text on the signing page that other viewers
+   show. The crate's README lists the rules.
 3. **Values are drawn** (§5.2), and the envelope ID if `envelopeIdStamping` is
    set.
 4. Metadata gets the envelope ID and the audit hash (§6.4).
