@@ -2007,6 +2007,8 @@ async fn downloads_leave_a_slot() {
     use signxline_api::render::{FileJob, Part};
     let config = RenderConfig {
         image_wall_secs: 1,
+        // The first one must still run when the others give up.
+        prepare_wall_secs: 3600,
         ..fake_config()
     };
     let pool = pool_over(config, WorkerExe::given(script("sleeper")));

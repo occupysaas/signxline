@@ -41,7 +41,7 @@ use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
 use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use super::child::{EXIT_ORPHANED, EXIT_SETUP};
@@ -201,11 +201,18 @@ enum SpawnFailure {
 /// is made while a caller waits, and holds up other downloads.
 const DOWNLOAD_SHARES: usize = 4;
 
+/// The slot of a child, and with a download its turn among the downloads. Both
+/// are free only once the child is gone.
+struct Held {
+    _slot: OwnedSemaphorePermit,
+    _turn: Option<OwnedSemaphorePermit>,
+}
+
 /// One child to start, with the CPU-time limit and the slot of its request.
 struct SpawnOrder {
     signature: bool,
     cpu_secs: u64,
-    slot: OwnedSemaphorePermit,
+    slot: Held,
     reply: oneshot::Sender<Result<Running, SpawnFailure>>,
 }
 
@@ -214,11 +221,11 @@ struct SpawnOrder {
 /// slots bound the children there are at any time (spec §10.4).
 struct Running {
     /// `None` only while it drops.
-    held: Option<(Child, OwnedSemaphorePermit)>,
+    held: Option<(Child, Held)>,
 }
 
 impl Running {
-    fn new(child: Child, slot: OwnedSemaphorePermit) -> Running {
+    fn new(child: Child, slot: Held) -> Running {
         Running {
             held: Some((child, slot)),
         }
@@ -376,7 +383,7 @@ pub struct RenderPool {
     image: Option<Arc<Semaphore>>,
     /// Files made for a download use `image` slots, but leave one for the pages
     /// that signers wait for, if there are several.
-    downloads: Semaphore,
+    downloads: Arc<Semaphore>,
     spawner: Option<mpsc::Sender<SpawnOrder>>,
     hook: SharedHook,
 }
@@ -425,7 +432,7 @@ impl RenderPool {
         &self,
         download: bool,
         shares: usize,
-    ) -> Result<(Running, Instant, Option<SemaphorePermit<'_>>), RenderError> {
+    ) -> Result<(Running, Instant), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         // A wall deadline alone cannot bound the memory used by a file.
         if !cfg!(unix) {
@@ -433,7 +440,7 @@ impl RenderPool {
         }
         let turn = if download {
             let limit = Duration::from_secs(self.config.image_wall_secs);
-            let turn = tokio::time::timeout(limit, self.downloads.acquire()).await;
+            let turn = tokio::time::timeout(limit, self.downloads.clone().acquire_owned()).await;
             let turn = turn.map_err(|_| {
                 tracing::warn!("too many downloads make files at the same time");
                 error(RenderFailure::Busy)
@@ -452,13 +459,17 @@ impl RenderPool {
             .await
             .map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
+        let held = Held {
+            _slot: permit,
+            _turn: turn,
+        };
         let times = |secs: u64| secs.saturating_mul(shares as u64);
         let deadline = Instant::now() + Duration::from_secs(times(wall));
         let running = self
-            .start_child(times(cpu), false, permit, deadline)
+            .start_child(times(cpu), false, held, deadline)
             .await
             .map_err(|_| error(RenderFailure::Unavailable))?;
-        Ok((running, deadline, turn))
+        Ok((running, deadline))
     }
 
     async fn file(
@@ -470,7 +481,7 @@ impl RenderPool {
         // A combined file takes as long as all its parts together. The check
         // makes the file again and draws the pages of the parts and the file.
         let shares = job.parts.len().max(1) * if bytes.is_some() { 3 } else { 1 };
-        let (mut running, deadline, _turn) = self.file_worker(job.space == 0, shares).await?;
+        let (mut running, deadline) = self.file_worker(job.space == 0, shares).await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -510,7 +521,9 @@ impl RenderPool {
             send: slots(config.send_workers, api),
             job: slots(config.job_workers, jobs),
             image: slots(config.image_workers, api),
-            downloads: Semaphore::new(config.image_workers.saturating_sub(1).max(1) as usize),
+            downloads: Arc::new(Semaphore::new(
+                config.image_workers.saturating_sub(1).max(1) as usize,
+            )),
             spawner,
             hook,
         })
@@ -600,7 +613,7 @@ impl RenderPool {
         &self,
         cpu_secs: u64,
         signature: bool,
-        slot: OwnedSemaphorePermit,
+        slot: Held,
         deadline: Instant,
     ) -> Result<Running, SpawnFailure> {
         let Some(spawner) = &self.spawner else {
@@ -637,6 +650,10 @@ impl RenderPool {
         };
         let wall = Duration::from_secs(wall_secs);
         let deadline = Instant::now() + wall;
+        let slot = Held {
+            _slot: slot,
+            _turn: None,
+        };
         let mut running = match self.start_child(cpu_secs, signature, slot, deadline).await {
             Ok(running) => running,
             Err(failure) => {
@@ -750,7 +767,7 @@ impl Renderer for RenderPool {
     }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline, _turn) = self
+        let (mut running, deadline) = self
             .file_worker(signxline_api::render::downloading(), 1)
             .await?;
         let child = running
