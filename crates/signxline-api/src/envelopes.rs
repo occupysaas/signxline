@@ -681,6 +681,11 @@ async fn commit_new(
         })
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
+    if after.all_acted() {
+        crate::jobs::schedule_completion(&mut *tx, envelope_id, rows.envelope.version)
+            .await
+            .map_err(store_error)?;
+    }
     queue_mails(&mut *tx, &target, None, after, false).await?;
     connect::enqueue(&mut *tx, &target, rows.envelope.sender_user_id, &events).await?;
     tx.commit()

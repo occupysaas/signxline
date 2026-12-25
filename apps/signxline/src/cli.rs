@@ -38,6 +38,11 @@ pub enum Command {
     Migrate,
     /// Creates or updates accounts, users and memberships from a YAML file.
     Seed { file: PathBuf },
+    /// Checks the stored evidence for an envelope.
+    Envelope {
+        #[command(subcommand)]
+        command: EnvelopeCommand,
+    },
     /// Manages accounts.
     Account {
         #[command(subcommand)]
@@ -102,6 +107,14 @@ pub enum DevCommand {
         /// Replaces files that exist already.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnvelopeCommand {
+    Verify {
+        #[arg(long)]
+        id: signxline_core::EnvelopeId,
     },
 }
 
@@ -434,6 +447,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 )
                 .await
                 .map_err(Failure::other)
+            }
+            Command::Envelope {
+                command: EnvelopeCommand::Verify { id },
+            } => {
+                signxline_api::complete::verify(&*app.store, &app.blobs, id)
+                    .await
+                    .map_err(Failure::other)?;
+                println!("Verified envelope {id}");
+                Ok(())
             }
             Command::Seed { file } => {
                 let text = std::fs::read_to_string(&file)

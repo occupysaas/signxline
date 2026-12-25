@@ -46,6 +46,14 @@ pub trait Renderer: Send + Sync {
     /// Runs the calls of one request in order, stopping at the first error.
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError>;
 
+    /// Flatten a legacy working copy inside a render child.
+    async fn flatten(&self, _source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
+
     /// Build in memory. A send trial can discard the result.
     async fn make_file(&self, _job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
         Err(RenderError {

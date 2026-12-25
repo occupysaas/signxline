@@ -3727,21 +3727,35 @@ dependencies = [
 name = "signxline-api"
 version = "0.1.0-rc.1"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "cms",
+ "const-oid",
+ "der",
  "memchr",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "p256",
  "png",
+ "rcgen",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "signxline-apitool",
+ "signxline-certificate",
  "signxline-connect",
  "signxline-convert",
  "signxline-core",
+ "signxline-fonts",
  "signxline-oauth",
  "signxline-pdf",
+ "signxline-seal",
  "signxline-store",
+ "spki",
  "sqlx",
  "tempfile",
  "time",
@@ -3751,6 +3765,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
+ "x509-cert",
 ]
 
 [[package]]

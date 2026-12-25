@@ -1013,6 +1013,8 @@ impl Env {
 /// What `commit` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitMode {
+    /// Commits, but the caller loses the reply.
+    Unclear,
     /// Commits.
     Pass,
     /// Commits the inner transaction, signals [`Faults::committed`], then
@@ -1030,6 +1032,8 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 pub struct Faults {
     /// Inject a fault on the nth write of a finish (zero disables it).
     pub fail_write: AtomicUsize,
+    /// Change one event on read, leaving its stored hash alone.
+    pub change_event: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
@@ -1076,6 +1080,7 @@ impl Faults {
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
             fail_write: AtomicUsize::new(0),
+            change_event: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
@@ -1216,10 +1221,23 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
-                    if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
+                    if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*
+
+            async fn audit_events(
+                &mut self,
+                account: AccountId,
+                viewer: &Viewer,
+                envelope: EnvelopeId,
+            ) -> Result<Vec<AuditEventRow>, StoreError> {
+                let mut rows = self.inner.audit_events(account, viewer, envelope).await?;
+                if self.faults.change_event.load(Ordering::SeqCst) && !rows.is_empty() {
+                    rows[0].record.action.push('x');
+                }
+                Ok(rows)
+            }
 
             async fn insert_envelope(
                 &mut self,
@@ -1268,6 +1286,10 @@ macro_rules! fault_tx {
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
                 let FaultTx { inner, faults } = *self;
                 match faults.commit_mode() {
+                    CommitMode::Unclear => {
+                        inner.commit().await?;
+                        Err(StoreError::Db("commit reply lost".into()))
+                    }
                     CommitMode::Pass => inner.commit().await,
                     CommitMode::Fail => {
                         drop(inner);
@@ -1425,13 +1447,14 @@ fault_signing_tx! {
 use signxline_core::{SealAuthorityId, SealKeyId};
 use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
-/// Forwards transaction methods without fault injection.
+/// Forward transaction methods, counting writes of files and links.
 macro_rules! forward_tx {
     ($trait:ident, $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> signxline_store::$trait for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*
@@ -1440,6 +1463,7 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { CompletionTx,
+    envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
     sealed_files(envelope: EnvelopeId) -> Result<Vec<SealedFile>, StoreError>;
@@ -1590,8 +1614,7 @@ fault_tx! {
         -> Result<bool, StoreError>;
     last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<AuditEventRow>, StoreError>;
-    audit_events(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
-        -> Result<Vec<AuditEventRow>, StoreError>;
+
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;

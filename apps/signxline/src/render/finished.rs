@@ -197,3 +197,49 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
     }
     output.flush().ok()
 }
+
+// Temporary exchange until Task 12 flattens the working copy during send.
+pub(super) const FLATTEN: &[u8] = br#"{"flatten":1}"#;
+
+pub(super) fn serve_flatten(input: &mut impl Read, output: &mut impl Write) -> Option<()> {
+    let Frame::Bytes(source) = read_frame_sync(input, CAP).ok()? else {
+        return None;
+    };
+    let flat = Document::open(source).ok()?.flatten().ok()?;
+    let info = serde_json::to_vec(&(flat.attachments_removed, flat.claim_removed)).ok()?;
+    write_frame(output, TAG_JSON, &info).ok()?;
+    write_frame(output, TAG_BYTES, &flat.bytes).ok()?;
+    output.flush().ok()
+}
+
+pub(super) async fn flatten(child: &mut Child, source: &[u8]) -> Option<signxline_pdf::Flattened> {
+    let mut input = child.stdin.take()?;
+    let mut output = child.stdout.take()?;
+    write_frame_async(&mut input, TAG_JSON, FLATTEN)
+        .await
+        .ok()?;
+    write_frame_async(&mut input, TAG_BYTES, source)
+        .await
+        .ok()?;
+    drop(input);
+    let Frame::Json(info) = read_frame_tagged(&mut output, 128, TAG_JSON).await.ok()? else {
+        return None;
+    };
+    let (attachments_removed, claim_removed) = serde_json::from_slice(&info).ok()?;
+    let Frame::Bytes(bytes) = read_frame_tagged(&mut output, CAP, TAG_BYTES).await.ok()? else {
+        return None;
+    };
+    if tokio::io::AsyncReadExt::read(&mut output, &mut [0])
+        .await
+        .ok()?
+        != 0
+        || !child.wait().await.ok()?.success()
+    {
+        return None;
+    }
+    Some(signxline_pdf::Flattened {
+        bytes,
+        attachments_removed,
+        claim_removed,
+    })
+}

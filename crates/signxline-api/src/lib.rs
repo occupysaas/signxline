@@ -17,6 +17,7 @@
 
 pub mod account;
 pub mod audit;
+pub mod complete;
 pub mod config;
 pub mod connect;
 #[rustfmt::skip] // generated

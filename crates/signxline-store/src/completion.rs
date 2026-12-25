@@ -98,6 +98,11 @@ pub struct DownloadSession {
 
 #[async_trait]
 pub trait CompletionTx: Send {
+    /// For system jobs and the local verifier only.
+    async fn envelope_account(
+        &mut self,
+        envelope: EnvelopeId,
+    ) -> Result<Option<AccountId>, StoreError>;
     async fn completion_candidates(
         &mut self,
         limit: u32,

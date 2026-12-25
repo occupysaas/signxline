@@ -50,6 +50,18 @@ fn target(row: &SqliteRow, version: &str) -> Result<DownloadTarget, StoreError> 
 
 #[async_trait]
 impl CompletionTx for SqliteTx {
+    async fn envelope_account(
+        &mut self,
+        envelope: EnvelopeId,
+    ) -> Result<Option<AccountId>, StoreError> {
+        sqlx::query("SELECT account_id FROM envelope WHERE id = ?1")
+            .bind(envelope.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(|row| id(row.try_get("account_id")?))
+            .transpose()
+    }
+
     async fn completion_candidates(
         &mut self,
         limit: u32,

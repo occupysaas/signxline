@@ -394,19 +394,25 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
-        // The prepare job runs on the API's own state (Plan 1.4b Task 10):
+        // Preparation and completion share the API state and render slots:
         // the same preparer, render pool, blob store and build. It has a
         // pool of its own with a worker for each job slot: a job that runs
         // has its slot, and slow drafts hold up no other kind of job.
         let prepare: Arc<dyn JobHandler> = Arc::new(PrepareHandler {
             state: state.clone(),
         });
-        let prepare = HashMap::from([(PREPARE_KIND, prepare)]);
+        let complete: Arc<dyn JobHandler> = Arc::new(crate::worker::CompleteHandler {
+            state: state.clone(),
+        });
+        let render_jobs = HashMap::from([
+            (PREPARE_KIND, prepare),
+            (signxline_api::jobs::COMPLETE_KIND, complete),
+        ]);
         let job_workers = app.config.render.job_workers;
         let connect = app.config.connect;
         let pools = [
             WorkerPool::new(app.clone(), handlers, 4),
-            WorkerPool::new(app.clone(), prepare, usize::try_from(job_workers)?)
+            WorkerPool::new(app.clone(), render_jobs, usize::try_from(job_workers)?)
                 .per_lane(job_workers.div_ceil(2)),
             WorkerPool::new(
                 app.clone(),

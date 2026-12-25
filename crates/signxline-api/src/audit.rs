@@ -82,6 +82,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "remove_recipient" => "Recipient removed",
         "delivered" => "Recipient delivered",
         // The core's `Finalize` completes the envelope, and names nobody.
+        "files_sealed" => "Files sealed",
         "completed" if !details.contains_key("recipient_id") => "Envelope completed",
         "completed" => "Recipient completed",
         "declined" => "Recipient declined",
@@ -138,7 +139,7 @@ fn event_fields(record: &AuditRecord) -> Result<Vec<NameValue>, ApiError> {
 /// in order. None at all is a fault too: every envelope has its `create`
 /// event. A fault is logged with the envelope's ID and the record's index
 /// only.
-fn check_chain(envelope_id: EnvelopeId, rows: &[AuditEventRow]) -> Result<(), ApiError> {
+pub(crate) fn check_chain(envelope_id: EnvelopeId, rows: &[AuditEventRow]) -> Result<(), ApiError> {
     let broken = |at: usize| {
         ApiError::internal(
             "audit chain",

@@ -70,6 +70,8 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     } = vars;
     let blank = subject.trim().is_empty();
     match kind {
+        MailKind::Completed if blank => "Documents completed".into(),
+        MailKind::Completed => format!("Completed: {subject}"),
         MailKind::Invitation if blank => format!("Documents from {sender}"),
         MailKind::Invitation => (*subject).to_owned(),
         MailKind::Declined if blank => format!("{recipient} declined to sign"),
@@ -104,6 +106,13 @@ fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> 
     };
     let mut out = Vec::new();
     match kind {
+        MailKind::Completed => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!("Everyone has finished with {what}.")));
+            if let Some(link) = vars.link {
+                out.push(Link("Download the completed documents", link));
+            }
+        }
         MailKind::Invitation => {
             out.push(greeting(recipient));
             out.push(Paragraph(format!(

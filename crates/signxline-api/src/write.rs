@@ -1022,18 +1022,6 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
-    /// Finish routing after the last certified delivery.
-    pub fn finalize_if_ready(&mut self, now: OffsetDateTime) -> Result<(), ApiError> {
-        use signxline_core::envelope::{Action, apply};
-        if self.state.all_acted() {
-            self.take(
-                apply(&self.state, &Action::Finalize, now)
-                    .map_err(|_| ApiError::EnvelopeInvalidStatus)?,
-            );
-        }
-        Ok(())
-    }
-
     /// Replay the permitted actions against this snapshot. A closure can
     /// supply both a state and arbitrary events, so check both before CAS.
     fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
@@ -1155,7 +1143,7 @@ impl<T> Change<T> {
 
     /// The envelope's row after the change. `last_status_at` moves only with
     /// the status; `version` is the store's.
-    fn envelope(&self, old: &EnvelopeRow, now: OffsetDateTime) -> EnvelopeRow {
+    pub(crate) fn envelope(&self, old: &EnvelopeRow, now: OffsetDateTime) -> EnvelopeRow {
         let state = &self.state;
         let mut row = old.clone();
         if state.status != old.status {
@@ -1552,6 +1540,11 @@ where
         connect_events = net_events(&fresh.state(), &change.state);
     }
     append_audit(&mut *tx, target, events).await?;
+    if change.state.all_acted() {
+        crate::jobs::schedule_completion(&mut *tx, envelope_id, fresh.envelope.version + 1)
+            .await
+            .map_err(store_error)?;
+    }
     queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
     connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     tx.commit()

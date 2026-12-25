@@ -1679,3 +1679,18 @@ async fn finished_files() {
     assert!(pool.make_file(&job).await.is_err());
     assert_normal(&pool).await;
 }
+
+#[tokio::test]
+async fn completion_flattens_in_the_worker() {
+    let pool = real_pool(RenderConfig::default());
+    let source = pdf::letter_hello();
+    let flat = pool.flatten(&source).await.unwrap();
+    let expected = signxline_pdf::Document::open(source)
+        .unwrap()
+        .flatten()
+        .unwrap();
+    assert_eq!(flat.bytes, expected.bytes);
+    assert_eq!(flat.attachments_removed, expected.attachments_removed);
+    assert_eq!(flat.claim_removed, expected.claim_removed);
+    assert!(pool.flatten(b"not a PDF").await.is_err());
+}

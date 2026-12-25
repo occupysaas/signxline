@@ -737,6 +737,7 @@ pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
+        MailKind::Completed => "completed",
     }
 }
 
@@ -745,6 +746,7 @@ fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
         "invitation" => Ok(MailKind::Invitation),
         "declined" => Ok(MailKind::Declined),
         "voided" => Ok(MailKind::Voided),
+        "completed" => Ok(MailKind::Completed),
         _ => Err(StoreError::Db(format!("unknown mail kind {s:?}"))),
     }
 }

@@ -430,7 +430,7 @@ fn circle((x, y): (f32, f32), radius: f32) -> Result<Path, PdfError> {
 }
 
 /// The size of a PNG and its pixels, four bytes for each.
-fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     use png::{ColorType, Decoder, Limits, Transformations};
 
     let bytes = MAX_PIXELS as usize * 4;

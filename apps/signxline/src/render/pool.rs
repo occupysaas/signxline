@@ -375,11 +375,7 @@ pub struct RenderPool {
 }
 
 impl RenderPool {
-    async fn file(
-        &self,
-        job: &FileJob,
-        bytes: Option<&[u8]>,
-    ) -> Result<(Vec<u8>, Space), RenderError> {
+    async fn file_worker(&self) -> Result<(Running, Instant), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         // A wall deadline alone cannot bound the memory used by a file.
         if !cfg!(unix) {
@@ -393,10 +389,20 @@ impl RenderPool {
         let permit = self.acquire(slot).await.map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
         let deadline = Instant::now() + Duration::from_secs(wall);
-        let mut running = self
+        let running = self
             .start_child(cpu, false, permit, deadline)
             .await
             .map_err(|_| error(RenderFailure::Unavailable))?;
+        Ok((running, deadline))
+    }
+
+    async fn file(
+        &self,
+        job: &FileJob,
+        bytes: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Space), RenderError> {
+        let error = |failure| RenderError { at: 0, failure };
+        let (mut running, deadline) = self.file_worker().await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -672,6 +678,25 @@ impl RenderPool {
 
 #[async_trait]
 impl Renderer for RenderPool {
+    async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        let error = |failure| RenderError { at: 0, failure };
+        let (mut running, deadline) = self.file_worker().await?;
+        let child = running
+            .child()
+            .ok_or_else(|| error(RenderFailure::Unavailable))?;
+        match tokio::time::timeout_at(deadline, super::finished::flatten(child, source)).await {
+            Ok(Some(flat)) => Ok(flat),
+            failure => {
+                end(child).await;
+                Err(error(if failure.is_err() {
+                    RenderFailure::Wall
+                } else {
+                    RenderFailure::Protocol
+                }))
+            }
+        }
+    }
+
     async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
         self.file(job, None).await
     }

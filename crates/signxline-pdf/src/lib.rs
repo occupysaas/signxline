@@ -53,7 +53,7 @@ pub use flatten::Flattened;
 pub use form::{ChoiceOption, FieldKind, FormField};
 pub use geometry::{PageInfo, Point, Rect};
 pub use merge::merge;
-pub use overlay::{Drawn, Meta};
+pub use overlay::{Drawn, Meta, decode as signature_pixels};
 pub use render::{PageImage, RenderSize};
 pub use text::{Glyph, PageText};
 
