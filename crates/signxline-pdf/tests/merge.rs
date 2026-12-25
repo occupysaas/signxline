@@ -276,7 +276,10 @@ fn layer_names(doc: &lopdf::Document, list: &str) -> Vec<String> {
 
 /// Shows a text in a layer on the first page.
 fn show_in_layer(doc: &mut lopdf::Document, layer: ObjectId, name: &str) {
-    let named = doc.get_dictionary_mut(layer).expect("the layer");
+    let named = match doc.get_object_mut(layer).expect("the layer") {
+        Object::Stream(stream) => &mut stream.dict,
+        object => object.as_dict_mut().expect("the layer"),
+    };
     named.set("Name", text(name));
     add_resource(doc, 1, "Properties", "Layer", layer);
     let content = b"/OC /Layer BDC BT /F1 60 Tf 72 300 Td (Layer) Tj ET EMC".to_vec();
@@ -1097,14 +1100,19 @@ fn membership_cannot_lose_a_layer() {
                 groups.push(add_layer(&mut doc, false).into());
             }
             let groups = doc.add_object(groups);
-            let membership =
-                doc.add_object(dictionary! { "Type" => "OCMD", "P" => policy, "OCGs" => groups });
-            show_in_layer(&mut doc, membership, "Group");
-            assert_eq!(
-                open(&doc).check_mergeable(),
-                Err(PdfError::CannotRewrite),
-                "{policy} {lost:?}"
-            );
+            let membership = dictionary! { "Type" => "OCMD", "P" => policy, "OCGs" => groups };
+            // A reader also takes the dictionary of a stream for one.
+            let stream = lopdf::Stream::new(membership.clone(), vec![]);
+            for membership in [Object::from(membership), stream.into()] {
+                let mut doc = doc.clone();
+                let membership = doc.add_object(membership);
+                show_in_layer(&mut doc, membership, "Group");
+                assert_eq!(
+                    open(&doc).check_mergeable(),
+                    Err(PdfError::CannotRewrite),
+                    "{policy} {lost:?}"
+                );
+            }
         }
     }
 }
