@@ -15,6 +15,7 @@ use signxline_api::views::{framed_by, return_to};
 use signxline_core::Secret;
 use signxline_oauth::random;
 
+use crate::assets::page;
 use crate::error::SigningError;
 use crate::routes::Peer;
 use crate::session::{self, At, Visit, fault};
@@ -117,20 +118,4 @@ pub(crate) async fn session_page(
         &ancestors.await.map_err(fault)?,
         state.api.dev,
     )))
-}
-
-/// The page, which `ancestors` may frame.
-///
-/// The app itself comes later (Plan 1.5 Task 9).
-fn page(ancestors: &str) -> Response {
-    let policy = format!(
-        "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}"
-    );
-    let headers = [
-        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_owned()),
-        (header::CONTENT_SECURITY_POLICY, policy),
-    ];
-    let page = "<!doctype html><html lang=\"en\"><title>signxline</title>\
-                <p>The signing app is not part of this build.</p></html>";
-    (StatusCode::SERVICE_UNAVAILABLE, headers, page).into_response()
 }

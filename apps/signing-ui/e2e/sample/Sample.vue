@@ -1,0 +1,86 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, reactive, ref } from "vue";
+
+import App from "../../src/App.vue";
+import fieldsUrl from "./fields.json?url";
+import pageUrl from "./page.png";
+
+interface Field {
+  id: number;
+  label: string;
+  /** All four in percent of the page. */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+interface Page {
+  name: string;
+  width: number;
+  height: number;
+  fields: Field[];
+}
+
+const page = ref<Page>();
+const values = reactive<Record<number, string>>({});
+const filled = computed(() => Object.values(values).filter((value) => value !== "").length);
+
+// As the app will: first what is on the page, then its image.
+onMounted(async () => {
+  page.value = await (await fetch(fieldsUrl)).json();
+  await nextTick();
+  // `interactive` can be the time of "Loading…", so this is measured as well.
+  performance.mark("fields");
+});
+
+function place(field: Field) {
+  return {
+    left: `${field.left}%`,
+    top: `${field.top}%`,
+    width: `${field.width}%`,
+    height: `${field.height}%`,
+  };
+}
+</script>
+
+<template>
+  <App>
+    <template v-if="page">
+      <h1>{{ page.name }}</h1>
+      <div class="page">
+        <img :src="pageUrl" :width="page.width" :height="page.height" alt="Page 1 of 1" />
+        <input
+          v-for="field in page.fields"
+          :key="field.id"
+          v-model="values[field.id]"
+          :aria-label="field.label"
+          :style="place(field)"
+        />
+      </div>
+      <p role="status">{{ filled }} of {{ page.fields.length }} fields filled in</p>
+    </template>
+    <p v-else>Loading…</p>
+  </App>
+</template>
+
+<style scoped>
+.page {
+  position: relative;
+}
+
+img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+input {
+  position: absolute;
+  padding: 0 0.25rem;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--text);
+  font: inherit;
+}
+</style>

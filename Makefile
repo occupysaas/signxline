@@ -1,6 +1,6 @@
 .PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
-	desktop-update-test
+	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-e2e signing-ui-deny
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -247,3 +247,41 @@ desktop-start-test:
 # and removes it again, so it refuses to run if there is one.
 desktop-update-test: desktop-notices
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/update-test.mjs
+
+# The signing app, which `cargo build` puts into the server. Only these targets need
+# Node: without a build of it, a debug build has a page that says so, and a release
+# build fails.
+SIGNING_UI := apps/signing-ui
+SIGNING_UI_NPM := $(SIGNING_UI)/node_modules/.package-lock.json
+SIGNING_UI_PAGE := $(SIGNING_UI)/dist/index.html
+SIGNING_UI_SAMPLE := $(SIGNING_UI)/dist-sample/index.html
+SIGNING_UI_SOURCES := $(filter-out %.test.ts,$(wildcard $(SIGNING_UI)/src/*.* $(SIGNING_UI)/src/*/*.*)) \
+	$(addprefix $(SIGNING_UI)/,index.html package.json tsconfig.json vite.config.ts)
+
+$(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json
+	cd $(SIGNING_UI) && npm ci --ignore-scripts --no-audit --no-fund
+	touch $@
+
+$(SIGNING_UI_PAGE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES)
+	cd $(SIGNING_UI) && npm run build
+
+$(SIGNING_UI_SAMPLE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES) $(wildcard $(SIGNING_UI)/e2e/sample/*)
+	cd $(SIGNING_UI) && npm run build:sample
+
+signing-ui: $(SIGNING_UI_PAGE)
+
+signing-ui-lint: $(SIGNING_UI_NPM)
+	cd $(SIGNING_UI) && npm run check
+
+signing-ui-test: $(SIGNING_UI_NPM)
+	cd $(SIGNING_UI) && npm run test
+
+# The app's budget: the size of its build, and when a page with an image and 50 fields
+# can be used on a slow phone. Needs Chromium: run `npx playwright-core install
+# chromium` in the app's folder, or name one in SIGNING_UI_CHROMIUM.
+signing-ui-e2e: $(SIGNING_UI_PAGE) $(SIGNING_UI_SAMPLE)
+	cd $(SIGNING_UI) && npm run budget && npm run lighthouse
+
+# The same check as for the desktop app. It has no packages of its own.
+signing-ui-deny:
+	node $(DESKTOP)/release/npm-licences.mjs $(SIGNING_UI)/package-lock.json

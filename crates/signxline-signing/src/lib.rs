@@ -6,6 +6,7 @@
 //! in no log, error or `Debug` output.
 
 pub mod access;
+pub mod assets;
 pub mod deliver;
 pub mod error;
 pub mod open;

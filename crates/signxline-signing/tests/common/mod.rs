@@ -16,6 +16,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rest::{CommitMode, Env, account_path, env_built, t0};
@@ -304,8 +305,12 @@ impl Signing {
     }
 
     /// A request as given, on the signing host.
+    pub async fn request_raw(&self, req: Request<Body>) -> Response {
+        self.http.clone().oneshot(req).await.unwrap()
+    }
+
     pub async fn request(&self, req: Request<Body>) -> Answer {
-        let answer = self.http.clone().oneshot(req).await.unwrap();
+        let answer = self.request_raw(req).await;
         let (status, headers) = (answer.status(), answer.headers().clone());
         let bytes = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
         Answer {

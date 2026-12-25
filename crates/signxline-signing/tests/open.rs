@@ -31,8 +31,11 @@ async fn get_changes_nothing() {
     for _ in 0..10 {
         for path in [format!("/s/{token}"), format!("/signing/view/{view}")] {
             let page = s.page(Method::GET, &path, None, None).await;
-            // Until the signing app is there (Plan 1.5 Task 9).
-            assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+            // 503 without a build of the app.
+            assert!(
+                [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE].contains(&page.status),
+                "{page:?}"
+            );
             assert!(!page.headers.contains_key(header::SET_COOKIE));
             assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
             assert_eq!(page.headers[header::REFERRER_POLICY], "no-referrer");

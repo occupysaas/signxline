@@ -62,6 +62,14 @@ The maintainer chose A on 2026-12-23. The first task measures a small Vue
 build, with a page image and 50 fields, against §1.1(3). If it cannot meet
 that, Preact replaces Vue and nothing else here changes.
 
+**Measured on 2026-12-24: Vue stays.** The shell has 25 037 bytes of JS and CSS,
+gzipped; with a page of 50 fields it is 26 802. That page, with one image of
+960 px (164 KB), was interactive after 1377 ms, the median of 1458, 1356 and
+1377 ms (`make signing-ui-e2e`: Lighthouse 13.9.1, Chromium 161, 390×844, 4× CPU
+slowdown, Fast 3G, empty cache). Lighthouse counts from the first text on, here
+"Loading…". The 50 fields were there after about 2.0 s and the image after about
+3.4 s. The limits for changing to Preact were 60 000 bytes and 3500 ms.
+
 ## 3. Parts
 
 | Part | Where |

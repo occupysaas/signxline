@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use signxline_oauth::host::request_host;
 
 use crate::access::access_code;
+use crate::assets;
 use crate::error::SigningError;
 use crate::open::{link_page, open, session_page, view_page};
 use crate::session::{Visit, with_way_back};
@@ -47,6 +48,7 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .route("/signing/view/{token}", get(view_page))
         .route("/signing/s/{id}", get(session_page))
         .with_state(state.clone())
+        .merge(assets::router())
         .layer(middleware::from_fn(headers))
         .layer(middleware::from_fn_with_state(state, own_host))
         .into_service::<Body>();
@@ -95,8 +97,12 @@ async fn own_page(Shared(state): Shared<Arc<SigningState>>, req: Request, next: 
 
 async fn headers(req: Request, next: Next) -> Response {
     let mut answer = next.run(req).await;
+    // Only the app's own files say that they may be kept.
+    answer
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     for (name, value) in [
-        (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ] {
