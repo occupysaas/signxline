@@ -8,7 +8,7 @@ import { label, pageName } from "../fields/order.ts";
 import { useFields } from "../fields/store.ts";
 import ModeSwitch from "../parts/ModeSwitch.vue";
 import ActionBar from "../parts/ActionBar.vue";
-import { useSession } from "../session.ts";
+import { loadImage, useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 import PageText from "./PageText.vue";
 
@@ -120,36 +120,39 @@ function observePages() {
 }
 onBeforeUnmount(() => {
   size.disconnect();
+  for (const image of images.values()) image.release();
   images.clear();
   observer.disconnect();
   window.removeEventListener("resize", measure);
 });
 
 // Reattach the same image on the way back. The response is no-store.
-const images = new Map<number, HTMLImageElement>();
+const images = new Map<number, { url: string; image: HTMLImageElement; release: () => void }>();
 const failed = ref(new Set<number>());
 function attach(el: HTMLElement, index: number) {
   const page = pages[index];
   const url = pageImage(page.document, page.page, pixels.value);
-  let image = images.get(index);
-  if (image?.getAttribute("src") !== url) {
-    image = new Image();
-    images.set(index, image);
-    image.alt = "";
-    image.fetchPriority = index === first.value ? "high" : "low";
-    image.onerror = () => {
-      if (images.get(index) === image) failed.value.add(index);
-    };
-    const renew = imageLoaded();
-    image.onload = () => {
-      renew();
-      // The next frame paints the image and its controls together.
-      if (index === 0) requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (image?.isConnected && images.get(index) === image) performance.mark("usable");
-      }));
-    };
-    image.src = url;
+  const cached = images.get(index);
+  if (cached?.url === url) {
+    el.replaceChildren(cached.image);
+    return;
   }
+  cached?.release();
+  const image = new Image();
+  image.alt = "";
+  image.fetchPriority = index === first.value ? "high" : "low";
+  image.onerror = () => {
+    if (images.get(index)?.image === image) failed.value.add(index);
+  };
+  const renew = imageLoaded();
+  image.onload = () => {
+    renew();
+    // The next frame paints the image and its controls together.
+    if (index === 0) requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (image.isConnected && images.get(index)?.image === image) performance.mark("usable");
+    }));
+  };
+  images.set(index, { url, image, release: loadImage(image, url) });
   el.replaceChildren(image);
 }
 const vImage: ObjectDirective<HTMLElement, number> = {
@@ -157,6 +160,7 @@ const vImage: ObjectDirective<HTMLElement, number> = {
 };
 
 function retry(index: number) {
+  images.get(index)?.release();
   images.delete(index);
   failed.value.delete(index);
 }

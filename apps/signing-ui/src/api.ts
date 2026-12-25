@@ -1,5 +1,5 @@
 // The calls to the signing API (`crates/signxline-signing`). They belong to one session,
-// whose cookie the browser keeps.
+// with a bearer secret as well as a cookie for framed views.
 
 import { ref } from "vue";
 
@@ -150,6 +150,37 @@ const SESSIONS = "/signing/api/sessions";
 const PATIENCE = 60_000;
 
 let session = SESSIONS;
+let secret: string | undefined;
+
+export function forgetSecret() {
+  if (!secret) return;
+  secret = undefined;
+  try {
+    sessionStorage.removeItem(session);
+  } catch {
+    // Storage can be blocked in a frame.
+  }
+}
+
+function headersFor(url: string) {
+  const headers: Record<string, string> = { "x-signxline-signing": "1" };
+  if (secret && (url === session || url.startsWith(session + "/"))) {
+    headers.authorization = `Bearer ${secret}`;
+  }
+  return headers;
+}
+
+/** Only frames need to fetch images with a header. */
+export function fetchImage(url: string, signal: AbortSignal): Promise<Blob> | undefined {
+  if (!secret) return;
+  return fetch(url, { headers: headersFor(url), signal, redirect: "error" }).then(async answer => {
+    if (!answer.ok) {
+      const problem = await answer.json();
+      throw new ApiError(problem.error, problem);
+    }
+    return answer.blob();
+  });
+}
 
 function renewed(times: { sent: number; received: number }) {
   answered.value = {
@@ -159,8 +190,15 @@ function renewed(times: { sent: number; received: number }) {
 }
 
 /** From here on, the calls are for the session `id`. */
-function use(id: string) {
+function use(id: string, opened?: { secret?: string }) {
   session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  secret = opened?.secret;
+  try {
+    if (!opened) secret = sessionStorage.getItem(session) ?? undefined;
+    else if (secret) sessionStorage.setItem(session, secret);
+  } catch {
+    // The current page can still use the secret in memory.
+  }
   others?.close();
   others = undefined;
   // Safari before 15.4 has none. Its tabs then each know of their own requests only.
@@ -188,8 +226,7 @@ function tell(sent: number) {
 const NOT_RENEWED = ["session_over", "no_cookie", "unknown_link"];
 
 async function request(method: string, url: string, body?: unknown): Promise<any> {
-  // The server refuses a change without this header.
-  const headers: Record<string, string> = { "x-signxline-signing": "1" };
+  const headers = headersFor(url);
   const image = body instanceof Blob;
   if (body !== undefined) {
     headers["content-type"] = image ? body.type : "application/json";
@@ -224,7 +261,8 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   const code = typeof given?.error === "string" ? given.error : "fault";
   if (url === SESSIONS) {
     if (good && given?.id) {
-      use(given.id);
+      use(given.id, given);
+      delete given.secret;
       tell(sent);
     }
   } else if (original === session && (good || !["fault", ...NOT_RENEWED].includes(code))) {

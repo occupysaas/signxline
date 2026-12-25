@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import SignatureImage from "../parts/SignatureImage.vue";
 import { clipped } from "./layout.ts";
 import { computed, ref, watchPostEffect } from "vue";
-import { signatureImage, type Field, type Place, type Value } from "../api.ts";
+import { type Field, type Place, type Value } from "../api.ts";
 import { t } from "../strings.ts";
 import { choices, fixed, label, pageName, toISO, valid } from "./order.ts";
 
@@ -153,7 +154,7 @@ function input(event: Event) {
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
     :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name + t(modelValue ? 'ink.signed' : 'ink.empty')" :disabled="locked" @click="emit('adopt', field)">
-    <img v-if="modelValue && typeof modelValue === 'object'" :src="signatureImage(modelValue.adopted)" :alt="name" />
+    <SignatureImage v-if="modelValue && typeof modelValue === 'object'" :id="modelValue.adopted" :alt="name" />
     <template v-else>{{ t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') }}</template>
   </button>
   <input v-else-if="kind === 'checkbox'" v-bind="attributes" type="checkbox" :disabled="locked"

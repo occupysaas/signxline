@@ -75,8 +75,16 @@ pub(crate) async fn open(
         .await?
         .state(&state)
         .await?;
-    let body = Json(json!({ "id": session.id, "state": now }));
-    Ok((StatusCode::CREATED, [(header::SET_COOKIE, cookie)], body).into_response())
+    let mut body = json!({ "id": session.id, "state": now });
+    if framed {
+        body["secret"] = json!(secret.expose());
+    }
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, cookie)],
+        Json(body),
+    )
+        .into_response())
 }
 
 /// The page at the address of an invitation. Nothing is read or changed, so
