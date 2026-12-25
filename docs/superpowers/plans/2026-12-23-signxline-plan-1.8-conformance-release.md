@@ -76,7 +76,7 @@ plan where the code differs.
 | `tests/conformance/{node,python,java,csharp}/` | image and driver per language |
 | `tests/conformance/signer/sign.mjs` | the browser |
 | `Dockerfile`, `examples/compose.yaml` | the image |
-| `.github/workflows/{conformance,conformance-weekly,release,release-check}.yml` | CI and release |
+| `.github/workflows/{conformance,conformance-weekly,release,release-publish,release-check}.yml` | CI and release |
 
 ---
 
@@ -390,15 +390,15 @@ authority, test authority); reuse `tests/validators`.
 Changed on 2026-12-25, as the maintainer wants a release branch, modelled after
 zeroauthy and salescompel (spec §7.2).
 
-**Files:** Create: `.github/workflows/{release,release-check}.yml`,
+**Files:** Create: `.github/workflows/{release,release-publish,release-check}.yml`,
 `.github/release-docker.md`, `CHANGELOG.md`, `docs/server-release.md`,
-`scripts/{check-release,check-release_test,dist}.sh`, `scripts/notices.mjs`,
+`scripts/{check-release,check-release_test,release-tags,release-tags_test,dist}.sh`, `scripts/notices.mjs`,
 `apps/signxline/about.toml`.
 
 - [x] **Step 1:** `scripts/check-release.sh` with its tests: the topmost version of
   the changelog equals that of `Cargo.toml` and the lock files; no release if the
   tag exists or only "Unreleased" is there.
-- [x] **Step 2:** `release.yml` on pushes to `release` and `release/**`: the full
+- [x] **Step 2:** `release.yml` on pushes to `release` and `release-*`: the full
   suites through `ci.yml`, archives and images of both platforms, a test of both
   images, the approval in `production`, then the image, the tag and the release.
 - [x] **Step 3:** The changelog, the notes on Docker, and the maintainer's steps.

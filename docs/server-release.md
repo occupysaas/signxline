@@ -8,11 +8,11 @@ desktop app has [releases of its own](desktop-release.md).
 ## Set up once
 
 1. **The environment `production`** (Settings, Environments), with a required
-   reviewer, and with only the branches `release` and `release/**` allowed. GitHub
+   reviewer, and with only the branches `release` and `release-*` allowed. GitHub
    makes a missing environment by itself, without any protection, and then
-   nobody is asked: so look before the first release that it is there.
+   nobody is asked. The workflow doesn't check this.
 2. **The branch `release`.** The first push below makes it. Protect it, and
-   `release/**`, with a ruleset: only the maintainer may push, and nobody may
+   `release-*`, with a ruleset: only the maintainer may push, and nobody may
    force a push or delete it.
 3. **Tags.** If a ruleset protects tags that begin with `v`, GitHub Actions must
    be allowed to make them.
@@ -42,29 +42,38 @@ desktop app has [releases of its own](desktop-release.md).
 2. Run `scripts/check-release.sh`. It must print the version. The check
    `release-check` does the same on the pull request.
 3. Merge it into `main`, and wait until its checks pass.
-4. Move `release` to that commit:
+4. Look at the environment `production` in the settings: its required reviewer and
+   its two branch rules must still be there. Do this before each release.
+5. Move `release` to that commit:
 
    ```bash
    git fetch origin
    git push origin origin/main:release
    ```
 
-5. Open the run under Actions, "Release". Its summary shows the version, the notes
+6. Open the run under Actions, "Release". Its summary shows the version, the notes
    and whether the commit is on `main`. When all tests have passed it waits:
    choose "Review deployments" and approve `production`, or reject it. Until then
    nothing was published.
-6. Look at the release and try the commands in its notes.
+7. Look at the release and try the commands in its notes.
 
 A version with a hyphen, such as `0.1.0-rc.1`, is a pre-release. It never becomes
-the "latest" release, and its image gets no tag but the version. Any other
-version from `release` also gets the image tags `latest` and `<major>.<minor>`.
+the "latest" release, and its image gets no tag but the version. Any other version
+also gets the image tag `<major>.<minor>`, unless a higher patch of it is tagged,
+and `latest`, on GitHub too, unless any higher version is tagged. So these never
+go back, also when an old run is repeated (`scripts/release-tags.sh`).
+
+If several runs are approved, they publish one after the other. Approve only the
+newest run of a version, and reject the others: once one is published, another
+commit with the same version is refused.
 
 **A dry run.** Push a commit whose `CHANGELOG.md` has only "Unreleased", or whose
 version has a tag already. Everything is tested and built, and nothing published.
 
-**A patch of an older version.** Branch `release/0.1` from the tag `v0.1.0`, put the
+**A patch of an older version.** Branch `release-0.1` from the tag `v0.1.0`, put the
 fixes and the new version on it, and push it. It gets `0.1` as an image tag, but
-not `latest`.
+not `latest` if a higher version is out. (Git can't have a branch `release/0.1`
+beside `release`.)
 
 ## Before 1.0
 
@@ -84,7 +93,9 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
 - **Before the approval:** nothing was published. Fix it on `main` and move
   `release` again. If only GitHub had a problem, choose "Re-run failed jobs".
 - **`publish-image`:** choose "Re-run failed jobs". It pushes the same tested files.
-- **`publish-release`:** the image is public already. Choose "Re-run failed jobs".
+- **`publish-release`:** the image is public already. Choose "Re-run failed jobs",
+  and approve no other version before it has worked: until the tag is there, a
+  lower version could take `latest` back.
   - If GitHub refuses to make the tag ("Resource not accessible by
     integration"), the workflow files of that commit may differ from those on
     `main`, which the workflow's own token may not tag. Make the tag by hand,
@@ -111,4 +122,5 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
 
 The image is the file that was tested. It is Debian with signxline added, so it
 also holds Debian's own programs, some of them under the GPL. They run beside
-signxline and aren't linked to it; their licences are in `/usr/share/doc`.
+signxline and aren't linked to it; their licences are in `/usr/share/doc`. So is that
+of Mozilla's list of certificate authorities, which the image has too.

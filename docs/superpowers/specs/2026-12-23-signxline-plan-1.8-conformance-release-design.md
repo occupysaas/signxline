@@ -250,8 +250,8 @@ Changed by the maintainer on 2026-12-25: modelled after zeroauthy and
 salescompel, with a release branch. Before, a tag `server-v*` was to start it and
 make a draft.
 
-A push to `release`, or to `release/**` for patches of older versions, starts
-`release.yml`. The version is that of the topmost heading of `CHANGELOG.md`, and
+A push to `release`, or to `release-*` (such as `release-0.1`) for patches of older versions,
+starts `release.yml`. In a fork it publishes nothing. The version is that of the topmost heading of `CHANGELOG.md`, and
 must be the one in `Cargo.toml`. Without a version, or if its tag exists, it is a
 dry run that publishes nothing.
 
@@ -265,7 +265,9 @@ dry run that publishes nothing.
 5. Make the tag `v<version>` and the GitHub release, with the archives,
    `SHA256SUMS`, and notes from the changelog and `.github/release-docker.md`.
 
-A version with a hyphen is a pre-release and never "latest". The conformance
+One version is published at a time, over all branches. A version with a hyphen is a
+pre-release and never "latest". `latest` and `<major>.<minor>` never go back to a
+lower version. The conformance
 harness (§6) and the short signing on `arm64` join step 1 when they can run
 without stand-ins. As in the desktop workflow, actions are pinned by commit, and
 each job has only the rights it needs; only steps 4 and 5 may write.

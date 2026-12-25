@@ -18,7 +18,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test the check
-        run: bash scripts/check-release_test.sh
+      - name: Test the scripts
+        run: |
+          bash scripts/check-release_test.sh
+          bash scripts/release-tags_test.sh
+          node --test scripts/notices.test.mjs
       - name: Check the version
         run: ./scripts/check-release.sh

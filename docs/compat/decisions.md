@@ -2148,7 +2148,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     release publishes the very image that was tested, and builds none after that.
   - Published as `ghcr.io/occupysaas/signxline` from the branch `release` (the
     maintainer, 2026-12-25; Plan 1.8 spec §7.2), with the tag `<version>`.
-    `latest` and `<major>.<minor>` are never a pre-release.
+    `latest` and `<major>.<minor>` are never a pre-release, and never go back.
   - User 10001, without a name. The root can be read-only and all capabilities
     dropped. `/data` is the only place it writes to.
   - The configuration is `/etc/signxline/config.yaml`. The one inside sets
