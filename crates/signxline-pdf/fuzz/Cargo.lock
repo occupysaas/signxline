@@ -1498,10 +1498,12 @@ dependencies = [
  "lopdf",
  "png",
  "quick-xml",
+ "serde",
  "sha2",
  "signxline-core",
  "signxline-fonts",
  "thiserror",
+ "time",
  "weezl 0.2.1",
 ]
 
