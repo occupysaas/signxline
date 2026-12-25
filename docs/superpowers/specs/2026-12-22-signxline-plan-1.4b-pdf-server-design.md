@@ -1292,6 +1292,10 @@ refused), `B` frames raw bytes.
   own `serde` types in `apps/signxline`, built from and into the library's
   and the trait's types. The library stays without serialisation.
 
+The child flushes each reply before it runs the next call: when a limit or
+a crash ends it, the replies the parent has read tell which call was in
+flight, and so which error to answer (§7.1, §11.2).
+
 ### 10.3 Outcomes
 
 | What the parent sees | Outcome | Logged |

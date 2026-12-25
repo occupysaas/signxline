@@ -172,6 +172,10 @@ fn run_calls(document: Vec<u8>, calls: &[Call], output: &mut impl Write) -> Resu
                             if let Some(bytes) = bytes {
                                 write_frame(output, TAG_BYTES, bytes).map_err(|_| EXIT_OUTPUT)?;
                             }
+                            // Now, not at the end: the replies the parent
+                            // has read tell it which call was in flight
+                            // when a limit ends the child.
+                            output.flush().map_err(|_| EXIT_OUTPUT)?;
                         }
                         Err(failure) => {
                             write_json(output, &err_reply(failure))?;

@@ -572,9 +572,11 @@ async fn cpu_limit_kills_and_pool_recovers() {
         .await;
     let elapsed = started.elapsed();
     match result {
+        // The reply to `open` was read, so the render was in flight: the
+        // child does not keep a reply back until its last one.
         Err(RenderError {
             failure: RenderFailure::Cpu,
-            ..
+            at: 1,
         }) => {}
         other => panic!(
             "expected Cpu: {other:?}; a render that finished needs higher counts, never a higher limit"
