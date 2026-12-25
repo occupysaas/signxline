@@ -5,7 +5,7 @@
 //! the types that hold one show its length only, and an error names a
 //! document, never a text.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use super::{Alignment, AnchorSpec, Len, MAX_TABS_PER_ENVELOPE, Placement, Tab, TabType, Units};
@@ -246,6 +246,29 @@ pub struct PlacedAnchor {
 pub struct Resolved {
     pub placed: Vec<PlacedAnchor>,
     pub absent: Vec<TabId>,
+}
+
+/// The sources that ignore a missing anchor and match in none of the
+/// documents they search: those [`resolve`] gives as `absent`. The shapes
+/// are those of [`resolve`].
+pub fn absent(
+    sources: &[AnchorSource<'_>],
+    per_document: &[(u32, Vec<Vec<MatchBoxes>>)],
+) -> Result<BTreeSet<TabId>, AnchorError> {
+    let specs: Vec<&AnchorSpec> = sources.iter().map(|s| s.spec).collect();
+    let (_, query_of) = query_index(&specs)?;
+    let found = |source: &AnchorSource<'_>, q: usize| {
+        per_document.iter().any(|(document_id, per_query)| {
+            source.spec.only_document.is_none_or(|d| d == *document_id)
+                && per_query.get(q).is_some_and(|m| !m.is_empty())
+        })
+    };
+    Ok(sources
+        .iter()
+        .zip(query_of)
+        .filter(|(s, q)| s.spec.ignore_if_not_present && !found(s, *q))
+        .map(|(s, _)| s.tab_id)
+        .collect())
 }
 
 /// Places every source (spec §6.2 to §6.5). `per_document` holds, for each

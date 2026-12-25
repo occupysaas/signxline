@@ -1349,3 +1349,299 @@ async fn custom_field_change_follows_the_rules() {
     let version = e.read_envelope(id).await.version;
     assert_eq!(prepare_jobs(&e), (2, version));
 }
+
+// ------------------------------------------- the values fields gave tabs
+
+/// A one-page form with one text field.
+fn one_field(name: &str, value: Option<&str>) -> Vec<u8> {
+    Doc::new(vec![Page::with_text("Hello")])
+        .field(text_field(name, 1, [72.0, 600.0, 272.0, 620.0], value))
+        .build()
+}
+
+/// `fields` with the `tabLabel` X.
+fn labelled(mut fields: Value) -> Value {
+    fields["tabLabel"] = json!("X");
+    fields
+}
+
+/// `PUT` or `DELETE …/documents` with these documents, which must succeed;
+/// then the queued jobs.
+async fn change_documents(e: &Env, token: &str, id: EnvelopeId, method: Method, docs: Vec<Value>) {
+    let name = if method == Method::PUT {
+        "Documents_PutDocuments"
+    } else {
+        "Documents_DeleteDocuments"
+    };
+    let body = json!({"documents": docs});
+    let (status, got) = e
+        .on_envelope((name, method), id, "/documents", token, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    all_ok(&e.run_jobs().await);
+}
+
+/// The value of each tab but the radio groups, by document.
+async fn values_of(e: &Env, id: EnvelopeId) -> Vec<(Option<u32>, String)> {
+    tabs_of(e, id)
+        .await
+        .into_iter()
+        .map(|t| (t.document_id, t.value))
+        .collect()
+}
+
+/// A document deleted with the sender's tab that carried a field's name:
+/// the field of the other document makes its own tab again.
+#[tokio::test]
+async fn deleted_sender_tab_gives_the_field_back() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut tab = labelled(fixed("10", "20"));
+    tab["documentId"] = json!("2");
+    let documents = vec![
+        transformed(1, &one_field("X", Some("Ada"))),
+        inline_doc(2, &letter_hello()),
+    ];
+    let tabs = json!({"textTabs": [tab]});
+    let id = create(&e, &token, &definition("created", documents, tabs)).await;
+    all_ok(&e.run_jobs().await);
+    assert_eq!(values_of(&e, id).await, [(Some(2), "Ada".to_owned())]);
+
+    let gone = vec![json!({"documentId": "2"})];
+    change_documents(&e, &token, id, Method::DELETE, gone).await;
+    let tabs = made(&tabs_of(&e, id).await);
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(
+        (tabs[0].label.as_str(), tabs[0].value.as_str()),
+        ("X", "Ada")
+    );
+    let (status, got) = send(&e, &token, id).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(values_of(&e, id).await, [(Some(1), "Ada".to_owned())]);
+}
+
+/// A value a field gave the sender's tab, fixed or anchored, follows the
+/// field's document; the sender's own value stays.
+#[tokio::test]
+async fn field_value_follows_its_document() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let anchor = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let mut on_two = labelled(fixed("10", "20"));
+    on_two["documentId"] = json!("2");
+    for tab in [on_two, labelled(json!({"anchorString": "/sn1/"}))] {
+        let form = |value| transformed(1, &one_field("X", value));
+        let documents = vec![form(Some("OLD")), inline_doc(2, &anchor)];
+        let tabs = json!({"textTabs": [tab]});
+        let id = create(&e, &token, &definition("created", documents, tabs)).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(values_of(&e, id).await, [(Some(2), "OLD".to_owned())]);
+
+        change_documents(&e, &token, id, Method::PUT, vec![form(Some("NEW"))]).await;
+        assert_eq!(values_of(&e, id).await, [(Some(2), "NEW".to_owned())]);
+
+        // A tab added clears the marks: the value comes back with them,
+        // also to a tab an anchor placed before.
+        let body = json!({"signHereTabs": [fixed("300", "20")]});
+        let (_, got) = put_tabs(&e, &token, id, 1, body).await;
+        assert_eq!(update_codes(&got), vec![""]);
+        all_ok(&e.run_jobs().await);
+        let value = |tabs: &[TabRow]| -> Vec<String> {
+            let of_x = tabs.iter().filter(|t| t.label == "X");
+            of_x.map(|t| t.value.clone()).collect()
+        };
+        assert_eq!(value(&tabs_of(&e, id).await), ["NEW"]);
+
+        change_documents(&e, &token, id, Method::PUT, vec![form(None)]).await;
+        assert_eq!(value(&tabs_of(&e, id).await), [""]);
+        change_documents(&e, &token, id, Method::PUT, vec![form(Some("LAST"))]).await;
+        assert_eq!(value(&tabs_of(&e, id).await), ["LAST"]);
+        let gone = vec![json!({"documentId": "1"})];
+        change_documents(&e, &token, id, Method::DELETE, gone).await;
+        assert!(value(&tabs_of(&e, id).await).iter().all(String::is_empty));
+        if sources_of(&e, id).await.is_empty() {
+            continue;
+        }
+        assert_eq!(sources_of(&e, id).await[0].fields.value, "");
+    }
+
+    // The sender's value.
+    let mut tab = labelled(fixed("10", "20"));
+    tab["value"] = json!("mine");
+    let documents = vec![transformed(1, &one_field("X", Some("OLD")))];
+    let tabs = json!({"textTabs": [tab]});
+    let id = create(&e, &token, &definition("created", documents, tabs)).await;
+    all_ok(&e.run_jobs().await);
+    let new = vec![transformed(1, &one_field("X", Some("NEW")))];
+    change_documents(&e, &token, id, Method::PUT, new).await;
+    assert_eq!(values_of(&e, id).await, [(Some(1), "mine".to_owned())]);
+}
+
+/// The item a field selected in the sender's list is deselected with its
+/// document; the value two documents gave comes from the one that is left.
+#[tokio::test]
+async fn field_value_of_lists_and_two_documents() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut list = labelled(fixed("10", "20"));
+    list["listItems"] = json!([{"text": "One", "value": "1"}, {"text": "Two", "value": "2"}]);
+    let documents = vec![transformed(1, &one_field("X", Some("1")))];
+    let tabs = json!({"listTabs": [list]});
+    let id = create(&e, &token, &definition("created", documents, tabs)).await;
+    all_ok(&e.run_jobs().await);
+    let selected =
+        |tab: &TabRow| -> Vec<bool> { tab.props.list_items.iter().map(|i| i.selected).collect() };
+    assert_eq!(selected(&tabs_of(&e, id).await[0]), [true, false]);
+    for (value, now) in [(Some("2"), [false, true]), (None, [false, false])] {
+        let doc = vec![transformed(1, &one_field("X", value))];
+        change_documents(&e, &token, id, Method::PUT, doc).await;
+        let tabs = tabs_of(&e, id).await;
+        assert_eq!(selected(&tabs[0]), now);
+        assert_eq!(tabs[0].value, value.unwrap_or_default());
+    }
+
+    let mut tab = labelled(fixed("10", "20"));
+    tab["documentId"] = json!("3");
+    let same = one_field("X", Some("same"));
+    let documents = vec![
+        transformed(1, &same),
+        transformed(2, &same),
+        inline_doc(3, &letter_hello()),
+    ];
+    let tabs = json!({"textTabs": [tab]});
+    let id = create(&e, &token, &definition("created", documents, tabs)).await;
+    all_ok(&e.run_jobs().await);
+    let empty = vec![transformed(1, &one_field("Y", None))];
+    change_documents(&e, &token, id, Method::PUT, empty).await;
+    let of_x = tabs_of(&e, id).await;
+    let of_x: Vec<_> = of_x.iter().filter(|t| t.label == "X").collect();
+    assert_eq!(of_x.len(), 1, "{of_x:?}");
+    assert_eq!(of_x[0].value, "same");
+}
+
+/// U+0000 in a field's text fails its document on every database: one of
+/// them cannot store it.
+#[tokio::test]
+async fn field_text_with_nul_fails_the_document() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let tabs = json!({"textTabs": [labelled(fixed("10", "20"))]});
+    for (bytes, tabs) in [
+        (one_field("Y", Some("A\0B")), json!({})),
+        (one_field("Y\0Z", None), json!({})),
+        (one_field("X", Some("A\0B")), tabs),
+    ] {
+        let definition = definition("created", vec![transformed(1, &bytes)], tabs);
+        let id = create(&e, &token, &definition).await;
+        all_ok(&e.run_jobs().await);
+        let error = envelope_prep(&e, id).await.preparation_error;
+        assert_eq!(error, Some((BAD.to_owned(), 1)));
+        assert!(made(&tabs_of(&e, id).await).is_empty());
+    }
+}
+
+/// Widgets partly off their page, wholly off it, and without a size
+/// (D-0147).
+#[tokio::test]
+async fn widgets_off_the_page_or_without_size() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    // The page is 612 x 792 points, its origin at the bottom left here.
+    let at = |name: &str, rect: [f64; 4]| {
+        Doc::new(vec![Page::with_text("Hello")])
+            .field(text_field(name, 1, rect, None))
+            .build()
+    };
+    let spot = async |bytes: &[u8]| {
+        let definition = definition("created", vec![transformed(1, bytes)], json!({}));
+        let id = create(&e, &token, &definition).await;
+        all_ok(&e.run_jobs().await);
+        if let Some(error) = envelope_prep(&e, id).await.preparation_error {
+            assert_eq!(error, (BAD.to_owned(), 1));
+            return Err(());
+        }
+        let tabs = made(&tabs_of(&e, id).await);
+        let spots: Vec<_> = tabs
+            .iter()
+            .map(|t| t.position.unwrap())
+            .map(|p| (p.x, p.y, p.width, p.height))
+            .collect();
+        Ok(spots)
+    };
+    for (rect, expected) in [
+        // Over the left and the top edge: the corner moves, the size stays.
+        ([-5.0, 600.0, 95.0, 620.0], Ok(vec![(0, 172, 100, 20)])),
+        ([72.0, 780.0, 172.0, 800.0], Ok(vec![(72, 0, 100, 20)])),
+        // A corner on the page that rounds off it.
+        ([611.7, 600.0, 711.7, 620.0], Ok(vec![(611, 172, 100, 20)])),
+        // Beside the page.
+        ([-120.0, 600.0, -20.0, 620.0], Err(())),
+        ([620.0, 600.0, 720.0, 620.0], Err(())),
+        // No size.
+        ([72.0, 600.0, 72.0, 620.0], Ok(vec![])),
+        ([72.0, 600.0, 172.0, 600.2], Ok(vec![])),
+    ] {
+        assert_eq!(spot(&at("plain", rect)).await, expected, "{rect:?}");
+    }
+    let nothing = [72.0, 600.0, 72.0, 600.0];
+    assert_eq!(spot(&at("a_DocusignSignHere", nothing)).await, Err(()));
+}
+
+/// How many tabs X the fields of document 1 made.
+async fn made_x(e: &Env, id: EnvelopeId) -> usize {
+    let tabs = made(&tabs_of(e, id).await);
+    tabs.iter().filter(|t| t.label == "X").count()
+}
+
+/// A field with the name of an optional anchor tab that is not found makes
+/// its own tab, whatever values the two have, in the first preparation and
+/// in each later one; so does one whose anchor a document change loses.
+#[tokio::test]
+async fn field_of_an_absent_anchor_makes_its_tab() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let anchor = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let other = pdf(&[Page::with_text("Nothing here")]);
+    for (field, sent) in [(None, ""), (Some("Ada"), ""), (Some("Ada"), "mine")] {
+        let tab = json!({
+            "anchorString": "/sn1/", "anchorIgnoreIfNotPresent": "true",
+            "tabLabel": "X", "value": sent,
+        });
+        let tabs = json!({"textTabs": [tab]});
+        let documents = |second: &[u8]| {
+            vec![
+                transformed(1, &one_field("X", field)),
+                inline_doc(2, second),
+            ]
+        };
+        // Sent at once.
+        let id = create(
+            &e,
+            &token,
+            &definition("sent", documents(&other), tabs.clone()),
+        )
+        .await;
+        assert_eq!(made_x(&e, id).await, 1, "{field:?} {sent}");
+
+        let id = create(&e, &token, &definition("created", documents(&other), tabs)).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(made_x(&e, id).await, 1, "{field:?} {sent}");
+        let more = json!({"signHereTabs": [fixed("300", "20")]});
+        let (_, got) = put_tabs(&e, &token, id, 1, more).await;
+        assert_eq!(update_codes(&got), vec![""]);
+        all_ok(&e.run_jobs().await);
+        assert_eq!(made_x(&e, id).await, 1);
+
+        // Found, and lost again.
+        for (bytes, expected) in [(&anchor, 0), (&other, 1)] {
+            let put = vec![inline_doc(2, bytes)];
+            change_documents(&e, &token, id, Method::PUT, put).await;
+            assert_eq!(made_x(&e, id).await, expected);
+            let placed = anchored(&tabs_of(&e, id).await).len();
+            assert_eq!(placed, 1 - expected);
+        }
+        let (status, got) = send(&e, &token, id).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(made_x(&e, id).await, 1);
+    }
+}

@@ -31,3 +31,23 @@ pub fn round_px(v: f64) -> i64 {
 pub fn on_page(x: i64, y: i64, page: &PageBox) -> bool {
     x >= 0 && y >= 0 && (x as f64) < page.width && (y as f64) < page.height
 }
+
+/// `r` with its top-left corner moved onto the page, its size kept, when a
+/// part of it lies there; else `r` as it is. A corner that rounds off the
+/// page moves too, so that the rounded one is [`on_page`].
+pub fn onto_page(r: Rect, page: &PageBox) -> Rect {
+    let overlaps =
+        r.x < page.width && r.x + r.width > 0.0 && r.y < page.height && r.y + r.height > 0.0;
+    if !overlaps {
+        return r;
+    }
+    let side = |v: f64, length: f64| {
+        let last = (length.ceil() - 1.0).max(0.0);
+        if v.round() > last { last } else { v.max(0.0) }
+    };
+    Rect {
+        x: side(r.x, page.width),
+        y: side(r.y, page.height),
+        ..r
+    }
+}

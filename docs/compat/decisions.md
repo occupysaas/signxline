@@ -109,7 +109,13 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or at completion, `numerical` and `list`): 120 × one line height.
   - The line height is `ceil(1.5 × fontSize)`, with a `fontSize` of 11 when
     none is sent, so 17 pixels by default.
-  - A size times `scaleValue` is rounded once, half away from zero. A tab
+  - A size times `scaleValue` is rounded once, half away from zero, on
+    their exact decimal values: 50 at 0.57 is 28.5 and so 29. The unscaled
+    size of an `initialHere` is kept beside the scaled one, which is what
+    reads answer. A `PUT` that changes one of `width`, `height` and
+    `scaleValue` starts from the unscaled size and keeps what it does not
+    send; a `width` or `height` equal to the answered one counts as
+    unchanged, so a read sent back leaves the size as it is. A tab
     made from a form field keeps the size of its widget (D-0147).
 - **Rationale:** The public pages give no sizes, so these are signxline's:
   room for a signature or a line of text at the default font. They live in
@@ -231,7 +237,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
-    create reads it, D-0171) and `envelopeIdStamping` (until Plan 1.4b). The log names the field, never its value, once per account
+    create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
+    documents (a create and a draft's `PUT` store it, D-0149). The log names the field, never its value, once per account
     and field in each process. A process remembers at most 10 000 such
     pairs; after that it logs no new ones.
   - **Looked at and ignored.** Leaving these out changes none of the three:
@@ -247,9 +254,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     description says that a request may set `delegatedBy`, `delegatedTo`,
     `isSignatureProviderEnvelope`, `documentTemplateId`
     or `bulkSendV2Recipient`.
-  - **Ignored without a log:** tabs (until Plan 1.4b) and unknown fields;
-    `include` values other than `recipients`, `documents` and
-    `custom_fields`; `customFields` in a `PUT` of an envelope, and its
+  - **Ignored without a log:** unknown fields; `include` values other than
+    `recipients`, `documents`, `custom_fields` and `tabs` (D-0145); `customFields` in a `PUT` of an envelope, and its
     `advanced_update` and `recycle_on_void`; `resend_envelope` and
     `combine_same_order_recipients` on recipients, and the other query
     parameters of the create, recipient and document operations, among them
@@ -1194,7 +1200,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     envelope counting every anchor match, radio and transformed field (one
     more is `INVALID_REQUEST_PARAMETER`, on the call or, in preparation, on
     the document that would add it), 4000 bytes a `value`, 500 characters a
-    `tabLabel`, and 1000 list items or radios a tab.
+    `tabLabel`, and 1000 list items or radios a tab. A radio
+    group item names at most 1000 radios, in a `PUT` or `DELETE` too.
   - **Request bodies.** No existing operation's body limit changes: tabs
     sent in a create or a recipients call fit in its limit, or the call is
     `413` `REQUEST_TOO_LARGE`. The three tab writes take up to 8 MiB
@@ -1355,7 +1362,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `ANCHOR_TAB_STRING_NOT_FOUND` (D-0149), naming its group's document for
     an anchored radio and the envelope's first document otherwise, unless
     it has `anchorIgnoreIfNotPresent`; such a tab is dropped and not
-    answered. This differs from deciding per query only when an anchored
+    answered, and a radio group left without any radio is deleted. This differs from deciding per query only when an anchored
     radio shares its query with a tab that searches other documents (a tab
     of another kind, or a radio of a group on another document): the radio
     may be found nowhere in its group's document while the other tab is
@@ -1365,18 +1372,29 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Sources and placed tabs.** An anchor tab as sent is kept as its
     source. Its first match keeps the source's `tabId`; each further match
     is a new tab with its own `tabId`.
+  - **A selected radio** whose anchor matches more than once is selected on
+    its first match only, and on none when its group already has a selected
+    radio that stays.
   - **A placed tab that is moved** is detached from its source and stays a
     fixed tab. When that tab holds its source's `tabId`, the source takes a
     new one in the same write, and its other placed tabs follow it, so no
     detached tab shares an ID with a source.
-  - **A source whose last placed tab the caller deleted**, or that the
-    caller deleted while it was pending, is `deleted` and never placed
-    again. Detaching a tab deletes no source.
+  - **A source whose last placed tab the caller deleted or moved**, or that
+    the caller deleted while it was pending, is `deleted` and never placed
+    again: a moved tab replaces its match. While other matches of the
+    source are placed it stays, and a later document change searches the
+    anchor again, the moved tab's match included.
   - **When a draft's documents change** (a document added, replaced or
     deleted), every tab an anchor placed is deleted and every source that
     is not `deleted` is pending again, so the next preparation searches the
     new documents. Changes to the second and later matches are lost, and
-    they get new `tabId`s; the first match takes its source's `tabId`. Once
+    they get new `tabId`s. The first match takes its source's `tabId`, and
+    changes to it are kept: they are stored on the source too, so the
+    matches placed again all take them. When a form field of a transformed
+    document has the `tabLabel` of such a tab or of a dropped anchor, the
+    transformed tabs are made again too, and the caller's changes to them
+    are lost, since the field may now need its own tab or have lost it
+    (D-0147). A change that touches no such field leaves them. Once
     the envelope is sent, documents cannot change and no preparation moves
     a placed tab.
 - **Rationale:** The auto-place page is followed where it speaks: every
@@ -1429,10 +1447,13 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     default value; a check box or radio sets `selected`. A radio group's
     tooltip is dropped (D-0145).
   - **`tabLabel` matching.** A field whose name equals, in its exact case,
-    the `tabLabel` of one of the sender's tabs (fixed tabs and anchor
-    sources; transformed tabs are not the sender's) makes no tab. Its value
-    is untrusted document text and is never stored without the check a
-    sent value gets. The first rule that applies decides:
+    the `tabLabel` of one of the sender's tabs (fixed tabs, anchor sources
+    not placed yet, except those dropped because their anchor is not
+    found, and the tabs placed from the others, where the tabs of one
+    source with the same label count as one; transformed tabs are not the
+    sender's) makes no tab. Its value is untrusted document text and is
+    never stored without the check a sent value gets. The first rule that
+    applies decides:
     - two or more of the sender's tabs carry the label: the document fails
       with `INVALID_REQUEST_PARAMETER`;
     - the tab's type takes no value from the sender (the nine of D-0145,
@@ -1445,6 +1466,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       gets (a list's must be the `value` of one of its items, which is
       then selected); if it fails, the document fails, the message naming
       the document and never the field.
+  - **A value a field gave** is the field's, not the sender's: whenever
+    the transformed tabs are made again (below) it is taken back first, a
+    list's selection too, and comes from the fields there are then. A
+    value the caller gives the tab makes it the sender's; one sent
+    unchanged does not, unless it selects another item of a list with the
+    same `value`.
+  - **U+0000** in a field's name, tooltip, value, options or on-state fails
+    the document with `INVALID_REQUEST_PARAMETER`: PostgreSQL cannot store
+    it, and both databases answer alike.
   - **Conflicting values.** Two widgets of one name that give a sender's
     tab different values fail the document, as nothing says which one the
     tab takes, and so do two documents that would give one sender's tab two
@@ -1462,10 +1492,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `list` whose items are the field's options; a value that is not among
     them selects nothing and is lost.
   - **Widgets.** A transformed tab keeps its widget's position and size,
-    rounded, and is checked as a sent tab is: a widget whose size rounds to
-    0 or more than 10,000 pixels, or whose top-left corner is not on its
-    page (also slightly off it), fails the whole document with
-    `INVALID_REQUEST_PARAMETER`.
+    rounded, and is checked as a sent tab is.
+    - A widget partly on its page whose top-left corner is not on it is
+      moved so that the corner is, and keeps its size.
+    - A widget whose size rounds to zero makes no tab, and its field is
+      removed like the others, unless the field is required or its name
+      asks for a tab type (such as `DocusignSignHere`).
+    - Such a field of zero size, a size over 10,000 pixels, and a widget
+      wholly off its page fail the whole document with
+      `INVALID_REQUEST_PARAMETER`.
   - **Signed documents** are refused with `UNABLE_TO_LOAD_DOCUMENT`,
     whatever a later call of the same worker request answers.
   - **Working copy.** Only a transformed document gets a working copy, kept
@@ -1479,7 +1514,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     the documents or the recipients change (a recipient added or deleted,
     or its `routingOrder` changed; a recipient change deletes them at
     once), and whenever a tab that did not come from a transform is added
-    or deleted or its `tabLabel` or `value` changes. The caller's own
+    or deleted or its `tabLabel` or `value` changes. A deleted document
+    may have held such a tab, so every transformed document is then made
+    again; one added or replaced leaves the others as they are, unless a
+    field gave a sender's tab its value (above) or has the `tabLabel` of
+    an anchor's tab (D-0146). The caller's own
     changes to transformed tabs clear nothing: they last until such a
     remake, are then lost, and the tabs get new `tabId`s. A moved
     transformed tab stays transformed and is remade like the others. After
@@ -1492,11 +1531,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** The public page is followed where it speaks, as the
   maintainer chose. Comparing `eSign` in any case would turn ordinary field
   names into typed tabs that then fail on their values. A form field's text
-  is checked like anything a caller sends, because it is untrusted. A
-  widget of zero size, or one slightly off its page, fails the whole
-  document like any other tab (design §5.3, §5.4); skipping data fields of
-  zero area, which show nothing, was considered and is left to the
-  maintainer.
+  is checked like anything a caller sends, because it is untrusted. What
+  happens to widgets off their page or without a size is our choice, not
+  taken from a DocuSign source: real forms have fields a point over the
+  edge, and empty data fields that show nothing, and neither should stop an
+  envelope. A field that somebody has to fill or sign is never dropped
+  silently.
 
 ## D-0148: Page images
 
@@ -1533,7 +1573,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     again, one pixel of the larger side at a time, until the image fits.
   - **`GET …/pages`** reads `dpi`, `max_width` and `max_height` as the
     single image does, then lowers each image further, to at most 1600
-    pixels wide and 4 million pixels. Its `dpi`, `width` and `height` are
+    pixels wide and 4 million pixels. Its answer has the image's
+    `Cache-Control: private, no-store` and `nosniff`. Its `dpi`, `width` and `height` are
     those of the image sent. `imageBytes` carries the image in base64: the
     spec file and the reference page call the field a number of bytes,
     while the operation returns images, so this is an inference, which the
@@ -1552,7 +1593,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or the preparation that opens the document, and kept until the document
     is sent again or deleted. A read whose opened document was replaced
     meanwhile, or got a working copy, opens the current one once more, and
-    fails with `PAGE_IMAGE_NOT_FOUND` if that changed too.
+    fails with `PAGE_IMAGE_NOT_FOUND` if that changed too. A replacement
+    committed after the read's last check is not seen: the read then
+    answers the document as it was when the request came in.
   - **`{pageNumber}`** of `0` or past the last page is
     `PAGE_IMAGE_NOT_FOUND`, and so is a render of the page that fails or
     passes a worker limit. One that is not a decimal integer (`a`, `-1`,

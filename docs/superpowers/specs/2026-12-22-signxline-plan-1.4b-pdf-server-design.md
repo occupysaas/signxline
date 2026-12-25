@@ -721,17 +721,21 @@ changed and deleted under its new ID, and a `PUT` or `DELETE` of the
 detached tab's ID touches only that tab. A source is `pending` (not placed yet), `placed`,
 `absent` (not found, with `anchorIgnoreIfNotPresent`) or `deleted`: it
 becomes `deleted` when the caller deletes the last tab still placed from
-it, or deletes it while it is pending (§5.7); detaching a tab does not
-delete its source. A `deleted` source is never placed again.
+it, moves it (which detaches it), or deletes the source while it is pending
+(§5.7). A `deleted` source is never placed again.
 
 When a draft's documents change (a document added, replaced or deleted),
 every tab placed by an anchor is deleted and every source that is not
 `deleted` becomes unplaced (`pending`) again, so that the next
 preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
-`tabId`s; the first match takes the source's `tabId`, which no detached tab
-holds (above). Once the envelope is sent, documents cannot change, and no
-preparation moves a placed tab again. D-0146 records this.
+`tabId`s. The first match takes the source's `tabId`, which no detached tab
+holds (above); changes made to it are written to the source as well, so
+they stay, on every match placed again, except that a radio is selected
+on one match at most. When a form field has the label of a tab of an
+anchor, or of an absent one, the transformed tabs are made again too
+(§9.2), as the field may need its own tab then. Once the envelope is
+sent, documents cannot change, and no preparation moves a placed tab again. D-0146 records this.
 
 ## 7. `transformPdfFields`
 
@@ -821,13 +825,19 @@ choice's options.
   length to `maxLength`. The field's current value, when it has one, is the
   `value` instead (the page says the tab keeps the field's value); a check
   box or radio sets `selected`. The position and size are the widget's
-  bounds, rounded (§5.4). A widget without a name gets the type's name as
+  bounds, rounded (§5.4). A widget partly on its page is moved so that its
+  top-left corner is on it; one of a data field that rounds to zero size
+  makes no tab unless the field is required; a field of zero size that is
+  required or has a fragment, and a widget wholly off its page, fail the
+  document (D-0147). A widget without a name gets the type's name as
   `tabLabel`.
 - **A field whose name equals the `tabLabel` of a tab the sender gave**
   (case-sensitive, as the spec file's `transformPdfFields` and the public
   page say; the label as stored, so a tab sent without one matches by its
-  type's name, §5.6; transformed tabs are not the sender's) makes no tab
-  of its own. Its value is document text, untrusted, so it gets the
+  type's name, §5.6; an anchor source counts once, by its own label while
+  it is pending and by those of its tabs once placed, and not at all when
+  its anchor is not found; transformed tabs are
+  not the sender's) makes no tab of its own. Its value is document text, untrusted, so it gets the
   checks a value sent by the caller gets, and is never stored without
   them (D-0147). The first of these that applies decides:
   - two or more of the sender's tabs carry the label: the document fails
@@ -845,7 +855,10 @@ choice's options.
     the address shape; a `list` the `value` of one of its items, which then
     becomes the selected one). If it fails, the document fails with
     `INVALID_REQUEST_PARAMETER`, the message naming the document and never
-    the field; if it passes, it becomes that tab's `value`.
+    the field; if it passes, it becomes that tab's `value`. It stays the
+    field's value: when the transformed tabs are made again (§9.2), it is
+    taken back first and comes from the fields as they are then, unless
+    the caller changed it.
 - **Every other tab goes to one recipient:** the document's
   `assignTabsToRecipientId` (public pdf-transform page), else recipient `1`.
   That recipient must be a signer of the envelope; if `1` does not exist or
@@ -854,6 +867,9 @@ choice's options.
   `assignTabsToRecipientId` that names no signer fails the document with
   `INVALID_REQUEST_PARAMETER`. D-0147 records how the two sources were
   combined.
+- A field whose name, tooltip, value, options or on-state holds U+0000
+  fails the document with `INVALID_REQUEST_PARAMETER`, whichever database
+  is used.
 - Transformed tabs count toward the 10,000 of §5.3 and are checked like
   sent ones (a value that is not a number on a `number` tab fails the
   document).
@@ -1110,6 +1126,7 @@ written, whatever the preparer was.
   | Change on a draft | Clears |
   |---|---|
   | A document added, replaced or deleted (its bytes, `transformPdfFields` or `assignTabsToRecipientId` included) | that document's mark, its pages, working copy and transformed tabs; every anchor placement of the envelope (§6.6) |
+  | A document deleted, or one changed while a tab holds a value that a form field gave it (§7.3) or an anchor's tab, or an absent anchor, has the label of a form field | also the mark of every document with `transformPdfFields`: a deleted document may have held the sender's tab that a field of another one matched, the value has to come from the fields again, and the anchor, placed again, may leave the field or take it |
   | A tab that did not come from a transform (fixed or anchor) added or deleted, or its `tabLabel` or `value` changed, on an envelope with a document that has `transformPdfFields` | the mark of every such document, because `tabLabel` matching (§7.3) gives field values to sender tabs: its transformed tabs are made again, edits to them are lost and they get new `tabId`s (D-0147) |
   | A transformed tab changed or deleted by the caller | nothing: the change stands until a row above or below remakes the transformed tabs |
   | An anchor tab added | also its own source, which is pending |

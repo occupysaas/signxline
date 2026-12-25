@@ -325,15 +325,16 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
 
 /// The migration of Plan 1.4b blocks a draft whose envelope flag is set and
 /// that has documents, with an error on its first document, and enqueues no
-/// job. It runs on a database migrated with every migration but the last
-/// (never a count, so that a renumber at merge leaves this test as it is).
+/// job. It runs on a database migrated with every migration before it
+/// (found by name, so that a renumber at merge leaves this test as it is).
 #[tokio::test]
 async fn migration_blocks_transform_drafts() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
     let store = SqliteStore::open(&url).await.unwrap();
     let all = store.migrations();
-    store.migrate_with(&all[..all.len() - 1]).await.unwrap();
+    let before = all.iter().position(|m| m.name == "pdf_server").unwrap();
+    store.migrate_with(&all[..before]).await.unwrap();
     let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
     store.migrate().await.unwrap();
 
@@ -371,4 +372,24 @@ async fn migration_blocks_transform_drafts() {
     .unwrap();
     assert_eq!((documents, flagged, jobs), (4, 0, 0));
     raw.close().await.unwrap();
+}
+
+/// The next `seq` of an envelope's tabs is read from an index: without it
+/// every insert reads all of the envelope's tabs, and a preparation of
+/// thousands of them holds the write lock for too long.
+#[tokio::test]
+async fn next_tab_seq_uses_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("i.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT coalesce(max(seq), 0) + 1 FROM tab WHERE envelope_id = 'e'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let steps: Vec<String> = plan.iter().map(|r| sqlx::Row::get(r, "detail")).collect();
+    assert!(steps.iter().any(|s| s.contains("tab_seq")), "{steps:?}");
 }

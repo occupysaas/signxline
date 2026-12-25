@@ -2430,3 +2430,450 @@ async fn form_data_unknown_envelope() {
     assert_code(&by_form, "ENVELOPE_DOES_NOT_EXIST");
     assert_eq!(by_form, call("Envelopes_GetEnvelope", "").await);
 }
+
+// ------------------------------------------- changes that must not be lost
+
+/// One transformed document with a text field X of this value.
+fn form_x(id: u32, value: &str) -> Value {
+    let bytes = Doc::new(vec![Page::with_text("Hello")])
+        .field(text_field("X", 1, [72.0, 600.0, 272.0, 620.0], Some(value)))
+        .build();
+    let mut doc = inline_doc(id, &bytes);
+    doc["transformPdfFields"] = json!("true");
+    doc
+}
+
+/// The only match of an anchor, moved: its source is `deleted`, so it is
+/// not placed again and its label counts once.
+#[tokio::test]
+async fn moved_only_match_ends_its_source() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "X"}]});
+    let documents = vec![inline_doc(1, &bytes), form_x(2, "Ada")];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = tabs_of(&e, id).await;
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    let tab_id = placed[0].tab_id;
+    let body = json!({"textTabs": [by_id(tab_id, json!({"xPosition": "100"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    assert_eq!(sources_of(&e, id).await[0].state, SourceState::Deleted);
+
+    // The document of its text replaced, and another tab added: one tab X
+    // still, moved, and the field finds it.
+    replace_document(&e, &token, id, 1, &bytes).await;
+    all_ok(&e.run_jobs().await);
+    let more = json!({"signHereTabs": [fixed("10", "20")]});
+    let (_, got) = post_tabs(&e, &token, id, "1", &more).await;
+    assert_eq!(codes(&got, "signHereTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    put_envelope(&e, &token, id, &json!({"status": "sent"})).await;
+    let rows = tabs_of(&e, id).await;
+    let texts: Vec<_> = rows.iter().filter(|t| t.label == "X").collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert_eq!(texts[0].tab_id, tab_id);
+    assert_eq!(texts[0].position.unwrap().x, 100);
+    assert_eq!(texts[0].value, "Ada");
+}
+
+/// The label of a placed anchor tab is the one its tab has now: a new
+/// label gives the old one's field its own tab.
+#[tokio::test]
+async fn relabelled_anchor_tab_frees_the_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "X"}]});
+    // Two matches: the label counts once all the same.
+    let documents = vec![
+        form_x(1, "Ada"),
+        inline_doc(2, &bytes),
+        inline_doc(3, &bytes),
+    ];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = anchored(&tabs_of(&e, id).await);
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    let more = json!({"signHereTabs": [fixed("10", "20")]});
+    post_tabs(&e, &token, id, "1", &more).await;
+    all_ok(&e.run_jobs().await);
+    let again = anchored(&tabs_of(&e, id).await);
+    assert!(again.iter().all(|t| t.value == "Ada"), "{again:?}");
+    assert!(made(&tabs_of(&e, id).await).is_empty());
+
+    let items: Vec<Value> = placed
+        .iter()
+        .map(|t| by_id(t.tab_id, json!({"tabLabel": "Y"})))
+        .collect();
+    let (_, got) = put_tabs(&e, &token, id, "1", &json!({"textTabs": items})).await;
+    assert_eq!(codes(&got, "textTabs"), vec!["", ""]);
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let of_field = made(&rows);
+    assert_eq!(of_field.len(), 1, "{rows:?}");
+    assert_eq!(of_field[0].value, "Ada");
+}
+
+/// What a `PUT` changed on an anchor's first match, a radio included, is
+/// still there when a document change places the anchor again.
+#[tokio::test]
+async fn first_match_edit_outlives_a_document_change() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ or /sn2/ here")]);
+    let radios = json!([
+        {"anchorString": "/sn1/", "value": "a", "selected": "true"},
+        {"anchorString": "/sn2/", "value": "b"},
+    ]);
+    let tabs = json!({
+        "textTabs": [{"anchorString": "/sn1/", "tabLabel": "X", "value": "one"}],
+        "radioGroupTabs": [group("G", "1", radios)],
+    });
+    let documents = vec![inline_doc(1, &bytes), inline_doc(2, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let text = rows.iter().find(|t| t.label == "X").unwrap().tab_id;
+    let radio = rows.iter().find(|t| t.value == "b").unwrap().tab_id;
+    let change = json!({"value": "two", "required": "false", "width": "77", "tabLabel": "Z"});
+    let body = json!({
+        "textTabs": [by_id(text, change)],
+        "radioGroupTabs": [group("G", "1", json!([
+            by_id(radio, json!({"selected": "true", "value": "c"})),
+        ]))],
+    });
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    assert_eq!(radio_codes(&got, 0), vec![""]);
+
+    replace_document(&e, &token, id, 2, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    let text = row_of(&rows, text).unwrap();
+    assert_eq!((text.label.as_str(), text.value.as_str()), ("Z", "two"));
+    assert_eq!(text.required, Some(false));
+    assert_eq!(text.position.unwrap().width, 77);
+    let radios: Vec<_> = rows
+        .iter()
+        .filter(|t| t.tab_type == TabKind::Radio)
+        .map(|t| (t.value.as_str(), t.props.selected))
+        .collect();
+    assert_eq!(radios.len(), 2, "{radios:?}");
+    assert!(radios.contains(&("a", Some(false))), "{radios:?}");
+    assert!(radios.contains(&("c", Some(true))), "{radios:?}");
+}
+
+/// A value the caller gives replaces the one a field gave, for good; the
+/// field's value sent back unchanged stays the field's.
+#[tokio::test]
+async fn callers_value_outlives_a_fields() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    for (sent, kept) in [("mine", "mine"), ("Ada", "Bob")] {
+        let mut tab = fixed("10", "20");
+        tab["tabLabel"] = json!("X");
+        let tabs = json!({"textTabs": [tab]});
+        let id = e
+            .create_envelope(&token, &definition("created", vec![form_x(1, "Ada")], tabs))
+            .await;
+        all_ok(&e.run_jobs().await);
+        let row = tabs_of(&e, id).await.remove(0);
+        assert_eq!(row.value, "Ada");
+        let body = json!({"textTabs": [by_id(row.tab_id, json!({"value": sent}))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(codes(&got, "textTabs"), vec![""]);
+        let body = json!({"documents": [form_x(1, "Bob")]});
+        let op = ("Documents_PutDocuments", Method::PUT);
+        let (status, got) = e
+            .on_envelope(op, id, "/documents", &token, Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        all_ok(&e.run_jobs().await);
+        assert_eq!(tabs_of(&e, id).await[0].value, kept);
+    }
+}
+
+/// The size of an `initialHere` comes from its unscaled one: an echo
+/// changes nothing, and a dimension left out stays.
+#[tokio::test]
+async fn initial_here_size_stays() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut plain = fixed("10", "20");
+    plain["width"] = json!("80");
+    plain["height"] = json!("60");
+    let mut scaled = plain.clone();
+    scaled["scaleValue"] = json!("1.5");
+    let tabs = json!({"initialHereTabs": [plain, scaled]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    let sizes = async || -> Vec<(u32, u32)> {
+        let rows = tabs_of(&e, id).await;
+        let positions = rows.iter().map(|t| t.position.unwrap());
+        positions.map(|p| (p.width, p.height)).collect()
+    };
+    assert_eq!(sizes().await, [(80, 60), (120, 90)]);
+    for _ in 0..2 {
+        let read = get_tabs(&e, &token, id, "1").await;
+        let (_, got) = put_tabs(&e, &token, id, "1", &read).await;
+        assert_eq!(codes(&got, "initialHereTabs"), vec!["", ""]);
+        assert_eq!(sizes().await, [(80, 60), (120, 90)]);
+    }
+    let ids: Vec<_> = tabs_of(&e, id).await.iter().map(|t| t.tab_id).collect();
+    for (change, expected) in [
+        (json!({"width": "90"}), [(90, 60), (135, 90)]),
+        (json!({"height": "30"}), [(90, 30), (135, 45)]),
+        (json!({"scaleValue": "2"}), [(180, 60), (180, 60)]),
+        // The width it has, beside a new scale: the width is unchanged.
+        (
+            json!({"width": "180", "scaleValue": "1"}),
+            [(90, 30), (90, 30)],
+        ),
+    ] {
+        let items: Vec<Value> = ids.iter().map(|t| by_id(t, change.clone())).collect();
+        let (_, got) = put_tabs(&e, &token, id, "1", &json!({"initialHereTabs": items})).await;
+        assert_eq!(codes(&got, "initialHereTabs"), vec!["", ""]);
+        assert_eq!(sizes().await, expected, "{change}");
+    }
+}
+
+/// A group whose anchored radios are all absent goes with them, so it is
+/// neither answered nor in the way of a new group of its name.
+#[tokio::test]
+async fn group_of_absent_radios_goes() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let absent = |text: &str| json!({"anchorString": text, "anchorIgnoreIfNotPresent": "true", "value": text});
+    let radios = json!([absent("/nope/"), absent("/nada/")]);
+    let tabs = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    assert!(tabs_of(&e, id).await.is_empty());
+    let radios = json!([radio("1", "10", "10", "a"), radio("1", "40", "10", "b")]);
+    let body = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let (_, got) = post_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "radioGroupTabs"), vec![""]);
+}
+
+/// More radios in one item than a tab may have fail the item, in `PUT` and
+/// `DELETE` as in `POST`.
+#[tokio::test]
+async fn too_many_radios_named() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let radios = json!([radio("1", "10", "10", "a")]);
+    let tabs = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    let before = tabs_of(&e, id).await;
+    for (count, code) in [(1000, NOT_HELD), (1001, BAD)] {
+        let radios: Vec<Value> = (0..count).map(|_| by_id(UNKNOWN_ID, json!({}))).collect();
+        let body = json!({"radioGroupTabs": [group("G", "1", json!(radios))]});
+        for got in [
+            put_tabs(&e, &token, id, "1", &body).await,
+            remove_tabs(&e, &token, id, "1", &body).await,
+        ] {
+            assert_eq!(got.0, StatusCode::OK);
+            // Answered on the radios, as every error of a group item.
+            assert_eq!(radio_codes(&got.1, 0), vec![code; count]);
+        }
+    }
+    assert_eq!(tabs_of(&e, id).await, before);
+}
+
+/// The matches of an anchored list may have different items: a field gives
+/// a value only when every match without one has it, else its document
+/// fails.
+#[tokio::test]
+async fn field_value_fits_every_placed_list() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let items = json!([{"text": "A", "value": "Ada"}, {"text": "B", "value": "Bob"}]);
+    let list = json!({"anchorString": "/sn1/", "tabLabel": "X", "listItems": items});
+    let documents = vec![
+        inline_doc(1, &bytes),
+        inline_doc(2, &bytes),
+        form_x(3, "Ada"),
+    ];
+    let id = e
+        .create_envelope(
+            &token,
+            &definition("created", documents, json!({"listTabs": [list]})),
+        )
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = anchored(&tabs_of(&e, id).await);
+    assert!(placed.iter().all(|t| t.value == "Ada"), "{placed:?}");
+    let second = placed.iter().find(|t| t.document_id == Some(2)).unwrap();
+    let other = json!([{"text": "B", "value": "Bob"}]);
+    let body = json!({"listTabs": [by_id(second.tab_id, json!({"listItems": other}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "listTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prep.preparation_error, Some((BAD.to_owned(), 3)));
+}
+
+/// A field taken by the new label of an anchor's second match comes back
+/// when a document change places the anchor again under its own label. A
+/// document change that frees no field keeps the caller's changes to the
+/// transformed tabs.
+#[tokio::test]
+async fn field_comes_back_from_a_second_match() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let tabs = json!({"textTabs": [{"anchorString": "/sn1/", "tabLabel": "Y"}]});
+    let documents = vec![
+        form_x(1, ""),
+        inline_doc(2, &bytes),
+        inline_doc(3, &bytes),
+        inline_doc(4, &letter_hello()),
+    ];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let of_field = made(&tabs_of(&e, id).await)[0].clone();
+    let body = json!({"textTabs": [by_id(of_field.tab_id, json!({"value": "mine"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    replace_document(&e, &token, id, 4, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    assert_eq!(row_of(&rows, of_field.tab_id).unwrap().value, "mine");
+
+    let second = anchored(&rows)
+        .into_iter()
+        .find(|t| t.document_id == Some(3))
+        .unwrap();
+    let body = json!({"textTabs": [by_id(second.tab_id, json!({"tabLabel": "X"}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "textTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    assert!(made(&tabs_of(&e, id).await).is_empty());
+    replace_document(&e, &token, id, 4, &letter_hello()).await;
+    all_ok(&e.run_jobs().await);
+    let rows = tabs_of(&e, id).await;
+    assert_eq!(made(&rows).len(), 1, "{rows:?}");
+    assert!(anchored(&rows).iter().all(|t| t.label == "Y"), "{rows:?}");
+}
+
+/// The IDs of the selected radios.
+fn chosen(tabs: &[TabRow]) -> Vec<String> {
+    tabs.iter()
+        .filter(|t| t.tab_type == TabKind::Radio && t.props.selected == Some(true))
+        .map(|t| t.tab_id.to_string())
+        .collect()
+}
+
+/// A selected radio whose anchor matches twice selects its first match
+/// only: when sent, after the send, and when a document change places a
+/// selection of the caller again; none beside a selected radio that stays.
+#[tokio::test]
+async fn anchored_radio_selects_one_match() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = || vec![inline_doc(1, &two_pages()), inline_doc(2, &letter_hello())];
+    let one = |selected: &str| {
+        json!({"radioGroupTabs": [group("G", "1", json!([
+            {"anchorString": "/sn1/", "value": "a", "selected": selected},
+        ]))]})
+    };
+    for selected in ["true", "false"] {
+        let id = e
+            .create_envelope(&token, &definition("created", documents(), one(selected)))
+            .await;
+        all_ok(&e.run_jobs().await);
+        let source = sources_of(&e, id).await[0].source_id.to_string();
+        let first = std::slice::from_ref(&source);
+        if selected == "true" {
+            assert_eq!(chosen(&tabs_of(&e, id).await), first);
+        }
+        let radio = by_id(&source, json!({"selected": "true"}));
+        let body = json!({"radioGroupTabs": [group("G", "1", json!([radio]))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(radio_codes(&got, 0), vec![""]);
+        replace_document(&e, &token, id, 2, &letter_hello()).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(anchored(&tabs_of(&e, id).await).len(), 2);
+        assert_eq!(chosen(&tabs_of(&e, id).await), first);
+
+        // Moved, it is a fixed tab that stays selected.
+        let radio = by_id(&source, json!({"xPosition": "300"}));
+        let body = json!({"radioGroupTabs": [group("G", "1", json!([radio]))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(radio_codes(&got, 0), vec![""]);
+        replace_document(&e, &token, id, 2, &letter_hello()).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(chosen(&tabs_of(&e, id).await), first);
+    }
+
+    let mut sent = later("sent", documents(), json!({}));
+    sent["recipients"]["signers"][1]["tabs"] = json!({});
+    let id = e.create_envelope(&token, &sent).await;
+    let (_, got) = post_tabs(&e, &token, id, "2", &one("true")).await;
+    assert_eq!(codes(&got, "radioGroupTabs"), vec![""]);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(anchored(&tabs).len(), 2);
+    assert_eq!(chosen(&tabs).len(), 1);
+}
+
+/// Of two items with one value, the one the caller selects stays selected,
+/// though the field had selected the other.
+#[tokio::test]
+async fn callers_item_of_a_shared_value_stays() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = |second: &str| {
+        json!([
+            {"text": "First", "value": "A"},
+            {"text": "Second", "value": "A", "selected": second},
+        ])
+    };
+    let mut list = fixed("10", "20");
+    list["tabLabel"] = json!("X");
+    list["listItems"] = items("false");
+    let tabs = json!({"listTabs": [list]});
+    let id = e
+        .create_envelope(&token, &definition("created", vec![form_x(1, "A")], tabs))
+        .await;
+    all_ok(&e.run_jobs().await);
+    let selected =
+        |tab: &TabRow| -> Vec<bool> { tab.props.list_items.iter().map(|i| i.selected).collect() };
+    let row = tabs_of(&e, id).await.remove(0);
+    assert_eq!(selected(&row), [true, false]);
+    let change = by_id(row.tab_id, json!({"listItems": items("true")}));
+    let (_, got) = put_tabs(&e, &token, id, "1", &json!({"listTabs": [change]})).await;
+    assert_eq!(codes(&got, "listTabs"), vec![""]);
+    let op = ("Documents_PutDocuments", Method::PUT);
+    let body = json!({"documents": [form_x(1, "A")]});
+    let (status, got) = e
+        .on_envelope(op, id, "/documents", &token, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    all_ok(&e.run_jobs().await);
+    assert_eq!(selected(&tabs_of(&e, id).await[0]), [false, true]);
+}
