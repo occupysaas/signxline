@@ -11,9 +11,27 @@ only the OAuth base path, the REST base path and its credentials. No code
 changes and no SDK forks are needed. signxline is not affiliated with,
 endorsed by, or derived from DocuSign, Inc.
 
+## A look at signing
+
+**This is a preview: the signing pages aren't in a release yet.** They are built
+and being reviewed. The pictures were taken with the real server, with a made-up
+contract.
+
+![A contract on the signing page, on a computer and on a phone. A box is ticked, a phone number and the date are filled in, and it is signed "Jordan Rivera".](docs/images/signing.png)
+
+Signers fill in and sign on a computer or a phone. What they have entered is
+saved, so they can go on somewhere else.
+
+<img src="docs/images/adopt-signature.png" width="600" alt="The dialog for a signature, with the choices Draw, Type and Upload. The name Jordan Rivera is typed and shown in a script font.">
+
+A signature can be drawn, typed or uploaded.
+
 ## Status
 
-Early development. Sub-project 1 (the core API server) is being built plan
+Early development. The first preview,
+[v0.1.0-rc.1](https://github.com/occupysaas/signxline/releases/tag/v0.1.0-rc.1),
+is out: it creates and sends envelopes through the API, but nobody can sign with
+it yet. Sub-project 1 (the core API server) is being built plan
 by plan:
 
 - Plan 1.0 (spikes) is complete; see `spikes/` and the
@@ -48,6 +66,8 @@ by plan:
   take the 18 tab types, anchors and `transformPdfFields`; pages, page
   images and form data can be read. Every PDF is opened in a separate worker
   process with its own limits (see "Operations notes").
+- Plans 1.5 (signing) and 1.6 (the sealed PDF and its certificate of completion)
+  are being built. Until both are in, an envelope can't be completed.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
