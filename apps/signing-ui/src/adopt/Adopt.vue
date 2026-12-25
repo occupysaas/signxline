@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import SignatureImage from "../parts/SignatureImage.vue";
 import { nextTick, ref, shallowRef } from "vue";
-import { ApiError, putSignature, signatureImage } from "../api.ts";
+import { ApiError, putSignature } from "../api.ts";
 import Modal from "../parts/Modal.vue";
 import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
@@ -78,7 +79,7 @@ async function submit() {
       ? (count === 1 ? 'ink.signature' : 'ink.signatures')
       : (count === 1 ? 'ink.initial' : 'ink.initials'), { count: String(count) }) }}</p>
     <template v-if="!editing && existing">
-      <img :src="signatureImage(existing)" :alt="t('ink.current')" />
+      <SignatureImage :id="existing" :alt="t('ink.current')" />
       <button type="button" @click="change">{{ t("ink.change") }}</button>
     </template>
     <fieldset v-else ref="editor" :disabled="saving" :inert="saving || undefined">

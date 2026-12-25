@@ -253,6 +253,15 @@ Embedded recipients get no email.
   custom header and an `Origin` equal to that of `signing.url`, whichever
   cookie is used. A missing or `null` origin is refused.
 
+Only for views with nonempty `frameAncestors`, the opening response also
+returns the session secret with `Cache-Control: no-store`. The page sends it
+as a bearer token so frames can sign without third-party cookies, fetching
+images into temporary blob URLs. The server checks the stored view and
+requires any supplied header to stand on its own. The page keeps the secret
+in `sessionStorage` by session ID until signing ends, or in memory alone
+when storage is blocked. The CSP guards against injected scripts that could
+read this secret despite the cookie's HttpOnly flag (D-0155).
+
 ### 5.4 Access code (D-0152)
 
 - Asked for before anything about the envelope is shown, the sender's name

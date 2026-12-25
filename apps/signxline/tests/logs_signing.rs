@@ -211,6 +211,19 @@ async fn the_way_in_logs_no_secret() {
         let (status, cookie, opened) = page(&http, Method::POST, sessions, "", body).await;
         assert_eq!(status, StatusCode::CREATED);
         let own = format!("{sessions}/{}", opened["id"].as_str().unwrap());
+        if kind == "view" {
+            let secret = opened["secret"].as_str().unwrap();
+            secrets.push(secret.to_owned());
+            let req = Request::get(&own)
+                .header(header::HOST, "localhost:8080")
+                .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                http.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
         let codes = format!("{own}/access-code");
         for (code, wanted) in [(wrong, StatusCode::FORBIDDEN), (code, StatusCode::OK)] {
             let answer = page(&http, Method::POST, &codes, &cookie, json!({"code": code}));

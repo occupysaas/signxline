@@ -2,7 +2,7 @@
 
 import { computed, ref } from "vue";
 
-import { ApiError, answered, getState, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
+import { ApiError, answered, fetchImage, forgetSecret, getState, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
 
 const state = ref<State>({ step: "opening" });
 const busy = ref(false);
@@ -62,6 +62,7 @@ function show(next: State) {
     if (next.redirect) next = { step: "over" };
   }
   if (terminal || next.redirect || lost.value.length) {
+    forgetSecret();
     reopening = false;
     draft.clear();
     link = undefined;
@@ -179,6 +180,30 @@ async function background<T>(call: () => Promise<T>): Promise<T | undefined> {
     }
     throw error;
   }
+}
+
+/** A plain image needs no fetch. The caller releases a framed image when replaced. */
+export function loadImage(image: HTMLImageElement, url: string) {
+  const stop = new AbortController();
+  const request = fetchImage(url, stop.signal);
+  if (!request) {
+    image.src = url;
+    return () => {};
+  }
+  let source: string | undefined;
+  void background(() => request)
+    .then(blob => {
+      if (!blob || stop.signal.aborted) return;
+      source = URL.createObjectURL(blob);
+      image.src = source;
+    })
+    .catch(() => {
+      if (!stop.signal.aborted) image.dispatchEvent(new Event("error"));
+    });
+  return () => {
+    stop.abort();
+    if (source) URL.revokeObjectURL(source);
+  };
 }
 
 async function exchange(kind: "link" | "view", token: string): Promise<State> {

@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { at, field, openApp, opened, pages, press, settle, SESSION } from "../test/server.ts";
+import { ID, refused, at, field, openApp, opened, pages, press, settle, SESSION } from "../test/server.ts";
 
 test.each([[1, 480], [2, 960], [3, 1600]])("far pages have no image and the image fits the screen at %sx", async (ratio, width) => {
   vi.stubGlobal("innerWidth", 390);
@@ -196,4 +196,34 @@ test("usable waits for the first page image and a paint", async () => {
   expect(mark).not.toHaveBeenCalledWith("usable");
   frames.shift()!(1);
   expect(mark).toHaveBeenCalledWith("usable");
+});
+
+test("a frame fetches page and signature images with its secret and releases both", async () => {
+  const create = vi.spyOn(URL, "createObjectURL").mockReturnValueOnce("blob:one").mockReturnValueOnce("blob:two");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const body = pages([field("mark", "signHere")]);
+  body.values.mark.value = { adopted: "ink" };
+  const { place, calls, run } = await openApp("/signing/view/t",
+    { body: { id: ID, secret: "frame-key", state: at("fields") } },
+    { body }, { body: "image" }, { body: "image" });
+  await settle();
+  expect(calls.slice(2).map(c => c.path).sort()).toEqual([
+    expect.stringContaining(SESSION + "/documents/7/pages/1/image?width="), SESSION + "/signatures/ink",
+  ]);
+  for (const call of calls.slice(2)) expect(call.headers.get("authorization")).toBe("Bearer frame-key");
+  expect(create).toHaveBeenCalledTimes(2);
+  expect([...place.querySelectorAll("img")].map(img => img.src).sort()).toEqual(["blob:one", "blob:two"]);
+  await run(async () => at("done"));
+  await settle();
+  expect(revoke).toHaveBeenCalledWith("blob:one");
+  expect(revoke).toHaveBeenCalledWith("blob:two");
+});
+
+test("an expired frame clears its secret even when an image is the first refusal", async () => {
+  const { state } = await openApp("/signing/view/t",
+    { body: { id: ID, secret: "frame-key", state: at("fields") } },
+    { body: pages() }, refused(401, "session_over"));
+  await settle();
+  expect(state.value.step).toBe("over");
+  expect(sessionStorage.getItem(SESSION)).toBeNull();
 });

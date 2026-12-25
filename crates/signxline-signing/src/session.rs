@@ -57,8 +57,16 @@ pub(crate) fn cookie(config: &SigningConfig, id: Uuid, secret: &Secret, framed: 
     )
 }
 
-/// The hash of the cookie's secret.
+/// An explicit credential always takes precedence, even if malformed.
 fn secret_hash(config: &SigningConfig, headers: &HeaderMap) -> Option<[u8; 32]> {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(value) = authorization.next() {
+        let (scheme, secret) = value.to_str().ok()?.split_once(' ')?;
+        return (authorization.next().is_none()
+            && scheme.eq_ignore_ascii_case("Bearer")
+            && !secret.is_empty())
+        .then(|| random::hash(secret));
+    }
     let name = cookie_name(config);
     headers
         .get_all(header::COOKIE)
@@ -78,13 +86,25 @@ pub(crate) struct Visit {
 }
 
 impl Visit {
-    /// Who comes with the request's cookie to the session `id`.
+    /// Who comes with the request's secret to the session `id`.
     pub(crate) async fn enter(
         state: &SigningState,
         headers: &HeaderMap,
         id: Uuid,
     ) -> Result<Visit, SigningError> {
         let secret = secret_hash(&state.config, headers).ok_or(SigningError::NoCookie)?;
+        // Check before resume can renew the session.
+        if headers.contains_key(header::AUTHORIZATION)
+            && state
+                .api
+                .store
+                .session_frame_ancestors(id)
+                .await
+                .map_err(fault)?
+                .is_empty()
+        {
+            return Err(SigningError::NoCookie);
+        }
         let writer = entry::resume(&state.api, id, secret).await?;
         Visit::of(state, writer, headers).await
     }

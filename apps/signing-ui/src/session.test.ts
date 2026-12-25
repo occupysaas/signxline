@@ -206,3 +206,32 @@ test("a late answer that ends the signing needs no other", async () => {
   expect(calls).toHaveLength(2);
   expect(state.value.step).toBe("declined");
 });
+
+const framed = { body: { id: ID, secret: "frame-key", state: at("overview") } };
+
+test("a frame reloads with its own secret and forgets it on timeout", async () => {
+  const first = await begin("/signing/view/t", framed);
+  expect(first.calls[0].headers.has("authorization")).toBe(false);
+  expect(sessionStorage.getItem(SESSION)).toBe("frame-key");
+  expect(JSON.stringify([location.href, history.state, first.state.value])).not.toContain("frame-key");
+  const reload = await begin(location.pathname, { body: at("overview") }, refused(401, "session_over"));
+  await reload.run(reload.api.goOn);
+  expect(reload.calls.map(call => call.headers.get("authorization"))).toEqual(["Bearer frame-key", "Bearer frame-key"]);
+  expect(sessionStorage.getItem(SESSION)).toBeNull();
+});
+
+test("a frame can sign when storage throws", async () => {
+  const blocked = () => { throw new Error(); };
+  vi.stubGlobal("sessionStorage", { getItem: blocked, setItem: blocked, removeItem: blocked });
+  const { run, api, calls, state } = await begin("/signing/view/t", framed, { body: at("done") });
+  await run(api.goOn);
+  expect(calls[1].headers.get("authorization")).toBe("Bearer frame-key");
+  expect(state.value.step).toBe("done");
+});
+
+test.each(["done", "declined", "voided", "locked"] as const)("a frame clears its secret on %s and return", async step => {
+  const { run, api } = await begin("/signing/view/t", framed, { body: at(step, { redirect: BACK + step }) });
+  expect(sessionStorage.getItem(SESSION)).toBe("frame-key");
+  await run(api.goOn);
+  expect(sessionStorage.getItem(SESSION)).toBeNull();
+});

@@ -92,6 +92,53 @@ async fn cookie_is_limited_to_its_session() {
     assert!(framed.cookie.starts_with(&format!("{COOKIE}=")));
     assert_eq!(attributes(&framed.opened), given(&none));
     assert_eq!(s.look(&framed).await.status, StatusCode::OK);
+    let secret = framed.cookie.split_once('=').unwrap().1;
+    assert_eq!(framed.opened.headers[header::CACHE_CONTROL], "no-store");
+    assert!(framed.opened.body["secret"] == secret);
+    let get = |id: &str, auth: &str, cookie: &str| {
+        let req = Request::get(path(id))
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, auth)
+            .header(header::COOKIE, cookie);
+        s.request(req.body(Body::empty()).unwrap())
+    };
+    let auth = format!("Bearer {secret}");
+    for plain in [&by_link, &by_view] {
+        assert!(plain.opened.body.get("secret").is_none());
+        let own = format!("Bearer {}", plain.cookie.split_once('=').unwrap().1);
+        let answer = get(&plain.id, &own, &plain.cookie).await;
+        assert_eq!(answer.body, json!({"error":"no_cookie"}));
+    }
+    for bad in ["Bearer wrong", "Basic wrong", ""] {
+        let answer = get(&framed.id, bad, &framed.cookie).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert!(answer.body.get("redirect").is_none());
+    }
+    let other = s.sent(vec![signer(1, 1)]).await;
+    let view = s.view(other, &["https://app.example"]).await;
+    let second = s.enter("view", &view).await;
+    assert_eq!(
+        get(&second.id, &auth, &second.cookie).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let second_auth = format!("Bearer {}", second.cookie.split_once('=').unwrap().1);
+    let over = json!({"error":"session_over","redirect":format!("{BACK}session_timeout")});
+    // Only the first session stays active until the absolute limit.
+    for tick in 0..48 {
+        if tick == 2 {
+            assert_eq!(get(&second.id, &second_auth, "").await.body, over);
+        }
+        let answer = get(&framed.id, &auth, "").await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(answer.body.get("secret").is_none());
+        assert!(
+            !answer
+                .headers
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        s.advance(Duration::minutes(15));
+    }
+    assert_eq!(get(&framed.id, &auth, "").await.body, over);
 }
 
 /// Without TLS a browser takes neither the prefix nor `Secure`.
@@ -187,7 +234,7 @@ async fn foreign_origin_and_missing_header_are_refused() {
         (&[URL], None),
         (&[URL], Some("0")),
     ];
-    for browser in [&by_link, &framed] {
+    for (browser, bearer) in [(&by_link, false), (&framed, false), (&framed, true)] {
         for (method, path) in changing(&browser.id) {
             for (origins, marker) in cases {
                 let mut req = Request::builder()
@@ -196,6 +243,12 @@ async fn foreign_origin_and_missing_header_are_refused() {
                     .header(header::HOST, HOST)
                     .header(header::COOKIE, &browser.cookie)
                     .header(header::CONTENT_TYPE, "application/json");
+                if bearer {
+                    req = req.header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", browser.cookie.split_once('=').unwrap().1),
+                    );
+                }
                 for origin in *origins {
                     req = req.header(header::ORIGIN, *origin);
                 }
