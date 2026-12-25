@@ -178,6 +178,11 @@ fn script_texts() -> Vec<(&'static str, String)> {
     vec![
         // Reads nothing and stays.
         ("sleeper", fake(STAY.to_owned())),
+        // Reads the request, says so in a file beside the script, and stays.
+        (
+            "reader",
+            fake(format!("/bin/cat > /dev/null\n: > \"$0.read\"\n{STAY}")),
+        ),
         // A `J` header one byte over `JSON_CAP`, and no body.
         (
             "over_json",
@@ -1520,12 +1525,15 @@ async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
         send_workers: 1,
         ..fake_config()
     };
-    let pool = pool_over(config, WorkerExe::given(script("sleeper")));
+    let pool = pool_over(config, WorkerExe::given(script("reader")));
     let pids = spawns(&pool);
     let mut request = Box::pin(pool.run(fake_request(vec![Call::Open])));
     let started = Instant::now();
-    while pids.lock().unwrap().is_empty() {
-        assert!(started.elapsed() <= HANG, "no child was started");
+    // A child that read the request is the request's own: the spawner has
+    // handed it over.
+    let read = scripts().join("reader.read");
+    while !read.exists() {
+        assert!(started.elapsed() <= HANG, "no child read the request");
         let polled = tokio::time::timeout(Duration::from_millis(50), &mut request).await;
         assert!(polled.is_err(), "{polled:?}");
     }
