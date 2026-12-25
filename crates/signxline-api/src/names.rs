@@ -196,8 +196,9 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
                 name_next = true;
             }
             b'[' => {
-                // With its first item.
-                values += 2;
+                // With its first item, if it has one.
+                let first = bytes[at + 1..].iter().find(|b| !is_space(b));
+                values += 1 + usize::from(first != Some(&b']'));
                 if values > MAX_VALUES || open.len() == MAX_LEVELS {
                     return Err(out.refused(at + 1));
                 }
@@ -1266,7 +1267,7 @@ mod tests {
         for (before, item, counts, after) in [
             // The body is a value and an object, and has a name with a list.
             (r#"{"x":["#, "1,", 1, "1]}"),
-            (r#"{"x":["#, "[],", 3, "1]}"),
+            (r#"{"x":["#, "[],", 2, "1]}"),
             (r#"{"recipients":{"signers":["#, "{},", 2, "{}]}}"),
             (r#"{"x":["#, r#"{"a":1},"#, 4, "1]}"),
             // Repeats count too, though each is dropped.
@@ -1295,6 +1296,54 @@ mod tests {
             crate::fields::check_fields(body.as_bytes()),
             Err(crate::error::ApiError::InvalidRequestBody { path: None })
         );
+    }
+
+    /// The body at the limit is accepted, and the one with one more is not.
+    /// Reading ends at what is one too many.
+    #[test]
+    fn values_have_an_exact_limit() {
+        // What comes before the first item with how much it counts, and an item
+        // with how much it counts. What is left up to the limit are single values.
+        for (before, counted, item, counts) in [
+            // The body is a value and an object. A list is one more, and so is
+            // the name before it.
+            (r#"{"x":["#, 5, "1", 1),
+            (r#"{"x":["#, 5, "{}", 2),
+            (r#"{"x":["#, 5, "[]", 2),
+            (r#"{"x":["#, 5, "[ \n]", 2),
+            (r#"{"x":["#, 5, "[1]", 3),
+            (r#"{"x":["#, 5, "[[]]", 4),
+            (r#"{"x":["#, 5, r#"{"a":[]}"#, 5),
+        ] {
+            let room = MAX_VALUES - counted;
+            let items = vec![item; room / counts].into_iter();
+            let mut items: Vec<_> = items.chain(vec!["1"; room % counts]).collect();
+            let body = |items: &[&str]| format!("{before}{}]}}", items.join(","));
+            assert!(read(&body(&items)).is_some(), "{item}");
+            items.push("1");
+            let body = body(&items);
+            assert_eq!(refused(&body), body.len() - "1]}".len(), "{item}");
+        }
+        // Names, each with its value: an even number, as the limit is.
+        let names = |count: usize| {
+            let names: Vec<_> = (0..count).map(|i| format!(r#""{i}":1"#)).collect();
+            format!("{{{}}}", names.join(","))
+        };
+        let most = (MAX_VALUES - 2) / 2;
+        assert!(read(&names(most)).is_some());
+        let body = names(most + 1);
+        assert_eq!(refused(&body), body.len() - ":1}".len());
+        // An empty list as the last value, with nothing left for an item.
+        let last = |list: &str| {
+            let body = names(most - 1);
+            format!(r#"{},"x":{list}}}"#, &body[..body.len() - 1])
+        };
+        assert!(read(&last("1")).is_some());
+        assert!(read(&last("[]")).is_none());
+        let last = |list: &str| last(list).replacen(r#""0":1,"#, "", 1);
+        assert!(read(&last("[]")).is_some());
+        assert!(read(&last("[1]")).is_some());
+        assert!(read(&last("[1,1]")).is_none());
     }
 
     /// An envelope with as much as DocuSign's limits let it have (100
