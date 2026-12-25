@@ -1942,10 +1942,122 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Source:** Plan 1.5 design §4.4 (2026-12-23).
 - **Decision:** After the last signer or certified delivery finishes,
   `all_acted()` is true. The envelope stays `delivered`. It cannot be
-  voided or moved to the recycle bin then. Plan 1.6 will call `Finalize`
+  voided or moved to the recycle bin then. Plan 1.6 calls `Finalize`
   after sealing. This completes the envelope and its carbon copies.
 - **Rationale:** Clients and Connect must not see a completed envelope
   before the sealed document exists.
+
+## D-0160: The working PDF
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** Annotations can cover later signatures.
+- **Decision:** At send, refuse signed PDFs, ambiguous content and visible
+  fields without usable appearances. Draw visible annotations and simplify
+  borders. Keep safe links, remove active content, embedded files, default
+  colour overrides and conformance claims. Use this working copy for anchors,
+  page images and completion.
+- **Rationale:** Signers see the pages that receive their values. Colours can
+  differ from the upload.
+
+## D-0161: Drawing values
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** A later answer could hide an earlier one.
+- **Decision:** Keep each value inside its area. Without a height use one line.
+  Wrap where allowed, shrink to six points and refuse text that still fails or
+  lacks a glyph. Save lines, fonts and the date at finish using the account
+  format and zone. Draw the adopted image in proportion, list text and formatted
+  numbers.
+  A field that reaches past the end of its page moves back onto it, for the
+  signer as in the file. Its position in the API stays as sent.
+- **Rationale:** The printed answer must survive changes to fonts and account
+  settings. A signature cut off at the
+  edge, or a refusal of the whole envelope, would be worse than a field that
+  moved a little.
+
+## D-0162: The combined file
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** The public download option makes the certificate optional.
+- **Decision:** Combine in document order. Append the certificate only for
+  `certificate=true`. Reuse a single sealed document for the default. Keep page
+  geometry, links, bookmarks and default layers. Drop alternative layer views,
+  page labels, tags and output intents from the merge.
+- **Rationale:** Each combination needs its own seal. Appending pages afterwards
+  would change the signed bytes.
+
+## D-0163: The PDF seal
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** The server holds the signing key.
+- **Decision:** Seal each output once with detached SHA-256 PAdES B-B. Require
+  B-T when a timestamp authority is configured. Compare two workers’ signature
+  offsets and check the byte ranges and empty space before signing. Double
+  insufficient space up to 128 KiB.
+- **Rationale:** The seal attests to server output. It cannot identify a human
+  signer or withstand compromise of both workers.
+
+## D-0164: Trust and revocation
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** A validator needs current revocation evidence even for a new
+  account.
+- **Decision:** Use an instance authority and per-account P-256 keys by default.
+  Allow an operator identity for all accounts. Replace the list on issuance,
+  revocation and weekly. Under the authority lock keep its time at least the
+  latest applicable certificate start and previous list time. Allow revocation
+  during clock errors. After correcting the clock use `keys reset-crl` to
+  discard the old time and retain revocations.
+- **Rationale:** DSS can reject an earlier list and pyHanko a future one. Start
+  certificates an hour early and normally date lists five minutes back.
+
+## D-0165: The audit hash
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** A file cannot contain its own final digest.
+- **Decision:** Project `completed` and put its audit hash in the PDFs. Check
+  the version, key and audit head before committing that event followed by
+  `files_sealed` with the output hashes. Discard stale work.
+- **Rationale:** The certificate covers events through completion. Subsequent
+  downloads extend the trail.
+
+## D-0166: The certificate of completion
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** We control the certificate layout and cannot guarantee
+  conformance of uploaded pages.
+- **Decision:** Use an original tagged English certificate with UTC times,
+  document hashes, omitted attachments, recipient evidence and audit hash. For
+  embedded signing report the last `view_created` statement recorded at or
+  before that signer finished. Require
+  PDF/A-2b for the sealed certificate alone. Record other verdicts without
+  claiming conformance.
+- **Rationale:** The recipient record cannot distinguish which of several views
+  was used. Wording awaits maintainer review.
+
+## D-0167: Document downloads
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** Callers may request files before completion or after void or
+  decline.
+- **Decision:** Return originals by number and unsealed collections until
+  completed. Then serve stored sealed PDFs and audit downloads. Archive contains
+  documents and certificate with unique safe names, without a JSON summary.
+  List the completed certificate as `summary`. Refuse portfolio and encryption.
+- **Rationale:** A preview cannot attest to completion. The ZIP holds the same
+  PDFs available separately.
+
+## D-0168: Access after signing
+
+- **Status:** Implemented in Plan 1.6.
+- **Context:** Mail scanners may follow links.
+- **Decision:** Mail the sender and non-embedded recipients links without
+  attachments. Require a tap for a 20-minute download session and recheck access
+  codes before revealing details. Links last 90 days and end on address change.
+  Email signers can also get their own copy at finish, marked in progress while
+  unsigned.
+- **Rationale:** The app handles embedded delivery. Opening a mail link alone
+  grants no file access.
 
 ## D-0170: Connect events are effects of the state machine
 

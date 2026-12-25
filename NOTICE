@@ -489,3 +489,17 @@ Third-party material
    DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
    FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
    OTHER DEALINGS IN THE FONT SOFTWARE.
+
+14. Completion and evidence
+
+   The server uses krilla and skrifa for PDF and font handling, harfrust
+   for shaping, unicode-bidi and unicode-segmentation for layout, and
+   flate2, hayro-ccitt, weezl, png and quick-xml for document processing
+   (MIT option). ICU4X icu_properties uses the Unicode-3.0 licence.
+
+   The seal uses RustCrypto cms, const-oid, der, spki, x509-cert, p256
+   and p384, and p12-keystore (MIT or Apache-2.0).
+
+   Jiff and jiff-tzdb (MIT option) provide time zone support. The latter
+   bundles IANA Time Zone Database 2026f as TZif data.
+   https://www.iana.org/time-zones

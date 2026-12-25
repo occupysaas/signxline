@@ -507,42 +507,37 @@ trigger. `GET audit_events` returns events in the documented shape.
 
 ## 10. Completion and evidence
 
-When the last required recipient completes, a `complete_envelope` job:
+At send the PDF worker flattens visible fields and annotations and removes
+active content and embedded files. It refuses signed or ambiguous input.
+The signing page uses this working copy. Finish saves the layout, fonts
+and date in the account time zone (D-0160, D-0161).
 
-1. **Flattens** each document: tab values, adopted signature and initial
-   images, the dates, and optional envelope-ID stamps are drawn as page
-   content. AcroForm fields and active content are removed. Output is
-   PDF/A-2b where the input allows; otherwise a plain PDF, with the reason
-   logged.
-2. **Generates the certificate of completion** with krilla. It's an
-   original layout containing:
-   - envelope ID, subject, sender, status and timestamps
-   - each document's name, page count and SHA-256
-   - per recipient: name, email, the authentication used (none or
-     access code), IP addresses, user agent, the signature image,
-     disclosure acceptance, and timestamps (sent, viewed, signed)
-   - the final audit hash
-3. **Seals:**
-   - Each flattened document, the combined PDF and the certificate get a
-     PAdES B-B signature from the account's seal key. That is a CMS
-     SignedData with `signing-certificate-v2`, a SHA-256 digest and a
-     ByteRange covering the whole file.
-   - The signature is B-T when `seal.tsa_url` is configured (an RFC 3161
-     timestamp on the signature).
-   - The seal certificate is generated per instance by default (ECDSA
-     P-256, a self-signed "signxline instance CA" issuing a per-account
-     seal certificate). Operators can configure their own PKCS#12 or PEM with an ECDSA P-256 or P-384 key; RSA seal keys are deferred, see D-0009 (revised after Plan 1.0 review).
-4. **Stores** the sealed outputs. `combined` is the documents in order
-   followed by the certificate, sealed as one file. `archive` is a ZIP of
-   the sealed documents, the certificate and a JSON summary.
-   `certificate` returns the certificate PDF alone.
-5. Moves the envelope to `completed`, sends the completion emails to
-   every recipient and CC, with a link to download, not an attachment by
-   default, and enqueues Connect.
+After the last required signature the completion job:
 
-If completion fails, the job retries with backoff and keeps the envelope
-in `delivered` with an internal "completing" flag. After 10 failures it
-alerts through the log and metrics. Completion is idempotent.
+1. Checks the audit chain and projects the `completed` event. Its hash goes
+   into the files. The worker draws saved answers and adopted images.
+2. Seals each document. The server signs only after a fresh worker checks
+   the output and both agree on the signature space. The seal is PAdES B-B,
+   or B-T with a configured RFC 3161 authority. Timestamp failure stops the
+   attempt. An instance authority certifies per-account P-256 keys by
+   default. Operators can supply a P-256 or P-384 identity for all accounts
+   (D-0163, D-0164).
+3. Builds and seals a tagged English certificate with envelope, sender,
+   document hashes, recipient evidence and audit hash. Only the certificate
+   claims PDF/A-2b. The last embedded view statement at or before finish
+   may differ from the one used to sign (D-0166).
+4. Makes sealed combinations in document order, with and without the
+   certificate. `combined` excludes it unless `certificate=true`. One
+   document doubles as its own default combination. `archive` packages
+   individual PDFs and certificate without a JSON summary (D-0162, D-0167).
+5. Rechecks the envelope version, audit head and key. Commits file records,
+   `completed`, then `files_sealed` with file digests, and queues mail and
+   Connect delivery together. The sender and email recipients get links.
+   The embedding app handles its own recipients (D-0165, D-0168).
+
+Until this succeeds the envelope stays `delivered`. After ten failed
+attempts the worker reports exhaustion. An hourly job rescues unfinished
+envelopes.
 
 ## 11. Connect
 
