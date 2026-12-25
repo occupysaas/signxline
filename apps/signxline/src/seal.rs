@@ -13,7 +13,9 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use signxline_core::{AccountId, SealAuthorityId, SealKeyId};
 use signxline_oauth::SystemClock;
-use signxline_seal::{Keys, KeysError, Reset, SealError, SealIdentity, Sealer, Tsa};
+use signxline_seal::{
+    Keys, KeysError, Reset, Rotation, SealError, SealIdentity, Sealer, Tsa, TsaError,
+};
 use signxline_store::{Job, SealAuthority};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -126,9 +128,10 @@ fn tsa(config: &SealConfig) -> Result<Option<Tsa>, ConfigError> {
     if roots.is_empty() {
         return Err(bad("it has no certificate"));
     }
-    Tsa::new(url, roots)
-        .map(Some)
-        .map_err(|e| invalid("tsa_url", e))
+    Tsa::new(url, roots).map(Some).map_err(|e| match e {
+        TsaError::BadRoot(_) => bad(&e.to_string()),
+        _ => invalid("tsa_url", e),
+    })
 }
 
 /// The operator's own certificate, checked against `now`.
@@ -309,20 +312,34 @@ pub async fn rotate(
         Some(id) => keys.revoke_key(account, id, !own).await?,
         None => keys.rotate(account, revoke).await?,
     };
-    let mut out = Output::default();
+    let mut out = outcome(account, revoke, done)?;
     if own {
-        out.notes.push("Only the internal key is affected. The operator certificate remains active. Contact its issuer to revoke it.".into());
+        let note = "only the internal key is affected; the operator certificate remains active, \
+                    and its issuer revokes it";
+        out.notes.insert(0, note.into());
     }
-    if let Some(serial) = &done.revoked {
-        let serial: String = serial.iter().map(|b| format!("{b:02x}")).collect();
-        out.notes.push(format!(
-            "revoked the certificate {serial}\n{AFTER_REVOCATION}"
-        ));
-    } else if target.is_some() {
-        out.notes.push("the key was already revoked".into());
-    } else if revoke {
-        out.notes
-            .push("the account has no seal key in use, so nothing was revoked".into());
+    Ok(out)
+}
+
+/// What to say about `done`, which `keys rotate seal` did for `account`.
+fn outcome(account: AccountId, revoke: bool, done: Rotation) -> anyhow::Result<Output> {
+    let mut out = Output::default();
+    match (&done.revoked, done.old) {
+        (Some(serial), Some(old)) => out.notes.push(format!(
+            "revoked the key {old}, whose certificate has the serial number {}\n{AFTER_REVOCATION}",
+            hex(serial)
+        )),
+        (None, Some(old)) if revoke => out.notes.push(format!(
+            "the key {old} was already revoked, so nothing changed"
+        )),
+        (_, None) if revoke => out
+            .notes
+            .push("the account has no seal key in use, so nothing was revoked".into()),
+        (_, Some(old)) if done.new.is_ok() => out.notes.push(format!(
+            "replaced the key {old}; the files sealed with it stay good. If it has leaked, run \
+             \"signxline keys rotate seal --account {account} --revoke --key {old}\""
+        )),
+        _ => {}
     }
     if let Some(clock) = done.clock {
         out.notes.push(format!(
@@ -343,6 +360,46 @@ pub async fn rotate(
         }
         Err(e) => return Err(e.into()),
     }
+    Ok(out)
+}
+
+fn hex(serial: &[u8]) -> String {
+    serial.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `keys list seal`: one line for each key that signxline made for the account.
+pub async fn list(app: &App, account: AccountId) -> anyhow::Result<Output> {
+    let mut out = Output::default();
+    let config = &app.config.seal;
+    if config.certificate_file.is_some() || config.pkcs12_file.is_some() {
+        let note = "all accounts use the operator certificate of the seal section; these are the \
+                    keys that signxline made itself";
+        out.notes.push(note.into());
+    }
+    let keys = keys(app, None)?.list(account).await?;
+    if keys.is_empty() {
+        out.notes.push("the account has no seal key yet".into());
+        return Ok(out);
+    }
+    let mut lines = vec![format!(
+        "{:36}  {:32}  {:20}  {:20}  STATE",
+        "KEY", "CERTIFICATE SERIAL NUMBER", "VALID FROM", "VALID UNTIL"
+    )];
+    for key in keys {
+        let state = match (key.revoked_at, key.replaced_at) {
+            (Some(at), _) => format!("revoked {}", at.format(&Rfc3339)?),
+            (None, Some(at)) => format!("replaced {}", at.format(&Rfc3339)?),
+            (None, None) => "in use".to_owned(),
+        };
+        lines.push(format!(
+            "{}  {:32}  {:20}  {:20}  {state}",
+            key.id,
+            hex(&key.serial),
+            key.not_before.format(&Rfc3339)?,
+            key.not_after.format(&Rfc3339)?,
+        ));
+    }
+    out.result = lines.join("\n");
     Ok(out)
 }
 
@@ -391,4 +448,41 @@ pub async fn reset_crl(app: &App) -> anyhow::Result<String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_rotation_says() {
+        let account = AccountId::new();
+        let (old, new) = (SealKeyId::new(), SealKeyId::new());
+        let say = |revoke, old, revoked: Option<Vec<u8>>, new| {
+            let done = Rotation {
+                old,
+                revoked,
+                clock: None,
+                new: Ok(new),
+            };
+            outcome(account, revoke, done).unwrap()
+        };
+        let first = say(false, None, None, Some(new));
+        assert_eq!((first.result, first.notes.len()), (new.to_string(), 0));
+        let replaced = say(false, Some(old), None, Some(new)).notes.join("\n");
+        let command = format!("--account {account} --revoke --key {old}");
+        assert!(replaced.contains(&command), "{replaced}");
+        let revoked = say(true, Some(old), Some(vec![0x4f, 1]), Some(new));
+        let revoked = revoked.notes.join("\n");
+        assert!(revoked.contains(&format!("revoked the key {old}")) && revoked.contains("4f01"));
+        // Another command was faster: there was a key.
+        let late = say(true, Some(old), None, None).notes.join("\n");
+        let already = format!("the key {old} was already revoked");
+        assert!(
+            late.contains(&already) && !late.contains("no seal key"),
+            "{late}"
+        );
+        let none = say(true, None, None, Some(new)).notes.join("\n");
+        assert!(none.contains("no seal key in use"), "{none}");
+    }
 }

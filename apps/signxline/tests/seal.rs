@@ -258,6 +258,10 @@ fn serve_refuses_a_seal_that_cannot_work() {
             "seal.tsa_ca_file",
         ),
         (
+            format!("  tsa_url: http://tsa.example.test\n  tsa_ca_file: {good_file}\n"),
+            "can't be used as a root",
+        ),
+        (
             format!("  tsa_ca_file: {good_file}\n"),
             "seal.tsa_url is not set",
         ),
@@ -324,10 +328,22 @@ fn the_commands_for_seal_keys() {
     let (retired, err) = good(&rotate);
     assert!(err.contains("nothing was revoked"), "{err}");
     let (first, err) = good(&rotate[..5]);
-    assert_eq!(err, "");
+    assert!(
+        err.contains(&format!("replaced the key {retired}")),
+        "{err}"
+    );
+    assert!(err.contains("--revoke --key"), "{err}");
+    let list_keys = ["keys", "list", "seal", "--account", &account];
+    let (out, _) = good(&list_keys);
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with(&retired) && line.contains("replaced ")),
+        "{out}"
+    );
     let (second, err) = good(&rotate);
     assert_ne!(first, second);
-    for part in ["revoked the certificate", "no longer pass", "timestamp"] {
+    let which = format!("revoked the key {first}");
+    for part in [which.as_str(), "no longer pass", "timestamp"] {
         assert!(err.contains(part), "{err}");
     }
     let list = CertificateList::from_pem(good(&["keys", "export-crl"]).0).unwrap();
@@ -373,11 +389,40 @@ fn the_commands_for_seal_keys() {
         &retired,
     ];
     let (out, notes) = good(&older);
-    assert!(out.is_empty() && notes.contains("revoked the certificate"));
+    assert!(out.is_empty() && notes.contains(&format!("revoked the key {retired}")));
     assert!(good(&older).1.contains("already revoked"));
     let list = CertificateList::from_pem(good(&["keys", "export-crl"]).0).unwrap();
     assert_eq!(list.tbs_cert_list.revoked_certificates.unwrap().len(), 2);
+
+    let list = |account: &str| run(&["keys", "list", "seal", "--account", account]);
+    let (code, out, err) = list(&account);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    let states = [
+        (&retired, "revoked 2"),
+        (&first, "revoked 2"),
+        (&second, "in use"),
+    ];
+    // Keys issued in the same second may appear in either order.
+    let row = |id: &str| lines.iter().find(|line| line.starts_with(id)).unwrap();
+    for (id, state) in states {
+        assert!(row(id).contains(state), "{out}");
+    }
+    // The serial number is that of the revocation list, in hexadecimal digits.
+    for entry in &revoked {
+        let serial = entry.serial_number.as_bytes();
+        let serial: String = serial.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(row(&first).contains(&serial), "{out}");
+    }
+    let (_, out, err) = list(&good(&["account", "create", "--name", "B"]).0);
+    assert_eq!(out, "");
+    assert!(err.contains("no seal key yet"), "{err}");
+
     let nobody = AccountId::new().to_string();
+    let (code, _, err) = list(&nobody);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("there is no account"), "{err}");
     let (code, _, err) = run(&["keys", "rotate", "seal", "--account", &nobody]);
     assert_eq!(code, Some(1));
     assert!(err.contains("there is no account"), "{err}");

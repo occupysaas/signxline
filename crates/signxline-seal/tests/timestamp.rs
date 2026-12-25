@@ -238,3 +238,42 @@ fn debug_shows_no_password() {
     assert!(shown.contains("tsa.example.test"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+/// A root that no timestamp could chain to is an error at the start, not at each timestamp.
+#[test]
+fn a_root_that_cannot_be_used_is_refused() {
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, KeyPair};
+    use x509_cert::Certificate;
+    let url: url::Url = "http://tsa.example.test".parse().unwrap();
+    let make = |name: &str, ca: bool, unknown: bool| {
+        let mut p = CertificateParams::default();
+        p.distinguished_name.push(DnType::CommonName, name);
+        if ca {
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        }
+        if unknown {
+            let mut e =
+                CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 32473, 1], vec![5, 0]);
+            e.set_criticality(true);
+            p.custom_extensions = vec![e];
+        }
+        let made = p.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        Certificate::from_der(made.der()).unwrap()
+    };
+    let good = make("good", true, false);
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let unsupported = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = params.self_signed(&unsupported).unwrap();
+    let root = Certificate::from_der(cert.der()).unwrap();
+    assert!(matches!(
+        Tsa::new(url.clone(), vec![root]),
+        Err(TsaError::BadRoot(_))
+    ));
+    Tsa::new(url.clone(), vec![good.clone()]).unwrap();
+    for (name, ca, unknown) in [("leaf", false, false), ("unknown", true, true)] {
+        let roots = vec![good.clone(), make(name, ca, unknown)];
+        let error = Tsa::new(url.clone(), roots).unwrap_err();
+        assert_eq!(error, TsaError::BadRoot(format!("CN={name}")));
+    }
+}

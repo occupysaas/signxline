@@ -47,7 +47,7 @@ impl Db {
             Some((base, name)) => {
                 run(base, &format!("CREATE SCHEMA {name}")).await;
                 let sep = if base.contains('?') { '&' } else { '?' };
-                format!("{base}{sep}options=-c%20search_path%3D{name}")
+                format!("{base}{sep}application_name={name}&options=-c%20search_path%3D{name}")
             }
             None => format!("sqlite://{}?mode=rwc", dir.path().join("db").display()),
         };
@@ -79,6 +79,28 @@ impl Db {
                 .execute(&pool)
                 .await
                 .unwrap();
+        }
+    }
+
+    /// Waits until `other`, which another connection to this database runs, waits for a lock.
+    /// On SQLite there is nothing to see: a transaction under way keeps out every other one
+    /// from its start.
+    async fn waits_for_a_lock<T>(&self, other: &tokio::task::JoinHandle<T>) {
+        let Some((base, name)) = &self.schema else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(base).await.unwrap();
+        let waiting = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE application_name = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(name)
+            .fetch_one(&pool)
+        };
+        while !waiting().await.unwrap() {
+            assert!(!other.is_finished(), "it didn't wait for a lock");
+            tokio::task::yield_now().await;
         }
     }
 
@@ -556,23 +578,18 @@ async fn a_list_waits_for_the_lock() {
             let mut tx = db.store.begin().await.unwrap();
             tx.lock_seal_authority(authority.id).await.unwrap();
             assert!(tx.revoke_seal_key(key.id, start()).await.unwrap());
-            let mut other = std::pin::pin!(async move {
+            let other = tokio::spawn(async move {
                 match what {
                     "renewal" => assert!(server.renew_lists().await.unwrap()),
                     "reset" => drop(server.reset_lists().await.unwrap()),
                     _ => drop(server.current(second).await.unwrap()),
                 }
             });
-            // Start the operation while the first transaction holds the lock.
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(other.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
+            db.waits_for_a_lock(&other).await;
             let list = authority.crl.unwrap();
             tx.put_seal_crl(authority.id, 2, &list).await.unwrap();
             tx.commit().await.unwrap();
-            other.await;
+            other.await.unwrap();
             let after = db.authority().await;
             assert_eq!(after.crl_number, 3, "{what}");
             assert_eq!(revoked(&after), [key.serial], "{what}");
@@ -1047,6 +1064,61 @@ async fn final_check_excludes_revocation_until_commit() {
         }
         db.keys.revoke_key(db.account, key.id, false).await.unwrap();
         assert!(!db.still_good(&identity).await);
+    })
+    .await;
+}
+
+/// Two commands at once: the second finds the key revoked, and names it.
+#[tokio::test]
+async fn the_second_of_two_revocations_names_the_key() {
+    on_each(async |db| {
+        if db.schema.is_none() {
+            // The second command would start after the first and see no key in use.
+            return;
+        }
+        db.current().await.unwrap();
+        let (authority, key) = (db.authority().await, db.key().await);
+        let server = db.server(start()).await;
+        let account = db.account;
+        let mut tx = db.store.begin().await.unwrap();
+        tx.lock_seal_authority(authority.id).await.unwrap();
+        let second = tokio::spawn(async move { server.rotate(account, true).await.unwrap() });
+        db.waits_for_a_lock(&second).await;
+        assert!(tx.revoke_seal_key(key.id, start()).await.unwrap());
+        tx.commit().await.unwrap();
+        let second = second.await.unwrap();
+        assert_eq!((second.old, second.revoked), (Some(key.id), None));
+        assert_eq!(second.new.unwrap(), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_accounts_keys_are_listed_oldest_first() {
+    on_each(async |db| {
+        assert_eq!(db.keys.list(db.account).await.unwrap(), []);
+        db.current().await.unwrap();
+        let first = db.key().await;
+        db.at(Duration::HOUR);
+        let done = db.keys.rotate(db.account, false).await.unwrap();
+        assert_eq!((done.old, done.revoked), (Some(first.id), None));
+        let second = db.key().await;
+        assert_eq!(done.new.unwrap(), Some(second.id));
+        db.at(Duration::HOUR * 2);
+        let done = db.keys.rotate(db.account, true).await.unwrap();
+        assert_eq!(done.old, Some(second.id));
+        let third = db.key().await;
+        db.keys.current(db.add_account().await).await.unwrap();
+
+        let all = db.keys.list(db.account).await.unwrap();
+        let ids: Vec<_> = all.iter().map(|k| k.id).collect();
+        assert_eq!(ids, [first.id, second.id, third.id]);
+        let states: Vec<_> = all.iter().map(|k| (k.replaced_at, k.revoked_at)).collect();
+        let (one, two) = (start() + Duration::HOUR, start() + Duration::HOUR * 2);
+        let want = [(Some(one), None), (Some(two), Some(two)), (None, None)];
+        assert_eq!(states, want);
+        let nobody = db.keys.list(AccountId::new()).await;
+        assert!(matches!(nobody, Err(KeysError::NoAccount(_))));
     })
     .await;
 }

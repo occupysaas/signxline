@@ -207,7 +207,9 @@ async fn run(
     crate::config::check_api(&app.config.api)?;
     crate::config::check_connect(&app.config.connect)?;
     app.fonts()?;
-    app.seal()?.keys.warn_of_expiry();
+    let seal = app.seal()?;
+    seal.keys.log_operator();
+    seal.keys.warn_of_expiry();
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         converter(&app.config.convert)?;

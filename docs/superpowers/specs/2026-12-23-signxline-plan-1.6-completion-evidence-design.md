@@ -324,6 +324,16 @@ certificate says so.
   a list, but no list shows the revoked certificate as good. The account's new
   certificate then has to wait for the clock or for `keys reset-crl`; the
   revocation doesn't wait for it.
+- **The one exception: the authority's key can't be opened,** because its row is
+  damaged or the master key is lost. Then the list can't be signed, the
+  transaction ends without a change, and the leaked key stays in use. The key is
+  not marked revoked without its list, since the database would then say more
+  than anybody who checks a file can see. The operator stops the workers and
+  restores the row from a backup with the master key that belongs to it. Without
+  such a backup, those who trust the authority have to stop trusting it, and the
+  operator goes on with their own certificate. The README says so. Marking a
+  key as revoked without a list would need a separate, explicit command, which
+  this plan doesn't have.
 - **`keys reset-crl`** is the way out after a clock that was far ahead has been
   corrected. It prints the server's time and makes a new list for each authority
   as above, but without regard to the time of the list it replaces. Its number
@@ -366,8 +376,13 @@ certificate says so.
   ECDSA P-256 or P-384, for all accounts. Key and certificate must match, the
   certificate must allow signing and be valid, or `serve` refuses to start. It
   is checked again for each job, and a warning is logged from 60 days before it
-  expires. Its issuer answers for revocation.
-- `keys rotate seal --account <id>` makes a new seal key;
+  expires. Its issuer answers for revocation. An authority from the file goes into
+  the signature only if its key signed the certificate below it; if the file has
+  only others of that name, `serve` refuses to start. At the start it logs the
+  chain and the issuer at which that ends, since a missing one can't be told from
+  a root that was left out.
+- `keys rotate seal --account <id>` makes a new seal key and prints the old one's
+  ID. `keys list seal --account <id>` lists an account's keys;
   `--revoke` also puts the old one on the list. `keys export-ca` prints the
   authority's certificate, for people who want to trust it. Without that trust
   Adobe Reader shows "unknown signer", which the README explains.
@@ -375,7 +390,8 @@ certificate says so.
 ### 6.3 Timestamps
 
 - `seal.tsa_url` names an RFC 3161 authority; `seal.tsa_ca_file` the
-  certificates to trust for it. What is stamped is the SHA-256 of the
+  certificates to trust for it, each of which has to be an authority's that the
+  server can use, or `serve` refuses to start. What is stamped is the SHA-256 of the
   **signature value** in the CMS; the token becomes its unsigned attribute
   `signature-time-stamp`. Nothing else is sent.
 - The answer must be granted, for our hash and our random number, signed by a

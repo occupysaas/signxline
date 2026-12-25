@@ -4,7 +4,10 @@ mod support;
 
 use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
 use p256::elliptic_curve::pkcs8::DecodePrivateKey;
-use rcgen::{CertificateParams, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256,
+};
 use signxline_core::{AccountId, KeyRing, MasterKey};
 use signxline_oauth::FixedClock;
 use signxline_seal::{Keys, KeysError, OperatorError, SealIdentity};
@@ -170,6 +173,10 @@ async fn it_seals_for_all_accounts_until_it_expires() {
         Some(identity.clone()),
     );
     assert!(keys.has_operator());
+    keys.log_operator();
+    assert!(logs_contain(
+        "chain=CN=rcgen self signed cert ends_at=CN=rcgen self signed cert"
+    ));
     let good = async || {
         let mut tx = store.begin().await.unwrap();
         keys.still_good(&mut *tx, &identity).await.unwrap()
@@ -197,4 +204,62 @@ async fn it_seals_for_all_accounts_until_it_expires() {
     assert!(!good().await);
     let shown = format!("{keys:?} {identity:?}");
     assert!(shown.contains("P-256") && shown.len() < 400, "{shown}");
+}
+
+/// An authority called `name`, by `above` or by itself, that ends in `years`: certificate and
+/// issuer.
+fn authority(
+    name: &str,
+    key: &KeyPair,
+    above: Option<&Issuer<'_, KeyPair>>,
+    years: i64,
+) -> (Vec<u8>, Issuer<'static, KeyPair>) {
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, name);
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    p.not_after = now() + Duration::days(365 * years);
+    let made = match above {
+        Some(above) => p.signed_by(key, above),
+        None => p.self_signed(key),
+    };
+    let der = made.unwrap().der().to_vec();
+    let key = KeyPair::try_from(key.serialize_der()).unwrap();
+    (der, Issuer::new(p, key))
+}
+
+/// The authority above a certificate is the one that signed it, not any of that name.
+#[test]
+fn an_issuer_has_signed_what_is_below() {
+    let new_key = || KeyPair::generate().unwrap();
+    let (root_der, root) = authority("root", &new_key(), None, 9);
+    let key_of_right = new_key();
+    let (right_der, right) = authority("intermediate", &key_of_right, Some(&root), 2);
+    let (wrong_der, _) = authority("intermediate", &new_key(), Some(&root), 3);
+    let (renewed_der, _) = authority("intermediate", &key_of_right, Some(&root), 4);
+    let leaf_key = new_key();
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, "leaf");
+    let leaf = p.signed_by(&leaf_key, &right).unwrap().der().to_vec();
+    let read = |others: &[&Vec<u8>]| {
+        let file: String = others.iter().map(|der| certificate(der)).collect();
+        read(&(certificate(&leaf) + &file), &leaf_key.serialize_pem())
+    };
+
+    for order in [[&wrong_der, &right_der], [&right_der, &wrong_der]] {
+        let identity = read(&order).unwrap();
+        assert_eq!(identity.chain(), [leaf.clone(), right_der.clone()]);
+        assert_eq!(identity.path(), ["CN=leaf", "CN=intermediate"]);
+        assert_eq!(identity.ends_at(), "CN=root");
+    }
+    // Of two for the same key the one that is valid for longer.
+    let identity = read(&[&right_der, &renewed_der, &root_der]).unwrap();
+    assert_eq!(identity.chain(), [leaf.clone(), renewed_der]);
+    assert_eq!(identity.ends_at(), "CN=root");
+    // Only the wrong one: the file can't be meant that way.
+    let error = read(&[&wrong_der]).unwrap_err();
+    assert_eq!(error, OperatorError::WrongIssuer("CN=intermediate".into()));
+    // None at all may be right, if the issuer is a root.
+    let identity = read(&[]).unwrap();
+    assert_eq!(identity.chain(), std::slice::from_ref(&leaf));
+    assert_eq!(identity.ends_at(), "CN=intermediate");
 }

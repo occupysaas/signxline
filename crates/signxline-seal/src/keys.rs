@@ -108,6 +108,9 @@ impl SealIdentity {
 /// What [`Keys::rotate`] did.
 #[derive(Debug)]
 pub struct Rotation {
+    /// The key that was in use, or that was named to be revoked. If a revocation was asked for
+    /// and `revoked` is `None`, it was revoked before.
+    pub old: Option<SealKeyId>,
     /// The serial number of the certificate that was revoked.
     pub revoked: Option<Vec<u8>>,
     /// Set if the list with the revocation is dated ahead of the clock.
@@ -258,7 +261,7 @@ impl Keys {
         target: Option<SealKeyId>,
         replace: bool,
     ) -> Result<Rotation, KeysError> {
-        let (mut revoked, mut clock) = (None, None);
+        let (mut old, mut revoked, mut clock) = (None, None, None);
         let mut tx = self.store.begin().await?;
         if tx.get_account(account).await?.is_none() {
             return Err(KeysError::NoAccount(account));
@@ -275,11 +278,13 @@ impl Keys {
         };
         let needs_key = replace && selected.as_ref().is_none_or(|k| k.replaced_at.is_none());
         if let Some(key) = selected {
+            old = Some(key.id);
             let now = self.now();
             let authority = self.lock(&mut *tx, key.authority).await?;
             // Also right if the key was replaced while this waited for the lock.
             if !tx.revoke_seal_key(key.id, now).await? {
                 return Ok(Rotation {
+                    old,
                     revoked: None,
                     clock: None,
                     new: Ok(None),
@@ -292,31 +297,41 @@ impl Keys {
         }
         tx.commit().await?;
         let new = if needs_key {
-            self.new_key(account, revoke).await.map(Some)
+            let new = self.new_key(account, revoke).await;
+            new.map(|(id, replaced)| {
+                old = old.or(replaced);
+                Some(id)
+            })
         } else {
             Ok(None)
         };
         Ok(Rotation {
+            old,
             revoked,
             clock,
             new,
         })
     }
 
-    async fn new_key(&self, account: AccountId, reuse: bool) -> Result<SealKeyId, KeysError> {
+    /// The account's new key, and the one that it replaced.
+    async fn new_key(
+        &self,
+        account: AccountId,
+        reuse: bool,
+    ) -> Result<(SealKeyId, Option<SealKeyId>), KeysError> {
         loop {
             let mut tx = self.store.begin().await?;
             let key = tx.seal_key_current(account).await?;
             // A worker may already have replaced the revoked key after commit.
             if reuse && let Some(key) = &key {
-                return Ok(key.id);
+                return Ok((key.id, None));
             }
             let new = self
                 .issue(&mut *tx, account, key.as_ref(), self.now())
                 .await?;
             if let Some(id) = new {
                 tx.commit().await?;
-                return Ok(id);
+                return Ok((id, key.map(|key| key.id)));
             }
         }
     }
@@ -541,6 +556,31 @@ impl Keys {
         Ok(found)
     }
 
+    /// All keys that the account ever had, the oldest first.
+    pub async fn list(&self, account: AccountId) -> Result<Vec<SealKey>, KeysError> {
+        let mut tx = self.store.begin().await?;
+        if tx.get_account(account).await?.is_none() {
+            return Err(KeysError::NoAccount(account));
+        }
+        let keys = tx.seal_keys(account).await?;
+        tx.rollback().await?;
+        Ok(keys)
+    }
+
+    /// Logs the operator's certificate with the authorities above it, and where they end, so
+    /// that a missing one is noticed.
+    pub fn log_operator(&self) {
+        let Some(operator) = &self.operator else {
+            return;
+        };
+        tracing::info!(
+            chain = %operator.path().join(" < "),
+            ends_at = %operator.ends_at(),
+            "files are sealed with the operator's certificate; if the issuer that its chain \
+             ends at is not a root, its certificate is missing in the file"
+        );
+    }
+
     /// Whether all accounts use the operator's certificate.
     pub fn has_operator(&self) -> bool {
         self.operator.is_some()
@@ -674,7 +714,7 @@ mod tests {
         keys.revoke_key(account, first, false).await.unwrap();
         // Run a worker precisely between revocation commit and replacement.
         let worker = keys.current(account).await.unwrap().id.unwrap();
-        let replacement = keys.new_key(account, true).await.unwrap();
+        let replacement = keys.new_key(account, true).await.unwrap().0;
         assert_eq!(replacement, worker);
     }
 
