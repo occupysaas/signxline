@@ -1572,7 +1572,7 @@ impl Wrapper {
             let operator: &[u8] = instruction.operator;
             tokens.expect(&instruction)?;
             at_end = operator == Wrapper::MARK;
-            require(colors.follow(depth, &instruction, spaces.as_deref_mut()))?;
+            colors.follow(depth, &instruction, spaces.as_deref_mut(), left)?;
             match operator {
                 // Without an `EI`, hayro gives no image and goes on inside its
                 // data. Other viewers can take the rest of the page as data, and
@@ -1717,7 +1717,8 @@ impl Colors {
         depth: usize,
         found: &Instruction<'_, '_>,
         spaces: Option<&mut Spaces<'_>>,
-    ) -> bool {
+        left: &mut usize,
+    ) -> Result<(), PdfError> {
         let operator: &[u8] = found.operator;
         let mut colors = self.last();
         let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
@@ -1727,16 +1728,16 @@ impl Colors {
             (b"rg" | b"RG", _) => Parts::Numbers(3),
             (b"k" | b"K", _) => Parts::Numbers(4),
             (b"cs" | b"CS", Some(syntax::Object::Name(name))) => {
-                spaces.map_or(Parts::Unknown, |spaces| spaces.color(name))
+                spaces.map_or(Ok(Parts::Unknown), |spaces| spaces.color(name, left))?
             }
             (b"sc" | b"scn" | b"SC" | b"SCN", last) => {
                 let has_pattern = matches!(last, Some(syntax::Object::Name(_)));
-                return color.fit(found.operands().count(), has_pattern);
+                return require(color.fit(found.operands().count(), has_pattern));
             }
-            _ => return true,
+            _ => return Ok(()),
         };
         self.changed.set(depth, colors);
-        true
+        Ok(())
     }
 }
 

@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 
-use hayro_syntax::object::{Array, Dict, Object, Stream};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, Object, Stream};
 use hayro_syntax::xref::XRef;
 use lopdf::ObjectId;
 
 use crate::PdfError;
-use crate::filters::whole;
+use crate::filters::{spend, whole};
 use crate::flatten::lopdf_id;
 use crate::nested;
 
@@ -29,27 +29,33 @@ pub(crate) enum Parts {
 
 impl Parts {
     /// Of a colour space in resources.
-    fn of(space: &Object<'_>, allow_pattern: bool) -> Parts {
+    fn of(
+        space: &Object<'_>,
+        allow_pattern: bool,
+        xref: &XRef,
+        left: &mut usize,
+    ) -> Result<Parts, PdfError> {
         let array = match space {
-            Object::Name(name) => return Parts::of_name(name),
+            Object::Name(name) => return Ok(Parts::of_name(name)),
             Object::Array(array) => array,
-            _ => return Parts::Unknown,
+            _ => return Ok(Parts::Unknown),
         };
+        spend(left, array.data().len())?;
         let mut items = array.iter::<Object<'_>>();
         let Some(Object::Name(kind)) = items.next() else {
-            return Parts::Unknown;
+            return Ok(Parts::Unknown);
         };
         if array.raw_iter().nth(1).is_none() {
-            return Parts::of_name(&kind);
+            return Ok(Parts::of_name(&kind));
         }
         // The base of an Indexed space can even refer back to itself. Only resolve
         // the second entry when it determines the number of components.
-        match &*kind {
+        Ok(match &*kind {
             b"CalGray" | b"Indexed" | b"Separation" => Parts::Numbers(1),
             b"CalRGB" | b"Lab" => Parts::Numbers(3),
             b"ICCBased" => {
                 let Some(Object::Stream(profile)) = items.next() else {
-                    return Parts::Unknown;
+                    return Ok(Parts::Unknown);
                 };
                 let parts = profile.dict().get::<Object<'_>>("N");
                 match parts.and_then(|parts| whole(&parts)) {
@@ -58,16 +64,48 @@ impl Parts {
                 }
             }
             b"DeviceN" => match items.next() {
-                Some(Object::Array(inks)) => Parts::Numbers(inks.raw_iter().count()),
+                Some(Object::Array(inks)) => Self::inks(&inks, xref, left)?,
                 _ => Parts::Unknown,
             },
             // A pattern cannot have another pattern as its base.
-            b"Pattern" if allow_pattern => match items.next().map(|base| Parts::of(&base, false)) {
+            b"Pattern" if allow_pattern => match items
+                .next()
+                .map(|base| Parts::of(&base, false, xref, left))
+                .transpose()?
+            {
                 Some(Parts::Numbers(parts)) => Parts::Pattern(parts),
                 _ => Parts::Unknown,
             },
             _ => Parts::Unknown,
+        })
+    }
+
+    fn inks(inks: &Array<'_>, xref: &XRef, left: &mut usize) -> Result<Parts, PdfError> {
+        // The renderer stops at the first non-name and supports at most 32 inks.
+        // Check every raw entry so a broken reference cannot look like the end.
+        spend(left, inks.data().len())?;
+        let mut count = 0;
+        for ink in inks.raw_iter() {
+            match ink {
+                MaybeRef::NotRef(Object::Name(_)) => {}
+                MaybeRef::Ref(id) => {
+                    let Some(name) = xref.get::<Name<'_>>(id.into()) else {
+                        return Ok(Parts::Unknown);
+                    };
+                    spend(left, name.len())?;
+                }
+                _ => return Ok(Parts::Unknown),
+            }
+            count += 1;
+            if count > 32 {
+                return Ok(Parts::Unknown);
+            }
         }
+        Ok(if count == 0 {
+            Parts::Unknown
+        } else {
+            Parts::Numbers(count)
+        })
     }
 
     fn of_name(name: &[u8]) -> Parts {
@@ -108,6 +146,7 @@ pub(crate) struct Spaces<'a> {
     /// What was found for a name, for images and for colours.
     parts: HashMap<Vec<u8>, Option<usize>>,
     colors: HashMap<Vec<u8>, Parts>,
+    indirect: HashMap<ObjRef, Parts>,
 }
 
 impl<'a> Spaces<'a> {
@@ -125,6 +164,7 @@ impl<'a> Spaces<'a> {
             profiles,
             parts: HashMap::new(),
             colors: HashMap::new(),
+            indirect: HashMap::new(),
         }
     }
 
@@ -137,19 +177,27 @@ impl<'a> Spaces<'a> {
     }
 
     /// What a colour in this colour space has to have.
-    pub(crate) fn color(&mut self, name: &[u8]) -> Parts {
+    pub(crate) fn color(&mut self, name: &[u8], left: &mut usize) -> Result<Parts, PdfError> {
         if let Some(parts) = self.colors.get(name) {
-            return *parts;
+            return Ok(*parts);
         }
-        let parts = match Parts::of_name(name) {
-            Parts::Unknown => {
-                let space = self.named.get::<Object<'_>>(name);
-                space.map_or(Parts::Unknown, |space| Parts::of(&space, true))
+        let mut parts = Parts::of_name(name);
+        if parts == Parts::Unknown {
+            // Look up the reference before parsing a possibly large array again.
+            let id = self.named.get_ref(name);
+            if let Some(found) = id.and_then(|id| self.indirect.get(&id)) {
+                parts = *found;
+            } else {
+                if let Some(space) = self.named.get::<Object<'_>>(name) {
+                    parts = Parts::of(&space, true, self.xref, left)?;
+                }
+                if let Some(id) = id {
+                    self.indirect.insert(id, parts);
+                }
             }
-            known => known,
-        };
+        }
         self.colors.insert(name.to_vec(), parts);
-        parts
+        Ok(parts)
     }
 
     /// How many components it has for an inline image, or `None` if that isn't certain. Reading a profile or a

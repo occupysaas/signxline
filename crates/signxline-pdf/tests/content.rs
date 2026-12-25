@@ -972,7 +972,21 @@ fn colours_have_the_parts_of_named_spaces() {
         let function = dictionary! {
             "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
         };
-        let inks = list(vec!["A".into(), "B".into()]);
+        let ink = doc.add_object(Object::from("B"));
+        let bad = doc.add_object(Object::Integer(2));
+        let rgb = doc.add_object(Object::Integer(3));
+        let mut profile = |n: Object| {
+            let id = doc.add_object(Stream::new(dictionary! { "N" => n }, vec![]));
+            list(vec!["ICCBased".into(), id.into()])
+        };
+        let spots = |inks: Vec<Object>| {
+            list(vec![
+                "DeviceN".into(),
+                list(inks),
+                "DeviceRGB".into(),
+                function.clone().into(),
+            ])
+        };
         dictionary! {
             "Same" => "DeviceRGB",
             "Listed" => list(vec!["DeviceCMYK".into()]),
@@ -989,7 +1003,14 @@ fn colours_have_the_parts_of_named_spaces() {
             "Spot" => list(vec![
                 "Separation".into(), "A".into(), "DeviceGray".into(), function.clone().into(),
             ]),
-            "Spots" => list(vec!["DeviceN".into(), inks, "DeviceRGB".into(), function.into()]),
+            "Spots" => spots(vec!["A".into(), ink.into()]),
+            "NullInk" => spots(vec!["A".into(), Object::Null]),
+            "BadInk" => spots(vec!["A".into(), bad.into()]),
+            "Empty" => list(vec!["Pattern".into(), spots(vec![])]),
+            "Indirect" => profile(rgb.into()),
+            "Wrong" => profile("Three".into()),
+            "Fraction" => profile(1.5.into()),
+            "BadCount" => profile(bad.into()),
             "Pattern1" => list(vec!["Pattern".into()]),
             "Pattern3" => list(vec!["Pattern".into(), "DeviceRGB".into()]),
             "Odd" => list(vec!["Other".into(), 1.into()]),
@@ -1026,6 +1047,7 @@ fn colours_have_the_parts_of_named_spaces() {
         ("Indexed", 1),
         ("Spot", 1),
         ("Spots", 2),
+        ("Indirect", 3),
     ] {
         for count in 1..=5 {
             let expected = if count == parts { Ok(()) } else { REFUSED };
@@ -1036,6 +1058,13 @@ fn colours_have_the_parts_of_named_spaces() {
         check(&format!("/{name} cs {numbers}/P scn"), &REFUSED);
     }
     for (content, expected) in [
+        ("/Wrong cs 0 0 0 sc", REFUSED),
+        ("/Fraction cs 0 sc", REFUSED),
+        ("/BadCount cs 0 0 sc", REFUSED),
+        ("/NullInk cs 1 0 scn", REFUSED),
+        ("/NullInk cs 1 scn", REFUSED),
+        ("/BadInk cs 1 0 scn", REFUSED),
+        ("/Empty cs /P scn", REFUSED),
         ("/Two cs 0 0 sc", REFUSED),
         ("/Odd cs 0 sc", REFUSED),
         ("/Odd cs", Ok(())),
@@ -1046,6 +1075,60 @@ fn colours_have_the_parts_of_named_spaces() {
         ("/Pattern3 cs 0 0 0 scn", REFUSED),
     ] {
         check(content, &expected);
+    }
+}
+
+#[test]
+fn colours_respect_the_renderers_device_n_limit() {
+    for (count, expected) in [(32, Ok(())), (33, REFUSED)] {
+        let mut doc = one_page();
+        let inks = (0..count)
+            .map(|i| Object::Name(format!("Ink{i}").into_bytes()))
+            .collect();
+        let space = Object::Array(vec![
+            "DeviceN".into(),
+            Object::Array(inks),
+            "DeviceGray".into(),
+            dictionary! {}.into(),
+        ]);
+        add_resource(&mut doc, 1, "ColorSpace", "D", space);
+        set_content(
+            &mut doc,
+            1,
+            plain(format!("/D cs {}scn", "0 ".repeat(count))),
+        );
+        assert_both(&doc, &expected, &format!("{count} inks"));
+    }
+}
+
+#[test]
+fn colours_charge_each_device_n_space_once() {
+    // The same indirect list costs over 128 MiB if read for every selection.
+    for shared in [true, false] {
+        let mut doc = one_page();
+        let inks = doc.add_object(Object::Array(vec![Object::Name(vec![b'A'; 140_000])]));
+        let function =
+            dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1 };
+        let space = Object::Array(vec![
+            "DeviceN".into(),
+            inks.into(),
+            "DeviceGray".into(),
+            function.into(),
+        ]);
+        let space = if shared {
+            doc.add_object(space).into()
+        } else {
+            space
+        };
+        let mut content = String::new();
+        for i in 0..1024 {
+            let name = format!("C{i}");
+            add_resource(&mut doc, 1, "ColorSpace", &name, space.clone());
+            content.push_str(&format!("/{name} cs "));
+        }
+        set_content(&mut doc, 1, plain(content));
+        let expected = if shared { Ok(()) } else { TOO_MUCH };
+        assert_both(&doc, &expected, "DeviceN selections");
     }
 }
 
