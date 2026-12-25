@@ -1,0 +1,27 @@
+{
+  "id": "00000000-0000-0000-0000-000000000012",
+  "kind": "list",
+  "label": "list",
+  "locked": false,
+  "options": [
+    {
+      "text": "First",
+      "value": "0"
+    },
+    {
+      "text": "Second",
+      "value": "1"
+    }
+  ],
+  "places": [
+    {
+      "document": 1,
+      "height": 17.0,
+      "page": 1,
+      "width": 120.0,
+      "x": 100.0,
+      "y": 475.0
+    }
+  ],
+  "required": false
+}

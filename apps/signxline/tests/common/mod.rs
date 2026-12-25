@@ -7,7 +7,7 @@ pub mod rest;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use signxline::config::{Config, HostsConfig, Mode, RenderConfig};
+use signxline::config::{Config, EmailConfig, HostsConfig, Mode, RenderConfig, SigningConfig};
 use signxline::render::pool::{RenderPool, WorkerExe};
 use signxline::server::RenderSetup;
 use signxline::{App, Boot, ServeRole, bootstrap};
@@ -39,6 +39,11 @@ pub fn config(dir: &Path) -> Config {
     c.blobs = BlobConfig::Disk {
         path: dir.join("blobs"),
     };
+    c.email = Some(EmailConfig {
+        dir: dir.join("mail"),
+        ..EmailConfig::dev()
+    });
+    c.signing = Some(SigningConfig::new("http://localhost:8080".parse().unwrap()));
     c.crypto.master_key = Some(Secret(MasterKey::generate().to_base64()));
     // Outside Linux the render worker's memory limit is not enforced, and
     // `serve` refuses to start unless this says so on purpose (Plan 1.4b

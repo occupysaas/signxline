@@ -1063,6 +1063,28 @@ fn worker_refused_api_config_exits_2() {
     );
 }
 
+/// The worker sends the mails, so it needs `signing` and `email` too.
+#[test]
+fn worker_refused_mail_config_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let plain = std::fs::read_to_string(&cfg).unwrap();
+    for (more, says) in [
+        ("", "email is not set"),
+        ("email: {driver: log}\n", "signing.url is not set"),
+    ] {
+        std::fs::write(&cfg, format!("{plain}{more}")).unwrap();
+        let out = signxline(&cfg)
+            .args(["serve", "--role", "worker"])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+}
+
 /// An out-of-range `render` value refuses `serve` with each of the three
 /// roles, exit 2, naming the setting, before anything starts: with roles
 /// `api` and `all` before the empty host lists are refused too. The

@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-000000000010",
+  "kind": "checkbox",
+  "label": "checkbox",
+  "locked": false,
+  "places": [
+    {
+      "document": 1,
+      "height": 12.0,
+      "page": 1,
+      "width": 12.0,
+      "x": 100.0,
+      "y": 425.0
+    }
+  ],
+  "required": false
+}

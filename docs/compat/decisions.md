@@ -261,12 +261,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     description says that a request may set `delegatedBy`, `delegatedTo`,
     `isSignatureProviderEnvelope`, `documentTemplateId`
     or `bulkSendV2Recipient`.
+  - **Supported in Plan 1.5:** `resend_envelope` on an envelope update
+    and the recipient's `emailNotification` subject and body (D-0153).
+    For recipient view fields see D-0151.
   - **Ignored without a log:** unknown fields; `include` values other than
     `recipients`, `documents`, `custom_fields` and `tabs` (D-0145); `customFields` in a `PUT` of an envelope, and its
-    `advanced_update` and `recycle_on_void`; `resend_envelope` and
-    `combine_same_order_recipients` on recipients, and the other query
-    parameters of the create, recipient and document operations, among them
-    `change_routing_order`, `merge_roles_on_draft`, `offline_signing`,
+    `advanced_update` and `recycle_on_void`. On recipient operations,
+    `combine_same_order_recipients` and `resend_envelope` are ignored.
+    Other ignored query parameters on create, recipient and document
+    operations include `change_routing_order`, `merge_roles_on_draft`, `offline_signing`,
     `encrypt`, `watermark` and `show_changes` (but `certificate=true` on a
     download is refused with `NOT_IMPLEMENTED_IN_THIS_RELEASE` until
     Plan 1.6); the filters of
@@ -347,10 +350,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **A `documentId` in the path** that is not a positive integer is
     `INVALID_REQUEST_PARAMETER`.
   - **A recipient who has acted** cannot be changed: the error on that item
-    is `ENVELOPE_INVALID_STATUS`, not the documented
-    `RECIPIENT_UPDATE_FAILED`. No operation of Plan 1.3 lets a recipient
-    act, so no client can meet this yet; Plan 1.5, which does, has to
-    settle it.
+    is `RECIPIENT_UPDATE_FAILED` (D-0154).
 - **Rationale:** Documented codes are used with their documented meaning.
   An added code says what is wrong more exactly than a documented code
   bent to another meaning would.
@@ -797,8 +797,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `/docs/esign-rest-api/reference/envelopes/enveloperecipients/create/`
   and `…/update/`, read 2026-12-20: they describe `accessCode` as an input
   of at most 50 characters and do not say whether a response returns it.
-- **Decision:** The code is stored as an argon2id hash. Where one is set, a
-  response says `"accessCode": "[omitted]"`. In a `PUT` that text keeps the
+- **Decision:** New codes are lowercased before hashing with Argon2id
+  (D-0152). Where one is set, a response says `"accessCode": "[omitted]"`.
+  In a `PUT` that text keeps the
   stored code, so a client may send back what it read; on a new recipient
   it is `INVALID_REQUEST_PARAMETER`. An empty `accessCode` in a `PUT`
   removes the stored code. The documented length is not checked. The code
@@ -855,8 +856,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   read 2026-12-20: an event is a list `eventFields` of names and values. The
   page gives no list of names and is silent on order and retention.
 - **Decision:**
-  - **Fields:** `logTime`, `Source` (`API`, or `System` for the server
-    itself, which nothing writes yet), `UserName`,
+  - **Fields:** `logTime`, `Source` (`API` for a user, `Signing` for a
+    recipient, `System` for the server), `UserName`,
     `UserId`, `Action`, `Message`, `EnvelopeStatus`, `ClientIPAddress`, in
     the order the events happened. `Message` is signxline's own text.
   - **Every change by a caller** of an envelope, its recipients, documents
@@ -879,7 +880,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Retention:** events outlive the purge of a draft, but no API call
     reads them after it. They name recipients, documents and fields by ID
     only and hold no void reason. They keep the acting user's name and
-    client address.
+    client address. `view_created` also keeps what the caller said about how
+    the recipient was authenticated (D-0151).
+  - **Recipient actions.** The recipient's name and GUID go in `UserName`
+    and `UserId`. The trail omits the decline reason and the access code.
 - **Rationale:** The trail is evidence, so nothing of it is deleted, and it
   therefore holds as little personal data as it can.
 
@@ -1293,12 +1297,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       item, and neither a `deleted` source nor a dropped anchor. A
       recipient without tabs has an empty list.
     - An item's `name` is the tab's `tabLabel` as stored, a radio group's
-      its `groupName`. Its `value` and `originalValue` are both the stored
-      value, until Plan 1.5 keeps what a signer enters: a check box
+      its `groupName`. Its `value` is the stored one and its
+      `originalValue` what the sender had set, the same until the signer
+      finishes (Plan 1.5): a check box
       `"true"` or `"false"`, a radio group its selected radio's `value`, a
       list its selected item's `value`, also in `listSelectedValue`, and
-      `""` when nothing is stored or selected and for the nine types whose
-      value cannot be set. `numericalValue` and `originalNumericalValue`
+      `""` when nothing is stored or selected and for `signHere` and
+      `initialHere`; the other types whose value cannot be set are `""`
+      until the signer finishes. `numericalValue` and `originalNumericalValue`
       appear on numerical tabs only.
     - The envelope's `formData` holds the items of every recipient, one
       recipient after the other in the same order.
@@ -1781,6 +1787,156 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   page lists comes from a public DocuSign repository, as the maintainer
   chose. Reusing what is still prepared keeps sends inside their budget.
 
+## D-0150: When an envelope is delivered
+
+- **Status:** Decided (2026-12-23).
+- **Sources:** Plan 1.5 design §4.1 records the decision and cites
+  [status codes](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/status-codes/)
+  and [event triggers](https://developers.docusign.com/platform/webhooks/connect/event-triggers/).
+- **Decision:** Continue marks one recipient as having opened the envelope.
+  Opening a link alone does nothing to delivery. The envelope moves from
+  `sent` to `delivered` when all signers and certified deliveries have opened
+  it, including those in later routing orders. A recipient change can meet
+  this condition too. Adding someone later never reverses delivery.
+- **Rationale:** The public descriptions count all recipients. We exclude
+  carbon copies because they have no action to take.
+
+## D-0151: Recipient views: matching, refusals, ignored fields
+
+- **Status:** Proposed.
+- **Context:** The public pages say what `createRecipientView` is for and list
+  its fields. They don't say how each mismatch is answered, which web
+  addresses are accepted, or what happens to a finished envelope: one place
+  allows views of `sent` envelopes only, another has an event for final ones.
+- **Sources:** all read 2026-12-24.
+  - The published OpenAPI file (commit `858a3ae`),
+    `Views_PostEnvelopeRecipientView`: `201` with `url`, `400` with
+    `errorDetails`; once, for five minutes; `authenticationMethod` and
+    `clientUserId` needed; `returnUrl` up to 470 characters, a longer one is
+    cut; `viewing_complete`.
+  - developers.docusign.com
+    `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`:
+    `RECIPIENT_NOT_IN_SEQUENCE` for a view before the recipient's turn,
+    `UNKNOWN_ENVELOPE_RECIPIENT` when name, address or `clientUserId` differ,
+    `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE` for, among other causes, a recipient
+    without a `clientUserId`, and `ENVELOPE_INVALID_STATUS`. No statuses.
+  - `/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/`,
+    `…/esign101/concepts/embedding/embedded-signing/` and
+    `…/how-to/request-signature-focused-view/`: `frameAncestors` and
+    `messageOrigins` are origins, without a path or a slash at the end.
+  - docusign.com
+    `/blog/developers/deep-dive-the-embedded-signing-recipient-view`: `userId`
+    with `clientUserId` instead of name and address.
+- **Decision:**
+  - **Who:** `userId` (the recipient's GUID), or `userName` and `email`. All
+    that is given must agree exactly, `recipientId` and `clientUserId` too; an
+    empty text counts as not given. If several recipients match, it is the one
+    who can act now, else one who can read.
+  - **Refusals**, all `400`, in this order: a draft is
+    `ENVELOPE_INVALID_STATUS`; no match is `UNKNOWN_ENVELOPE_RECIPIENT`; a
+    recipient without a `clientUserId` is
+    `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE`; one whose turn has not come is
+    `RECIPIENT_NOT_IN_SEQUENCE`. So is one who was never reached before the
+    envelope ended, and a carbon copy while others still sign.
+  - **Finished:** a recipient who has signed, or whose envelope is final, gets
+    a read-only view, which ends with `viewing_complete`.
+  - **Return events** (Plan 1.5 design §5.2, 2026-12-23). The server sets
+    `event` in the return URL. A finish gives `signing_complete`, leaving
+    for later gives `cancel` and declining gives `decline`. A lock gives
+    `access_code_failed`, an idle session `session_timeout` and an expired
+    or used view URL `ttl_expired`. A void during signing gives `exception`.
+    A finish says only that this recipient finished (D-0156).
+  - **`returnUrl`** is required: `https`, or `http` on loopback in dev mode,
+    without a user name or password, spaces or backslashes. One of more than
+    470 characters is refused, not cut.
+  - **`frameAncestors`:** at most 20 origins of at most 300 characters, by the
+    same rule for the scheme. Refused are wildcards, IPv6 addresses, names
+    with other characters than letters, digits, `.` and `-` (`_` is no
+    character of a host in a CSP), and names with an empty part, as `a..test`
+    or one that ends with a dot, or a part of `-` alone. An international name
+    is given in its `xn--` form. Without any origin, no page may frame the view.
+  - **`authenticationMethod`** is required: any text that is not blank. It and
+    the optional `authenticationInstant`, `assertionId` and `securityDomain` are
+    at most 255 characters without control characters, and are kept in the audit
+    trail as they were sent, spaces included. An empty optional one counts as
+    not given, and the event doesn't name it.
+  - A web address or text that breaks a rule is `INVALID_REQUEST_PARAMETER`.
+  - **Accepted without effect, and logged** (D-0005): `pingUrl`,
+    `pingFrequency`, `messageOrigins`, `displayFormat`, `xFrameOptions`,
+    `xFrameOptionsAllowFromUrl` and `clientURLs`, whatever their values.
+- **Rationale:** The codes are the documented ones. A cut address is a broken
+  one, so refusing it shows the mistake where it was made. The origins become a
+  security header, in which a loose rule would let a caller write other
+  directives. How a copy, a repeated person and the limits are treated is an
+  assumption: no public page says it.
+
+## D-0152: Checking access codes
+
+- **Status:** Proposed (2026-12-25).
+- **Sources:** Plan 1.5 design §5.4 (2026-12-23) records the case rule.
+  D-0134 covers the input. The limits are local choices.
+- **Decision:** Lowercase new codes before hashing. Check the entry as
+  typed, then in lowercase if different. An older mixed-case code can
+  still require its original spelling. Five consecutive failures lock the
+  recipient for 15 minutes. A replacement code clears the lock.
+  `limits.access_code_per_minute` defaults to 10 per client address.
+- **Rationale:** Checking the original spelling preserves old codes.
+  Counting attempts in the database before checking them keeps parallel
+  requests on different servers under the same recipient limit.
+
+## D-0153: Invitations and notices
+
+- **Status:** Proposed (2026-12-25).
+- **Source:** Plan 1.5 design §7.4 (2026-12-23).
+- **Decision:** Invite signers and certified deliveries without a
+  `clientUserId` when their turn comes. During that turn, invite them
+  again on a change of address, removal of `clientUserId` or a
+  `PUT` of the envelope with `resend_envelope=true`. The recipient's
+  `emailNotification` subject and body take precedence over the envelope's.
+  On a decline, tell the sender and the other invited mail recipients.
+  Only the sender gets the reason. On a void, tell invited mail recipients.
+  Carbon copies wait for Plan 1.6.
+- **Rationale:** Queue mail with the change so a rollback sends nothing.
+  The worker drops stale invitations. Retries can deliver a message twice.
+
+## D-0154: Changing a recipient who has acted
+
+- **Status:** Proposed (2026-12-25).
+- **Sources:** Recipient update reference in D-0006 (read 2026-12-20)
+  and Plan 1.5 design §4.3 (2026-12-23).
+- **Decision:** Report `RECIPIENT_UPDATE_FAILED` on the individual item
+  for an attempted change or removal after opening, signing or declining.
+- **Rationale:** The reference gives this error for a signer who signed.
+  We extend it to protect what a recipient has already seen.
+
+## D-0155: Session cookies in frames
+
+- **Status:** Proposed (2026-12-25).
+- **Source:** Plan 1.5 design §5.3 (2026-12-23).
+- **Decision:** On HTTPS a view with a nonempty `frameAncestors` list gets
+  `Secure; HttpOnly; SameSite=None; Partitioned`. Other sessions use
+  `SameSite=Lax`, including plain HTTP in development. Each cookie's
+  path covers only its session under `/signing/api/sessions/`.
+- **Rationale:** A cross-site frame needs the cookie. Partitioning keeps
+  it separate for each top-level site in browsers that support it.
+- **Known limit (2026-12-25):** A browser that supports no partitioned cookies
+  and blocks those of other sites can't sign in a frame. The page then says
+  that cookies are blocked. Our tests see this in Playwright's WebKit on Linux.
+  Per [Can I use](https://caniuse.com/mdn-http_headers_set-cookie_partitioned),
+  Safari on iOS lacks them from 18.5 to 26.1; no real Safari was tested. A view
+  opened as a page of its own works.
+
+## D-0156: Completion waits for the sealed PDF
+
+- **Status:** Proposed (2026-12-25).
+- **Source:** Plan 1.5 design §4.4 (2026-12-23).
+- **Decision:** After the last signer or certified delivery finishes,
+  `all_acted()` is true. The envelope stays `delivered`. It cannot be
+  voided or moved to the recycle bin then. Plan 1.6 will call `Finalize`
+  after sealing. This completes the envelope and its carbon copies.
+- **Rationale:** Clients and Connect must not see a completed envelope
+  before the sealed document exists.
+
 ## D-0170: Connect events are effects of the state machine
 
 - **Status:** Proposed.
@@ -1998,6 +2154,44 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   retries of D-0176. A failing message holds back only the later events of its
   own envelope to that receiver.
 - **Rationale:** Losing events silently is the worse default.
+
+## D-0157: Defaults for fields on the signing page
+
+2026-12-25. The pinned MIT eSignature REST 2.1 schema used by
+`make api` gives no default for the flags below. These are signxline's
+choices when a sender omits a flag.
+A silent sender has not asked for a mandatory answer or a lock. Inferring
+either could prevent signing or prevent a correction. Preserve every explicit
+flag, including a lock or requirement on any member of a radio group.
+Signatures and initials are the acts of signing, so omitting them needs an
+explicit opt-out.
+
+- Signatures and initials are required unless the sender marks them optional.
+- Company, title, text, email, number, numerical, date, checkbox and list
+  fields start unlocked and optional. Honour explicit locks and requirements.
+  A prefilled value alone says nothing about whether it may be changed.
+- A radio group starts unlocked and optional. Keep an unselected group
+  distinct from a selection whose value is an empty string.
+- Full, first and last names, the recipient email address, signing date and
+  notes are read-only. The recipient has no answer to supply for them.
+
+## D-0158: Tab status after a recipient acts
+
+- **Date:** 2026-12-25
+- **Source:** Published eSignature REST v2.1 specification pinned in
+  api/README.md, definitions signHere, initialHere, text, checkbox and
+  radio, property `status`.
+  The schema specifies a string without enumerating values. The spellings
+  below are local compatibility choices.
+- **Decision:** Amend D-0005 and D-0145. A recipient's committed finish
+  makes their placed tabs `signed`, including optional fields left empty.
+  The recipient who declines has `declined` tabs. Saving drafts and adopting
+  an image leave the tabs `active`. A radio group has no status of its own.
+  The server derives this property and ignores a caller's value.
+- When filling name tabs at finish, use the recipient's recorded name.
+  The full name retains middle names. First and last use the first and last
+  words because the parts cannot be inferred reliably. A one-word name has
+  an empty last name.
 
 ## D-0180: Field names in a request match in any case
 

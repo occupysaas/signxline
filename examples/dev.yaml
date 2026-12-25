@@ -19,6 +19,17 @@ log:
 hosts:
   oauth: [localhost, 127.0.0.1]
   rest: [localhost, 127.0.0.1]
+# The address recipients sign at; the links in the mails hold it. `serve` needs
+# it. Outside dev mode it must be https.
+signing:
+  url: http://localhost:8080
+#   link_days: 120                 # how long the link in a mail works
+#   session_idle_minutes: 20       # a signing session ends after this without a request
+# Requests per minute, per process, shown with their defaults.
+# limits:
+#   login_per_minute: 10           # sign-ins per email address and per client address
+#   token_per_minute: 60           # token requests per integration key, account and client address
+#   access_code_per_minute: 10     # access codes of signers per client address
 # Limits of the REST API (/restapi), shown with their defaults.
 # api:
 #   document_max_bytes: 26214400   # one document, 25 MiB
@@ -52,3 +63,14 @@ hosts:
 #   gotenberg_url: http://gotenberg:3000
 #   timeout_secs: 30               # one document; for more raise Gotenberg's --api-timeout too
 #   max_output_bytes: 52428800     # the largest PDF taken from it
+# Mails to recipients. In dev mode, without this section, each mail becomes an
+# .eml file in ./data/mail and none is sent. The files hold working links.
+# email:
+#   driver: smtp                   # or log, which writes the files
+#   from: signxline <sign@example.com>
+#   host: mail.example.com
+#   port: 587                      # the default for starttls; 465 for implicit
+#   tls: starttls                  # or implicit; none is for a server on 127.0.0.1 or ::1 only
+#   user: signxline                # leave out both if the server asks for none
+#   password: "..."                # or SIGNXLINE_EMAIL__PASSWORD
+#   dir: ./data/mail               # for log; nobody else may be able to open it (mode 0700)

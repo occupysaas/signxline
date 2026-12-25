@@ -10,6 +10,7 @@ mod migrate;
 mod model;
 mod oauth;
 pub mod postgres;
+mod signing;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
@@ -44,6 +45,12 @@ pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User,
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
+};
+pub use signing::{
+    AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
+    DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
+    MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
+    SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };
 pub use tabs::{
     AnchorSourceRow, Derived, Detach, DocumentPrepRow, EnvelopePrepRow, InsertPages, PageImageRow,
@@ -128,10 +135,18 @@ pub trait Store: Send + Sync {
     ) -> Result<(), StoreError>;
 
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError>;
+
+    /// The frame ancestors of the recipient view with this token hash, whether
+    /// it can still be opened or not; none if there is no such view. Not part
+    /// of a transaction, as [`session_frame_ancestors`](Self::session_frame_ancestors):
+    /// anyone can ask, and on SQLite a transaction keeps every writer waiting.
+    async fn view_frame_ancestors(&self, token_hash: [u8; 32]) -> Result<Vec<String>, StoreError>;
+    /// Those of the view that opened the session; none for a link.
+    async fn session_frame_ancestors(&self, session: Uuid) -> Result<Vec<String>, StoreError>;
 }
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect
-/// part is [`ConnectTx`].
+/// part is [`ConnectTx`], its signing part [`SigningTx`].
 ///
 /// Visibility (an envelope is the account's and visible to the viewer) is
 /// checked by a method's first statement that touches the envelope's rows.
@@ -141,7 +156,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx {
+pub trait Tx: ConnectTx + SigningTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -464,7 +479,13 @@ pub trait Tx: ConnectTx {
         envelope: EnvelopeId,
         recipient: &RecipientRow,
     ) -> Result<bool, StoreError>;
-    /// Updates the recipient with the row's recipient ID; its GUID stays.
+    /// Updates the recipient with the row's recipient ID; its GUID stays. A
+    /// new name, address, client user ID or access code hash raises
+    /// `auth_version` and clears the count of wrong codes and the lock; a new
+    /// address or client user ID raises `link_version`; each but the code
+    /// clears `disclosure`, whatever the row says, and deletes what the
+    /// recipient has entered: their saved values, and their adopted signatures
+    /// with the `blob` rows that nothing else refers to.
     /// False if there is none or the envelope is not visible.
     async fn update_recipient(
         &mut self,
@@ -473,7 +494,9 @@ pub trait Tx: ConnectTx {
         envelope: EnvelopeId,
         recipient: &RecipientRow,
     ) -> Result<bool, StoreError>;
-    /// False if there is no such recipient or the envelope is not visible.
+    /// Deletes the recipient with everything of theirs, and the `blob` rows of
+    /// their adopted signatures that nothing else refers to. False if there is
+    /// no such recipient or the envelope is not visible.
     async fn delete_recipient(
         &mut self,
         account: AccountId,

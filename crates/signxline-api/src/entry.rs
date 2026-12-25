@@ -1,0 +1,527 @@
+//! How a signer comes in (Plan 1.5 spec §5): opening a link or a view
+//! ([`open`]), the access code ([`enter_code`]) and leaving ([`leave`]).
+//!
+//! These are the only ways to write for a signer before their turn and before
+//! the access code. None takes the caller's word for what happened: each does
+//! it itself and records it in the same transaction. They tell nothing of the
+//! envelope and change none of its rows, so the envelope keeps its version. The
+//! audit chain can't fork, since the store locks the envelope's row before the
+//! session's.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use signxline_core::access_code::check_code;
+use signxline_core::audit::Actor;
+use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
+use signxline_core::{Secret, UserId};
+use signxline_oauth::random;
+use signxline_store::{
+    Checked, CodeAttempt, CodeLock, LinkUse, LostCode, LostCodes, RecipientAt, RecipientRow,
+    RecipientViewRow, SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
+};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tracing::Instrument;
+use uuid::Uuid;
+
+use crate::connect;
+use crate::envelopes::{now_millis, store_error};
+use crate::error::{ApiError, unfinished};
+use crate::state::ApiState;
+use crate::views::return_to;
+use crate::write::{Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_session};
+
+/// What a token is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    /// An invitation's link.
+    Link,
+    /// A recipient view.
+    View,
+}
+
+/// A session as [`open`] has just made it.
+pub struct Opened {
+    pub session: SigningSessionRow,
+    /// The session's secret, for its cookie. Only its hash is stored.
+    pub secret: Secret,
+    pub writer: Writer,
+    /// The view it was opened by.
+    pub view: Option<RecipientViewRow>,
+}
+
+/// What became of a token.
+pub enum Opening {
+    Opened(Box<Opened>),
+    /// A link that worked once. There is nothing left to sign, and no more is
+    /// told.
+    Ended,
+    /// A view that was opened before or has expired: its page goes back to the
+    /// sender's app.
+    Spent(Box<RecipientViewRow>),
+    Unknown,
+}
+
+/// What became of a code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeEntry {
+    Right,
+    Wrong,
+    /// Not looked at: the signer isn't asked for one now, or can't try any for
+    /// a while. [`Fresh::load_for_signer`](crate::write::Fresh::load_for_signer)
+    /// says which.
+    NotTried,
+}
+
+/// Opens a session with `token`, and records it.
+pub async fn open(
+    state: &ApiState,
+    door: Door,
+    token: &str,
+    client_ip: Option<String>,
+) -> Result<Opening, WriteError> {
+    let (id, secret) = (Uuid::new_v4(), random::token());
+    let (token, hash) = (random::hash(token), random::hash(secret.expose()));
+    let now = now_millis(&*state.oauth.clock);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let (action, session, at, view) = match door {
+        Door::Link => {
+            let used = tx.open_signing_link(token, id, hash, now).await;
+            match used.map_err(store_error)? {
+                LinkUse::Opened(session, at) => ("link_opened", *session, at, None),
+                LinkUse::Ended => return Ok(Opening::Ended),
+                LinkUse::Unknown => return Ok(Opening::Unknown),
+            }
+        }
+        Door::View => {
+            let used = tx.open_recipient_view(token, id, hash, now).await;
+            match used.map_err(store_error)? {
+                ViewUse::Opened(view, session, at) => ("view_opened", *session, at, Some(*view)),
+                ViewUse::Spent(view) => return Ok(Opening::Spent(Box::new(view))),
+                ViewUse::Unknown => return Ok(Opening::Unknown),
+            }
+        }
+    };
+    let grant = SessionGrant {
+        session: id,
+        secret_hash: hash,
+        at,
+    };
+    let writer = signer(&mut *tx, grant).await?;
+    let target = Target {
+        state,
+        writer: &writer,
+        envelope_id: at.envelope,
+        now,
+        client_ip,
+    };
+    record(&mut *tx, &target, &at, action, []).await?;
+    commit(tx).await?;
+    Ok(Opening::Opened(Box::new(Opened {
+        session,
+        secret,
+        writer,
+        view,
+    })))
+}
+
+/// The signer whose session `id` holds, for whoever has its secret; else
+/// [`WriteError::SessionOver`]. This says nothing about how far they are.
+pub async fn resume(
+    state: &ApiState,
+    id: Uuid,
+    secret_hash: [u8; 32],
+) -> Result<Writer, WriteError> {
+    let now = now_millis(&*state.oauth.clock);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = tx.signing_session(id, secret_hash, state.session_idle, now);
+    let (_, at) = held
+        .await
+        .map_err(store_error)?
+        .ok_or(WriteError::SessionOver)?;
+    let grant = SessionGrant {
+        session: id,
+        secret_hash,
+        at,
+    };
+    let writer = signer(&mut *tx, grant).await?;
+    commit(tx).await?;
+    Ok(writer)
+}
+
+/// Where the page of the session `id` goes with `event`, or at a session that
+/// doesn't hold, without one, with the event that fits. None without a view,
+/// and for whoever hasn't the session's secret.
+pub async fn way_back(
+    state: &ApiState,
+    id: Uuid,
+    secret_hash: [u8; 32],
+    event: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let found = tx.session_for_redirect(id, secret_hash).await;
+    let Some((session, at)) = found.map_err(store_error)? else {
+        return Ok(None);
+    };
+    let view = match session.view {
+        Some(hash) => tx.recipient_view(hash).await.map_err(store_error)?,
+        None => None,
+    };
+    let Some(view) = view else {
+        return Ok(None);
+    };
+    let event = match event {
+        Some(event) => event,
+        // The sender has changed the recipient.
+        None if session.auth_version != at.auth_version => "exception",
+        None if session.ended_at.is_none() => "session_timeout",
+        None if session.read_only => "viewing_complete",
+        None => match recipient(&mut *tx, &at).await?.status {
+            RecipientStatus::Completed => "signing_complete",
+            RecipientStatus::Declined => "decline",
+            _ => "cancel",
+        },
+    };
+    Ok(Some(return_to(&view, event)))
+}
+
+/// Takes `code` as the signer `writer` typed it. The attempt is counted and
+/// committed before the code is looked at, so that codes tried at once all
+/// count (spec §5.4).
+///
+/// It goes on when the caller doesn't wait for it: whoever hangs up can't keep
+/// a wrong code out of the trail.
+pub async fn enter_code(
+    state: Arc<ApiState>,
+    writer: Writer,
+    client_ip: Option<String>,
+    code: Secret,
+) -> Result<CodeEntry, WriteError> {
+    let entry = async move { try_code(&state, &writer, client_ip, code).await };
+    tokio::spawn(entry.in_current_span())
+        .await
+        .map_err(unfinished("access code task"))?
+}
+
+async fn try_code(
+    state: &ApiState,
+    writer: &Writer,
+    client_ip: Option<String>,
+    code: Secret,
+) -> Result<CodeEntry, WriteError> {
+    let grant = grant(writer)?;
+    let mut target = Target::new(state, writer, grant.at.envelope, client_ip);
+    let idle = state.session_idle;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    check_session(&mut *tx, &target, &grant).await?;
+    settle_lost(&mut *tx, state, &grant.at, target.now).await?;
+    let attempt = tx.begin_code_attempt(&grant, idle, target.now).await;
+    let attempt = attempt.map_err(store_error)?;
+    commit(tx).await?;
+    let CodeAttempt::Allowed { number, hash, .. } = attempt else {
+        return Ok(CodeEntry::NotTried);
+    };
+
+    let check = tokio::task::spawn_blocking(move || check_code(&hash, &code))
+        .await
+        .map_err(unfinished("access code check"))?;
+
+    target.stamp();
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let settled = tx.settle_code_attempt(&grant, idle, target.now, number, &check);
+    let settled = settled.await.map_err(store_error)?;
+    let at = &grant.at;
+    match settled {
+        Settled::Right => record(&mut *tx, &target, at, "access_code_accepted", []).await?,
+        // It let nobody in, but it was given.
+        Settled::Over => {
+            let ended = [("session_ended", "true".to_owned())];
+            record(&mut *tx, &target, at, "access_code_accepted", ended).await?;
+        }
+        Settled::Wrong { .. } => record(&mut *tx, &target, at, "access_code_failed", []).await?,
+        // Recorded by whoever settled it: `settle_lost`, or `settle_removed`.
+        Settled::Refused => {}
+    }
+    if let Settled::Wrong { locks: Some(lock) } = &settled {
+        tell_lock(&mut *tx, &target, &grant.at, lock.clone()).await?;
+    }
+    commit(tx).await?;
+    match settled {
+        Settled::Right => Ok(CodeEntry::Right),
+        // Refused: the check took so long that the attempt has counted as
+        // wrong already, or the recipient went meanwhile, as the caller sees
+        // when it goes on.
+        Settled::Wrong { .. } | Settled::Refused => Ok(CodeEntry::Wrong),
+        Settled::Over => Err(WriteError::SessionOver),
+    }
+}
+
+/// How many recipients [`settle_lost_codes`] takes care of in one call.
+const LOST_AT_ONCE: u32 = 1000;
+
+/// Settles as wrong the attempts at an access code whose check never came
+/// back, because the server stopped or the database failed, and tells of the
+/// locks they led to. The workers call it; the recipient's next attempt does
+/// the same. Returns for how many recipients there was something to do. One
+/// that fails is left for the next call.
+pub async fn settle_lost_codes(state: &ApiState) -> Result<u64, ApiError> {
+    let now = now_millis(&*state.oauth.clock);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let found = tx.recipients_with_lost_codes(now, LOST_AT_ONCE).await;
+    let found = found.map_err(store_error)?;
+    tx.rollback().await.map_err(store_error)?;
+    let mut settled = 0;
+    for at in found {
+        let one = async {
+            let mut tx = state.store.begin().await.map_err(store_error)?;
+            let any = settle_lost(&mut *tx, state, &at, now).await?;
+            tx.commit().await.map_err(store_error)?;
+            Ok::<_, ApiError>(any)
+        };
+        match one.await {
+            Ok(any) => settled += u64::from(any),
+            // Logged where it was made.
+            Err(_) => tracing::warn!(envelope = %at.envelope, "lost access codes stay unsettled"),
+        }
+    }
+    Ok(settled)
+}
+
+/// Settles the lost attempts of `at` in `tx`, and records them and the locks
+/// that nobody has told of. False if there was nothing. The events are the
+/// recipient's, as they were at the time; from where the codes were typed,
+/// nobody knows any more.
+async fn settle_lost(
+    tx: &mut (dyn Tx + '_),
+    state: &ApiState,
+    at: &RecipientAt,
+    now: OffsetDateTime,
+) -> Result<bool, ApiError> {
+    let lost = tx.settle_lost_codes(at, now).await.map_err(store_error)?;
+    if lost == LostCodes::default() {
+        return Ok(false);
+    }
+    let account = tx.get_account(at.account).await.map_err(store_error)?;
+    let writer = Writer::system(account.ok_or_else(gone)?);
+    let target = Target {
+        state,
+        writer: &writer,
+        envelope_id: at.envelope,
+        now,
+        client_ip: None,
+    };
+    record_lost(&mut *tx, &target, at, lost.attempts).await?;
+    for lock in lost.locks {
+        tell_lock(&mut *tx, &target, at, lock).await?;
+    }
+    Ok(true)
+}
+
+/// Records in `tx` the attempts of `at` that are still open, and their locks,
+/// before the recipient is deleted and these with them. Connect doesn't hear of
+/// such a lock: nobody waits for that recipient any more.
+pub(crate) async fn settle_removed(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+) -> Result<(), ApiError> {
+    let open = tx.settle_open_codes(at).await.map_err(store_error)?;
+    // The address is of whoever removes them.
+    let target = Target {
+        client_ip: None,
+        ..*target
+    };
+    record_lost(&mut *tx, &target, at, open.attempts).await?;
+    for lock in open.locks {
+        record_lock(&mut *tx, &target, at, &lock).await?;
+    }
+    Ok(())
+}
+
+async fn record_lost(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    attempts: Vec<LostCode>,
+) -> Result<(), ApiError> {
+    for LostCode { by, started_at } in attempts {
+        let details = [
+            ("unfinished", "true".to_owned()),
+            ("started_at", rfc3339(started_at)?),
+        ];
+        record_as(&mut *tx, target, at, by, "access_code_failed", details).await?;
+    }
+    Ok(())
+}
+
+fn rfc3339(at: OffsetDateTime) -> Result<String, ApiError> {
+    at.format(&Rfc3339)
+        .map_err(|e| ApiError::internal("entry", &e))
+}
+
+/// Records `lock` in `tx`, by the recipient as they were when it began, and
+/// queues its Connect message if it is still theirs. The store gives each lock
+/// once.
+async fn tell_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    lock: CodeLock,
+) -> Result<(), ApiError> {
+    record_lock(&mut *tx, target, at, &lock).await?;
+    announce_lock(tx, target, at, lock.auth_version).await
+}
+
+async fn record_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    lock: &CodeLock,
+) -> Result<(), ApiError> {
+    let details = [("locked_at", rfc3339(lock.began_at)?)];
+    let by = lock.by.clone();
+    record_as(tx, target, at, by, "recipient_locked", details).await
+}
+
+/// Queues Connect's `recipient-authenticationfailed` in `tx`: once, at the lock,
+/// and only if the recipient still has the `auth_version` that was locked. A
+/// sender who has changed the person or the code since then would take it for a
+/// lock of the new ones. The trail has its own events for the codes, so the
+/// core's isn't added.
+async fn announce_lock(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    auth_version: u32,
+) -> Result<(), ApiError> {
+    let fresh = Fresh::read_held(&mut *tx, target).await?;
+    let same = |r: &&RecipientRow| r.recipient_id_guid == at.guid;
+    let now = fresh.recipients.iter().find(same);
+    if now.is_none_or(|r| r.auth_version != auth_version) {
+        return Ok(());
+    }
+    let action = Action::AuthenticationFailed {
+        recipient_id: at.recipient,
+    };
+    // Refused once they or the envelope have finished. The code is still asked
+    // for then, but nobody waits for them any more.
+    let Ok(next) = apply(&fresh.state(), &action, target.now) else {
+        return Ok(());
+    };
+    let events: Vec<_> = next
+        .effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => Some((event, recipient_id)),
+            _ => None,
+        })
+        .collect();
+    connect::enqueue(tx, target, fresh.envelope.sender_user_id, &events).await
+}
+
+/// Ends the session of the target's signer, who leaves.
+pub async fn leave(target: &Target<'_>) -> Result<(), WriteError> {
+    let grant = grant(target.writer)?;
+    let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    check_session(&mut *tx, target, &grant).await?;
+    let ended = tx.end_signing_session(&grant, target.state.session_idle, target.now);
+    if ended.await.map_err(store_error)? == Checked::Refused {
+        return Err(WriteError::SessionOver);
+    }
+    commit(tx).await
+}
+
+fn grant(writer: &Writer) -> Result<SessionGrant, ApiError> {
+    writer
+        .signer()
+        .ok_or_else(|| ApiError::internal("entry", &"a signer without a session"))
+}
+
+fn gone() -> ApiError {
+    ApiError::internal("entry", &"a session without its envelope")
+}
+
+/// Who may see every envelope: only for the server's own reads, whose answers
+/// the signer doesn't get.
+fn anyone() -> Viewer {
+    Viewer {
+        user: UserId::new(),
+        admin: true,
+    }
+}
+
+async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<RecipientRow, ApiError> {
+    let rows = tx.recipients(at.account, &anyone(), at.envelope).await;
+    let mut rows = rows.map_err(store_error)?.into_iter();
+    rows.find(|r| r.recipient_id_guid == at.guid)
+        .ok_or_else(gone)
+}
+
+/// The writer that the signer of `grant` is.
+async fn signer(tx: &mut (dyn Tx + '_), grant: SessionGrant) -> Result<Writer, ApiError> {
+    let at = grant.at;
+    let anyone = anyone();
+    let account = tx.get_account(at.account).await.map_err(store_error)?;
+    let envelope = tx.get_envelope(at.account, at.envelope, &anyone).await;
+    let name = recipient(&mut *tx, &at).await?.name;
+    Ok(Writer::recipient(
+        account.ok_or_else(gone)?,
+        envelope
+            .map_err(store_error)?
+            .ok_or_else(gone)?
+            .sender_user_id,
+        grant,
+        &name,
+    ))
+}
+
+/// Adds `action` about the recipient `at` to the envelope's trail in `tx`,
+/// which holds the lock of the envelope's row.
+async fn record<const N: usize>(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    action: &'static str,
+    more: [(&str, String); N],
+) -> Result<(), ApiError> {
+    let status = tx
+        .get_envelope(at.account, at.envelope, &target.writer.viewer)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?
+        .status;
+    let mut details = BTreeMap::from([("recipient_id".to_owned(), at.recipient.to_string())]);
+    details.extend(more.map(|(name, value)| (name.to_owned(), value)));
+    let event = (audit_effect(action, details), status);
+    append_audit(tx, target, vec![event]).await
+}
+
+/// [`record`], with an event by `by` instead of the target's writer.
+async fn record_as<const N: usize>(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    at: &RecipientAt,
+    by: Actor,
+    action: &'static str,
+    more: [(&str, String); N],
+) -> Result<(), ApiError> {
+    let writer = target.writer.for_audit(by);
+    let target = Target {
+        state: target.state,
+        writer: &writer,
+        envelope_id: target.envelope_id,
+        now: target.now,
+        client_ip: target.client_ip.clone(),
+    };
+    record(tx, &target, at, action, more).await
+}
+
+async fn commit(tx: Box<dyn Tx + '_>) -> Result<(), WriteError> {
+    tx.commit()
+        .await
+        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))
+}

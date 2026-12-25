@@ -48,10 +48,10 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use signxline_convert::Converter;
-use signxline_core::EnvelopeId;
 use signxline_core::envelope::{CALLER_ID_MAX, EnvelopeStatus, caller_id};
+use signxline_core::{AccountId, EnvelopeId};
 use signxline_store::{
-    BlobError, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx,
+    BlobError, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer,
 };
 
 use crate::envelopes::{
@@ -181,19 +181,15 @@ fn round_points(points: f64) -> String {
 /// `Viewer` (brief point 7). A document without pages has none here.
 pub(crate) async fn read_pages(
     tx: &mut (dyn Tx + '_),
-    caller: &Caller,
+    account: AccountId,
+    viewer: &Viewer,
     envelope_id: EnvelopeId,
     documents: &[DocumentRow],
 ) -> Result<BTreeMap<u32, Vec<PageRow>>, ApiError> {
     let mut pages = BTreeMap::new();
     for doc in documents {
         let rows = tx
-            .pages(
-                caller.account.id,
-                &caller.viewer,
-                envelope_id,
-                doc.document_id,
-            )
+            .pages(account, viewer, envelope_id, doc.document_id)
             .await
             .map_err(store_error)?;
         if !rows.is_empty() {
@@ -242,11 +238,19 @@ pub async fn get_documents(
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<EnvelopeDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     // One read transaction for the rows and their pages.
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
-    let pages = read_pages(&mut *tx, &caller, envelope_id, &fresh.documents).await?;
+    let pages = read_pages(
+        &mut *tx,
+        caller.account.id,
+        &caller.viewer,
+        envelope_id,
+        &fresh.documents,
+    )
+    .await?;
     tx.rollback().await.map_err(store_error)?;
     let error = shown_error(&fresh.envelope, &fresh.prep);
     Ok(Json(EnvelopeDocumentsResult {
@@ -396,7 +400,8 @@ pub async fn put_documents(
         .collect();
     check_count(&listed)?;
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     // A document without content replaces none.
@@ -464,7 +469,8 @@ pub async fn put_document(
     {
         return Err(ApiError::UnsupportedMediaType);
     }
-    let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     let document_id = caller_id(raw_id).map_err(|_| ApiError::InvalidRequestParameter)?;
@@ -514,7 +520,8 @@ pub async fn delete_documents(
         })
         .collect();
     check_count(&items)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let envelope_documents =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(EnvelopeDocumentsResult {

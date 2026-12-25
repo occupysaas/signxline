@@ -29,12 +29,14 @@ pub struct HostsConfig {
 /// by [`crate::limits`]. `login_per_minute` limits sign-in per email address
 /// and per client address, and the TOTP step per user; `token_per_minute`
 /// limits the token endpoint per integration key, per account and per
-/// client address. `0` refuses every request.
+/// client address; `access_code_per_minute` limits the access codes of signers
+/// per client address. `0` refuses every request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
     pub login_per_minute: u32,
     pub token_per_minute: u32,
+    pub access_code_per_minute: u32,
 }
 
 impl Default for LimitsConfig {
@@ -42,6 +44,7 @@ impl Default for LimitsConfig {
         LimitsConfig {
             login_per_minute: 10,
             token_per_minute: 60,
+            access_code_per_minute: 10,
         }
     }
 }

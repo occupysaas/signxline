@@ -400,9 +400,33 @@ fn query_lang(query: Result<Query<LangQuery>, QueryRejection>) -> Result<String,
     }
 }
 
+/// Try the browser's languages in preference order before falling back to English.
+pub async fn preferred(
+    state: &ApiState,
+    account: AccountId,
+    langs: &[String],
+) -> Result<ConsumerDisclosure, ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = placeholder();
+    for lang in langs.iter().map(String::as_str).chain([EN]) {
+        if seen.insert(lang)
+            && let Some(row) = tx
+                .get_disclosure(account, lang)
+                .await
+                .map_err(store_error)?
+        {
+            result = stored(&row)?;
+            break;
+        }
+    }
+    tx.rollback().await.map_err(store_error)?;
+    Ok(result)
+}
+
 /// The account's disclosure in `lang`, read in a transaction of its own that
 /// ends before this returns.
-async fn read(
+pub async fn read(
     state: &ApiState,
     account: AccountId,
     lang: &str,
@@ -448,9 +472,17 @@ async fn for_recipient(
     Ok(answer)
 }
 
+/// Whether a signer must accept the disclosure in `lang` first: not if the
+/// account has turned it off with `enableEsign` or `mustAgreeToEsign` (Plan 1.5
+/// spec §6.1).
+pub fn is_required(disclosure: &ConsumerDisclosure) -> bool {
+    let off = |flag: &Option<String>| flag.as_deref() == Some("false");
+    !off(&disclosure.enable_esign) && !off(&disclosure.must_agree_to_esign)
+}
+
 /// The account's disclosure in `lang` (canonical), else its `en` one, else
 /// the placeholder.
-async fn in_language(
+pub async fn in_language(
     tx: &mut (dyn Tx + '_),
     account: AccountId,
     lang: &str,

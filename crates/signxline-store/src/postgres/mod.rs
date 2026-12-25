@@ -1,6 +1,7 @@
 //! The PostgreSQL driver.
 
 mod connect;
+mod signing;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
@@ -35,7 +36,7 @@ use crate::tabs::{
     pages_inserted, prep_error_from_db, props_from_json, props_to_json, rotation_from_db,
     same_pages,
 };
-use crate::time_text::id;
+use crate::time_text::{id, json, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
     CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
@@ -83,6 +84,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "tab_seq",
         sql: include_str!("../../migrations/postgres/0007_tab_seq.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "signing",
+        sql: include_str!("../../migrations/postgres/0008_signing.sql"),
     },
 ];
 
@@ -374,6 +380,27 @@ impl Store for PgStore {
         .map(job_row)
         .transpose()
     }
+
+    async fn view_frame_ancestors(&self, token_hash: [u8; 32]) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT frame_ancestors FROM recipient_view WHERE token_hash = $1")
+                .bind(token_hash.to_vec())
+                .fetch_optional(&self.pool)
+                .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
+
+    async fn session_frame_ancestors(&self, session: Uuid) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT v.frame_ancestors
+             FROM signing_session s JOIN recipient_view v ON v.token_hash = s.view_hash
+             WHERE s.id = $1",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
 }
 
 const JOB_COLUMNS: &str =
@@ -637,13 +664,23 @@ const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.nam
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
-     r.declined_at";
+     r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
+     r.disclosure, r.decline_reason, r.signed_hash";
+
+/// In [`Tx::update_recipient`]: the stored recipient has the new address and
+/// client user ID, so a link stays good.
+const SAME_WAY_IN: &str = "email = $8 AND client_user_id IS NOT DISTINCT FROM $9";
+
+/// There too: a session or a view stays good.
+const SAME_AUTH: &str = "name = $7 AND email = $8 AND client_user_id IS NOT DISTINCT FROM $9
+     AND access_code_hash IS NOT DISTINCT FROM $10";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
 
-const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_user_id,
-     a.actor_name, a.action, a.details, a.client_ip, a.envelope_status, a.prev_hash, a.hash";
+const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_kind,
+     a.actor_user_id, a.actor_name, a.action, a.details, a.client_ip, a.envelope_status,
+     a.prev_hash, a.hash";
 
 const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type,
      b.wrapped_dek, b.storage_key, b.created_at";
@@ -733,6 +770,20 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
         delivered_at: r.try_get("delivered_at")?,
         completed_at: r.try_get("completed_at")?,
         declined_at: r.try_get("declined_at")?,
+        auth_version: u32_from_db(i64::from(r.try_get::<i32, _>("auth_version")?))?,
+        link_version: u32_from_db(i64::from(r.try_get::<i32, _>("link_version")?))?,
+        delivery_ip: r.try_get("delivery_ip")?,
+        signing_ip: r.try_get("signing_ip")?,
+        user_agent: r.try_get("user_agent")?,
+        disclosure: r
+            .try_get::<Option<String>, _>("disclosure")?
+            .map(|d| json(&d))
+            .transpose()?,
+        decline_reason: r.try_get("decline_reason")?,
+        signed_hash: r
+            .try_get::<Option<Vec<u8>>, _>("signed_hash")?
+            .map(hash32)
+            .transpose()?,
     })
 }
 
@@ -756,7 +807,11 @@ fn audit_row(r: &PgRow) -> Result<AuditEventRow, StoreError> {
             envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
             seq: u64_from_db(r.try_get("seq")?)?,
             at: r.try_get("at")?,
-            actor: actor_from_db(r.try_get("actor_user_id")?, r.try_get("actor_name")?)?,
+            actor: actor_from_db(
+                r.try_get("actor_kind")?,
+                r.try_get("actor_user_id")?,
+                r.try_get("actor_name")?,
+            )?,
             action: r.try_get("action")?,
             details: r.try_get::<Json<BTreeMap<String, String>>, _>("details")?.0,
             client_ip: r.try_get("client_ip")?,
@@ -896,7 +951,8 @@ const PAGE_COLUMNS: &str = "p.document_id, p.page, p.page_id, p.width, p.height,
 
 const TAB_COLUMNS: &str = "t.envelope_id, t.tab_id, t.recipient_id, t.tab_type, t.parent_tab_id,
      t.origin, t.anchor_source_id, t.transform_document_id, t.document_id, t.page, t.x, t.y,
-     t.width, t.height, t.label, t.value, t.locked, t.required, t.tab_order, t.props, t.seq";
+     t.width, t.height, t.label, t.value, t.original_value, t.locked, t.required, t.tab_order,
+     t.props, t.seq";
 
 const SOURCE_COLUMNS: &str = "s.envelope_id, s.source_id, s.recipient_id, s.group_tab_id,
      s.tab_type, s.anchor, s.fields, s.state";
@@ -1029,6 +1085,7 @@ fn tab_row(r: &PgRow) -> Result<TabRow, StoreError> {
         )?,
         label: r.try_get("label")?,
         value: r.try_get("value")?,
+        original_value: r.try_get("original_value")?,
         locked: r.try_get("locked")?,
         required: r.try_get("required")?,
         tab_order: opt_u32(r, "tab_order")?,
@@ -2079,9 +2136,10 @@ impl Tx for PgTx {
                                         routing_order, name, email, client_user_id,
                                         access_code_hash, note, email_subject, email_body,
                                         status, sent_at, delivered_at, completed_at,
-                                        declined_at)
+                                        declined_at, delivery_ip, signing_ip, user_agent,
+                                        decline_reason, signed_hash, disclosure)
                  SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20
+                        $19, $20, $21, $22, $23, $24, $25, $26
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2104,6 +2162,12 @@ impl Tx for PgTx {
         .bind(r.delivered_at)
         .bind(r.completed_at)
         .bind(r.declined_at)
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(r.disclosure.as_ref().map(to_json))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -2117,13 +2181,21 @@ impl Tx for PgTx {
         r: &RecipientRow,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let done = visible_query(
             format!(
                 "UPDATE recipient SET
                     kind = $5, routing_order = $6, name = $7, email = $8,
                     client_user_id = $9, access_code_hash = $10, note = $11,
                     email_subject = $12, email_body = $13, status = $14, sent_at = $15,
-                    delivered_at = $16, completed_at = $17, declined_at = $18
+                    delivered_at = $16, completed_at = $17, declined_at = $18,
+                    delivery_ip = $20, signing_ip = $21, user_agent = $22,
+                    decline_reason = $23, signed_hash = $24,
+                    disclosure = CASE WHEN name = $7 AND {SAME_WAY_IN} THEN $25 END,
+                    auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
+                    link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
+                    code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
+                    locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
                  WHERE envelope_id = $2 AND recipient_id = $19
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -2147,9 +2219,21 @@ impl Tx for PgTx {
         .bind(r.completed_at)
         .bind(r.declined_at)
         .bind(u32_to_i32(r.recipient_id)?)
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(r.disclosure.as_ref().map(to_json))
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {
+            signing::delete_entered(&mut self.tx, account, &person.guid).await?;
+        }
+        Ok(true)
     }
 
     async fn delete_recipient(
@@ -2159,6 +2243,10 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         recipient_id: u32,
     ) -> Result<bool, StoreError> {
+        let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
+            Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
+            None => Vec::new(),
+        };
         let done = visible_query(
             format!(
                 "DELETE FROM recipient
@@ -2173,7 +2261,11 @@ impl Tx for PgTx {
         .bind(u32_to_i32(recipient_id)?)
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        signing::delete_unused_blobs(&mut self.tx, account, &blobs).await?;
+        Ok(true)
     }
 
     async fn documents(
@@ -2469,13 +2561,13 @@ impl Tx for PgTx {
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
-        let (actor_user_id, actor_name) = actor_to_db(&r.actor);
+        let actor = actor_to_db(&r.actor);
         let done = visible_query(
             format!(
                 "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                           actor_name, action, details, client_ip,
-                                          envelope_status, prev_hash, hash)
-                 SELECT e.account_id, e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                                          envelope_status, prev_hash, hash, actor_kind)
+                 SELECT e.account_id, e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2484,14 +2576,15 @@ impl Tx for PgTx {
         )
         .bind(u64_to_db(r.seq)?)
         .bind(r.at)
-        .bind(actor_user_id)
-        .bind(actor_name)
+        .bind(actor.id)
+        .bind(actor.name)
         .bind(&r.action)
         .bind(Json(&r.details))
         .bind(&r.client_ip)
         .bind(r.envelope_status.as_str())
         .bind(r.prev_hash.to_vec())
         .bind(event.hash.to_vec())
+        .bind(actor.kind)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)

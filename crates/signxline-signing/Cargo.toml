@@ -1,0 +1,39 @@
+[package]
+name = "signxline-signing"
+description = "signxline signing: links, sessions, access codes and the mails that invite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+signxline-api.workspace = true
+signxline-core.workspace = true
+signxline-mail.workspace = true
+signxline-oauth.workspace = true
+signxline-store.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid.workspace = true
+
+[dev-dependencies]
+# The in-process renderer of the REST tests' environment.
+png.workspace = true
+signxline-pdf.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+# The environment of the REST tests, which these use too.
+signxline-apitool.workspace = true
+signxline-connect.workspace = true
+signxline-convert.workspace = true
+# A schema for each test that also runs on PostgreSQL.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
+tempfile.workspace = true
+tower.workspace = true

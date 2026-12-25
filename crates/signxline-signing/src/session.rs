@@ -1,0 +1,382 @@
+//! A session on the wire: its cookie, who comes with it, and the step they
+//! are at.
+
+use std::sync::Arc;
+
+use axum::extract::rejection::PathRejection;
+use axum::extract::{FromRequestParts, Path, Request, State as Shared};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use signxline_api::ApiError;
+use signxline_api::disclosure;
+use signxline_api::entry;
+use signxline_api::write::{Fresh, SignerView, Target, Writer};
+use signxline_core::Secret;
+use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
+use signxline_oauth::random;
+use signxline_store::{RecipientRow, SigningSessionRow};
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::error::{Over, SigningError, over_with};
+use crate::state::{Document, Envelope, Sender, SigningConfig, SigningState, State, Step};
+
+/// The cookie's name over HTTPS. `__Secure-` keeps plain HTTP from setting it;
+/// `__Host-` would need the path `/`.
+const COOKIE: &str = "__Secure-signxline_signing";
+/// Browsers refuse the prefix without `Secure`.
+const PLAIN_COOKIE: &str = "signxline_signing";
+
+fn cookie_name(config: &SigningConfig) -> &'static str {
+    if config.plain_http() {
+        PLAIN_COOKIE
+    } else {
+        COOKIE
+    }
+}
+
+/// The `Set-Cookie` of a new session. Its path is the session's own, so that
+/// two envelopes in two tabs don't disturb each other. A page in a frame of
+/// another site gets `Lax` cookies never, so it needs `None`; over plain HTTP a
+/// browser takes no such cookie, and there both pages are on loopback.
+pub(crate) fn cookie(config: &SigningConfig, id: Uuid, secret: &Secret, framed: bool) -> String {
+    let scope = if config.plain_http() {
+        "HttpOnly; SameSite=Lax"
+    } else if framed {
+        "Secure; HttpOnly; SameSite=None; Partitioned"
+    } else {
+        "Secure; HttpOnly; SameSite=Lax"
+    };
+    format!(
+        "{}={}; Path=/signing/api/sessions/{id}; {scope}",
+        cookie_name(config),
+        secret.expose()
+    )
+}
+
+/// The hash of the cookie's secret.
+fn secret_hash(config: &SigningConfig, headers: &HeaderMap) -> Option<[u8; 32]> {
+    let name = cookie_name(config);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(given, _)| *given == name)
+        .map(|(_, secret)| random::hash(secret))
+}
+
+/// A signer whose session holds, wherever they are on their way.
+pub(crate) struct Visit {
+    pub(crate) writer: Writer,
+    view: SignerView,
+    disclosure: Option<disclosure::ConsumerDisclosure>,
+}
+
+impl Visit {
+    /// Who comes with the request's cookie to the session `id`.
+    pub(crate) async fn enter(
+        state: &SigningState,
+        headers: &HeaderMap,
+        id: Uuid,
+    ) -> Result<Visit, SigningError> {
+        let secret = secret_hash(&state.config, headers).ok_or(SigningError::NoCookie)?;
+        let writer = entry::resume(&state.api, id, secret).await?;
+        Visit::of(state, writer, headers).await
+    }
+
+    /// The visit of `writer`, read anew.
+    pub(crate) async fn of(
+        state: &SigningState,
+        writer: Writer,
+        headers: &HeaderMap,
+    ) -> Result<Visit, SigningError> {
+        let envelope = writer.signer().as_ref().map(|grant| grant.at.envelope);
+        let envelope = envelope.ok_or_else(|| ApiError::internal("signing", &"no session"))?;
+        let target = Target::new(&state.api, &writer, envelope, None);
+        let view = Fresh::load_for_signer(&target).await?;
+        let disclosure = if matches!(&view, SignerView::Envelope(fresh) if signer(&writer,fresh)?.disclosure.is_none())
+        {
+            let langs = preferred_languages(headers);
+            Some(disclosure::preferred(&state.api, writer.account().id, &langs).await?)
+        } else {
+            None
+        };
+        Ok(Visit {
+            writer,
+            view,
+            disclosure,
+        })
+    }
+
+    /// The step they are at, by the table of the spec (§6), and what belongs to
+    /// it.
+    pub(crate) async fn state(&self, state: &SigningState) -> Result<State, SigningError> {
+        let only = |step| State::only(step, state.api.session_idle);
+        let fresh = match &self.view {
+            SignerView::Waiting => return Ok(only(Step::Waiting)),
+            SignerView::AccessCode { locked_until: None } => return Ok(only(Step::AccessCode)),
+            SignerView::AccessCode {
+                locked_until: Some(until),
+            } => {
+                let until = until
+                    .format(&Rfc3339)
+                    .map_err(|e| ApiError::internal("signing", &e))?;
+                return Ok(State {
+                    locked_until: Some(until),
+                    redirect: self.redirect(state, "access_code_failed").await?,
+                    ..only(Step::Locked)
+                });
+            }
+            SignerView::Envelope(fresh) => fresh,
+        };
+        let recipient = signer(&self.writer, fresh)?;
+        let step = screen(fresh, recipient, self.disclosure.as_ref());
+        let event = match step {
+            Step::Done => Some("signing_complete"),
+            Step::Declined if recipient.status == RecipientStatus::Declined => Some("decline"),
+            // Someone else ended it.
+            Step::Declined | Step::Voided => Some("exception"),
+            _ => None,
+        };
+        let redirect = match event {
+            Some(event) => self.redirect(state, event).await?,
+            None => None,
+        };
+        let mut documents: Vec<_> = fresh.documents.iter().collect();
+        documents.sort_by_key(|d| (d.order, d.document_id));
+        let mut listed = Vec::new();
+        for doc in documents {
+            let mut item = Document {
+                id: doc.document_id,
+                name: doc.name.clone(),
+                pages: None,
+                without_text: None,
+            };
+            if step == Step::Overview {
+                item.pages = signxline_api::pages::page_list_of(
+                    &state.api,
+                    self.writer.account(),
+                    fresh.envelope.id,
+                    doc.document_id,
+                )
+                .await
+                .ok()
+                .map(|p| p.len());
+            }
+            listed.push(item);
+        }
+        Ok(State {
+            redirect,
+            sender: Some(self.sender(state).await?),
+            envelope: Some(Envelope {
+                subject: own_or(&recipient.email_subject, &fresh.envelope.email_subject),
+                message: own_or(&recipient.email_body, &fresh.envelope.email_blurb),
+                documents: listed,
+            }),
+            ..only(step)
+        })
+    }
+
+    async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {
+        let mut tx = state.api.store.begin().await.map_err(fault)?;
+        let user = tx
+            .get_user(self.writer.viewer().user)
+            .await
+            .map_err(fault)?;
+        tx.rollback().await.map_err(fault)?;
+        let user = user.ok_or_else(|| ApiError::internal("signing", &"no sender"))?;
+        Ok(Sender {
+            name: user.name,
+            email: user.email,
+            company: self.writer.account().name.clone(),
+        })
+    }
+
+    /// Where the page goes with `event`, if a view opened it.
+    pub(crate) async fn redirect(
+        &self,
+        state: &SigningState,
+        event: &str,
+    ) -> Result<Option<String>, SigningError> {
+        let Some(grant) = self.writer.signer() else {
+            return Ok(None);
+        };
+        let (id, secret) = (grant.session, grant.secret_hash);
+        Ok(entry::way_back(&state.api, id, secret, Some(event)).await?)
+    }
+}
+
+/// The recipient's own text, if they have one, as the mails have it.
+pub(crate) fn own_or(own: &Option<String>, common: &str) -> String {
+    let own = own.as_deref().filter(|own| !own.trim().is_empty());
+    own.unwrap_or(common).to_owned()
+}
+
+fn signer<'a>(writer: &Writer, fresh: &'a Fresh) -> Result<&'a RecipientRow, ApiError> {
+    let guid = writer.signer().map(|grant| grant.at.guid);
+    fresh
+        .recipients
+        .iter()
+        .find(|r| Some(r.recipient_id_guid) == guid)
+        .ok_or_else(|| ApiError::internal("signing", &"a session without its recipient"))
+}
+
+pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
+    ApiError::internal("store", &e).into()
+}
+
+/// The signer of a request below `/signing/api/sessions/{id}`, for the steps
+/// after the access code. Before it, this is `wrong_step`, and nothing of the
+/// envelope reaches the handler.
+pub struct Signer {
+    pub(crate) step: Step,
+    pub(crate) disclosure: Option<disclosure::ConsumerDisclosure>,
+    pub session: SigningSessionRow,
+    pub writer: Writer,
+    pub fresh: Fresh,
+    pub recipient: RecipientRow,
+}
+
+impl FromRequestParts<Arc<SigningState>> for Signer {
+    type Rejection = SigningError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<SigningState>,
+    ) -> Result<Signer, SigningError> {
+        let visit = Visit::from_request_parts(parts, state).await?;
+        let SignerView::Envelope(fresh) = visit.view else {
+            return Err(SigningError::WrongStep);
+        };
+        let recipient = signer(&visit.writer, &fresh)?.clone();
+        let session = fresh.session.clone().ok_or(SigningError::SessionOver)?;
+        Ok(Signer {
+            step: screen(&fresh, &recipient, visit.disclosure.as_ref()),
+            disclosure: visit.disclosure,
+            session,
+            writer: visit.writer,
+            fresh: *fresh,
+            recipient,
+        })
+    }
+}
+
+/// By name: the router around this one has a parameter of its own.
+#[derive(Deserialize)]
+pub(crate) struct At {
+    pub(crate) id: Uuid,
+}
+
+/// Around every route of a session: an answer `session_over` gets the way back,
+/// wherever the end was noticed. Whoever hasn't the session's secret gets none.
+pub(crate) async fn with_way_back(
+    Shared(state): Shared<Arc<SigningState>>,
+    at: Result<Path<At>, PathRejection>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let secret = secret_hash(&state.config, req.headers());
+    let answer = next.run(req).await;
+    let (Some(_), Ok(Path(At { id })), Some(secret)) =
+        (answer.extensions().get::<Over>(), at, secret)
+    else {
+        return answer;
+    };
+    match entry::way_back(&state.api, id, secret, None).await {
+        Ok(Some(to)) => over_with(to),
+        Ok(None) => answer,
+        Err(e) => SigningError::from(e).into_response(),
+    }
+}
+
+impl FromRequestParts<Arc<SigningState>> for Visit {
+    type Rejection = SigningError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<SigningState>,
+    ) -> Result<Visit, SigningError> {
+        // An ID that is none has no session.
+        let Ok(Path(At { id })) = Path::<At>::from_request_parts(parts, state).await else {
+            return Err(SigningError::SessionOver);
+        };
+        Visit::enter(state, &parts.headers, id).await
+    }
+}
+
+pub(crate) async fn after_refusal(
+    state: &SigningState,
+    writer: Writer,
+    headers: &HeaderMap,
+) -> Result<Response, SigningError> {
+    let current = Visit::of(state, writer, headers)
+        .await?
+        .state(state)
+        .await?;
+    if current.step == Step::Fields {
+        return Err(SigningError::SessionOver);
+    }
+    Ok(axum::response::IntoResponse::into_response(axum::Json(
+        current,
+    )))
+}
+
+fn preferred_languages(headers: &HeaderMap) -> Vec<String> {
+    let mut ranked = Vec::new();
+    for entry in headers
+        .get_all(header::ACCEPT_LANGUAGE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+    {
+        let mut parts = entry.split(';');
+        let Ok(lang) = disclosure::canonical_lang(parts.next().unwrap_or_default().trim()) else {
+            continue;
+        };
+        let q = parts.next().map_or(1.0, |v| {
+            v.trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        });
+        if q > 0. && q <= 1.0 {
+            ranked.push((q, lang));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut langs = Vec::new();
+    for (_, lang) in ranked.into_iter().take(32) {
+        let base = lang.split_once('-').map(|(base, _)| base.to_owned());
+        langs.push(lang);
+        langs.extend(base);
+    }
+    langs
+}
+
+pub(crate) fn screen(
+    fresh: &Fresh,
+    recipient: &RecipientRow,
+    disclosure: Option<&disclosure::ConsumerDisclosure>,
+) -> Step {
+    let read_only = fresh.session.as_ref().is_some_and(|s| s.read_only);
+    if read_only {
+        Step::ReadOnly
+    } else if fresh.envelope.status == EnvelopeStatus::Declined {
+        Step::Declined
+    } else if fresh.envelope.status == EnvelopeStatus::Voided {
+        Step::Voided
+    } else if recipient.status == RecipientStatus::Completed {
+        Step::Done
+    } else if disclosure.is_some_and(disclosure::is_required) {
+        Step::Disclosure
+    } else if recipient.status == RecipientStatus::Delivered {
+        Step::Fields
+    } else {
+        Step::Overview
+    }
+}

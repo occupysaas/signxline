@@ -601,6 +601,7 @@ mod tests {
     use crate::recipients::{RecipientRef, RecipientsInput};
     use crate::same::LOOKED_AT;
     use crate::tabs::TabsBody;
+    use crate::views::ViewRequest;
 
     /// `body` as an envelope definition, or none if it has a double.
     fn read(body: &str) -> Option<String> {
@@ -640,6 +641,7 @@ mod tests {
             of::<TabsBody>("Recipients_DeleteRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
+            of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
         ];
         ours.sort();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/esignature.yaml");

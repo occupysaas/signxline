@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use signxline_connect::ConnectConfig;
 use signxline_convert::{Converter, NoConverter};
 use signxline_oauth::OAuthState;
 use signxline_store::{Blobs, Store};
+use url::Url;
 
 use crate::config::ApiConfig;
 use crate::fields::IgnoredFieldLog;
@@ -36,6 +38,9 @@ impl fmt::Display for BuildId {
     }
 }
 
+/// The default of [`ApiState::session_idle`] (Plan 1.5 spec §5.3).
+pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
+
 /// What the REST routes need. One state serves the whole process. The
 /// OAuth state is the one the OAuth router uses (its keys, clock, hosts and
 /// store); the extractors of Plan 1.2 read it as `state.oauth`. `Debug`
@@ -52,6 +57,14 @@ pub struct ApiState {
     /// Conversion of documents that are not PDFs. What it doesn't accept is
     /// refused at intake.
     pub converter: Arc<dyn Converter>,
+    /// How long a signing session lasts without a request. A write checks it
+    /// again.
+    pub session_idle: Duration,
+    /// `signing.url`, where recipient views open. Without it none can be made;
+    /// `serve` refuses to start then.
+    pub signing_url: Option<Url>,
+    /// `server.mode` is `dev`: a view's addresses may be `http` on loopback.
+    pub dev: bool,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
     /// The render worker (Plan 1.4b spec §10, §11.1).
@@ -81,6 +94,9 @@ impl ApiState {
             connect,
             preparer: Arc::new(WorkerPreparer::new(renderer.clone(), build.clone())),
             converter: Arc::new(NoConverter),
+            session_idle: SESSION_IDLE,
+            signing_url: None,
+            dev: false,
             ignored: IgnoredFieldLog::default(),
             renderer,
             build,

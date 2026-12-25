@@ -5,19 +5,33 @@
 //! the caller may see them (spec §7.3, D-0130), lets a pure function decide on
 //! a [`Change`], and writes the envelope's row with a compare-and-set on its
 //! `version`, then its `envelopeIdStamping` if it changes, then what changes
-//! of its recipients, its documents and its custom fields, then
-//! one audit event per effect and the deliveries of its Connect events, and
-//! commits. So two concurrent writes cannot both win, and the audit chain
-//! cannot fork. [`write_envelope_with`] also
+//! of its recipients, its documents, its custom fields and its tabs, what a
+//! signer's change does to their signing rows, then one audit event per
+//! effect, the mails the change causes (Plan 1.5 spec §7.4) and the deliveries
+//! of its Connect events, and commits. So two concurrent writes cannot both
+//! win, and the audit chain cannot fork. [`write_envelope_with`] also
 //! reads, in the same transaction, the envelope's tabs, anchor sources and
-//! stored pages ([`Held`], Plan 1.4b Task 9b), and writes the tabs and
-//! sources a change adds after its custom fields.
+//! stored pages ([`Held`], Plan 1.4b Task 9b).
+//!
+//! **Who writes** ([`Writer`]). A user, the system, or a signing recipient.
+//! The system is the `prepare_envelope` job, which reads and writes with the
+//! account and a `Viewer` of the envelope's sender (never an admin's), or the
+//! server's own bookkeeping of mails and codes; both are audited as
+//! `Actor::System`. A recipient reads as the
+//! envelope's sender, and has a narrower right: each run first checks that
+//! their session still holds, and stops with [`WriteError::SessionOver`] if
+//! it doesn't, and with [`WriteError::Barred`] before their turn or before the
+//! access code. The function then works out from the same rows which of the
+//! further steps they are at. A [`Fresh`] holds more than a recipient may see,
+//! and never leaves the server. The few things a recipient does before the code
+//! are in [`entry`](crate::entry), which gives none out.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
 //! locks the envelope's row ahead of its children's, the order the purge
-//! takes them in too, and a loser has written nothing yet. The store's
-//! compare-and-set is only ever run after a read with the caller's `Viewer`
-//! in the same transaction.
+//! takes them in too, and a loser has written nothing yet. For a recipient,
+//! whose row and session are locked for the check, the envelope's row is
+//! locked before that. The store's compare-and-set is only ever run after a
+//! read with the writer's `Viewer` in the same transaction.
 //!
 //! A write that loses is rolled back. [`Retry::Fresh`] runs the function again
 //! on fresh rows, up to [`ATTEMPTS`] times in all, and then answers
@@ -50,11 +64,6 @@
 //! transaction, with no `prepare` event: the call's `add_tabs` event names
 //! them. Such a write runs with [`Retry::Never`], so a call that loses
 //! stores neither its pages nor its tabs.
-//!
-//! **Who writes** ([`Writer`], Plan 1.4b Task 10). A [`Target`] holds a
-//! caller's request, or the system: the `prepare_envelope` job, which reads
-//! and writes with the account and a `Viewer` of the envelope's sender
-//! (never an admin's) and is audited as `Actor::System`.
 //!
 //! **What a change of a draft clears** (spec §9.2, its table). Only a
 //! caller's write of a draft (status `created` before and after the change)
@@ -100,27 +109,35 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
 use signxline_core::connect::net_events;
 use signxline_core::envelope::{
-    Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
-    Transition,
+    Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientStatus, RecipientTimes,
+    StatusTimes, Transition,
 };
+use signxline_core::fields;
 use signxline_core::geometry::{PageBox, on_page};
-use signxline_core::{AccountId, BlobId, EnvelopeId, TabId};
+use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
+use signxline_core::{AccountId, BlobId, EnvelopeId, TabId, UserId};
 use signxline_store::{
-    Account, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, Derived, Detach,
-    DocumentPrepRow, DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, PageRow, Placed,
-    RecipientRow, SourceState, TabFilter, TabRow, Tx, Viewer,
+    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
+    CustomFieldRow, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, Derived, Detach, DocumentPrepRow,
+    DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, MailRow, MailStatus, MailTarget,
+    NewJob, PageRow, Placed, RecipientAt, RecipientRow, SessionGrant, SigningSessionRow,
+    SourceState, TabFilter, TabRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::connect;
+use crate::entry;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
-use crate::guard::Caller;
 use crate::intake;
+use crate::mails;
 use crate::prepare::take_back_value;
+use crate::signed_tabs;
 use crate::state::ApiState;
 use crate::tabs::{ADD_TABS_ACTION, PlacedTabs, TabWrites};
 
@@ -132,7 +149,7 @@ const ATTEMPTS: u32 = 10;
 const RETRY_WAIT: Duration = Duration::from_millis(5);
 
 /// What happens to a write that loses its compare-and-set.
-pub(crate) enum Retry {
+pub enum Retry {
     /// Again from a fresh read, up to [`ATTEMPTS`] runs, then
     /// `ENVELOPE_INVALID_STATUS`.
     Fresh,
@@ -143,13 +160,28 @@ pub(crate) enum Retry {
 
 /// Why a write did not succeed. Nothing was written, except that after
 /// [`WriteError::AtCommit`] it is not known.
-pub(crate) enum WriteError {
+#[derive(Debug)]
+pub enum WriteError {
     /// The envelope has another version than expected.
     Lost,
+    /// The recipient's session doesn't hold any more.
+    SessionOver,
+    /// The recipient's session holds, but the recipient isn't there yet.
+    Barred(Barred),
     /// The change was refused, or a fault before `commit` was called.
     Refused(ApiError),
     /// `commit` was called and failed: the change may have been applied.
     AtCommit(ApiError),
+}
+
+/// What keeps a signer whose session holds from the envelope (Plan 1.5 spec
+/// §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Barred {
+    /// It isn't their turn: someone was put before them.
+    Waiting,
+    /// There is an access code, and the session has not given it.
+    AccessCode,
 }
 
 impl From<ApiError> for WriteError {
@@ -161,131 +193,271 @@ impl From<ApiError> for WriteError {
 impl From<WriteError> for ApiError {
     fn from(e: WriteError) -> Self {
         match e {
-            WriteError::Lost => ApiError::EnvelopeInvalidStatus,
+            // No operation of this API writes with a session.
+            WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) => {
+                ApiError::EnvelopeInvalidStatus
+            }
             WriteError::Refused(e) | WriteError::AtCommit(e) => e,
         }
     }
 }
 
-/// Who writes (module documentation).
-#[derive(Clone, Copy)]
-pub(crate) enum Writer<'a> {
-    /// A caller's request.
-    Caller(&'a Caller),
-    /// The system (the prepare job): the envelope's account, and a `Viewer`
-    /// of its sender that is no admin.
-    System {
-        account: &'a Account,
-        viewer: Viewer,
-    },
+/// Who writes: a user, the system, or a recipient who signs.
+#[derive(Clone)]
+pub struct Writer {
+    pub(crate) account: Account,
+    /// What SQL limits every read and write to.
+    pub(crate) viewer: Viewer,
+    /// Who the audit events name.
+    actor: Actor,
+    /// The session of a recipient who signs, checked in every write.
+    signer: Option<SessionGrant>,
+}
+
+impl Writer {
+    pub(crate) fn user(account: Account, viewer: Viewer, name: String) -> Self {
+        Self {
+            account,
+            viewer,
+            actor: Actor::User {
+                id: viewer.user,
+                name,
+            },
+            signer: None,
+        }
+    }
+
+    pub(crate) fn for_audit(&self, actor: Actor) -> Self {
+        Self {
+            actor,
+            ..self.clone()
+        }
+    }
+
+    pub fn signer(&self) -> Option<SessionGrant> {
+        self.signer
+    }
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+    pub fn viewer(&self) -> Viewer {
+        self.viewer
+    }
+
+    /// The recipient `name` who signs in the session of `grant` an envelope
+    /// that `sender` sent.
+    pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
+        Writer {
+            account,
+            viewer: Viewer {
+                user: sender,
+                admin: false,
+            },
+            actor: Actor::Recipient {
+                guid: grant.at.guid,
+                name: name.to_owned(),
+            },
+            signer: Some(grant),
+        }
+    }
+
+    /// The prepare job: the system, which sees what `sender` sees, never what
+    /// an admin does.
+    pub(crate) fn preparing(account: Account, sender: UserId) -> Writer {
+        Writer {
+            account,
+            viewer: Viewer {
+                user: sender,
+                admin: false,
+            },
+            actor: Actor::System,
+            signer: None,
+        }
+    }
+
+    /// The server itself, which sees every envelope of the account.
+    pub(crate) fn system(account: Account) -> Writer {
+        Writer {
+            account,
+            viewer: Viewer {
+                user: UserId::new(),
+                admin: true,
+            },
+            actor: Actor::System,
+            signer: None,
+        }
+    }
 }
 
 /// Who writes which envelope, when and from where.
-pub(crate) struct Target<'a> {
-    pub(crate) state: &'a ApiState,
-    pub(crate) writer: Writer<'a>,
-    pub(crate) envelope_id: EnvelopeId,
+pub struct Target<'a> {
+    pub state: &'a ApiState,
+    pub writer: &'a Writer,
+    pub envelope_id: EnvelopeId,
     /// The time the write records, in whole milliseconds: that of the
     /// request, or the one after its slow work ([`Target::stamp`], and for a
     /// send the one after its preparation).
-    pub(crate) now: OffsetDateTime,
-    pub(crate) client_ip: Option<String>,
+    pub now: OffsetDateTime,
+    pub client_ip: Option<String>,
 }
 
 impl<'a> Target<'a> {
     /// The target of a request that came in now.
-    pub(crate) fn new(
+    pub fn new(
         state: &'a ApiState,
-        caller: &'a Caller,
+        writer: &'a Writer,
         envelope_id: EnvelopeId,
         client_ip: Option<String>,
     ) -> Target<'a> {
         Target {
             state,
-            writer: Writer::Caller(caller),
+            writer,
             envelope_id,
             now: now_millis(&*state.oauth.clock),
             client_ip,
         }
     }
 
-    /// The target of the system's write now, as `viewer` of `account`: no
-    /// request, so no client address.
-    pub(crate) fn system(
-        state: &'a ApiState,
-        account: &'a Account,
-        viewer: Viewer,
-        envelope_id: EnvelopeId,
-    ) -> Target<'a> {
-        Target {
-            state,
-            writer: Writer::System { account, viewer },
-            envelope_id,
-            now: now_millis(&*state.oauth.clock),
-            client_ip: None,
-        }
-    }
-
     /// The account every read and write names.
-    pub(crate) fn account(&self) -> &'a Account {
-        match self.writer {
-            Writer::Caller(caller) => &caller.account,
-            Writer::System { account, .. } => account,
-        }
+    pub fn account(&self) -> &'a Account {
+        &self.writer.account
     }
 
     /// The `Viewer` every read and write names.
-    pub(crate) fn viewer(&self) -> Viewer {
-        match self.writer {
-            Writer::Caller(caller) => caller.viewer,
-            Writer::System { viewer, .. } => viewer,
-        }
+    pub fn viewer(&self) -> Viewer {
+        self.writer.viewer
     }
 
-    /// The caller, for a request; `None` for the system.
-    pub(crate) fn caller(&self) -> Option<&'a Caller> {
-        match self.writer {
-            Writer::Caller(caller) => Some(caller),
-            Writer::System { .. } => None,
-        }
-    }
-
-    /// Whether a caller's request writes.
+    /// Whether a user's request writes: not the system, nor a signer.
     pub(crate) fn is_caller(&self) -> bool {
-        matches!(self.writer, Writer::Caller(_))
+        matches!(self.writer.actor, Actor::User { .. })
     }
 
     /// Takes the time anew. For right before the write, after work that may
     /// be slow (a hash, a blob): another request may have written meanwhile,
     /// and the times an envelope records must not run backwards.
-    pub(crate) fn stamp(&mut self) {
+    pub fn stamp(&mut self) {
         self.now = now_millis(&*self.state.oauth.clock);
     }
 }
 
 /// An envelope as it is now, read in one transaction.
-pub(crate) struct Fresh {
-    pub(crate) envelope: EnvelopeRow,
-    pub(crate) recipients: Vec<RecipientRow>,
-    pub(crate) documents: Vec<DocumentRow>,
-    pub(crate) custom_fields: Vec<CustomFieldRow>,
-    /// The envelope's preparation state (`envelopeIdStamping`, spec §4).
+pub struct Fresh {
+    pub envelope: EnvelopeRow,
+    pub recipients: Vec<RecipientRow>,
+    /// By order, then ID. Like every list a signer's content revision is made
+    /// of, always in the same order.
+    pub documents: Vec<DocumentRow>,
+    /// Digests of working copies shown in place of originals, for signing.
+    pub working_hashes: BTreeMap<u32, [u8; 32]>,
+    pub custom_fields: Vec<CustomFieldRow>,
+    /// The envelope's preparation state (`envelopeIdStamping`, Plan 1.4b spec
+    /// §4).
     pub(crate) prep: EnvelopePrepRow,
+    /// The signer's session as this transaction found it. None for a user.
+    pub session: Option<SigningSessionRow>,
+    /// The signer's own tabs, by `seq`: a radio group and each of its radios
+    /// are rows. Empty for a user.
+    pub tabs: Vec<TabRow>,
+    /// What the signer has saved so far, by field ID. Empty for a user.
+    pub signing_values: Vec<(Uuid, u64, Option<Value>)>,
+    /// The signer's adoptions, newest first. Empty for a user.
+    pub adopted: Vec<AdoptedSignatureRow>,
+}
+
+/// What a signer may be told, by the first steps of the spec's table (Plan 1.5
+/// spec §6). Until they have given the code, nothing of the envelope is in it.
+pub enum SignerView {
+    /// It isn't their turn: someone was put before them.
+    Waiting,
+    /// The session has not given the access code.
+    AccessCode {
+        /// Set while no code can be tried.
+        locked_until: Option<OffsetDateTime>,
+    },
+    /// Past the code. The further steps follow from it.
+    Envelope(Box<Fresh>),
 }
 
 impl Fresh {
     /// [`Fresh::read`] in a transaction of its own, which ends before this
     /// returns.
-    pub(crate) async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
+    ///
+    /// [`Fresh::load_for_signer`] is the one for a signer.
+    pub async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
         let mut tx = target.state.store.begin().await.map_err(store_error)?;
         let fresh = Fresh::read(&mut *tx, target).await?;
         tx.rollback().await.map_err(store_error)?;
         Ok(fresh)
     }
 
-    /// Reads the target in `tx`. One the caller may not see is
-    /// `ENVELOPE_DOES_NOT_EXIST`, as one that does not exist (D-0130).
-    pub(crate) async fn read(
+    /// What the signer who reads the target may be told. The session is
+    /// checked in the transaction that reads: it holds, and is one of this
+    /// account, envelope and recipient, or this is
+    /// [`WriteError::SessionOver`]. It counts as activity of the session.
+    pub async fn load_for_signer(target: &Target<'_>) -> Result<SignerView, WriteError> {
+        let Some(grant) = &target.writer.signer else {
+            return Err(ApiError::internal("read", &"a signer without a session").into());
+        };
+        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let view = match Fresh::read_for_signer(&mut *tx, target, grant).await {
+            Ok(fresh) => SignerView::Envelope(Box::new(fresh)),
+            Err(WriteError::Barred(Barred::Waiting)) => SignerView::Waiting,
+            Err(WriteError::Barred(Barred::AccessCode)) => SignerView::AccessCode {
+                locked_until: tx
+                    .code_locked_until(&grant.at, target.now)
+                    .await
+                    .map_err(store_error)?,
+            },
+            Err(e) => return Err(e),
+        };
+        tx.commit().await.map_err(store_error)?;
+        Ok(view)
+    }
+
+    /// Reads the target in `tx` for the signer of `grant`. The one way to a
+    /// signer's [`Fresh`], for reads and writes: their session holds, it is
+    /// their turn, and the session has given the access code, if there is one.
+    /// The rows stay locked as [`check_session`] says.
+    async fn read_for_signer(
+        tx: &mut (dyn Tx + '_),
+        target: &Target<'_>,
+        grant: &SessionGrant,
+    ) -> Result<Fresh, WriteError> {
+        let session = check_session(&mut *tx, target, grant).await?;
+        let mut fresh = Fresh::read_held(tx, target).await?;
+        let signer = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id_guid == grant.at.guid)
+            .ok_or_else(|| ApiError::internal("read", &"a session without its recipient"))?;
+        if signer.status == RecipientStatus::Created {
+            return Err(WriteError::Barred(Barred::Waiting));
+        }
+        if signer.access_code_hash.is_some() && !session.access_ok {
+            return Err(WriteError::Barred(Barred::AccessCode));
+        }
+        fresh.session = Some(session);
+        Ok(fresh)
+    }
+
+    /// Reads the target in `tx` for a user. One the caller may not see is
+    /// `ENVELOPE_DOES_NOT_EXIST`, as one that does not exist (D-0130). A signer
+    /// is refused: this checks no session.
+    pub async fn read(tx: &mut (dyn Tx + '_), target: &Target<'_>) -> Result<Fresh, ApiError> {
+        if target.writer.signer.is_some() {
+            return Err(ApiError::internal(
+                "read",
+                &"a signer's session is not checked",
+            ));
+        }
+        Fresh::read_held(tx, target).await
+    }
+
+    /// [`Fresh::read`] for a signer too, without checking anything: only for a
+    /// transaction that has checked their session and holds its locks, and
+    /// never to answer the signer from.
+    pub(crate) async fn read_held(
         tx: &mut (dyn Tx + '_),
         target: &Target<'_>,
     ) -> Result<Fresh, ApiError> {
@@ -316,18 +488,50 @@ impl Fresh {
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
+        let (tabs, signing_values, adopted) = match &target.writer.signer {
+            Some(grant) => (
+                own_tabs(&mut *tx, target, grant.at.recipient).await?,
+                tx.saved_answers(&grant.at).await.map_err(store_error)?,
+                tx.adopted_signatures(&grant.at)
+                    .await
+                    .map_err(store_error)?,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let mut working_hashes = BTreeMap::new();
+        if target.writer.signer.is_some() {
+            for doc in tx
+                .document_preps(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?
+            {
+                if let Some(id) = doc.working_blob_id {
+                    let meta = tx
+                        .get_blob_meta(account, id)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| ApiError::internal("signing", &"missing working copy"))?;
+                    working_hashes.insert(doc.document_id, meta.sha256);
+                }
+            }
+        }
         Ok(Fresh {
+            working_hashes,
             envelope,
             recipients,
             documents,
             custom_fields,
             prep,
+            session: None,
+            tabs,
+            signing_values,
+            adopted,
         })
     }
 
     /// The change that changes nothing, for a function that goes through the
     /// items of a request to add to.
-    pub(crate) fn unchanged(&self) -> Change<()> {
+    pub fn unchanged(&self) -> Change<()> {
         let transition = Transition {
             state: self.state(),
             effects: Vec::new(),
@@ -360,7 +564,7 @@ impl Fresh {
     }
 
     /// The state the core's rules run on.
-    pub(crate) fn state(&self) -> EnvelopeState {
+    pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
             status: row.status,
@@ -491,17 +695,39 @@ pub(crate) enum CustomFieldWrite {
     Delete(u32),
 }
 
+/// What a signer's change writes besides the envelope's rows.
+pub struct SigningChange {
+    /// The signer's own row, as it will be.
+    pub recipient: RecipientRow,
+    /// The values they finished with, by field ID. The saved ones are then
+    /// deleted, in the same transaction. They are written into the signer's
+    /// tabs as they are ([`crate::signed_tabs`]): whoever sets them has
+    /// checked them. A tab that isn't named keeps the sender's value, so a
+    /// cleared field is named, with an empty text.
+    pub values: Option<BTreeMap<Uuid, fields::Value>>,
+    pub session: SessionChange,
+}
+
+/// What becomes of the signer's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionChange {
+    Keep,
+    /// It may only read from now on.
+    ReadOnly,
+    End,
+}
+
 /// What a write does to an envelope. One without events writes nothing: the
 /// envelope keeps its version.
-pub(crate) struct Change<T> {
+pub struct Change<T> {
     /// The effects in order, each with the envelope's status after it.
-    pub(crate) events: Vec<(Effect, EnvelopeStatus)>,
+    pub events: Vec<(Effect, EnvelopeStatus)>,
     /// Whether [`take`](Self::take) made it of several transitions. Their
     /// Connect events are then those of the whole (`net_events`).
     several: bool,
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
-    pub(crate) state: EnvelopeState,
+    pub state: EnvelopeState,
     /// The new subject, when it changes. The core does not know it.
     pub(crate) email_subject: Option<String>,
     /// The new blurb, when it changes.
@@ -537,8 +763,13 @@ pub(crate) struct Change<T> {
     /// document it names (spec §9.2). Written in the envelope's
     /// preparation state ([`Change::prep`]).
     pub(crate) store_error: Option<(String, u32)>,
+    /// Only with a [`Writer::signer`], whose recipient it must be.
+    pub signing: Option<SigningChange>,
+    /// Whether everyone whose turn it is gets their invitation again. The
+    /// state doesn't show it.
+    pub(crate) resend: bool,
     /// What [`write_envelope`] returns once the change is committed.
-    pub(crate) value: T,
+    pub value: T,
 }
 
 /// The pages of a document that a call after the send opened (spec §9.4),
@@ -607,7 +838,7 @@ pub(crate) fn page_boxes(rows: &[PageRow]) -> Vec<PageBox> {
 
 impl<T> Change<T> {
     /// The change a core transition makes.
-    pub(crate) fn new(transition: Transition, value: T) -> Change<T> {
+    pub fn new(transition: Transition, value: T) -> Change<T> {
         let Transition { state, effects } = transition;
         let status = state.status;
         Change {
@@ -628,12 +859,14 @@ impl<T> Change<T> {
             pages: Vec::new(),
             tab_edits: TabEdits::default(),
             store_error: None,
+            signing: None,
+            resend: false,
             value,
         }
     }
 
     /// The same change with another value.
-    pub(crate) fn with<U>(self, value: U) -> Change<U> {
+    pub fn with<U>(self, value: U) -> Change<U> {
         Change {
             events: self.events,
             several: self.several,
@@ -652,6 +885,8 @@ impl<T> Change<T> {
             pages: self.pages,
             tab_edits: self.tab_edits,
             store_error: self.store_error,
+            signing: self.signing,
+            resend: self.resend,
             value,
         }
     }
@@ -787,6 +1022,126 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
+    /// Finish routing after the last certified delivery.
+    pub fn finalize_if_ready(&mut self, now: OffsetDateTime) -> Result<(), ApiError> {
+        use signxline_core::envelope::{Action, apply};
+        if self.state.all_acted() {
+            self.take(
+                apply(&self.state, &Action::Finalize, now)
+                    .map_err(|_| ApiError::EnvelopeInvalidStatus)?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Replay the permitted actions against this snapshot. A closure can
+    /// supply both a state and arbitrary events, so check both before CAS.
+    fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
+        use signxline_core::envelope::{Action, apply};
+        if target.is_caller() {
+            return self.signing.is_none();
+        }
+        if self.email_subject.is_some()
+            || self.email_blurb.is_some()
+            || self.transform_pdf_fields
+            || self.envelope_id_stamping.is_some()
+            || !self.recipients_added.is_empty()
+            || !self.recipients_changed.is_empty()
+            || !self.recipients_removed.is_empty()
+            || !self.documents.is_empty()
+            || !self.custom_fields.is_empty()
+            || !self.tabs.is_empty()
+            || !self.pages.is_empty()
+            || !self.tab_edits.is_empty()
+            || self.resend
+        {
+            return false;
+        }
+        let old = fresh.state();
+        if self.events.is_empty() {
+            return self.state == old && self.signing.is_none();
+        }
+        let Some(grant) = target.writer.signer else {
+            return self.signing.is_none()
+                && self.state == old
+                && old.status == EnvelopeStatus::Created
+                && (self.preparation.is_some() ^ self.store_error.is_some())
+                && matches!(
+                    self.events.as_slice(),
+                    [(
+                        Effect::Audit {
+                            action: crate::prepare::PREPARE_ACTION,
+                            ..
+                        },
+                        EnvelopeStatus::Created
+                    )]
+                );
+        };
+        if self.preparation.is_some() || self.store_error.is_some() {
+            return false;
+        }
+        let recipient_id = grant.at.recipient;
+        let Some(row) = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == recipient_id)
+        else {
+            return false;
+        };
+        if let Some(signing) = &self.signing {
+            let r = &signing.recipient;
+            if row.disclosure != r.disclosure {
+                let expected = audit_effect(
+                    "disclosure_accepted",
+                    BTreeMap::from([("recipient_id".into(), recipient_id.to_string())]),
+                );
+                return row.disclosure.is_none()
+                    && r.disclosure.is_some()
+                    && matches!(
+                        row.status,
+                        RecipientStatus::Sent | RecipientStatus::Delivered
+                    )
+                    && signing.values.is_none()
+                    && signing.session == SessionChange::Keep
+                    && *r
+                        == (RecipientRow {
+                            disclosure: r.disclosure.clone(),
+                            ..row.clone()
+                        })
+                    && self.state == old
+                    && self.events == [(expected, old.status)];
+            }
+            let allowed = RecipientRow {
+                delivery_ip: r.delivery_ip.clone(),
+                signing_ip: r.signing_ip.clone(),
+                user_agent: r.user_agent.clone(),
+                disclosure: r.disclosure.clone(),
+                decline_reason: r.decline_reason.clone(),
+                signed_hash: r.signed_hash,
+                ..row.clone()
+            };
+            if &allowed != r {
+                return false;
+            }
+        }
+        let filling = self.signing.as_ref().is_some_and(|s| s.values.is_some());
+        [
+            Action::Delivered { recipient_id },
+            Action::Completed { recipient_id },
+            Action::Declined { recipient_id },
+        ]
+        .iter()
+        .any(|action| {
+            if filling && !matches!(action, Action::Completed { .. }) {
+                return false;
+            }
+            apply(&old, action, target.now).is_ok_and(|next| {
+                let expected = Change::new(next, ());
+                self.state == expected.state && self.events == expected.events
+            })
+        })
+    }
+
     /// Whether anything of the envelope's documents, custom fields, tabs or
     /// preparation is written.
     fn writes_items(&self) -> bool {
@@ -867,7 +1222,8 @@ impl<T> Change<T> {
             }
         }
         let mut own = BTreeMap::new();
-        for row in &self.recipients_changed {
+        let signer = self.signing.iter().map(|signing| &signing.recipient);
+        for row in self.recipients_changed.iter().chain(signer) {
             let id = row.recipient_id;
             if !expected.contains(&id) || own.insert(id, row).is_some() {
                 return Err(differ());
@@ -930,11 +1286,7 @@ pub(crate) fn routed(row: &RecipientRow, state: &RecipientState) -> RecipientRow
 
 /// Writes the change `f` decides on (module documentation). `f` is pure: it
 /// may run several times, each time on fresh rows, and its transaction is open.
-pub(crate) async fn write_envelope<T, F>(
-    target: &Target<'_>,
-    retry: Retry,
-    f: F,
-) -> Result<T, WriteError>
+pub async fn write_envelope<T, F>(target: &Target<'_>, retry: Retry, f: F) -> Result<T, WriteError>
 where
     T: Send,
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
@@ -989,7 +1341,10 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
-    let fresh = Fresh::read(&mut *tx, target).await?;
+    let fresh = match &target.writer.signer {
+        Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
+        None => Fresh::read(&mut *tx, target).await?,
+    };
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
@@ -999,6 +1354,9 @@ where
         Held::default()
     };
     let change = f(&fresh, &held)?;
+    if !change.authorized(target, &fresh) {
+        return Err(ApiError::internal("write", &"change outside writer authority").into());
+    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     // Spec §9.2: only a caller's change of a draft, one that stays a draft,
@@ -1027,6 +1385,7 @@ where
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
             || change.writes_items()
+            || change.signing.is_some()
         {
             return Err(ApiError::internal("write", &"a change without an audit event").into());
         }
@@ -1048,11 +1407,56 @@ where
             .map_err(store_error)?;
         done(written, "the preparation state was not written")?;
     }
+    // Keep the storage keys while the adoption rows still exist. After
+    // the write, discard only objects whose metadata the store removed.
+    let mut images = Vec::new();
+    for row in &fresh.recipients {
+        let removed = change.recipients_removed.contains(&row.recipient_id);
+        let replaced = recipients.updated.iter().any(|new| {
+            new.recipient_id == row.recipient_id
+                && (new.name != row.name
+                    || new.email != row.email
+                    || new.client_user_id != row.client_user_id)
+        });
+        if removed || replaced {
+            let at = RecipientAt {
+                account,
+                envelope: envelope_id,
+                recipient: row.recipient_id,
+                guid: row.recipient_id_guid,
+                auth_version: row.auth_version,
+            };
+            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
+                if let Some(meta) = tx
+                    .get_blob_meta(account, adoption.blob)
+                    .await
+                    .map_err(store_error)?
+                {
+                    images.push(meta);
+                }
+            }
+            if !removed {
+                continue;
+            }
+            entry::settle_removed(&mut *tx, target, &at).await?;
+            mails::settle_removed(&mut *tx, target, &envelope, row).await?;
+        }
+    }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     // The blobs to delete after the commit: of the documents replaced or
     // deleted, and every meta `take_derived_blobs` took.
     let mut discard =
         write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
+    for meta in images {
+        if tx
+            .get_blob_meta(account, meta.id)
+            .await
+            .map_err(store_error)?
+            .is_none()
+        {
+            discard.push(meta);
+        }
+    }
     let mut remakes = false;
     if clearing {
         // A tab added, and (Plan 1.4b Task 11) a tab that is not
@@ -1088,6 +1492,9 @@ where
         discard
             .extend(write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?);
     }
+    if let Some(signing) = &change.signing {
+        write_signing(&mut *tx, target, signing).await?;
+    }
     if clearing {
         let stored = prep.as_ref().unwrap_or(&fresh.prep);
         enqueue_if_unprepared(&mut *tx, target, &envelope, stored).await?;
@@ -1098,6 +1505,35 @@ where
     let retention = crate::jobs::draft_retention(&target.state.config);
     let mut events = Vec::with_capacity(change.events.len());
     let mut connect_events = Vec::new();
+    // Derive audit entries from the unique images actually signed, under
+    // the same lock as the fill. Never audit an abandoned adoption.
+    if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
+        for adoption in fresh.adopted.iter().rev() {
+            if values
+                .values()
+                .any(|v| matches!(v,fields::Value::Adopted(id) if *id==adoption.id))
+            {
+                events.push((
+                    audit_effect(
+                        "signature_adopted",
+                        BTreeMap::from([
+                            ("method".into(), adoption.method.clone()),
+                            (
+                                "kind".into(),
+                                if adoption.initials {
+                                    "initials"
+                                } else {
+                                    "signature"
+                                }
+                                .into(),
+                            ),
+                        ]),
+                    ),
+                    fresh.envelope.status,
+                ));
+            }
+        }
+    }
     for (effect, status) in change.events {
         match effect {
             Effect::SchedulePurge { deleted_at } => {
@@ -1115,9 +1551,46 @@ where
     if change.several {
         connect_events = net_events(&fresh.state(), &change.state);
     }
+    append_audit(&mut *tx, target, events).await?;
+    queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
     connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
+    tx.commit()
+        .await
+        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
+    intake::discard(&target.state.blobs, &discard).await;
+    Ok(change.value)
+}
+
+/// The session of `grant`, if it still holds and is one of this envelope. The
+/// rows of the envelope, the recipient and the session stay locked, in this
+/// order, until the transaction ends.
+pub(crate) async fn check_session(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    grant: &SessionGrant,
+) -> Result<SigningSessionRow, WriteError> {
+    let writer = target.writer;
+    let account = writer.account.id;
+    if grant.at.account != account || grant.at.envelope != target.envelope_id {
+        return Err(WriteError::SessionOver);
+    }
+    let idle = target.state.session_idle;
+    tx.granted_session(grant, idle, target.now)
+        .await
+        .map_err(store_error)?
+        .ok_or(WriteError::SessionOver)
+}
+
+/// Appends `events` to the envelope's audit chain in `tx`, which holds the lock
+/// of the envelope's row.
+pub(crate) async fn append_audit(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    events: Vec<(Effect, EnvelopeStatus)>,
+) -> Result<(), ApiError> {
+    let (account, viewer) = (target.account().id, target.viewer());
     let last = tx
-        .last_audit_event(account, &viewer, envelope_id)
+        .last_audit_event(account, &viewer, target.envelope_id)
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
@@ -1128,11 +1601,136 @@ where
             .map_err(store_error)?;
         done(written, "an audit event was not written")?;
     }
-    tx.commit()
+    Ok(())
+}
+
+/// The tabs of the recipient, by `seq`.
+async fn own_tabs(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    recipient: u32,
+) -> Result<Vec<TabRow>, ApiError> {
+    let own = TabFilter {
+        recipient: Some(recipient),
+        ..TabFilter::default()
+    };
+    tx.tabs(
+        target.account().id,
+        &target.viewer(),
+        target.envelope_id,
+        &own,
+    )
+    .await
+    .map_err(store_error)
+}
+
+/// Writes the signing rows of a signer's change in `tx`. Their recipient's row
+/// is written with the others.
+async fn write_signing(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    signing: &SigningChange,
+) -> Result<(), WriteError> {
+    let row = &signing.recipient;
+    let grant = target
+        .writer
+        .signer
+        .filter(|g| g.at.guid == row.recipient_id_guid && g.at.recipient == row.recipient_id)
+        .ok_or_else(|| ApiError::internal("write", &"a signing change of someone else"))?;
+    // Each checks the session once more. It still holds: `attempt` has checked
+    // it in this transaction, and its row is locked.
+    let (idle, now) = (target.state.session_idle, target.now);
+    let mut done = Vec::new();
+    if let Some(values) = &signing.values {
+        if !values.is_empty() {
+            let own = own_tabs(&mut *tx, target, row.recipient_id).await?;
+            let filled = signed_tabs::filled(&own, values)?;
+            done.push(tx.fill_tabs(&grant, idle, now, &filled).await);
+        }
+        done.push(tx.delete_signing_values(&grant, idle, now).await);
+    }
+    match signing.session {
+        SessionChange::Keep => {}
+        SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),
+        SessionChange::End => done.push(tx.end_signing_session(&grant, idle, now).await),
+    }
+    for done in done {
+        if done.map_err(store_error)? == Checked::Refused {
+            return Err(WriteError::SessionOver);
+        }
+    }
+    Ok(())
+}
+
+/// Queues in `tx` the mails that a change of the envelope causes, each with
+/// its job. `before` is `None` for a create. The recipients' rows are read
+/// again, so they must be written already.
+pub(crate) async fn queue_mails(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    before: Option<&Fresh>,
+    after: &EnvelopeState,
+    resend: bool,
+) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let envelope_id = target.envelope_id;
+    let rows = tx
+        .recipients(account, &target.viewer(), envelope_id)
         .await
-        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
-    intake::discard(&target.state.blobs, &discard).await;
-    Ok(change.value)
+        .map_err(store_error)?;
+    let invited = tx
+        .invited_recipients(account, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let recipient = |row: &RecipientRow, invited_before| MailRecipient {
+        recipient_id: row.recipient_id,
+        guid: row.recipient_id_guid,
+        email: row.email.clone(),
+        embedded: row.client_user_id.is_some(),
+        invited_before,
+    };
+    let now: Vec<_> = rows
+        .iter()
+        .map(|row| recipient(row, invited.contains(&row.recipient_id_guid)))
+        .collect();
+    // Who was invited before counts on the side after the change only.
+    let old = before.map(|fresh| {
+        let rows = fresh.recipients.iter().map(|row| recipient(row, false));
+        (fresh.state(), rows.collect::<Vec<_>>())
+    });
+    let old = old
+        .as_ref()
+        .map(|(state, recipients)| MailSide { state, recipients });
+    let new = MailSide {
+        state: after,
+        recipients: &now,
+    };
+    for mail in mail::mails(old, new, resend) {
+        let to = match mail.to {
+            MailTo::Sender => MailTarget::Sender(envelope_id),
+            MailTo::Recipient(id) => rows
+                .iter()
+                .find(|row| row.recipient_id == id)
+                .map(|row| MailTarget::Recipient(row.recipient_id_guid))
+                .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?,
+        };
+        let row = MailRow {
+            id: Uuid::new_v4(),
+            to,
+            kind: mail.kind,
+            status: MailStatus::Queued,
+        };
+        tx.insert_mail(&row).await.map_err(store_error)?;
+        tx.enqueue_job(NewJob {
+            kind: DELIVER_MAIL_KIND.to_owned(),
+            payload: json!({ "mail": row.id }),
+            max_attempts: DELIVER_MAIL_MAX_ATTEMPTS,
+            ..NewJob::default()
+        })
+        .await
+        .map_err(store_error)?;
+    }
+    Ok(())
 }
 
 /// Whether a recipient was added or removed, or one's routing order changed,
@@ -1830,21 +2428,13 @@ pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, Strin
 }
 
 /// The audit rows of `events`, each with the envelope's status after it,
-/// chained after `last` (none for a new envelope). The actor is the caller
-/// (D-0137), or `Actor::System` for the system's write (Plan 1.4b Task 10).
+/// chained after `last` (none for a new envelope). The actor is the writer's
+/// (D-0137).
 pub(crate) fn audit_rows(
     target: &Target<'_>,
     last: Option<(AuditRecord, [u8; 32])>,
     events: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
-    let actor = match target.writer {
-        Writer::Caller(caller) => Actor::User {
-            id: caller.viewer.user,
-            name: caller.guard.principal.user.name.clone(),
-        },
-        Writer::System { .. } => Actor::System,
-    };
-    let account_id = target.account().id;
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
@@ -1872,7 +2462,7 @@ pub(crate) fn audit_rows(
             AuditEvent {
                 envelope_id: target.envelope_id,
                 at: target.now,
-                actor: actor.clone(),
+                actor: target.writer.actor.clone(),
                 action: action.to_owned(),
                 details,
                 client_ip: target.client_ip.clone(),
@@ -1881,7 +2471,7 @@ pub(crate) fn audit_rows(
         );
         let hash = audit_hash(&record).map_err(|e| ApiError::internal("audit hash", &e))?;
         rows.push(AuditEventRow {
-            account_id,
+            account_id: target.account().id,
             record: record.clone(),
             hash,
         });
@@ -1916,6 +2506,14 @@ mod tests {
             delivered_at: None,
             completed_at: None,
             declined_at: None,
+            auth_version: 1,
+            link_version: 1,
+            delivery_ip: None,
+            signing_ip: None,
+            user_agent: None,
+            disclosure: None,
+            decline_reason: None,
+            signed_hash: None,
         }
     }
 

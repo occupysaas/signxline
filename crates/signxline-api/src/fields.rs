@@ -64,6 +64,9 @@
 //! [`ASKED_TOP`] and
 //! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and
 //! [`DOCUMENTS_IGNORED_FIELDS`].
+//!
+//! A recipient view refuses nothing, and ignores [`IGNORED_ON_VIEW`]
+//! ([`check_view_fields`]; D-0151).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -434,6 +437,59 @@ struct UpdateProbe {
 
 impl RequestBody for UpdateProbe {
     const CONTRACT: ContractType = ContractType::Envelope;
+}
+
+/// The fields of a recipient view without effect, as [`IGNORED_FIELDS`]:
+/// keeping the caller's own session alive, messages to the page around, another
+/// layout, the forerunner of `frameAncestors`, and addresses for the events
+/// that signxline adds to `returnUrl`.
+pub const IGNORED_ON_VIEW: [&str; 7] = [
+    "pingUrl",
+    "pingFrequency",
+    "messageOrigins",
+    "displayFormat",
+    "xFrameOptions",
+    "xFrameOptionsAllowFromUrl",
+    "clientURLs",
+];
+
+/// Reads the raw body of a recipient view: the fields of [`IGNORED_ON_VIEW`]
+/// that are present.
+pub(crate) fn check_view_fields(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: ViewProbe = body.parse()?;
+    let found = [
+        probe.ping_url,
+        probe.ping_frequency,
+        probe.message_origins,
+        probe.display_format,
+        probe.x_frame_options,
+        probe.x_frame_options_allow_from_url,
+        probe.client_urls,
+    ];
+    Ok(all(found, IGNORED_ON_VIEW))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ViewProbe {
+    #[serde(deserialize_with = "present")]
+    ping_url: bool,
+    #[serde(deserialize_with = "present")]
+    ping_frequency: bool,
+    #[serde(deserialize_with = "present")]
+    message_origins: bool,
+    #[serde(deserialize_with = "present")]
+    display_format: bool,
+    #[serde(deserialize_with = "present")]
+    x_frame_options: bool,
+    #[serde(deserialize_with = "present")]
+    x_frame_options_allow_from_url: bool,
+    #[serde(rename = "clientURLs", deserialize_with = "present")]
+    client_urls: bool,
+}
+
+impl RequestBody for ViewProbe {
+    const CONTRACT: ContractType = ContractType::RecipientViewRequest;
 }
 
 /// True whenever the key is there, whatever its value (`null` included).

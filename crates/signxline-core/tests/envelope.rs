@@ -177,8 +177,7 @@ fn completing_an_order_activates_the_next() {
         TransitionError::InvalidStatus
     );
     let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
-    assert_eq!(s.status, EnvelopeStatus::Delivered);
-    assert_eq!(s.status_times.delivered, Some(t(1)));
+    assert_eq!(s.status, EnvelopeStatus::Sent);
     assert_eq!(rec(&s, 1).status_times.delivered, Some(t(1)));
     let s = step(&s, Action::Completed { recipient_id: 1 }, 2);
     assert_eq!(rec(&s, 1).status, RecipientStatus::Completed);
@@ -187,7 +186,7 @@ fn completing_an_order_activates_the_next() {
     assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
     assert_eq!(rec(&s, 2).status_times.sent, Some(t(2)));
     assert_eq!(rec(&s, 3).status, RecipientStatus::Created);
-    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status, EnvelopeStatus::Sent);
     // A recipient not yet reached cannot open it.
     let fresh = sent(vec![signer(1, 1), signer(2, 2)]);
     assert_eq!(
@@ -204,7 +203,7 @@ fn certified_delivery_completes_on_view() {
     assert_eq!(r.status, RecipientStatus::Completed);
     assert_eq!(r.status_times.delivered, Some(t(3)));
     assert_eq!(r.status_times.completed, Some(t(3)));
-    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status, EnvelopeStatus::Sent);
     assert_eq!(s.current_routing_order, Some(2));
     assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
     // A carbon copy cannot open and act.
@@ -221,7 +220,8 @@ fn envelope_completes_and_carbon_copies_complete() {
     assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
     assert_eq!(rec(&s, 3).status, RecipientStatus::Created);
     let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
-    let tr = apply(&s, &Action::Completed { recipient_id: 1 }, t(4)).unwrap();
+    let s = step(&s, Action::Completed { recipient_id: 1 }, 3);
+    let tr = apply(&s, &Action::Finalize, t(4)).unwrap();
     let s = &tr.state;
     assert_eq!(s.status, EnvelopeStatus::Completed);
     assert_eq!(s.status_times.completed, Some(t(4)));
@@ -232,10 +232,239 @@ fn envelope_completes_and_carbon_copies_complete() {
     assert_eq!(rec(s, 2).status_times.sent, Some(t(0)));
     assert_eq!(rec(s, 3).status_times.sent, Some(t(4)));
     assert_eq!(audit_actions(&tr.effects), vec!["completed"]);
-    // Certified delivery alone completes the envelope on view.
+    // A certified delivery alone has acted on view.
     let c = sent(vec![certified(1, 1)]);
     let c = step(&c, Action::Delivered { recipient_id: 1 }, 2);
+    let c = step(&c, Action::Finalize, 3);
     assert_eq!(c.status, EnvelopeStatus::Completed);
+}
+
+#[test]
+fn delivered_when_all_have_opened() {
+    let s = sent(vec![signer(1, 1), signer(2, 2)]);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    let s = step(&s, Action::Completed { recipient_id: 1 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Sent);
+    assert_eq!(s.status_times.delivered, None);
+    let s = step(&s, Action::Delivered { recipient_id: 2 }, 5);
+    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status_times.delivered, Some(t(5)));
+}
+
+#[test]
+fn parallel_signers_both_have_to_open() {
+    let s = sent(vec![signer(1, 1), signer(2, 1)]);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    assert_eq!(s.status, EnvelopeStatus::Sent);
+    let s = step(&s, Action::Delivered { recipient_id: 2 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status_times.delivered, Some(t(2)));
+}
+
+#[test]
+fn carbon_copy_is_not_waited_for() {
+    let s = sent(vec![signer(1, 1), cc(2, 1)]);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status_times.delivered, Some(t(1)));
+}
+
+#[test]
+fn certified_delivery_counts() {
+    for (first, second) in [(1, 2), (2, 1)] {
+        let s = sent(vec![signer(1, 1), certified(2, 1)]);
+        let s = step(
+            &s,
+            Action::Delivered {
+                recipient_id: first,
+            },
+            1,
+        );
+        assert_eq!(s.status, EnvelopeStatus::Sent, "{first} first");
+        let s = step(
+            &s,
+            Action::Delivered {
+                recipient_id: second,
+            },
+            2,
+        );
+        assert_eq!(s.status, EnvelopeStatus::Delivered, "{first} first");
+        assert_eq!(s.status_times.delivered, Some(t(2)));
+    }
+}
+
+#[test]
+fn adding_a_recipient_keeps_delivered() {
+    let s = sent(vec![signer(1, 1)]);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    let s = step(&s, Action::AddRecipient(signer(2, 1)), 2);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status_times.delivered, Some(t(1)));
+    // Nor does the added recipient's opening set the time again.
+    let s = step(&s, Action::Delivered { recipient_id: 2 }, 3);
+    assert_eq!(s.status_times.delivered, Some(t(1)));
+}
+
+#[test]
+fn removing_the_last_unopened_makes_it_delivered() {
+    let s = sent(vec![signer(1, 1), signer(2, 1)]);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    assert_eq!(s.status, EnvelopeStatus::Sent);
+    let tr = apply(&s, &Action::RemoveRecipient { recipient_id: 2 }, t(6)).unwrap();
+    assert_eq!(tr.state.status, EnvelopeStatus::Delivered);
+    assert_eq!(tr.state.status_times.delivered, Some(t(6)));
+    assert_eq!(audit_actions(&tr.effects), vec!["remove_recipient"]);
+}
+
+#[test]
+fn decline_before_opening() {
+    let s = sent(vec![signer(1, 1), signer(2, 2)]);
+    // Only a recipient whose turn it is.
+    assert_eq!(
+        err(&s, Action::Declined { recipient_id: 2 }),
+        TransitionError::InvalidStatus
+    );
+    let s = step(&s, Action::Declined { recipient_id: 1 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Declined);
+    assert_eq!(s.status_times.declined, Some(t(2)));
+    assert_eq!(s.status_times.delivered, None);
+    assert_eq!(rec(&s, 1).status, RecipientStatus::Declined);
+    assert_eq!(rec(&s, 1).status_times.declined, Some(t(2)));
+    assert_eq!(rec(&s, 1).status_times.delivered, None);
+}
+
+#[test]
+fn last_signature_waits_for_finalize() {
+    let s = sent(vec![signer(1, 1), cc(2, 1), cc(3, 2)]);
+    assert!(!s.all_acted());
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    assert!(!s.all_acted());
+    let s = step(&s, Action::Completed { recipient_id: 1 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Delivered);
+    assert_eq!(s.status_times.completed, None);
+    assert!(s.all_acted());
+    assert_eq!(s.current_routing_order, Some(1));
+    assert_eq!(rec(&s, 1).status, RecipientStatus::Completed);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(rec(&s, 3).status, RecipientStatus::Created);
+    // Nobody can act on a draft or a final envelope.
+    assert!(!EnvelopeState::draft(true, vec![cc(1, 1)]).all_acted());
+    let reason = "r".to_owned();
+    assert_eq!(
+        err(&s, Action::Void { reason }),
+        TransitionError::CannotVoidInvalidState
+    );
+    // The recycle bin would void it too. Once it is final it may go there.
+    let bin = Action::Move(Folder::RecycleBin);
+    assert_eq!(
+        err(&s, bin.clone()),
+        TransitionError::CannotVoidInvalidState
+    );
+    let done = step(&s, Action::Finalize, 3);
+    assert!(!done.all_acted());
+    assert_eq!(step(&done, bin, 4).status, EnvelopeStatus::Completed);
+}
+
+/// Signer 1 of order 2 has signed; the envelope waits for `Finalize`.
+fn waiting(copies: Vec<RecipientState>) -> EnvelopeState {
+    let mut recipients = vec![signer(1, 2)];
+    recipients.extend(copies);
+    let s = sent(recipients);
+    let s = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    let s = step(&s, Action::Completed { recipient_id: 1 }, 2);
+    assert!(s.all_acted());
+    s
+}
+
+#[test]
+fn a_waiting_envelope_lets_carbon_copies_go() {
+    let s = waiting(vec![cc(2, 1), cc(3, 3)]);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(rec(&s, 3).status, RecipientStatus::Created);
+    let s = step(&s, Action::RemoveRecipient { recipient_id: 2 }, 3);
+    let s = step(&s, Action::RemoveRecipient { recipient_id: 3 }, 3);
+    assert_eq!(s.recipients.len(), 1);
+    assert!(s.all_acted());
+    // Someone who can act is added: the last who still can may not go, a
+    // carbon copy beside them may.
+    let s = step(&s, Action::AddRecipient(signer(4, 2)), 4);
+    let s = step(&s, Action::AddRecipient(cc(5, 2)), 4);
+    assert_eq!(
+        err(&s, Action::RemoveRecipient { recipient_id: 4 }),
+        TransitionError::Incomplete
+    );
+    assert!(apply(&s, &Action::RemoveRecipient { recipient_id: 5 }, t(5)).is_ok());
+}
+
+#[test]
+fn a_waiting_envelope_routes_carbon_copies() {
+    // Added below, at and above the current order.
+    let s = waiting(vec![]);
+    for (order, status) in [
+        (1, RecipientStatus::Sent),
+        (2, RecipientStatus::Sent),
+        (3, RecipientStatus::Created),
+    ] {
+        let s = step(&s, Action::AddRecipient(cc(2, order)), 3);
+        assert_eq!(rec(&s, 2).status, status, "order {order}");
+        let at = (status == RecipientStatus::Sent).then(|| t(3));
+        assert_eq!(rec(&s, 2).status_times.sent, at, "order {order}");
+        assert_eq!(s.current_routing_order, Some(2));
+        assert!(s.all_acted());
+    }
+    // Moved above it, and back.
+    let s = waiting(vec![cc(2, 2)]);
+    let reorder = |order| Action::ChangeRecipient {
+        recipient_id: 2,
+        routing_order: Some(order),
+    };
+    let s = step(&s, reorder(3), 3);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Created);
+    assert_eq!(rec(&s, 2).status_times.sent, None);
+    let s = step(&s, reorder(2), 4);
+    assert_eq!(rec(&s, 2).status, RecipientStatus::Sent);
+    assert_eq!(rec(&s, 2).status_times.sent, Some(t(4)));
+}
+
+/// They can act, so they may refuse too.
+#[test]
+fn certified_delivery_may_decline_before_opening() {
+    let s = sent(vec![certified(1, 1), signer(2, 2)]);
+    let s = step(&s, Action::Declined { recipient_id: 1 }, 2);
+    assert_eq!(s.status, EnvelopeStatus::Declined);
+    assert_eq!(rec(&s, 1).status, RecipientStatus::Declined);
+    assert_eq!(rec(&s, 1).status_times.delivered, None);
+}
+
+#[test]
+fn finalize_completes() {
+    let draft = EnvelopeState::draft(true, vec![signer(1, 1), cc(2, 1)]);
+    let s = step(&draft, Action::Send, 0);
+    let opened = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    for early in [&draft, &s, &opened] {
+        assert_eq!(err(early, Action::Finalize), TransitionError::InvalidStatus);
+    }
+    let signed = step(&opened, Action::Completed { recipient_id: 1 }, 2);
+    let tr = apply(&signed, &Action::Finalize, t(4)).unwrap();
+    assert_eq!(tr.state.status, EnvelopeStatus::Completed);
+    assert_eq!(tr.state.status_times.completed, Some(t(4)));
+    assert_eq!(rec(&tr.state, 1).status_times.completed, Some(t(2)));
+    assert_eq!(rec(&tr.state, 2).status, RecipientStatus::Completed);
+    assert_eq!(rec(&tr.state, 2).status_times.completed, Some(t(4)));
+    // One event, of the envelope: it names no recipient.
+    assert_eq!(audit_actions(&tr.effects), vec!["completed"]);
+    assert_eq!(
+        tr.effects[0],
+        Effect::Audit {
+            action: "completed",
+            details: Default::default(),
+        }
+    );
+    assert_eq!(
+        err(&tr.state, Action::Finalize),
+        TransitionError::InvalidStatus
+    );
 }
 
 #[test]
@@ -273,14 +502,18 @@ fn void_only_sent_or_delivered() {
     };
     let draft = EnvelopeState::draft(true, vec![signer(1, 1)]);
     let s = sent(vec![signer(1, 1), signer(2, 2)]);
-    let delivered = step(&s, Action::Delivered { recipient_id: 1 }, 1);
-    assert_eq!(delivered.status, EnvelopeStatus::Delivered);
-    assert!(apply(&s, &void(), t(2)).is_ok());
-    assert!(apply(&delivered, &void(), t(2)).is_ok());
-
     let single = sent(vec![signer(1, 1)]);
     let single = step(&single, Action::Delivered { recipient_id: 1 }, 1);
+    assert_eq!(single.status, EnvelopeStatus::Delivered);
+    assert!(apply(&s, &void(), t(2)).is_ok());
+    assert!(apply(&single, &void(), t(2)).is_ok());
+
     let completed = step(&single, Action::Completed { recipient_id: 1 }, 2);
+    assert_eq!(
+        err(&completed, void()),
+        TransitionError::CannotVoidInvalidState
+    );
+    let completed = step(&completed, Action::Finalize, 2);
     assert_eq!(completed.status, EnvelopeStatus::Completed);
     let declined = step(&single, Action::Declined { recipient_id: 1 }, 2);
     assert_eq!(declined.status, EnvelopeStatus::Declined);
@@ -361,6 +594,7 @@ fn change_after_send_only_unacted() {
     let one = sent(vec![signer(1, 1)]);
     let one = step(&one, Action::Delivered { recipient_id: 1 }, 1);
     let done = step(&one, Action::Completed { recipient_id: 1 }, 2);
+    let done = step(&done, Action::Finalize, 2);
     assert_eq!(
         err(
             &done,
@@ -715,8 +949,9 @@ fn void_audit_omits_reason() {
 
 #[test]
 fn move_sent_to_bin_voids_first() {
-    let s = sent(vec![signer(1, 1), signer(2, 2)]);
+    let s = sent(vec![signer(1, 1), cc(2, 2)]);
     let delivered = step(&s, Action::Delivered { recipient_id: 1 }, 1);
+    assert_eq!(delivered.status, EnvelopeStatus::Delivered);
     for state in [&s, &delivered] {
         let tr = apply(state, &Action::Move(Folder::RecycleBin), t(4)).unwrap();
         let n = &tr.state;
@@ -832,6 +1067,7 @@ fn schedule_purge_only_for_drafts() {
     let one = sent(vec![signer(1, 1)]);
     let one = step(&one, Action::Delivered { recipient_id: 1 }, 1);
     let completed = step(&one, Action::Completed { recipient_id: 1 }, 2);
+    let completed = step(&completed, Action::Finalize, 2);
     let declined = step(&one, Action::Declined { recipient_id: 1 }, 2);
     let s = sent(vec![signer(1, 1)]);
     for state in [&completed, &declined, &s] {
@@ -873,6 +1109,7 @@ fn move_completed_to_bin_only_hides() {
     let one = sent(vec![signer(1, 1), cc(2, 1)]);
     let one = step(&one, Action::Delivered { recipient_id: 1 }, 1);
     let completed = step(&one, Action::Completed { recipient_id: 1 }, 2);
+    let completed = step(&completed, Action::Finalize, 2);
     let tr = apply(&completed, &Action::Move(Folder::RecycleBin), t(3)).unwrap();
     let hidden = &tr.state;
     assert_eq!(hidden.folder, Folder::RecycleBin);

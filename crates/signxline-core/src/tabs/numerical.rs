@@ -248,7 +248,7 @@ impl fmt::Debug for NumericalInput {
 /// A checked numerical tab: the amount, its bounds, its type, the policy
 /// as checked, and what the policy resolves to (the culture's defaults
 /// where a field is missing or `Default`).
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Numerical {
     /// `numericalValue`; `None` when none was sent.
     pub value: Option<Amount>,

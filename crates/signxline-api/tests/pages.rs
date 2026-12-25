@@ -19,7 +19,7 @@ use common::pdf::{A4, LETTER, Page, empty_pages, form_pdf, letter_hello, noise, 
 use common::renderer::{ScriptedRenderer, run_local};
 use common::{Env, REST_HOST, account_path, env, env_pdf, env_pdf_with, error_code, person};
 use serde_json::{Value, json};
-use signxline_api::pages::{WINDOW_BUDGET, window_end};
+use signxline_api::pages::{Failed, WINDOW_BUDGET, page_image_of, page_list_of, window_end};
 use signxline_api::render::{
     Call, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
     Renderer, Reply, Slot,
@@ -1206,4 +1206,53 @@ async fn pages_budget_ends_window() {
     assert!(decoded as u64 <= WINDOW_BUDGET, "{decoded}");
     let body_len = serde_json::to_vec(&body).unwrap().len();
     assert!(body_len <= 23_592_960, "{body_len}");
+}
+
+/// The signing pages, which have no caller, get the same images from the same
+/// cache, and the page sizes.
+#[tokio::test]
+async fn pages_without_a_caller() {
+    let renderer = local_scripted();
+    let e = env_reading(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = draft(&e, &token, &letter_hello()).await;
+
+    // Nothing is stored yet: the list is made once, and kept.
+    for _ in 0..2 {
+        let pages = page_list_of(&e.api, &e.a, id, 1).await.unwrap();
+        let sizes: Vec<_> = pages
+            .iter()
+            .map(|p| (p.number, p.width, p.height))
+            .collect();
+        assert_eq!(sizes, [(1, 612.0, 792.0)]);
+        assert_eq!(renderer.requests().len(), 1);
+    }
+    let of_api = image(&e, &token, id, "1", "?max_width=960").await;
+    let got = page_image_of(&e.api, &e.a, id, 1, 1, 960).await.unwrap();
+    let (parts, body) = got.into_parts();
+    let png = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let got = (parts.status, parts.headers, png.to_vec());
+    assert_eq!(assert_png(&got), (960, 1242));
+    assert_eq!(got.2, of_api.2);
+    assert_eq!(renderer.cache_reports(), vec![false, true]);
+
+    // Another width, page or document, and another account's envelope.
+    let asked = [
+        (&e.a, id, 1, 1, 961, "INVALID_REQUEST_PARAMETER"),
+        (&e.a, id, 1, 2, 960, "PAGE_IMAGE_NOT_FOUND"),
+        (&e.a, id, 1, 0, 960, "PAGE_IMAGE_NOT_FOUND"),
+        (&e.a, id, 2, 1, 960, "DOCUMENT_DOES_NOT_EXIST"),
+        (&e.b, id, 1, 1, 960, "ENVELOPE_DOES_NOT_EXIST"),
+    ];
+    for (account, id, document, page, width, code) in asked {
+        let got = page_image_of(&e.api, account, id, document, page, width).await;
+        let Err(Failed::Api(error)) = got else {
+            panic!("{code}: {got:?}");
+        };
+        assert_eq!(error.code(), code);
+    }
+    let Err(Failed::Api(error)) = page_list_of(&e.api, &e.b, id, 1).await else {
+        panic!("another account's envelope");
+    };
+    assert_eq!(error.code(), "ENVELOPE_DOES_NOT_EXIST");
 }

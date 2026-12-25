@@ -1,12 +1,15 @@
 //! Pure domain types and crypto for signxline. This crate does no I/O.
 
+pub mod access_code;
 pub mod audit;
 pub mod connect;
 pub mod crypto;
 pub mod email;
 pub mod envelope;
+pub mod fields;
 pub mod geometry;
 pub mod ids;
+pub mod mail;
 pub mod oauth;
 pub mod page_image;
 pub mod secret;

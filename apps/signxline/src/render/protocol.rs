@@ -294,6 +294,8 @@ impl fmt::Debug for WireRequest {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireCall {
+    Signature,
+    Text,
     Open,
     HasSignatures,
     FormFields(WireFormFields),
@@ -353,6 +355,8 @@ pub struct WireRule {
 impl fmt::Debug for WireCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            WireCall::Signature => f.write_str("signature"),
+            WireCall::Text => f.write_str("text"),
             WireCall::Open => f.write_str("open"),
             WireCall::HasSignatures => f.write_str("has_signatures"),
             WireCall::RemoveFormFields => f.write_str("remove_form_fields"),
@@ -430,6 +434,8 @@ impl From<WireQuery> for AnchorQueryKey {
 impl From<&Call> for WireCall {
     fn from(call: &Call) -> Self {
         match call {
+            Call::Signature => WireCall::Signature,
+            Call::Text => WireCall::Text,
             Call::Open => WireCall::Open,
             Call::HasSignatures => WireCall::HasSignatures,
             Call::FormFields {
@@ -463,6 +469,8 @@ impl From<&Call> for WireCall {
 impl From<WireCall> for Call {
     fn from(call: WireCall) -> Self {
         match call {
+            WireCall::Signature => Call::Signature,
+            WireCall::Text => Call::Text,
             WireCall::Open => Call::Open,
             WireCall::HasSignatures => Call::HasSignatures,
             WireCall::FormFields(c) => Call::FormFields {
@@ -528,6 +536,7 @@ pub struct WireDone {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireOk {
+    Text(Vec<String>),
     Pages(Vec<WirePage>),
     Signed(bool),
     Fields(Vec<WireField>),
@@ -648,6 +657,7 @@ impl fmt::Debug for WireReply {
                     let counts: Vec<usize> = lists.iter().map(Vec::len).collect();
                     f.debug_tuple("ok.matches").field(&counts).finish()
                 }
+                WireOk::Text(pages) => f.debug_tuple("ok.text").field(&pages.len()).finish(),
                 WireOk::Stamped => f.write_str("ok.stamped"),
                 WireOk::Image(image) => f
                     .debug_struct("ok.image")
@@ -845,6 +855,7 @@ pub fn ok_reply(reply: &Reply) -> (WireReply, Option<&[u8]>) {
             ),
             None,
         ),
+        Reply::Text(pages) => (WireOk::Text(pages.clone()), None),
         Reply::Stamped => (WireOk::Stamped, None),
         Reply::Image {
             page,
@@ -1098,7 +1109,7 @@ impl<'a> Decoder<'a> {
                 Reply::Fields(fields.into_iter().map(FieldRecord::from).collect())
             }
             (Call::RemoveFormFields, WireOk::Unchanged) => Reply::Unchanged,
-            (Call::RemoveFormFields, WireOk::Rewritten) => {
+            (Call::Signature | Call::RemoveFormFields, WireOk::Rewritten) => {
                 self.pending = Some(Pending::Rewritten);
                 return Ok(());
             }
@@ -1130,6 +1141,7 @@ impl<'a> Decoder<'a> {
                         .collect(),
                 )
             }
+            (Call::Text, WireOk::Text(pages)) if !pages.is_empty() => Reply::Text(pages),
             (Call::StampCheck { .. }, WireOk::Stamped) => Reply::Stamped,
             (Call::Render { page, .. }, WireOk::Image(image)) => {
                 if image.page != *page {
@@ -1385,6 +1397,18 @@ mod tests {
         assert_eq!(decoder.expects(), Next::Rewritten);
         // `done` where the bytes are due.
         assert!(decoder.push(json(&done_reply())).is_err());
+    }
+
+    #[test]
+    fn text_reply_must_have_pages() {
+        let calls = [Call::Text];
+        for wrong in [Reply::Text(Vec::new()), Reply::Stamped] {
+            let mut decoder = Decoder::new(&calls);
+            assert!(decoder.push(json(&ok_reply(&wrong).0)).is_err());
+        }
+        let (reply, _) = ok_reply(&Reply::Text(vec!["private".into()]));
+        assert!(!format!("{reply:?}").contains("private"));
+        assert!(Decoder::new(&calls).push(json(&reply)).is_ok());
     }
 
     #[test]

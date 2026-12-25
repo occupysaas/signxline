@@ -29,8 +29,10 @@ signxline-api.workspace = true
 signxline-connect.workspace = true
 signxline-convert.workspace = true
 signxline-core.workspace = true
+signxline-mail.workspace = true
 signxline-oauth.workspace = true
 signxline-pdf.workspace = true
+signxline-signing.workspace = true
 signxline-store.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -48,6 +50,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# To see that nothing takes the log crate's lines (tests/logs_signing.rs).
+log = "0.4"
 aws-lc-rs.workspace = true
 base64.workspace = true
 figment = { workspace = true, features = ["test"] }
@@ -56,5 +60,7 @@ signxline-pdf = { path = "../../crates/signxline-pdf" }
 # Schemas for the tests that run on PostgreSQL too.
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+url.workspace = true

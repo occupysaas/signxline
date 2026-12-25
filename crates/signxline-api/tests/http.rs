@@ -63,10 +63,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 45);
+    assert_eq!(ROUTES.len(), 46);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 45);
+    assert_eq!(ops.len(), 46);
 }
 
 #[tokio::test]
@@ -335,6 +335,10 @@ fn listed(e: &ApiError) {
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
+        | ApiError::NoSuchPerson
+        | ApiError::RecipientNotInSequence
+        | ApiError::AccountNotAuthorizedForEnvelope
+        | ApiError::RecipientUpdateFailed
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
         | ApiError::PdfValidationFailed { .. }
@@ -419,6 +423,22 @@ async fn error_codes_listed() {
                 recipient_id: "3".to_owned(),
             },
             "UNKNOWN_ENVELOPE_RECIPIENT",
+            bad,
+        ),
+        (ApiError::NoSuchPerson, "UNKNOWN_ENVELOPE_RECIPIENT", bad),
+        (
+            ApiError::RecipientNotInSequence,
+            "RECIPIENT_NOT_IN_SEQUENCE",
+            bad,
+        ),
+        (
+            ApiError::AccountNotAuthorizedForEnvelope,
+            "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
+            bad,
+        ),
+        (
+            ApiError::RecipientUpdateFailed,
+            "RECIPIENT_UPDATE_FAILED",
             bad,
         ),
         (
@@ -531,8 +551,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 29);
-    assert_eq!(distinct.len(), 29);
+    assert_eq!(ALL_CODES.len(), 32);
+    assert_eq!(distinct.len(), 32);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

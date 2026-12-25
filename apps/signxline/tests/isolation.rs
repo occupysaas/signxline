@@ -1120,7 +1120,7 @@ async fn api_env() -> ApiEnv {
         app.config.api.document_max_bytes,
         ServeRole::All,
     );
-    let api = Arc::new(ApiState::new(
+    let mut api = ApiState::new(
         state.clone(),
         app.store.clone(),
         app.blobs.clone(),
@@ -1128,7 +1128,9 @@ async fn api_env() -> ApiEnv {
         app.config.connect,
         pool,
         BuildId::new(common::TEST_BUILD),
-    ));
+    );
+    api.signing_url = app.config.signing.as_ref().map(|s| s.url.clone());
+    let api = Arc::new(api);
     let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     let http = signxline_oauth::router(state.clone())
         .merge(signxline_api::router(api))
@@ -1293,14 +1295,22 @@ fn rest_req(
     .unwrap()
 }
 
-/// A new draft of [`draft_definition`] in `account`, created by the owner of
+/// [`draft_definition`], sent, with a signer who signs in the sender's app.
+fn sent_definition() -> Value {
+    let mut definition = draft_definition();
+    definition["status"] = "sent".into();
+    definition["recipients"]["signers"][0]["clientUserId"] = "c1".into();
+    definition
+}
+
+/// A new envelope of `definition` in `account`, created by the owner of
 /// `token`: its ID.
-async fn create_draft(e: &Env, account: AccountId, token: &str) -> String {
-    let body = serde_json::to_vec(&draft_definition()).unwrap();
+async fn create(e: &Env, account: AccountId, token: &str, definition: &Value) -> String {
+    let body = serde_json::to_vec(definition).unwrap();
     let uri = rest_path(account, "/envelopes");
     let req = rest_req(Method::POST, &uri, token, Some(("application/json", body)));
     let res = send(e, req).await;
-    assert_eq!(res.status, StatusCode::CREATED, "a draft in {account}");
+    assert_eq!(res.status, StatusCode::CREATED, "an envelope in {account}");
     let v: Value = serde_json::from_str(&res.body).expect("the summary is JSON");
     v["envelopeId"]
         .as_str()
@@ -1387,6 +1397,8 @@ struct Case {
     query: &'static str,
     payload: Payload,
     kind: Kind,
+    /// The envelopes it is called on.
+    definition: fn() -> Value,
     /// An answer of several items, each of which must succeed: no
     /// `errorDetails` at any depth (the tab writes, Plan 1.4b Task 11).
     whole: bool,
@@ -1401,6 +1413,7 @@ impl Case {
             query: "",
             payload: Payload::Empty,
             kind,
+            definition: draft_definition,
             whole: false,
         }
     }
@@ -1435,6 +1448,10 @@ impl Case {
 
     fn query(self, query: &'static str) -> Case {
         Case { query, ..self }
+    }
+
+    fn on(self, definition: fn() -> Value) -> Case {
+        Case { definition, ..self }
     }
 
     fn folder(self, folder: &'static str) -> Case {
@@ -1560,6 +1577,21 @@ fn case(op: Operation) -> Case {
                 Envelope,
             )
         }
+        Operation::ViewsPostEnvelopeRecipientView => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/views/recipient",
+            Envelope,
+        )
+        .on(sent_definition)
+        .body(|_: &str| {
+            json!({
+                "authenticationMethod": "None",
+                "clientUserId": "c1",
+                "email": "person1@example.test",
+                "returnUrl": "https://app.example/",
+                "userName": "Person 1",
+            })
+        }),
         Operation::FoldersGetFolders => Case::new(Method::GET, "/folders", AccountRead),
         Operation::FoldersGetFolderItems => {
             Case::new(Method::GET, "/folders/{folderId}", Filtered).folder("draft")
@@ -1862,15 +1894,16 @@ async fn seed_connect(app: &App, account: AccountId) {
     tx.commit().await.unwrap();
 }
 
-/// One operation: a fresh draft `ea` in A by a1 and `eb` in B by b1; the
+/// One operation: a fresh envelope `ea` in A by a1 and `eb` in B by b1; the
 /// refusals, which change nothing; then the same calls with the right
 /// tokens, which succeed. A success that spends what a refusal needs (a
 /// delete, a move) comes after every refusal.
 async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     let e = &x.e;
     let name = op.operation_id();
-    let ea = create_draft(e, e.a, &t.a1).await;
-    let eb = create_draft(e, e.b, &t.b1).await;
+    let definition = (c.definition)();
+    let ea = create(e, e.a, &t.a1, &definition).await;
+    let eb = create(e, e.b, &t.b1, &definition).await;
     let before = snapshot(e, t, &ea, &eb).await;
 
     // Refusals. Another account's path, with that account's envelope.
@@ -2051,7 +2084,7 @@ async fn cached_image_not_served_across_accounts() {
     let x = api_env().await;
     let t = api_tokens(&x).await;
     let e = &x.e;
-    let ea = create_draft(e, e.a, &t.a1).await;
+    let ea = create(e, e.a, &t.a1, &draft_definition()).await;
 
     // A's sender fetches the image: a PNG, rendered and cached.
     let (status, headers, png) = fetch_image(e, e.a, &ea, &t.a1).await;
@@ -2122,7 +2155,7 @@ async fn other_senders_tabs_hidden() {
     let x = api_env().await;
     let t = api_tokens(&x).await;
     let e = &x.e;
-    let ea = create_draft(e, e.a, &t.a1).await;
+    let ea = create(e, e.a, &t.a1, &draft_definition()).await;
     let tabs_path = format!("/envelopes/{ea}/recipients/1/tabs");
     let before = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
     assert!(

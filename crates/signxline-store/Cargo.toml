@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 signxline-core.workspace = true
+argon2 = { workspace = true, optional = true }
 async-trait.workspace = true
 object_store.workspace = true
 serde.workspace = true
@@ -28,5 +29,5 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 # The shared test suite, run against every driver.
-storetest = []
+storetest = ["dep:argon2"]
 

@@ -112,13 +112,13 @@ fn connect_effects_of_each_action() {
             "first open",
             after(vec![signer(1, 1), signer(2, 1)], &[Send]),
             delivered(1),
-            vec![(RecipientDelivered, Some(1)), (EnvelopeDelivered, None)],
+            vec![(RecipientDelivered, Some(1))],
         ),
         (
             "second open",
             after(vec![signer(1, 1), signer(2, 1)], &[Send, delivered(1)]),
             delivered(2),
-            vec![(RecipientDelivered, Some(2))],
+            vec![(RecipientDelivered, Some(2)), (EnvelopeDelivered, None)],
         ),
         (
             "an order completes and the next starts",
@@ -133,8 +133,16 @@ fn connect_effects_of_each_action() {
                 &[Send, delivered(1)],
             ),
             completed(1),
+            vec![(RecipientCompleted, Some(1))],
+        ),
+        (
+            "finalize, with a reached and an unreached carbon copy",
+            after(
+                vec![signer(1, 1), cc(3, 2), cc(2, 1)],
+                &[Send, delivered(1), completed(1)],
+            ),
+            Finalize,
             vec![
-                (RecipientCompleted, Some(1)),
                 (RecipientSent, Some(3)),
                 (RecipientCompleted, Some(2)),
                 (RecipientCompleted, Some(3)),
@@ -142,14 +150,13 @@ fn connect_effects_of_each_action() {
             ],
         ),
         (
-            "certified delivery completes the envelope on view",
+            "certified delivery alone, on view",
             after(vec![certified(1, 1)], &[Send]),
             delivered(1),
             vec![
                 (RecipientDelivered, Some(1)),
                 (RecipientCompleted, Some(1)),
                 (EnvelopeDelivered, None),
-                (EnvelopeCompleted, None),
             ],
         ),
         (
@@ -160,7 +167,6 @@ fn connect_effects_of_each_action() {
                 (RecipientDelivered, Some(1)),
                 (RecipientCompleted, Some(1)),
                 (RecipientSent, Some(2)),
-                (EnvelopeDelivered, None),
             ],
         ),
         (
@@ -198,6 +204,12 @@ fn connect_effects_of_each_action() {
             after(vec![signer(1, 1), signer(2, 2)], &[Send]),
             RemoveRecipient { recipient_id: 1 },
             vec![(RecipientSent, Some(2))],
+        ),
+        (
+            "remove the last one who has not opened",
+            after(vec![signer(1, 1), signer(2, 1)], &[Send, delivered(1)]),
+            RemoveRecipient { recipient_id: 2 },
+            vec![(EnvelopeDelivered, None)],
         ),
         (
             "a recipient lowered below the current order",
@@ -240,6 +252,24 @@ fn connect_effects_of_each_action() {
     for (name, state, action, expected) in cases {
         assert_eq!(events(&state, &action), expected, "{name}");
     }
+}
+
+/// The envelope completes with `Finalize`, not with the last signature (Plan
+/// 1.5 spec §4.4), and says so once.
+#[test]
+fn envelope_completed_comes_with_finalize_only() {
+    let opened = after(vec![signer(1, 1)], &[Action::Send, delivered(1)]);
+    assert_eq!(
+        events(&opened, &completed(1)),
+        [(RecipientCompleted, Some(1))]
+    );
+    let signed = apply(&opened, &completed(1), t(1)).unwrap().state;
+    assert_eq!(
+        events(&signed, &Action::Finalize),
+        [(EnvelopeCompleted, None)]
+    );
+    let done = apply(&signed, &Action::Finalize, t(1)).unwrap().state;
+    assert!(apply(&done, &Action::Finalize, t(2)).is_err());
 }
 
 #[test]

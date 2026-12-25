@@ -11,9 +11,10 @@ use axum::Json;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use tokio::task::JoinError;
 
 /// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
-/// §11.2): the eighteen the public pages list, the one a public DocuSign
+/// §11.2): the twenty-one the public pages list, the one a public DocuSign
 /// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
@@ -27,6 +28,9 @@ pub const ALL_CODES: &[&str] = &[
     "DOCUMENT_DOES_NOT_EXIST",
     "DOCUMENT_UPLOAD_NOT_ALLOWED",
     "UNKNOWN_ENVELOPE_RECIPIENT",
+    "RECIPIENT_NOT_IN_SEQUENCE",
+    "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
+    "RECIPIENT_UPDATE_FAILED",
     "NO_DOCUMENT_RECEIVED",
     "UNABLE_TO_LOAD_DOCUMENT",
     "PDF_VALIDATION_FAILED",
@@ -56,8 +60,9 @@ pub const ALL_CODES: &[&str] = &[
 pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 
 /// An error of the REST API (spec §7.2): one variant per code, plus
-/// [`ApiError::Internal`] and [`ApiError::Busy`]. `INVALID_REQUEST_BODY` has two variants, one per
-/// status (`400`, `415`).
+/// [`ApiError::Internal`] and [`ApiError::Busy`]. `INVALID_REQUEST_BODY` has two
+/// variants, one per status (`400`, `415`), and `UNKNOWN_ENVELOPE_RECIPIENT`
+/// two, one per message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
@@ -83,6 +88,18 @@ pub enum ApiError {
     DocumentUploadNotAllowed,
     /// `UNKNOWN_ENVELOPE_RECIPIENT`, with the caller's `recipientId`.
     UnknownEnvelopeRecipient { recipient_id: String },
+    /// `UNKNOWN_ENVELOPE_RECIPIENT`: no recipient is the person a view is asked
+    /// for (D-0151).
+    NoSuchPerson,
+    /// `RECIPIENT_NOT_IN_SEQUENCE`: a view for a recipient whose turn has not
+    /// come (D-0151).
+    RecipientNotInSequence,
+    /// `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE`: a view for a recipient without a
+    /// `clientUserId`, who signs by email (D-0151).
+    AccountNotAuthorizedForEnvelope,
+    /// `RECIPIENT_UPDATE_FAILED`: a change of a recipient who has opened,
+    /// signed or declined (Plan 1.5 spec §4.3).
+    RecipientUpdateFailed,
     /// `NO_DOCUMENT_RECEIVED`, with the `documentId` that has no content
     /// (D-0006).
     NoDocumentReceived { document_id: u32 },
@@ -172,7 +189,12 @@ impl ApiError {
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
-            ApiError::UnknownEnvelopeRecipient { .. } => "UNKNOWN_ENVELOPE_RECIPIENT",
+            ApiError::UnknownEnvelopeRecipient { .. } | ApiError::NoSuchPerson => {
+                "UNKNOWN_ENVELOPE_RECIPIENT"
+            }
+            ApiError::RecipientNotInSequence => "RECIPIENT_NOT_IN_SEQUENCE",
+            ApiError::AccountNotAuthorizedForEnvelope => "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
+            ApiError::RecipientUpdateFailed => "RECIPIENT_UPDATE_FAILED",
             ApiError::NoDocumentReceived { .. } => "NO_DOCUMENT_RECEIVED",
             ApiError::UnableToLoadDocument { .. } => "UNABLE_TO_LOAD_DOCUMENT",
             ApiError::PdfValidationFailed { .. } => "PDF_VALIDATION_FAILED",
@@ -220,6 +242,10 @@ impl ApiError {
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
             | ApiError::UnknownEnvelopeRecipient { .. }
+            | ApiError::NoSuchPerson
+            | ApiError::RecipientNotInSequence
+            | ApiError::AccountNotAuthorizedForEnvelope
+            | ApiError::RecipientUpdateFailed
             | ApiError::NoDocumentReceived { .. }
             | ApiError::UnableToLoadDocument { .. }
             | ApiError::PdfValidationFailed { .. }
@@ -270,6 +296,19 @@ impl ApiError {
             }
             ApiError::UnknownEnvelopeRecipient { recipient_id } => {
                 format!("The recipient is not in the envelope: {recipient_id}")
+            }
+            ApiError::NoSuchPerson => {
+                "No recipient of the envelope matches the person given.".to_owned()
+            }
+            ApiError::RecipientNotInSequence => {
+                "The recipient cannot open the envelope yet.".to_owned()
+            }
+            ApiError::AccountNotAuthorizedForEnvelope => {
+                "The recipient has no clientUserId and signs by email.".to_owned()
+            }
+            ApiError::RecipientUpdateFailed => {
+                "The recipient has opened, signed or declined the envelope and cannot be changed."
+                    .to_owned()
             }
             ApiError::NoDocumentReceived { document_id } => {
                 format!("No content was received for document {document_id}.")
@@ -339,6 +378,12 @@ impl ApiError {
     }
 }
 
+/// For a task that did not finish: [`ApiError::internal`] without the text of
+/// its panic, which could quote a request value.
+pub(crate) fn unfinished(what: &'static str) -> impl FnOnce(JoinError) -> ApiError {
+    move |_| ApiError::internal(what, &"the task did not finish")
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code())
@@ -389,7 +434,19 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, ErrorDetails};
+    use super::{ApiError, ErrorDetails, unfinished};
+
+    /// The text of a panic can quote what the task worked on.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_panic_is_not_quoted() {
+        let name = "Marigold Fenwick".to_owned();
+        let task = tokio::spawn(async move { assert!(name.is_empty(), "no code for {name}") });
+        let error = task.await.map_err(unfinished("a task")).unwrap_err();
+        assert_eq!(error, ApiError::Internal);
+        assert!(logs_contain("a task"));
+        assert!(!logs_contain("Marigold"));
+    }
 
     #[test]
     fn a_server_fault_is_no_items_error() {

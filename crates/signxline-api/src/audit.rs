@@ -5,13 +5,15 @@
 //! one that is not visible is `ENVELOPE_DOES_NOT_EXIST`, as one that does not
 //! exist. Then its events are read in the same transaction, by `seq`, and
 //! answered as `auditEvents`, each a list of `eventFields` name and value
-//! pairs: `logTime`, `Source` (`API` for a user, `System`), `UserName`,
+//! pairs: `logTime`, `Source` (`API` for a user, `Signing` for a
+//! recipient, `System`), `UserName`,
 //! `UserId`, `Action`, `Message`, `EnvelopeStatus`, `ClientIPAddress`.
 //!
 //! **Message.** signxline's own wording, built only from the action and
 //! its details (`message`). The details name recipients, documents and
 //! custom fields by ID only, so the message cannot carry a name, an email
-//! address, a document's name or a void reason.
+//! address, a document's name or a void reason. Those of `view_created` also
+//! say, in the caller's own words, how the caller authenticated the recipient.
 //!
 //! **The chain is checked on every read.** A chain that
 //! `signxline_core::audit::verify_chain` refuses, or one with no event at all
@@ -79,9 +81,12 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "change_recipient" => "Recipient changed",
         "remove_recipient" => "Recipient removed",
         "delivered" => "Recipient delivered",
+        // The core's `Finalize` completes the envelope, and names nobody.
+        "completed" if !details.contains_key("recipient_id") => "Envelope completed",
         "completed" => "Recipient completed",
         "declined" => "Recipient declined",
         "authentication_failed" => "Recipient failed authentication",
+        "view_created" => "Signing view created",
         "add_document" => "Document added",
         "replace_document" => "Document replaced",
         "delete_document" => "Document deleted",
@@ -104,6 +109,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
 fn event_fields(record: &AuditRecord) -> Result<Vec<NameValue>, ApiError> {
     let (source, user_name, user_id) = match &record.actor {
         Actor::User { id, name } => ("API", name.clone(), id.to_string()),
+        Actor::Recipient { guid, name } => ("Signing", name.clone(), guid.to_string()),
         Actor::System => ("System", String::new(), String::new()),
     };
     let pairs = [
@@ -206,7 +212,7 @@ async fn read_events(
 mod tests {
     use signxline_core::audit::{AuditEvent, audit_hash, next_record};
     use signxline_core::envelope::EnvelopeStatus;
-    use signxline_core::{AccountId, UserId};
+    use signxline_core::{AccountId, RecipientIdGuid, UserId};
     use time::OffsetDateTime;
 
     use super::*;
@@ -291,6 +297,16 @@ mod tests {
         );
     }
 
+    /// The core has one action for a recipient's and the envelope's.
+    #[test]
+    fn message_of_completed_names_who_completed() {
+        assert_eq!(
+            message("completed", &details(&[("recipient_id", "1")])),
+            "Recipient completed (recipient_id: 1)"
+        );
+        assert_eq!(message("completed", &BTreeMap::new()), "Envelope completed");
+    }
+
     #[test]
     fn message_of_an_unknown_action_is_its_name() {
         assert_eq!(message("something_new", &BTreeMap::new()), "something_new");
@@ -324,6 +340,20 @@ mod tests {
         assert_eq!(value(&fields, "Message"), "Envelope sent");
         assert_eq!(value(&fields, "EnvelopeStatus"), "sent");
         assert_eq!(value(&fields, "ClientIPAddress"), "192.0.2.1");
+    }
+
+    #[test]
+    fn fields_of_a_recipient_event() {
+        let guid = RecipientIdGuid::new();
+        let name = "Signer".to_owned();
+        let actor = Actor::Recipient { guid, name };
+        let record = next_record(None, event(EnvelopeId::new(), actor, "delivered"));
+        let fields = event_fields(&record).unwrap();
+        assert_eq!(names(&fields), NAMES);
+        assert_eq!(value(&fields, "Source"), "Signing");
+        assert_eq!(value(&fields, "UserName"), "Signer");
+        assert_eq!(value(&fields, "UserId"), guid.to_string());
+        assert_eq!(value(&fields, "Message"), "Recipient delivered");
     }
 
     #[test]

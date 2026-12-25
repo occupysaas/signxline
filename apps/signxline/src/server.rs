@@ -1,6 +1,6 @@
 //! The HTTP API: health, readiness, request IDs and metrics, the OAuth
-//! routes and the REST routes. Later plans `.merge()` their routes into
-//! [`router`].
+//! routes, the REST routes and the signing routes. Later plans `.merge()`
+//! their routes into [`router`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,17 +14,18 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use signxline_api::render::Renderer;
+use signxline_api::render::{NoRenderer, Renderer};
 use signxline_api::{ApiState, BuildId};
 use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
+use signxline_signing::SigningState;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::build_id::{build_id, build_id_of};
-use crate::config::{check_serve_config, dev_http};
+use crate::config::{ConfigError, Mode, check_serve_config, dev_http, signing_config};
 use crate::render::pool::{RenderPool, WorkerExe};
 use crate::worker::{JobHandler, PREPARE_KIND, PrepareHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
@@ -41,20 +42,10 @@ pub struct RenderSetup {
 
 /// The process's one REST state: one OAuth state (its keys, clock, hosts,
 /// rate limits and scope log), one [`IgnoredFieldLog`](signxline_api::IgnoredFieldLog),
-/// the setup's pool as its renderer, the setup's build and the converter
-/// of `convert` (Plan 1.7).
+/// the setup's pool as its renderer, the setup's build, the converter
+/// of `convert` (Plan 1.7), and what `signing` says.
 pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
-    let oauth = Arc::new(oauth_state(app));
-    let renderer: Arc<dyn Renderer> = setup.pool.clone();
-    let mut state = ApiState::new(
-        oauth,
-        app.store.clone(),
-        app.blobs.clone(),
-        app.config.api,
-        app.config.connect,
-        renderer,
-        setup.build.clone(),
-    );
+    let mut state = plain_state(app, setup.pool.clone(), setup.build.clone());
     match converter(&app.config.convert) {
         Ok(converter) => state.converter = converter,
         // `serve` has refused to start on it already.
@@ -65,18 +56,31 @@ pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
 /// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
-/// REST routes (`/restapi`) on the REST hosts only. Both use the one OAuth
-/// state of `state` (`state.oauth`).
+/// REST routes (`/restapi`) on the REST hosts only, the signing routes on the
+/// host of `signing.url` only. All use `state`, and its one OAuth state
+/// (`state.oauth`).
 pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
     telemetry::metrics_handle();
     let oauth = signxline_oauth::router(state.oauth.clone());
-    let api = signxline_api::router(state);
+    let api = signxline_api::router(state.clone());
+    let signing = match signing_config(&app.config) {
+        Ok(config) => signxline_signing::router(Arc::new(SigningState {
+            api: state,
+            config: config.clone(),
+        })),
+        // `serve` has refused to start on it already.
+        Err(e) => {
+            tracing::error!(error = %e, "nobody can sign");
+            Router::new()
+        }
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state::<()>(app)
         .merge(oauth)
         .merge(api)
+        .merge(signing)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
 }
@@ -85,6 +89,36 @@ pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
 pub fn router(app: Arc<App>, setup: &RenderSetup) -> Router {
     let state = api_state(&app, setup);
     router_with(app, state)
+}
+
+/// A REST state without the converter.
+fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiState {
+    let mut state = ApiState::new(
+        Arc::new(oauth_state(app)),
+        app.store.clone(),
+        app.blobs.clone(),
+        app.config.api,
+        app.config.connect,
+        renderer,
+        build,
+    );
+    if let Some(signing) = &app.config.signing {
+        state.session_idle = signing.session_idle();
+        state.signing_url = Some(signing.url.clone());
+    }
+    state.dev = app.config.server.mode == Mode::Dev;
+    state
+}
+
+/// What the worker's mail and clean-up jobs need. They open no document, so
+/// their state has [`NoRenderer`], and no build that a preparation could name.
+pub fn signing_state(app: &App) -> Result<SigningState, ConfigError> {
+    let config = signing_config(&app.config)?.clone();
+    let api = plain_state(app, Arc::new(NoRenderer), BuildId::new("none"));
+    Ok(SigningState {
+        api: Arc::new(api),
+        config,
+    })
 }
 
 /// The converter of `convert`: a client of the sidecar, or one that accepts
@@ -160,13 +194,25 @@ fn request_id(given: Option<&HeaderValue>) -> String {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
+/// The path as the log shows it. A link's or a view's token opens an envelope,
+/// so those show their route only.
+fn logged_path(path: &str) -> &str {
+    if path.starts_with("/s/") {
+        "/s/{token}"
+    } else if path.starts_with("/signing/view/") {
+        "/signing/view/{token}"
+    } else {
+        path
+    }
+}
+
 async fn track(mut req: Request, next: Next) -> Response {
     let started = Instant::now();
     let id = request_id(req.headers().get(REQUEST_ID));
     let header = HeaderValue::from_str(&id).expect("request IDs are visible ASCII");
     req.headers_mut().insert(REQUEST_ID, header.clone());
     let method = req.method().clone();
-    let span = tracing::info_span!("request", request_id = %id, method = %method, path = %req.uri().path());
+    let span = tracing::info_span!("request", request_id = %id, method = %method, path = %logged_path(req.uri().path()));
     let mut res = next.run(req).instrument(span.clone()).await;
     res.headers_mut().insert(REQUEST_ID, header);
     let route = res
@@ -190,11 +236,13 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
 /// worker pool, to which it adds the prepare job's on the API's state
 /// ([`PrepareHandler`]); the second sends webhook messages
-/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
-/// up to 30 s. With any role it first refuses the `api`, `connect` and
-/// `render` ranges that [`check_api`](crate::config::check_api),
-/// [`check_connect`](crate::config::check_connect) and
-/// [`check_render`](crate::config::check_render) refuse and, outside
+/// ([`connect_handlers`](crate::worker::connect_handlers)) and the third mails
+/// ([`mail_handlers`](crate::worker::mail_handlers)). Jobs in flight get
+/// up to 30 s. With any role it first refuses what
+/// [`check_api`](crate::config::check_api),
+/// [`check_connect`](crate::config::check_connect),
+/// [`check_render`](crate::config::check_render) and
+/// [`check_mail_config`](crate::config::check_mail_config) refuse and, outside
 /// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read. After these checks,
@@ -253,8 +301,12 @@ async fn run(
              (render.allow_unenforced_memory_limit is true)"
         );
     }
-    // The checks of the API roles. They return the TLS configuration.
-    let tls = if role != ServeRole::Worker {
+    // The checks of the API roles, mail's among them. They return the TLS
+    // configuration.
+    let tls = if role == ServeRole::Worker {
+        crate::config::check_mail_config(&app.config)?;
+        None
+    } else {
         check_serve_config(&app.config)?;
         converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
@@ -277,8 +329,6 @@ async fn run(
             }
         }
         tls
-    } else {
-        None
     };
     // Every check that can refuse has passed, the `render` ranges that
     // `RenderPool::new` trusts among them. Now the one render setup and the
@@ -357,6 +407,7 @@ async fn run(
                 usize::try_from(connect.workers)?,
             )
             .per_lane(connect.workers.div_ceil(2)),
+            WorkerPool::new(app.clone(), crate::worker::mail_handlers(&app)?, 4),
         ];
         for pool in pools {
             let stop = shutdown.clone();

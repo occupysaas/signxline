@@ -523,15 +523,14 @@ pub(crate) async fn enqueue(
 
     let any = |f: fn(&Settings) -> bool| wanted.iter().any(|(_, s, _)| f(s));
     let snapshot = if any(Settings::wants_summary) {
-        let now = Fresh::read(&mut *tx, target).await?;
+        let now = Fresh::read_held(&mut *tx, target).await?;
         // The documents as `GET` embeds them, with their page lists read in
         // this transaction (Plan 1.4b Task 9c).
         let documents = if any(Settings::wants_documents) {
             let pages = crate::documents::read_pages(
                 &mut *tx,
-                target
-                    .caller()
-                    .ok_or_else(|| ApiError::internal("connect", &"a summary without a caller"))?,
+                account,
+                &target.viewer(),
                 envelope_id,
                 &now.documents,
             )

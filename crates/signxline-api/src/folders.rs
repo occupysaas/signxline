@@ -272,8 +272,9 @@ pub async fn move_envelopes(
     check_moves(&state, &caller, &ids, to).await?;
 
     let mut moved = Vec::with_capacity(ids.len());
+    let writer = caller.writer();
     for id in ids {
-        let target = Target::new(&state, &caller, id, client_ip.clone());
+        let target = Target::new(&state, &writer, id, client_ip.clone());
         let now = target.now;
         let written = write_envelope(&target, Retry::Fresh, move |fresh: &Fresh| {
             move_change(fresh, to, now)
@@ -346,7 +347,6 @@ async fn check_moves(
         .list_envelopes(caller.account.id, &caller.viewer, &filter)
         .await
         .map_err(store_error)?;
-    tx.rollback().await.map_err(store_error)?;
 
     let by_id: HashMap<EnvelopeId, &EnvelopeRow> = rows.iter().map(|row| (row.id, row)).collect();
     let mut found = Vec::with_capacity(ids.len());
@@ -355,17 +355,30 @@ async fn check_moves(
     }
     let now = now_millis(&*state.oauth.clock);
     for row in found {
-        // The core decides a move on the envelope's status and folder alone,
-        // so the row is enough: its recipients and documents are not read.
+        // The core decides a move on the envelope's status and folder, and an
+        // open one goes to the bin only while someone can still act.
+        let recipients = if to == Folder::RecycleBin && row.status.is_open() {
+            tx.recipients(caller.account.id, &caller.viewer, row.id)
+                .await
+                .map_err(store_error)?
+        } else {
+            Vec::new()
+        };
         let fresh = Fresh {
+            working_hashes: Default::default(),
             envelope: row.clone(),
-            recipients: Vec::new(),
+            recipients,
             documents: Vec::new(),
             custom_fields: Vec::new(),
             prep: EnvelopePrepRow::default(),
+            session: None,
+            tabs: Vec::new(),
+            signing_values: Vec::new(),
+            adopted: Vec::new(),
         };
         apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
     }
+    tx.rollback().await.map_err(store_error)?;
     Ok(())
 }
 

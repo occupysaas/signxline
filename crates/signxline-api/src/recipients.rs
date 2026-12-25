@@ -41,7 +41,8 @@
 //! names it on that item, and the others are committed.
 //! An update of a draft adds a recipient the envelope does not have, with the
 //! checks and the errors of an add; once the envelope is sent, such a
-//! recipient is `UNKNOWN_ENVELOPE_RECIPIENT`, whatever its fields are.
+//! recipient is `UNKNOWN_ENVELOPE_RECIPIENT`, whatever its fields are. A change
+//! of one who has opened, signed or declined is `RECIPIENT_UPDATE_FAILED`.
 //! Each item is decided by the core state machine on the state the items
 //! before it left, inside the write's transaction (`write.rs`), so a write
 //! that runs again decides again. An ID a request names twice is refused the
@@ -518,11 +519,12 @@ pub async fn get_recipients(
     query: Result<Query<RecipientsQuery>, QueryRejection>,
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
+    let writer = caller.writer();
     let include_tabs = query.ok().is_some_and(|Query(q)| {
         q.include_tabs
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     });
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
@@ -560,7 +562,8 @@ pub async fn add_recipients(
     check_count(&checked)?;
     let tabs = RequestTabs::of(checked.iter().map(|(_, _, tabs)| tabs))?;
 
-    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
@@ -967,11 +970,15 @@ impl AfterSend<'_> {
         let writes = crate::tabs::plan(&envelope, &change.tabs, holder, parsed, I::LEAVE_HELD)?;
         let state = self.target.state;
         // Only a caller's request places tabs after the send (fail closed).
-        let caller = self.target.caller().ok_or_else(|| {
-            ApiError::internal("recipients", &"tabs placed after the send without a caller")
-        })?;
+        if !self.target.is_caller() {
+            return Err(ApiError::internal(
+                "recipients",
+                &"tabs placed after the send without a caller",
+            ));
+        }
+        let account = self.target.account();
         let others = self.stored + counted;
-        place_after_send(state, caller, sent, holder, writes, others, self.deadline).await
+        place_after_send(state, account, sent, holder, writes, others, self.deadline).await
     }
 }
 
@@ -1015,7 +1022,8 @@ pub async fn update_recipients(
     check_count(&checked)?;
     let tabs = RequestTabs::of(checked.iter().map(|(_, _, _, tabs)| tabs))?;
 
-    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
@@ -1092,7 +1100,8 @@ pub async fn remove_recipients(
         .collect();
     check_count(&items)?;
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove(&items, fresh, target.now)
     })
@@ -1111,7 +1120,8 @@ pub async fn remove_recipient(
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
-    let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
     drop(req);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove_one(recipient_id, fresh, target.now)
@@ -1202,6 +1212,14 @@ fn new_row(
         delivered_at: None,
         completed_at: None,
         declined_at: None,
+        auth_version: 1,
+        link_version: 1,
+        delivery_ip: None,
+        signing_ip: None,
+        user_agent: None,
+        disclosure: None,
+        decline_reason: None,
+        signed_hash: None,
     }
 }
 
@@ -1548,6 +1566,11 @@ fn update_one(
                     }
                     Err(e) => Some(e),
                 },
+                // One who has acted (Plan 1.5 spec §4.3); any other refusal keeps
+                // its code.
+                Err(ApiError::EnvelopeInvalidStatus) if !row.status.is_unacted() => {
+                    Some(ApiError::RecipientUpdateFailed)
+                }
                 Err(e) => Some(e),
             }
         }
@@ -1877,6 +1900,9 @@ mod tests {
             "a@.test",
             "a@example.",
             "a@example..test",
+            "a..b@example.test",
+            ".a@example.test",
+            "a.@example.test",
             long.as_str(),
         ] {
             assert!(!email_is_valid(bad), "{bad:?}");

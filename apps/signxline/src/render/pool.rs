@@ -199,6 +199,7 @@ enum SpawnFailure {
 
 /// One child to start, with the CPU-time limit and the slot of its request.
 struct SpawnOrder {
+    signature: bool,
     cpu_secs: u64,
     slot: OwnedSemaphorePermit,
     reply: oneshot::Sender<Result<Running, SpawnFailure>>,
@@ -263,7 +264,12 @@ fn start_spawner(
                 if order.reply.is_closed() {
                     continue;
                 }
-                let result = spawn_child(&exe, parent, memory_mib, order.cpu_secs)
+                let memory = if order.signature {
+                    memory_mib.min(256)
+                } else {
+                    memory_mib
+                };
+                let result = spawn_child(&exe, parent, memory, order.cpu_secs)
                     .map(|child| Running::new(child, order.slot));
                 if let Ok(running) = &result
                     && let Some(pid) = running.held.as_ref().and_then(|(child, _)| child.id())
@@ -481,6 +487,7 @@ impl RenderPool {
     async fn start_child(
         &self,
         cpu_secs: u64,
+        signature: bool,
         slot: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<Running, SpawnFailure> {
@@ -491,6 +498,7 @@ impl RenderPool {
         spawner
             .send(SpawnOrder {
                 cpu_secs,
+                signature,
                 slot,
                 reply,
             })
@@ -509,9 +517,15 @@ impl RenderPool {
         slot: OwnedSemaphorePermit,
     ) -> Result<RenderOutput, Failed> {
         let (cpu_secs, wall_secs) = self.limits(request.kind);
+        let signature = request.calls == [Call::Signature];
+        let (cpu_secs, wall_secs) = if signature {
+            (cpu_secs.min(10), wall_secs.min(10))
+        } else {
+            (cpu_secs, wall_secs)
+        };
         let wall = Duration::from_secs(wall_secs);
         let deadline = Instant::now() + wall;
-        let mut running = match self.start_child(cpu_secs, slot, deadline).await {
+        let mut running = match self.start_child(cpu_secs, signature, slot, deadline).await {
             Ok(running) => running,
             Err(failure) => {
                 log_spawn_failure(failure);

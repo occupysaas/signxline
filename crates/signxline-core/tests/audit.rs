@@ -5,7 +5,7 @@ use signxline_core::audit::{
     Actor, AuditError, AuditEvent, AuditRecord, audit_hash, next_record, verify_chain,
 };
 use signxline_core::envelope::EnvelopeStatus;
-use signxline_core::{EnvelopeId, UserId};
+use signxline_core::{EnvelopeId, RecipientIdGuid, UserId};
 use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
 
 /// One named change to a record, for `chain_detects_any_change`.
@@ -147,6 +147,31 @@ fn audit_hash_pins_escaping() {
         "canonical JSON changed"
     );
     assert_eq!(hex(&h), PINNED_ESCAPED);
+}
+
+#[test]
+fn recipient_actor_hashes_by_kind() {
+    let user = fixed_record();
+    let recipient = AuditRecord {
+        actor: Actor::Recipient {
+            // The same ID and name as the user's.
+            guid: RecipientIdGuid(USER.parse::<UserId>().unwrap().0),
+            name: "Test Sender".to_owned(),
+        },
+        ..user.clone()
+    };
+    let h = audit_hash(&recipient).unwrap();
+    assert_ne!(h, audit_hash(&user).unwrap());
+    let json = concat!(
+        r#"{"envelope_id":"0b8f4c1e-2d3a-4f5b-8c6d-7e8f9a0b1c2d","seq":1,"#,
+        r#""at":"2026-12-19T06:00:00.123Z","#,
+        r#""actor":{"type":"recipient","id":"5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d","name":"Test Sender"},"#,
+        r#""action":"send","details":{"current_routing_order":"1"},"#,
+        r#""client_ip":"192.0.2.1","envelope_status":"sent"}"#
+    );
+    assert_eq!(hex(&h), hex(&sha256_after_zero(json)));
+    // A user's event from before there was a recipient hashes as it did.
+    assert_eq!(hex(&audit_hash(&user).unwrap()), PINNED);
 }
 
 #[test]
@@ -306,4 +331,36 @@ fn client_ip_canonical() {
     );
     e.client_ip = None;
     assert_eq!(next_record(None, e).client_ip, None);
+}
+
+#[test]
+fn debug_hides_the_name_and_ip_address() {
+    let id = UserId::new();
+    let actors = [
+        Actor::User {
+            id,
+            name: "marker".to_owned(),
+        },
+        Actor::Recipient {
+            guid: RecipientIdGuid(id.0),
+            name: "marker".to_owned(),
+        },
+    ];
+    for actor in actors {
+        let event = AuditEvent {
+            actor: actor.clone(),
+            client_ip: Some("192.0.2.1".to_owned()),
+            ..event("send", fixed_at())
+        };
+        let record = next_record(None, event.clone());
+        for text in [
+            format!("{actor:?}"),
+            format!("{event:?}"),
+            format!("{record:?}"),
+        ] {
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+            assert!(!text.contains("192.0.2.1"), "{text}");
+        }
+    }
 }

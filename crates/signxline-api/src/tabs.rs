@@ -96,7 +96,7 @@ use signxline_core::tabs::{
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, Detach, DocumentRow, PageRow, RecipientRow, SourceFields,
+    Account, AnchorSourceRow, BlobMeta, Detach, DocumentRow, PageRow, RecipientRow, SourceFields,
     SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, Viewer,
 };
 
@@ -113,6 +113,7 @@ use crate::prepare::{
     check_complete, invalid_on,
 };
 use crate::recipients::{RecipientsInput, RecipientsResponse, checked_id, takes_tabs};
+use crate::signed_tabs::{Original, Originals};
 use crate::state::ApiState;
 use crate::write::{
     Change, Fresh, Held, PagesWrite, Retry, TabEdits, Target, corners_on, page_boxes,
@@ -656,6 +657,7 @@ impl TabWrites {
                 }),
                 label: tab.label.clone(),
                 value: tab.value.clone(),
+                original_value: None,
                 locked: tab.locked,
                 required: tab.required,
                 tab_order: tab.tab_order,
@@ -702,6 +704,7 @@ impl TabWrites {
             position: None,
             label: group.label.clone(),
             value: group.value.clone(),
+            original_value: None,
             locked: group.locked,
             required: group.required,
             tab_order: group.tab_order,
@@ -739,6 +742,7 @@ impl TabWrites {
                     }),
                     label: String::new(),
                     value: radio.value.clone(),
+                    original_value: None,
                     locked: radio.locked,
                     required: radio.required,
                     tab_order: None,
@@ -1201,13 +1205,13 @@ impl SentDocument {
 
     /// Its current blob's bytes, read once per call, with no transaction
     /// open.
-    async fn bytes(&mut self, state: &ApiState, caller: &Caller) -> Result<Bytes, ApiError> {
+    async fn bytes(&mut self, state: &ApiState, account: &Account) -> Result<Bytes, ApiError> {
         if let Some(bytes) = &self.bytes {
             return Ok(bytes.clone());
         }
         let bytes = state
             .blobs
-            .get(&caller.account, &self.blob)
+            .get(account, &self.blob)
             .await
             .map_err(|e| ApiError::internal("blob get", &e))?;
         let bytes = Bytes::from(bytes);
@@ -1328,7 +1332,7 @@ impl SentEnvelope {
 /// this one. Task 11's `POST …/tabs` calls it too.
 pub(crate) async fn place_after_send(
     state: &ApiState,
-    caller: &Caller,
+    account: &Account,
     sent: &mut SentEnvelope,
     holder: u32,
     writes: TabWrites,
@@ -1384,7 +1388,7 @@ pub(crate) async fn place_after_send(
             let doc = sent
                 .find_mut(*document_id)
                 .ok_or_else(|| fault("a tab of no document of the envelope"))?;
-            let bytes = doc.bytes(state, caller).await?;
+            let bytes = doc.bytes(state, account).await?;
             let pages = doc.pages();
             documents.push(DocumentWork {
                 input: PreparedInput {
@@ -1503,6 +1507,7 @@ pub(crate) async fn place_after_send(
                 }),
                 label: source.fields.label.clone(),
                 value: source.fields.value.clone(),
+                original_value: None,
                 locked: source.fields.locked,
                 required: source.fields.required,
                 tab_order: source.fields.tab_order,
@@ -1581,9 +1586,6 @@ pub const DELETE_TABS_ACTION: &str = "delete_tabs";
 const RECIPIENT_ID_PARAM: &str = "recipientId";
 const DOCUMENT_ID_PARAM: &str = "documentId";
 
-/// The `status` every stored tab answers.
-// READING: no tab is signed or filled before signing is built, so every
-// stored tab, placed or not, is `active`.
 const ACTIVE: &str = "active";
 
 /// Every tab row and anchor source of the envelope, as `caller` may see
@@ -1974,12 +1976,12 @@ fn tabs_object(
     scope: Scope<'_>,
     tabs: &[TabRow],
     sources: &[AnchorSourceRow],
-    guids: &BTreeMap<u32, String>,
+    guids: &BTreeMap<u32, (String, &'static str)>,
 ) -> Result<Map<String, Value>, ApiError> {
     let guid = |recipient_id: u32| {
         guids
             .get(&recipient_id)
-            .map(String::as_str)
+            .map(|(guid, _)| guid.as_str())
             .ok_or_else(|| ApiError::internal("tabs", &"a tab of no recipient"))
     };
     let of_recipient = |id: u32| scope.recipient.is_none_or(|r| r == id);
@@ -2000,11 +2002,9 @@ fn tabs_object(
         for row in rows {
             if t != TabType::RadioGroup {
                 if on_pages(row.position) {
-                    list.push(tab_json(
-                        t,
-                        &Shown::row(row, sources),
-                        guid(row.recipient_id)?,
-                    ));
+                    let mut tab = tab_json(t, &Shown::row(row, sources), guid(row.recipient_id)?);
+                    tab["status"] = Value::from(guids[&row.recipient_id].1);
+                    list.push(tab);
                 }
                 continue;
             }
@@ -2024,7 +2024,11 @@ fn tabs_object(
                 );
             }
             if !radios.is_empty() {
-                list.push(group_json(row, guid(row.recipient_id)?, radios));
+                let guid = guid(row.recipient_id)?;
+                for radio in &mut radios {
+                    radio["status"] = Value::from(guids[&row.recipient_id].1);
+                }
+                list.push(group_json(row, guid, radios));
             }
         }
         // A source not placed lies on no document yet.
@@ -2046,9 +2050,23 @@ fn tabs_object(
 }
 
 /// Each recipient's `recipientIdGuid`, by `recipientId`.
-fn guids_of(rows: &[RecipientRow]) -> BTreeMap<u32, String> {
+fn guids_of(rows: &[RecipientRow]) -> BTreeMap<u32, (String, &'static str)> {
+    use signxline_core::envelope::RecipientStatus;
+
     rows.iter()
-        .map(|r| (r.recipient_id, r.recipient_id_guid.to_string()))
+        .map(|r| {
+            (
+                r.recipient_id,
+                (
+                    r.recipient_id_guid.to_string(),
+                    match r.status {
+                        RecipientStatus::Completed => "signed",
+                        RecipientStatus::Declined => "declined",
+                        _ => ACTIVE,
+                    },
+                ),
+            )
+        })
         .collect()
 }
 
@@ -2119,7 +2137,8 @@ pub async fn get_recipient_tabs(
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw = path_param(&params, RECIPIENT_ID_PARAM)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let holder = recipient_of(&fresh, raw)?.recipient_id;
@@ -2175,7 +2194,8 @@ pub async fn get_document_tabs(
         .as_deref()
         .map(page_numbers)
         .transpose()?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
@@ -2208,6 +2228,8 @@ pub(crate) struct FormDataItem {
     list_selected_value: Option<String>,
     /// On a `numerical` tab only: its amount as `stored_text`.
     numerical_value: Option<String>,
+    /// What the sender had set, once a signer's value has taken its place.
+    original: Option<Original>,
 }
 
 impl fmt::Debug for FormDataItem {
@@ -2223,26 +2245,30 @@ impl fmt::Debug for FormDataItem {
                 "numerical_value_len",
                 &self.numerical_value.as_ref().map(String::len),
             )
+            .field("signed", &self.original.is_some())
             .finish()
     }
 }
 
 impl FormDataItem {
-    /// The contract's `formDataItem`: `originalValue` the same as `value`,
-    /// and `originalNumericalValue` as `numericalValue` (spec §5.8: until
-    /// 1.5 keeps what a signer enters, the stored value is both). No
+    /// The contract's `formDataItem`: `originalValue` and
+    /// `originalNumericalValue` are the sender's, the same as `value` and
+    /// `numericalValue` until the signer finishes (spec §5.8). No
     /// `errorDetails`: no item has an error of its own.
     fn json(&self) -> Value {
         let mut m = Map::new();
         set(&mut m, "name", self.name.as_str());
         set(&mut m, "value", self.value.as_str());
-        set(&mut m, "originalValue", self.value.as_str());
+        let original = self.original.as_ref();
+        let sent = original.map_or(&self.value, |o| &o.value);
+        set(&mut m, "originalValue", sent.as_str());
         if let Some(selected) = &self.list_selected_value {
             set(&mut m, "listSelectedValue", selected.as_str());
         }
         if let Some(amount) = &self.numerical_value {
             set(&mut m, "numericalValue", amount.as_str());
-            set(&mut m, "originalNumericalValue", amount.as_str());
+            let sent = original.and_then(|o| o.amount.as_ref()).unwrap_or(amount);
+            set(&mut m, "originalNumericalValue", sent.as_str());
         }
         Value::Object(m)
     }
@@ -2271,7 +2297,7 @@ fn selected_value(entries: Option<&Value>) -> String {
 // READING: a `numerical` tab with no amount stored answers
 // `numericalValue` and `originalNumericalValue` as `""`, as nothing is
 // stored (spec §5.8), rather than leaving them out.
-fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
+fn form_data_item(t: TabType, tab: &Map<String, Value>, originals: &Originals<'_>) -> FormDataItem {
     let name = if t == TabType::RadioGroup {
         text_of(tab, "groupName")
     } else {
@@ -2281,10 +2307,20 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
         TabType::Checkbox => bool_text(text_of(tab, "selected") == "true"),
         TabType::RadioGroup => selected_value(tab.get("radios")),
         TabType::List => selected_value(tab.get("listItems")),
-        // The text-like types, and `numerical` (its display, spec §5.5).
-        _ if t.value_settable() => text_of(tab, "value").to_owned(),
-        // The nine types the signer or completion fills (spec §5.3).
-        _ => String::new(),
+        // A signature is an image: no value stands for it.
+        TabType::SignHere | TabType::InitialHere => String::new(),
+        // `numerical` as its display (spec §5.5). The other types a sender
+        // can't set are empty until the signer finishes (spec §5.3).
+        _ => text_of(tab, "value").to_owned(),
+    };
+    let original = match t {
+        TabType::SignHere | TabType::InitialHere => None,
+        TabType::RadioGroup => {
+            let radios = tab.get("radios").and_then(Value::as_array);
+            let radios = radios.into_iter().flatten().filter_map(Value::as_object);
+            originals.group(radios.map(|r| text_of(r, "tabId")))
+        }
+        _ => originals.tab(text_of(tab, "tabId")),
     };
     FormDataItem {
         name: name.to_owned(),
@@ -2292,6 +2328,7 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
         numerical_value: (t == TabType::Numerical)
             .then(|| text_of(tab, "numericalValue").to_owned()),
         value,
+        original,
     }
 }
 
@@ -2300,19 +2337,20 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
 /// …/recipients/{recipientId}/tabs`, read in the same transaction. One item
 /// per tab, unplaced anchor source and radio group, in that answer's order
 /// (spec §5.6, "Order"): the lists in the order of [`TabType::ALL`], each
-/// list as answered. The one place items are built (1.5 changes it).
+/// list as answered. `originals` are those of the same tabs. The one place
+/// items are built.
 // READING: the items are read from the built answer rather than from the
 // rows, so that the two cannot differ in order or in which tabs they hold
 // (an unplaced source once, each placed match once, a `deleted` source or
 // a dropped anchor not at all).
-fn form_data_items(tabs: &Map<String, Value>) -> Vec<FormDataItem> {
+fn form_data_items(tabs: &Map<String, Value>, originals: &Originals<'_>) -> Vec<FormDataItem> {
     let mut items = Vec::new();
     for t in TabType::ALL {
         let Some(list) = tabs.get(t.list_name()).and_then(Value::as_array) else {
             continue;
         };
         for tab in list.iter().filter_map(Value::as_object) {
-            items.push(form_data_item(t, tab));
+            items.push(form_data_item(t, tab, originals));
         }
     }
     items
@@ -2336,7 +2374,8 @@ pub async fn get_form_data(
     params: PathParams,
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
-    let target = Target::new(&state, &caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
@@ -2345,6 +2384,7 @@ pub async fn get_form_data(
     let envelope = &fresh.envelope;
     let guids = guids_of(&fresh.recipients);
     let listed = crate::recipients::response(&fresh.recipients, envelope.current_routing_order)?;
+    let originals = Originals::of(&tabs);
     let mut all = Vec::new();
     let mut recipients = Vec::new();
     let in_order = listed
@@ -2363,7 +2403,7 @@ pub async fn get_form_data(
             pages: None,
         };
         let held = tabs_object(scope, &tabs, &sources, &guids)?;
-        let items: Vec<Value> = form_data_items(&held)
+        let items: Vec<Value> = form_data_items(&held, &originals)
             .iter()
             .map(FormDataItem::json)
             .collect();
@@ -2552,7 +2592,8 @@ pub async fn post_recipient_tabs(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let call = TabCall::read(&params, req).await?;
-    let mut target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     signer_of(&first, &call.recipient)?;
@@ -2654,9 +2695,12 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
     let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
     let takes = takes_tabs(&fresh.state(), holder);
     // Only a caller's request places tabs after the send (fail closed).
-    let caller = target.caller().ok_or_else(|| {
-        ApiError::internal("tabs", &"tabs placed after the send without a caller")
-    })?;
+    if !target.is_caller() {
+        return Err(ApiError::internal(
+            "tabs",
+            &"tabs placed after the send without a caller",
+        ));
+    }
     let budget = Duration::from_secs(state.config.send_budget_secs);
     let deadline = tokio::time::Instant::now() + budget;
     let stored = count_of(&held.tabs, &held.sources);
@@ -2678,7 +2722,16 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
         let placed = match planned {
             Ok(writes) => {
                 let others = stored + counted;
-                place_after_send(state, caller, &mut sent, holder, writes, others, deadline).await
+                place_after_send(
+                    state,
+                    target.account(),
+                    &mut sent,
+                    holder,
+                    writes,
+                    others,
+                    deadline,
+                )
+                .await
             }
             Err(e) => Err(e),
         };
@@ -2929,7 +2982,8 @@ pub async fn put_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
-    let mut target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let writer = caller.writer();
+    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
     let opened = open_for_put(&target, &call).await?;
     let answers = match &opened {
         None => {
@@ -3020,6 +3074,7 @@ fn probe_row(envelope_id: EnvelopeId, holder: u32, document_id: u32) -> TabRow {
         }),
         label: String::new(),
         value: String::new(),
+        original_value: None,
         locked: None,
         required: None,
         tab_order: None,
@@ -3067,9 +3122,12 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
     .await?;
     tx.rollback().await.map_err(store_error)?;
     // Only a caller's request opens a document after the send (fail closed).
-    let caller = target
-        .caller()
-        .ok_or_else(|| ApiError::internal("tabs", &"tabs moved after the send without a caller"))?;
+    if !target.is_caller() {
+        return Err(ApiError::internal(
+            "tabs",
+            &"tabs moved after the send without a caller",
+        ));
+    }
     let budget = Duration::from_secs(state.config.send_budget_secs);
     let deadline = tokio::time::Instant::now() + budget;
     let mut errors = BTreeMap::new();
@@ -3078,7 +3136,17 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
             tabs: vec![probe_row(fresh.envelope.id, holder, document_id)],
             sources: Vec::new(),
         };
-        match place_after_send(state, caller, &mut sent, holder, probe, 0, deadline).await {
+        match place_after_send(
+            state,
+            target.account(),
+            &mut sent,
+            holder,
+            probe,
+            0,
+            deadline,
+        )
+        .await
+        {
             Ok(_) => {}
             Err(ApiError::Internal) => return Err(ApiError::Internal),
             Err(e) => {
@@ -3932,7 +4000,8 @@ pub async fn delete_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
-    let target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
     let write = |fresh: &Fresh, held: &Held| delete_change(fresh, held, &call);
     let answers = write_envelope_with(&target, Retry::Fresh, true, write).await?;
     call.note_tooltip(&state, &caller);
@@ -4855,6 +4924,7 @@ mod tests {
             }),
             label: source.fields.label.clone(),
             value: source.fields.value.clone(),
+            original_value: None,
             locked: source.fields.locked,
             required: source.fields.required,
             tab_order: source.fields.tab_order,
@@ -4976,6 +5046,10 @@ mod tests {
             value: "MARKER-11".to_owned(),
             list_selected_value: Some("MARKER-11".to_owned()),
             numerical_value: Some("MARKER-11".to_owned()),
+            original: Some(Original {
+                value: "MARKER-11".to_owned(),
+                amount: Some("MARKER-11".to_owned()),
+            }),
         };
         let shown = format!("{item:?}");
         assert!(!shown.contains("MARKER-11"), "{shown}");
@@ -4994,7 +5068,7 @@ mod tests {
     fn form_data_items_follow_the_answer() {
         let tabs = json!({
             "signHereTabs": [{"tabLabel": "signHere", "value": "ignored"}],
-            "companyTabs": [{"tabLabel": "co", "value": "ignored"}],
+            "companyTabs": [{"tabLabel": "co", "value": ""}],
             "textTabs": [{"tabLabel": "t", "value": "v"}],
             "numericalTabs": [
                 {"tabLabel": "n", "value": "($1.00)", "numericalValue": "-1.00"},
@@ -5016,7 +5090,7 @@ mod tests {
         let Value::Object(tabs) = tabs else {
             panic!("an object");
         };
-        let got: Vec<Value> = form_data_items(&tabs)
+        let got: Vec<Value> = form_data_items(&tabs, &Originals::default())
             .iter()
             .map(FormDataItem::json)
             .collect();

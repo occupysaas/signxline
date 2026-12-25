@@ -4,6 +4,7 @@
 //! No row here holds document bytes; a recipient's access code is held only
 //! as its hash, which `Debug` does not show.
 
+use std::fmt;
 use std::time::Duration;
 
 use signxline_core::audit::{Actor, AuditRecord};
@@ -88,9 +89,10 @@ pub(crate) fn source_from_db(
     }
 }
 
-/// A recipient of an envelope. `Debug` shows the access code hash only as
-/// `Secret(***)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A recipient of an envelope. `Debug` shows no personal data, and the access
+/// code hash only as `Secret(***)`. The count of wrong access codes and the
+/// lock are not here, so that no write of an earlier read puts old ones back.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecipientRow {
     pub envelope_id: EnvelopeId,
     pub recipient_id: u32,
@@ -110,6 +112,44 @@ pub struct RecipientRow {
     pub delivered_at: Option<OffsetDateTime>,
     pub completed_at: Option<OffsetDateTime>,
     pub declined_at: Option<OffsetDateTime>,
+    /// Goes up when the name, address, client user ID or access code changes,
+    /// and ends the sessions and views made before. The store counts it from
+    /// 1; what a caller gives is ignored.
+    pub auth_version: u32,
+    /// The same for the address and client user ID, and for links.
+    pub link_version: u32,
+    /// Where the recipient opened the envelope from.
+    pub delivery_ip: Option<String>,
+    /// Where they signed or declined from.
+    pub signing_ip: Option<String>,
+    pub user_agent: Option<String>,
+    /// The disclosure they accepted: when, from where, in which language, and
+    /// the hash of its text. Opaque to the store, which clears it when the
+    /// name, address or client user ID changes.
+    pub disclosure: Option<serde_json::Value>,
+    pub decline_reason: Option<String>,
+    /// SHA-256 of what they signed.
+    pub signed_hash: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for RecipientRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecipientRow")
+            .field("envelope_id", &self.envelope_id)
+            .field("recipient_id", &self.recipient_id)
+            .field("recipient_id_guid", &self.recipient_id_guid)
+            .field("kind", &self.kind)
+            .field("routing_order", &self.routing_order)
+            .field("access_code_hash", &self.access_code_hash)
+            .field("status", &self.status)
+            .field("sent_at", &self.sent_at)
+            .field("delivered_at", &self.delivered_at)
+            .field("completed_at", &self.completed_at)
+            .field("declined_at", &self.declined_at)
+            .field("auth_version", &self.auth_version)
+            .field("link_version", &self.link_version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A custom field of an envelope.
@@ -257,24 +297,56 @@ pub(crate) fn u64_from_db(n: i64) -> Result<u64, StoreError> {
     u64::try_from(n).map_err(|_| StoreError::Db("bad number in the database".into()))
 }
 
-/// The actor's `actor_user_id` and `actor_name` columns: both NULL for the
-/// system.
-pub(crate) fn actor_to_db(actor: &Actor) -> (Option<String>, Option<String>) {
-    match actor {
-        Actor::User { id, name } => (Some(id.to_string()), Some(name.clone())),
-        Actor::System => (None, None),
+/// The actor's columns `actor_kind`, `actor_user_id` and `actor_name`.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ActorColumns {
+    pub(crate) kind: Option<&'static str>,
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+}
+
+/// Leaves out the name.
+impl fmt::Debug for ActorColumns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorColumns")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
-/// The actor from its columns. One set without the other is an error.
+/// The `actor_kind` of a recipient. A user and the system have none.
+const RECIPIENT_ACTOR: &str = "recipient";
+
+/// The ID and name are both NULL for the system.
+pub(crate) fn actor_to_db(actor: &Actor) -> ActorColumns {
+    let (kind, id, name) = match actor {
+        Actor::User { id, name } => (None, Some(id.to_string()), Some(name.clone())),
+        Actor::Recipient { guid, name } => (
+            Some(RECIPIENT_ACTOR),
+            Some(guid.to_string()),
+            Some(name.clone()),
+        ),
+        Actor::System => (None, None, None),
+    };
+    ActorColumns { kind, id, name }
+}
+
+/// The actor from its columns. An unknown kind, or an ID without a name or the
+/// other way round, is an error.
 pub(crate) fn actor_from_db(
-    user_id: Option<String>,
+    kind: Option<String>,
+    id: Option<String>,
     name: Option<String>,
 ) -> Result<Actor, StoreError> {
-    match (user_id, name) {
-        (None, None) => Ok(Actor::System),
-        (Some(id), Some(name)) => Ok(Actor::User {
+    match (kind.as_deref(), id, name) {
+        (None, None, None) => Ok(Actor::System),
+        (None, Some(id), Some(name)) => Ok(Actor::User {
             id: crate::time_text::id(&id)?,
+            name,
+        }),
+        (Some(RECIPIENT_ACTOR), Some(id), Some(name)) => Ok(Actor::Recipient {
+            guid: crate::time_text::id(&id)?,
             name,
         }),
         _ => Err(StoreError::Db("bad audit actor in the database".into())),
@@ -306,31 +378,81 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    /// The access code hash never shows in `Debug` output.
     #[test]
-    fn recipient_debug_hides_access_code_hash() {
+    fn audit_debug_hides_the_name_and_ip_address() {
+        let id = Uuid::new_v4();
+        let actors = [
+            Actor::User {
+                id: signxline_core::UserId(id),
+                name: "marker".to_owned(),
+            },
+            Actor::Recipient {
+                guid: RecipientIdGuid(id),
+                name: "marker".to_owned(),
+            },
+        ];
+        for actor in actors {
+            let columns = format!("{:?}", actor_to_db(&actor));
+            assert!(columns.contains(&id.to_string()), "{columns}");
+            assert!(!columns.contains("marker"), "{columns}");
+            let row = AuditEventRow {
+                account_id: AccountId(Uuid::nil()),
+                record: AuditRecord {
+                    envelope_id: EnvelopeId(Uuid::nil()),
+                    seq: 1,
+                    at: OffsetDateTime::UNIX_EPOCH,
+                    actor,
+                    action: "send".to_owned(),
+                    details: Default::default(),
+                    client_ip: Some("192.0.2.1".to_owned()),
+                    envelope_status: EnvelopeStatus::Sent,
+                    prev_hash: [0; 32],
+                },
+                hash: [0; 32],
+            };
+            let text = format!("{row:?}");
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert!(text.contains("send"), "{text}");
+            assert!(!text.contains("marker"), "{text}");
+            assert!(!text.contains("192.0.2.1"), "{text}");
+        }
+    }
+
+    #[test]
+    fn recipient_debug_hides_personal_data() {
+        let hidden = || "marker".to_owned();
         let r = RecipientRow {
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,
             recipient_id_guid: RecipientIdGuid(Uuid::nil()),
             kind: RecipientKind::Signer,
             routing_order: 1,
-            name: "A".to_owned(),
-            email: "a@example.test".to_owned(),
-            client_user_id: None,
-            access_code_hash: Some(Secret("$argon2id$hidden-value".to_owned())),
-            note: None,
-            email_subject: None,
-            email_body: None,
+            name: hidden(),
+            email: hidden(),
+            client_user_id: Some(hidden()),
+            access_code_hash: Some(Secret(hidden())),
+            note: Some(hidden()),
+            email_subject: Some(hidden()),
+            email_body: Some(hidden()),
             status: RecipientStatus::Created,
             sent_at: None,
             delivered_at: None,
             completed_at: None,
             declined_at: None,
+            auth_version: 1,
+            link_version: 1,
+            delivery_ip: Some(hidden()),
+            signing_ip: Some(hidden()),
+            user_agent: Some(hidden()),
+            disclosure: Some(serde_json::json!({ "ip": "marker" })),
+            decline_reason: Some(hidden()),
+            signed_hash: Some([171; 32]),
         };
         let text = format!("{r:?}");
         assert!(text.contains("Secret(***)"), "{text}");
-        assert!(!text.contains("hidden-value"), "{text}");
+        for hidden in ["marker", "171"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
     }
 
     #[test]
@@ -374,14 +496,27 @@ mod tests {
     }
 
     #[test]
-    fn actor_needs_both_columns_or_neither() {
-        assert_eq!(actor_from_db(None, None).unwrap(), Actor::System);
-        let id = Uuid::new_v4().to_string();
-        assert!(actor_from_db(Some(id.clone()), None).is_err());
-        assert!(actor_from_db(None, Some("A".into())).is_err());
+    fn actors_need_an_id_and_a_name_or_neither() {
+        let id = || Some(Uuid::new_v4().to_string());
+        let name = || Some("A".to_owned());
+        let recipient = || Some("recipient".to_owned());
+        assert_eq!(actor_from_db(None, None, None).unwrap(), Actor::System);
         assert!(matches!(
-            actor_from_db(Some(id), Some("A".into())).unwrap(),
+            actor_from_db(None, id(), name()).unwrap(),
             Actor::User { .. }
         ));
+        assert!(matches!(
+            actor_from_db(recipient(), id(), name()).unwrap(),
+            Actor::Recipient { .. }
+        ));
+        for (kind, id, name) in [
+            (None, id(), None),
+            (None, None, name()),
+            (recipient(), id(), None),
+            (recipient(), None, None),
+            (Some("other".to_owned()), id(), name()),
+        ] {
+            assert!(actor_from_db(kind, id, name).is_err());
+        }
     }
 }

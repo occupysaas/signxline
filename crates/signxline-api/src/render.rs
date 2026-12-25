@@ -107,6 +107,8 @@ pub enum Slot {
 /// One call on the document of a request (spec §10.2).
 #[derive(Clone, PartialEq)]
 pub enum Call {
+    Signature,
+    Text,
     /// The page list.
     Open,
     HasSignatures,
@@ -141,6 +143,8 @@ impl Call {
     /// The call's name on the wire, for logs.
     pub fn name(&self) -> &'static str {
         match self {
+            Call::Signature => "signature",
+            Call::Text => "text",
             Call::Open => "open",
             Call::HasSignatures => "has_signatures",
             Call::FormFields { .. } => "form_fields",
@@ -157,7 +161,11 @@ impl Call {
 impl fmt::Debug for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Call::Open | Call::HasSignatures | Call::RemoveFormFields => f.write_str(self.name()),
+            Call::Signature
+            | Call::Text
+            | Call::Open
+            | Call::HasSignatures
+            | Call::RemoveFormFields => f.write_str(self.name()),
             Call::FormFields {
                 max_fields,
                 max_reply_bytes,
@@ -219,6 +227,7 @@ impl fmt::Debug for RenderRequest {
 /// The answer to one call.
 #[derive(Clone, PartialEq)]
 pub enum Reply {
+    Text(Vec<String>),
     Pages(Vec<PageBox>),
     Signed(bool),
     Fields(Vec<FieldRecord>),
@@ -252,6 +261,7 @@ impl fmt::Debug for Reply {
                 let counts: Vec<usize> = lists.iter().map(Vec::len).collect();
                 f.debug_tuple("Matches").field(&counts).finish()
             }
+            Reply::Text(pages) => f.debug_tuple("Text").field(&pages.len()).finish(),
             Reply::Stamped => f.write_str("Stamped"),
             Reply::Image {
                 page,
@@ -348,6 +358,19 @@ pub enum RenderFailure {
     Unavailable,
     /// No free slot in time.
     Busy,
+}
+
+/// For a state whose work opens no document: every request fails.
+pub struct NoRenderer;
+
+#[async_trait]
+impl Renderer for NoRenderer {
+    async fn run(&self, _: RenderRequest) -> Result<RenderOutput, RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
 }
 
 #[cfg(test)]

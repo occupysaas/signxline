@@ -16,6 +16,7 @@ use signxline_store::{Account, Role, Store, StoreError, Viewer};
 
 use crate::error::ApiError;
 use crate::state::ApiState;
+use crate::write::Writer;
 
 /// The caller of an operation: a user with a valid access token that holds
 /// `signature`, a member now of the account the path names, and that
@@ -27,6 +28,17 @@ pub struct Caller {
     /// The user, and whether the user is an admin of the account.
     pub viewer: Viewer,
     pub account: Account,
+}
+
+impl Caller {
+    /// The user as the writer of an envelope.
+    pub(crate) fn writer(&self) -> Writer {
+        Writer::user(
+            self.account.clone(),
+            self.viewer,
+            self.guard.principal.user.name.clone(),
+        )
+    }
 }
 
 impl fmt::Debug for Caller {

@@ -7,31 +7,43 @@
 //!
 //! Webhook messages have a pool of their own ([`connect_handlers`]): a few
 //! receivers that hang must not keep the other jobs waiting. Nor each other:
-//! one receiver gets at most half of its workers, rounded up.
+//! one receiver gets at most half of its workers, rounded up. Mails have one
+//! too ([`mail_handlers`]), for a mail server that hangs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use signxline_api::entry;
 use signxline_api::jobs::{self, JobFailure};
-use signxline_api::{ApiConfig, ApiState};
+use signxline_api::{ApiConfig, ApiError, ApiState};
 use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease};
 use signxline_core::JobId;
-use signxline_store::{CONNECT_DELIVER_KIND, Job, NewJob, Store, StoreError};
+use signxline_mail::Mailer;
+use signxline_signing::{SigningState, deliver};
+use signxline_store::{CONNECT_DELIVER_KIND, DELIVER_MAIL_KIND, Job, NewJob, Store, StoreError};
 use time::{OffsetDateTime, Time, UtcOffset};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::App;
+use crate::config::email_config;
+use crate::server::signing_state;
+
+/// How often the workers look for what a dead one has left: access codes whose
+/// check never came back, and mails whose job has failed. It is two reads by
+/// index, so it needs no job.
+const SETTLE_PERIOD: Duration = Duration::from_secs(60);
 
 const POLL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(60);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const GRACE: Duration = Duration::from_secs(30);
 
-/// The job kind of the hourly clean-up of expired OAuth rows.
+/// The job kind of the hourly clean-up of expired OAuth and signing rows, and
+/// of mails whose worker died.
 pub const CLEANUP_KIND: &str = "oauth.cleanup";
 
 /// How long after the start of each full UTC hour the pool enqueues the
@@ -69,6 +81,10 @@ const CONNECT_CLEANUP_PERIOD: Duration = Duration::from_secs(86_400);
 #[async_trait]
 pub trait JobHandler: Send + Sync {
     async fn run(&self, app: &App, job: &Job) -> Result<(), JobError>;
+
+    /// Called once it is recorded that `job` has failed for good, by the worker
+    /// that owned it. If that one dies first, nobody calls it.
+    async fn failed(&self, _app: &App, _job: &Job) {}
 }
 
 #[derive(Debug)]
@@ -132,6 +148,9 @@ impl WorkerPool {
                 periodic.spawn(schedule_periodic(store, kind, period, shutdown.clone()));
             }
         }
+        if self.handlers.contains_key(CLEANUP_KIND) {
+            periodic.spawn(watch_unsettled(self.app.clone(), shutdown.clone()));
+        }
         let mut running = JoinSet::new();
         loop {
             while running.try_join_next().is_some() {}
@@ -190,18 +209,80 @@ impl WorkerPool {
     }
 }
 
-/// Runs [`signxline_oauth::cleanup::run`]: deletes the OAuth rows that have
-/// expired. A store error is retried.
+async fn settle_lost_codes(state: &SigningState) -> Result<(), ApiError> {
+    let settled = entry::settle_lost_codes(&state.api).await?;
+    if settled > 0 {
+        tracing::warn!(settled, "recipients whose access code was never checked");
+    }
+    Ok(())
+}
+
+async fn settle_failed_mails(state: &SigningState, now: OffsetDateTime) -> Result<(), JobFailure> {
+    let settled = deliver::settle_failed(state, now).await?;
+    if settled > 0 {
+        tracing::warn!(settled, "mails whose worker died are given up");
+    }
+    Ok(())
+}
+
+/// Runs [`entry::settle_lost_codes`] and [`deliver::settle_failed`] at once and
+/// then each [`SETTLE_PERIOD`], until `shutdown` is cancelled: the sender should
+/// hear of a locked recipient while the lock lasts, and of a mail that failed.
+/// An error is logged and never stops the pool.
+async fn watch_unsettled(app: Arc<App>, shutdown: CancellationToken) {
+    let state = match signing_state(&app) {
+        Ok(state) => state,
+        // `serve` has refused to start on it already.
+        Err(e) => {
+            tracing::error!(error = %e, "nobody looks for lost access codes and mails");
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            // Its errors are logged where they are made.
+            _ = settle_lost_codes(&state) => {}
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            settled = settle_failed_mails(&state, OffsetDateTime::now_utc()) => {
+                if let Err(JobFailure::Retry(e) | JobFailure::Permanent(e)) = settled {
+                    tracing::warn!(error = %e, "looking for failed mails failed");
+                }
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(SETTLE_PERIOD) => {}
+        }
+    }
+}
+
+/// Runs [`signxline_oauth::cleanup::run`], settles the lost access codes,
+/// deletes the links, views and sessions of the signing that have expired, and
+/// gives up the mails whose job has failed without saying so. A store error is
+/// retried.
 pub struct CleanupHandler;
 
 #[async_trait]
 impl JobHandler for CleanupHandler {
     async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
-        let deleted = signxline_oauth::cleanup::run(&*app.store, OffsetDateTime::now_utc())
+        let now = OffsetDateTime::now_utc();
+        let deleted = signxline_oauth::cleanup::run(&*app.store, now)
             .await
             .map_err(|e| JobError::Retry(e.to_string()))?;
         tracing::info!(deleted, "expired OAuth rows deleted");
-        Ok(())
+        let state = signing_state(app).map_err(|e| JobError::Permanent(e.to_string()))?;
+        // First, since a session stays as long as it has an open attempt.
+        settle_lost_codes(&state)
+            .await
+            .map_err(|e| JobError::Retry(e.to_string()))?;
+        let mut tx = app.store.begin().await.map_err(store_error)?;
+        let deleted = tx.delete_expired_signing(now).await.map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        tracing::info!(deleted, "expired signing rows deleted");
+        settle_failed_mails(&state, now).await.map_err(job_error)
     }
 }
 
@@ -290,6 +371,29 @@ impl JobHandler for DeliverHandler {
     }
 }
 
+/// Sends the mails of envelopes ([`deliver::run`]).
+struct MailHandler {
+    state: SigningState,
+    mailer: Arc<dyn Mailer>,
+}
+
+#[async_trait]
+impl JobHandler for MailHandler {
+    async fn run(&self, _app: &App, job: &Job) -> Result<(), JobError> {
+        deliver::run(&self.state, &*self.mailer, job, OffsetDateTime::now_utc())
+            .await
+            .map_err(job_error)
+    }
+
+    async fn failed(&self, _app: &App, job: &Job) {
+        let settled = deliver::settle(&self.state, job, OffsetDateTime::now_utc()).await;
+        if let Err(JobFailure::Retry(e) | JobFailure::Permanent(e)) = settled {
+            // `watch_unsettled` finds it.
+            tracing::warn!(error = %e, "a mail that failed could not be recorded");
+        }
+    }
+}
+
 /// Runs `repair_streams` until nothing is left to repair.
 pub struct RepairHandler;
 
@@ -345,9 +449,19 @@ pub fn connect_handlers(
     Ok(HashMap::from([(CONNECT_DELIVER_KIND, handler)]))
 }
 
-/// The handlers of `serve`'s first pool, all but [`connect_handlers`]. The
-/// sweep's is there only when
-/// `api.sweep_orphans` is on: without a handler the pool neither enqueues the
+/// The handlers of `serve`'s third pool: it sends mails and does nothing else.
+/// The `log` driver makes its folder here.
+pub fn mail_handlers(app: &App) -> anyhow::Result<HashMap<&'static str, Arc<dyn JobHandler>>> {
+    let handler: Arc<dyn JobHandler> = Arc::new(MailHandler {
+        state: signing_state(app)?,
+        mailer: signxline_mail::mailer(&email_config(&app.config)?)?,
+    });
+    Ok(HashMap::from([(DELIVER_MAIL_KIND, handler)]))
+}
+
+/// The handlers of `serve`'s first pool, all but [`connect_handlers`] and
+/// [`mail_handlers`]. The sweep's is there only when `api.sweep_orphans` is on:
+/// without a handler the pool neither enqueues the
 /// sweep nor runs one enqueued before.
 pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
     let mut handlers: HashMap<&'static str, Arc<dyn JobHandler>> = HashMap::new();
@@ -607,6 +721,9 @@ async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job) {
         Ok(()) => {
             metrics::counter!("signxline_jobs_total", "kind" => job.kind.clone(), "outcome" => outcome)
                 .increment(1);
+            if outcome == "failed" {
+                handler.failed(&app, &job).await;
+            }
         }
         Err(StoreError::LeaseLost) => {
             tracing::warn!(

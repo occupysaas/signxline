@@ -15,7 +15,9 @@ pub use crate::render::config::RenderConfig;
 pub use signxline_api::ApiConfig;
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
+pub use signxline_mail::EmailConfig;
 pub use signxline_oauth::{HostsConfig, LimitsConfig};
+pub use signxline_signing::SigningConfig;
 
 /// The whole configuration. Its `Debug` output never shows a secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +54,14 @@ pub struct Config {
     /// The sidecar that converts documents to PDF (Plan 1.7 spec §8).
     #[serde(default)]
     pub convert: ConvertConfig,
+    /// How mails are sent (Plan 1.5 spec §7.4); read it with
+    /// [`email_config`], which knows what holds without the section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailConfig>,
+    /// Where the signing pages are, and how long a way in lasts (Plan 1.5 spec
+    /// §5). `serve` needs it ([`signing_config`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +225,8 @@ impl Default for Config {
             render: RenderConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
+            email: None,
+            signing: None,
         }
     }
 }
@@ -269,8 +281,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 /// `server.request_body_timeout_secs` and `server.request_timeout_secs`
 /// above 0 (checked with or without TLS, though only the TLS listener uses
 /// them);
-/// the ranges of `api` (`check_api`); and `server.tls`, which only `dev`
-/// mode on a loopback address may leave out. One name may be in both lists.
+/// the ranges of `api` (`check_api`); `server.tls`, which only `dev`
+/// mode on a loopback address may leave out; and what the worker needs too
+/// ([`check_mail_config`]). One name may be in both host lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
@@ -303,24 +316,68 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
                 .into(),
         ));
     }
-    if config.server.tls.is_some() {
-        return Ok(());
-    }
     match config.server.mode {
-        Mode::Prod => Err(ConfigError::Invalid(
-            "server.mode is prod and server.tls is not set; set server.tls.cert_file and \
-             server.tls.key_file: plain HTTP is only for server.mode dev on a loopback address"
-                .into(),
-        )),
+        _ if config.server.tls.is_some() => {}
+        Mode::Prod => {
+            return Err(ConfigError::Invalid(
+                "server.mode is prod and server.tls is not set; set server.tls.cert_file and \
+                 server.tls.key_file: plain HTTP is only for server.mode dev on a loopback address"
+                    .into(),
+            ));
+        }
         Mode::Dev if !config.server.listen.ip().is_loopback() => {
-            Err(ConfigError::Invalid(format!(
+            return Err(ConfigError::Invalid(format!(
                 "server.listen is {}, but plain HTTP in dev mode needs a loopback address \
                  (such as 127.0.0.1 or [::1]); set server.tls to serve elsewhere",
                 config.server.listen
-            )))
+            )));
         }
-        Mode::Dev => Ok(()),
+        Mode::Dev => {}
     }
+    check_mail_config(config)
+}
+
+/// `email` and `signing`, which every role of `serve` needs: the API opens the
+/// links, and the worker writes them into the mails it sends.
+pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
+    email_config(config)?;
+    signing_config(config)?;
+    Ok(())
+}
+
+/// `signing`, checked. It has no default: the links in the mails hold its
+/// `url`.
+pub fn signing_config(config: &Config) -> Result<&SigningConfig, ConfigError> {
+    let Some(signing) = &config.signing else {
+        return Err(ConfigError::Invalid(
+            "signing.url is not set; it is the address recipients sign at, as \
+             https://sign.example.com"
+                .into(),
+        ));
+    };
+    let checked = signing.check(config.server.mode == Mode::Dev);
+    checked.map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    Ok(signing)
+}
+
+/// How mails are sent: `email`, checked, or without it files in
+/// `./data/mail` in `dev` mode. In `prod` mode a driver must be chosen, so
+/// that no invitation ends in a file nobody reads.
+pub fn email_config(config: &Config) -> Result<EmailConfig, ConfigError> {
+    let email = match (&config.email, config.server.mode) {
+        (Some(email), _) => email.clone(),
+        (None, Mode::Dev) => EmailConfig::dev(),
+        (None, Mode::Prod) => {
+            return Err(ConfigError::Invalid(
+                "email is not set; outside server.mode dev, choose email.driver: smtp, or log \
+                 to write mails to files and send none"
+                    .into(),
+            ));
+        }
+    };
+    let invalid = |e: signxline_mail::EmailConfigError| ConfigError::Invalid(e.to_string());
+    email.check().map_err(invalid)?;
+    Ok(email)
 }
 
 /// Whether the API serves plain HTTP: `dev` mode without `server.tls`

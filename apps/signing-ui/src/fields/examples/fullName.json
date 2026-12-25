@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-000000000004",
+  "kind": "fullName",
+  "label": "fullName",
+  "locked": true,
+  "places": [
+    {
+      "document": 1,
+      "height": 17.0,
+      "page": 1,
+      "width": 120.0,
+      "x": 100.0,
+      "y": 125.0
+    }
+  ],
+  "required": false
+}

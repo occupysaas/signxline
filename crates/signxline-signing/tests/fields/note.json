@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-00000000000f",
+  "kind": "note",
+  "label": "note",
+  "locked": true,
+  "places": [
+    {
+      "document": 1,
+      "height": 51.0,
+      "page": 1,
+      "width": 200.0,
+      "x": 100.0,
+      "y": 400.0
+    }
+  ],
+  "required": false
+}

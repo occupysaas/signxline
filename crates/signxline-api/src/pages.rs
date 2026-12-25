@@ -54,7 +54,7 @@ use signxline_core::envelope::caller_id;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::{APP_WIDTHS, DEFAULT_DPI, ImageRule, plan};
 use signxline_core::{BlobId, EnvelopeId, PageId};
-use signxline_store::{BlobError, BlobMeta, InsertPages, PageImageRow, PageRow, Tx};
+use signxline_store::{Account, BlobError, BlobMeta, InsertPages, PageImageRow, PageRow, Tx};
 
 use crate::envelopes::{PathParams, path_envelope_id, path_param, store_error};
 use crate::error::ApiError;
@@ -66,7 +66,7 @@ use crate::render::{
     Call, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest, Reply, Slot,
 };
 use crate::state::ApiState;
-use crate::write::{Fresh, Target, page_boxes};
+use crate::write::{Fresh, Target, Writer, page_boxes};
 
 /// The bytes the images of one `GET …/pages` answer may take together,
 /// before base64 (spec §8.2).
@@ -207,7 +207,8 @@ fn asked(query: &PagesQuery) -> Result<Asked, ApiError> {
 
 /// How a page operation fails: an [`ApiError`], or no free image slot in
 /// time (`503`, spec §8.4).
-enum Failed {
+#[derive(Debug)]
+pub enum Failed {
     Api(ApiError),
     Busy,
 }
@@ -219,7 +220,7 @@ impl From<ApiError> for Failed {
 }
 
 /// `503` with `Retry-After: 5` and no body (spec §8.4, D-0148).
-fn busy() -> Response {
+pub fn busy() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, RETRY_AFTER_SECS)],
@@ -386,12 +387,8 @@ async fn read_document(
 
 /// A blob's bytes, read with no transaction open; `None` when its object
 /// is gone (a write replaced or took it after the read).
-async fn blob_bytes(
-    state: &ApiState,
-    caller: &Caller,
-    blob: &BlobMeta,
-) -> Result<Option<Bytes>, ApiError> {
-    match state.blobs.get(&caller.account, blob).await {
+async fn blob_bytes(target: &Target<'_>, blob: &BlobMeta) -> Result<Option<Bytes>, ApiError> {
+    match target.state.blobs.get(target.account(), blob).await {
         Ok(bytes) => Ok(Some(Bytes::from(bytes))),
         Err(BlobError::NotFound) => Ok(None),
         Err(e) => Err(ApiError::internal("blob get", &e)),
@@ -512,6 +509,7 @@ fn check_output(
     for (call, reply) in calls.iter().zip(&replies) {
         let fits = match (call, reply) {
             (Call::Open, Reply::Pages(pages)) => !pages.is_empty(),
+            (Call::Text, Reply::Text(text)) => !text.is_empty(),
             (Call::Render { page, .. }, Reply::Image { page: got, .. }) => got == page,
             _ => false,
         };
@@ -713,11 +711,19 @@ async fn page_image(
         query.max_height.as_deref(),
         false,
     )?;
-    let target = Target::new(state, caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(state, &writer, envelope_id, None);
+    read_page_image(&target, raw_document, raw_page, &rule).await
+}
+
+async fn read_page_image(
+    target: &Target<'_>,
+    raw_document: &str,
+    raw_page: &str,
+    rule: &ImageRule,
+) -> Result<Response, Failed> {
     for _ in 0..ATTEMPTS {
-        if let Some(response) =
-            page_image_once(&target, caller, raw_document, raw_page, &rule).await?
-        {
+        if let Some(response) = page_image_once(target, raw_document, raw_page, rule).await? {
             return Ok(response);
         }
     }
@@ -731,7 +737,6 @@ async fn page_image(
 // derives the same way (spec §8.2).
 async fn page_image_once(
     target: &Target<'_>,
-    caller: &Caller,
     raw_document: &str,
     raw_page: &str,
     rule: &ImageRule,
@@ -788,7 +793,7 @@ async fn page_image_once(
     tx.rollback().await.map_err(store_error)?;
 
     if let Lookup::Hit { meta, size } = &lookup
-        && let Some(png) = blob_bytes(state, caller, meta).await?
+        && let Some(png) = blob_bytes(target, meta).await?
         && png_size(&png) == Some(*size)
     {
         state.renderer.observe_cache(true);
@@ -801,7 +806,7 @@ async fn page_image_once(
     // PNG of the planned size, is a miss too, rendered without an insert.
     let insert = cached && matches!(lookup, Lookup::NotLooked | Lookup::Absent);
 
-    let Some(document) = blob_bytes(state, caller, &doc.blob).await? else {
+    let Some(document) = blob_bytes(target, &doc.blob).await? else {
         return Ok(None);
     };
     let mut calls = Vec::with_capacity(2);
@@ -881,9 +886,10 @@ async fn page_images(
         query.max_height.as_deref(),
         true,
     )?;
-    let target = Target::new(state, caller, envelope_id, None);
+    let writer = caller.writer();
+    let target = Target::new(state, &writer, envelope_id, None);
     for _ in 0..ATTEMPTS {
-        if let Some(found) = page_images_once(&target, caller, raw_document, window, &rule).await? {
+        if let Some(found) = page_images_once(&target, raw_document, window, &rule).await? {
             // The images' own headers, as on the single image.
             let headers = [
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -899,7 +905,6 @@ async fn page_images(
 /// its page list was stored, or its object went meanwhile.
 async fn page_images_once(
     target: &Target<'_>,
-    caller: &Caller,
     raw_document: &str,
     window: Asked,
     rule: &ImageRule,
@@ -911,32 +916,11 @@ async fn page_images_once(
     if !doc.pdf {
         return Err(ApiError::PageImageNotFound.into());
     }
-    let Some(document) = blob_bytes(state, caller, &doc.blob).await? else {
+    let Some(document) = blob_bytes(target, &doc.blob).await? else {
         return Ok(None);
     };
-    let rows = if doc.pages.is_empty() {
-        let calls = vec![Call::Open];
-        let request = RenderRequest {
-            kind: RenderKind::Pages,
-            slot: Slot::Image,
-            document: document.clone(),
-            page_sizes: None,
-            calls: calls.clone(),
-            window_budget: None,
-        };
-        let Answered { replies, failed } = check_output(&calls, run(state, request).await?, false)?;
-        if failed {
-            return Err(ApiError::PageImageNotFound.into());
-        }
-        let Some(Reply::Pages(opened)) = replies.into_iter().next() else {
-            return Err(protocol().into());
-        };
-        match store_pages(target, doc.document_id, doc.blob.id, &opened).await? {
-            Some(rows) => rows,
-            None => return Ok(None),
-        }
-    } else {
-        doc.pages
+    let Some(rows) = page_rows(target, &doc, &document).await? else {
+        return Ok(None);
     };
 
     let boxes = page_boxes(&rows);
@@ -959,6 +943,37 @@ async fn page_images_once(
         shown,
         images,
     )))
+}
+
+/// The document's page list: the stored one, else the one an `Open` of its
+/// blob `document` gives, which is then stored; `None` when the blob changed
+/// before that.
+async fn page_rows(
+    target: &Target<'_>,
+    doc: &DocumentState,
+    document: &Bytes,
+) -> Result<Option<Vec<PageRow>>, Failed> {
+    if !doc.pages.is_empty() {
+        return Ok(Some(doc.pages.clone()));
+    }
+    let calls = vec![Call::Open];
+    let request = RenderRequest {
+        kind: RenderKind::Pages,
+        slot: Slot::Image,
+        document: document.clone(),
+        page_sizes: None,
+        calls: calls.clone(),
+        window_budget: None,
+    };
+    let output = run(target.state, request).await?;
+    let Answered { replies, failed } = check_output(&calls, output, false)?;
+    if failed {
+        return Err(ApiError::PageImageNotFound.into());
+    }
+    let Some(Reply::Pages(opened)) = replies.into_iter().next() else {
+        return Err(protocol().into());
+    };
+    Ok(store_pages(target, doc.document_id, doc.blob.id, &opened).await?)
 }
 
 /// The images of the pages `shown`, in one worker request with the stored
@@ -1054,12 +1069,131 @@ fn page_images_answer(
     }
 }
 
+// ------------------------------------------------- for the signing pages
+
+/// The page `page` of a document, `width` pixels wide, with the answer, the
+/// cache and the limits of `GET …/page_image?max_width=`. `width` is one of
+/// [`APP_WIDTHS`], else `INVALID_REQUEST_PARAMETER`.
+///
+/// **It checks no right to the envelope**, only that it is the account's: the
+/// caller has checked the signer's session and may give it only what comes
+/// from that session.
+pub async fn page_image_of(
+    state: &ApiState,
+    account: &Account,
+    envelope_id: EnvelopeId,
+    document_id: u32,
+    page: u32,
+    width: u32,
+) -> Result<Response, Failed> {
+    if !APP_WIDTHS.contains(&width) {
+        return Err(ApiError::InvalidRequestParameter.into());
+    }
+    let rule = ImageRule {
+        dpi: None,
+        max_width: Some(width),
+        max_height: None,
+        list_caps: false,
+    };
+    let writer = Writer::system(account.clone());
+    let target = Target::new(state, &writer, envelope_id, None);
+    read_page_image(&target, &document_id.to_string(), &page.to_string(), &rule).await
+}
+
+/// The pages of a document with their sizes, in order: the stored list, else
+/// one made and stored as `GET …/pages` does. Checks as little as
+/// [`page_image_of`].
+pub async fn page_list_of(
+    state: &ApiState,
+    account: &Account,
+    envelope_id: EnvelopeId,
+    document_id: u32,
+) -> Result<Vec<PageBox>, Failed> {
+    let writer = Writer::system(account.clone());
+    let target = Target::new(state, &writer, envelope_id, None);
+    for _ in 0..ATTEMPTS {
+        let mut tx = state.store.begin().await.map_err(store_error)?;
+        let doc = read_document(&mut *tx, &target, &document_id.to_string()).await?;
+        tx.rollback().await.map_err(store_error)?;
+        if !doc.pdf {
+            return Err(ApiError::PageImageNotFound.into());
+        }
+        if !doc.pages.is_empty() {
+            return Ok(page_boxes(&doc.pages));
+        }
+        let Some(document) = blob_bytes(&target, &doc.blob).await? else {
+            continue;
+        };
+        if let Some(rows) = page_rows(&target, &doc, &document).await? {
+            return Ok(page_boxes(&rows));
+        }
+    }
+    Err(ApiError::PageImageNotFound.into())
+}
+
+/// Text of the same working copy as the page images. The caller authorizes
+/// the document. A single extraction serves all pages of the overview.
+pub async fn document_text(
+    state: &ApiState,
+    account: &Account,
+    envelope: EnvelopeId,
+    id: u32,
+    count: usize,
+) -> Result<Vec<String>, Failed> {
+    let writer = Writer::system(account.clone());
+    let target = Target::new(state, &writer, envelope, None);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let doc = read_document(&mut *tx, &target, &id.to_string()).await?;
+    tx.rollback().await.map_err(store_error)?;
+    if !doc.pdf {
+        return Err(ApiError::PageImageNotFound.into());
+    }
+    let document = blob_bytes(&target, &doc.blob)
+        .await?
+        .ok_or(ApiError::PageImageNotFound)?;
+    let output = run(
+        state,
+        RenderRequest {
+            kind: RenderKind::Pages,
+            slot: Slot::Image,
+            document,
+            page_sizes: None,
+            calls: vec![Call::Text],
+            window_budget: None,
+        },
+    )
+    .await?;
+    let Answered {
+        mut replies,
+        failed,
+    } = check_output(&[Call::Text], output, false)?;
+    if failed {
+        return Err(ApiError::PageImageNotFound.into());
+    }
+    match replies.pop() {
+        Some(Reply::Text(text)) if text.len() == count => Ok(text),
+        _ => Err(protocol().into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MB: u64 = 1_000_000;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn text_answers_must_match_the_call() {
+        let output = |window_ended| RenderOutput {
+            replies: vec![Reply::Text(vec![String::new()])],
+            error: None,
+            window_ended,
+        };
+        assert!(check_output(&[Call::Text], output(false), false).is_ok());
+        assert!(check_output(&[Call::Text], output(true), false).is_err());
+        assert!(check_output(&[Call::Open], output(false), false).is_err());
+    }
 
     #[test]
     fn window_end_cases() {

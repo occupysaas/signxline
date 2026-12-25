@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
@@ -17,16 +17,20 @@ use common::pdf::{Doc, Page, form_pdf, letter_hello, pdf, text_field, two_pages}
 use common::renderer::{Recorded, ScriptedRenderer};
 use common::{
     Env, TEST_BUILD, account_path, assert_code, env_full, env_pdf, error_code, inline_doc,
-    item_code, person,
+    item_code, person, signer_writer,
 };
 use serde_json::{Map, Value, json};
 use signxline_api::jobs::PREPARE_KIND;
 use signxline_api::prepare::WorkerPreparer;
 use signxline_api::render::{Call, PdfFailure, Renderer, Reply, Slot};
 use signxline_api::routes::TABS_BODY_LIMIT;
+use signxline_api::write::{
+    Change, Fresh, Retry, SessionChange, SigningChange, Target, write_envelope,
+};
 use signxline_api::{ApiConfig, BuildId};
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::RecipientStatus;
+use signxline_core::envelope::{Action, RecipientStatus, apply};
+use signxline_core::fields;
 use signxline_core::geometry::PageBox;
 use signxline_core::tabs::TabType;
 use signxline_store::{
@@ -390,6 +394,8 @@ fn ok_reply(call: &Call) -> Result<Reply, PdfFailure> {
         Call::RemoveFormFields => Ok(Reply::Unchanged),
         Call::FindAnchors { queries, .. } => Ok(Reply::Matches(vec![Vec::new(); queries.len()])),
         Call::StampCheck { .. } => Ok(Reply::Stamped),
+        Call::Signature => unreachable!("no adoption here"),
+        Call::Text => Ok(Reply::Text(vec![String::new()])),
         Call::Render { .. } => Err(PdfFailure::Internal),
     }
 }
@@ -2270,6 +2276,122 @@ async fn form_data_answers_stored_values() {
     assert_eq!(names, names_of(&get_tabs(&e, &token, id, "1").await));
     // Recipient 1's items, then recipient 2's (none).
     assert_eq!(got["formData"], expected);
+}
+
+/// Once the signer has finished, the tabs and the form data hold what they
+/// entered, and the form data also what the sender had set.
+#[tokio::test]
+async fn form_data_keeps_the_senders_values() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut one = person(1, 1);
+    one["tabs"] = json!({
+        "signHereTabs": [fixed("100", "100")],
+        "companyTabs": [fixed_with("120", json!({"tabLabel": "firm"}))],
+        "textTabs": [
+            fixed_with("140", json!({"tabLabel": "t", "value": "Acme"})),
+            fixed_with("150", json!({"tabLabel": "left", "value": "as sent"})),
+            fixed_with("160", json!({"tabLabel": "cleared", "value": "Acme"})),
+        ],
+        "checkboxTabs": [fixed_with("180", json!({"tabLabel": "agree", "selected": "true"}))],
+        "radioGroupTabs": [group("plan", "1", json!([
+            radio("1", "100", "260", "a"),
+            {"pageNumber": "1", "xPosition": "100", "yPosition": "300", "value": "b",
+             "selected": "true"},
+        ]))],
+        "listTabs": [fixed_with("340", json!({"tabLabel": "colour", "listItems": [
+            {"text": "Red", "value": "r"},
+            {"text": "Blue", "value": "b", "selected": "true"},
+        ]}))],
+        "numericalTabs": [
+            fixed_with("380", json!({
+                "tabLabel": "amount", "numericalValue": "-50000", "validationType": "currency",
+            })),
+            fixed_with("400", json!({"tabLabel": "none", "validationType": "currency"})),
+        ],
+    });
+    let definition = json!({
+        "status": "sent",
+        "emailSubject": "Form data",
+        "documents": [inline_doc(1, &letter_hello())],
+        "recipients": {"signers": [one]},
+    });
+    let id = e.create_envelope(&token, &definition).await;
+
+    // The signer's finish, as the signing pages will write it.
+    let writer = signer_writer(&e, id, 1).await;
+    let target = Target::new(&e.api, &writer, id, None);
+    let (now, adoption) = (target.now, uuid::Uuid::new_v4());
+    write_envelope(&target, Retry::Fresh, |fresh| {
+        Ok(Change::new(
+            apply(&fresh.state(), &Action::Delivered { recipient_id: 1 }, now).unwrap(),
+            (),
+        ))
+    })
+    .await
+    .unwrap();
+    let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
+        let of = |label: &str| {
+            let named = |t: &&TabRow| t.label == label || t.props.group_name == label;
+            fresh.tabs.iter().find(named).unwrap().tab_id.0
+        };
+        let text = |t: &str| fields::Value::Text(t.to_owned());
+        let values = BTreeMap::from([
+            (of("signHere"), fields::Value::Adopted(adoption)),
+            (of("firm"), text("Example Ltd")),
+            (of("t"), text("Mine")),
+            (of("cleared"), text("")),
+            (of("agree"), fields::Value::Checked(false)),
+            (
+                of("plan"),
+                text(
+                    &fresh
+                        .tabs
+                        .iter()
+                        .find(|r| {
+                            r.parent_tab_id.map(|p| p.0) == Some(of("plan")) && r.value == "a"
+                        })
+                        .unwrap()
+                        .tab_id
+                        .to_string(),
+                ),
+            ),
+            (of("colour"), text("0")),
+            (of("amount"), text("1234.5")),
+            (of("none"), text("-1")),
+        ]);
+        let opened = Action::Completed { recipient_id: 1 };
+        let next = apply(&fresh.state(), &opened, now).unwrap();
+        let mut change = Change::new(next, ());
+        change.signing = Some(SigningChange {
+            recipient: fresh.recipients[0].clone(),
+            values: Some(values),
+            session: SessionChange::End,
+        });
+        Ok(change)
+    })
+    .await;
+    assert!(written.is_ok(), "{written:?}");
+
+    let expected = json!([
+        {"name": "signHere", "value": "", "originalValue": ""},
+        {"name": "firm", "value": "Example Ltd", "originalValue": ""},
+        {"name": "t", "value": "Mine", "originalValue": "Acme"},
+        {"name": "left", "value": "as sent", "originalValue": "as sent"},
+        {"name": "cleared", "value": "", "originalValue": "Acme"},
+        {"name": "amount", "value": "$1,234.50", "originalValue": "($50,000.00)",
+         "numericalValue": "1,234.50", "originalNumericalValue": "-50,000.00"},
+        {"name": "none", "value": "($1.00)", "originalValue": "",
+         "numericalValue": "-1.00", "originalNumericalValue": ""},
+        {"name": "agree", "value": "false", "originalValue": "true"},
+        {"name": "plan", "value": "a", "originalValue": "b"},
+        {"name": "colour", "value": "r", "originalValue": "b", "listSelectedValue": "r"},
+    ]);
+    let got = form_data_ok(&e, &token, id).await;
+    assert_eq!(got["formData"], expected);
+    // No answer shows which adoption a field holds.
+    let tabs = get_tabs(&e, &token, id, "1").await;
+    assert!(!tabs.to_string().contains(&adoption.to_string()), "{tabs}");
 }
 
 #[tokio::test]

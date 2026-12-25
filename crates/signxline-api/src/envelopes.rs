@@ -101,7 +101,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
-use crate::error::ApiError;
+use crate::error::{ApiError, unfinished};
 use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, PDF, PDF_CONTENT_TYPE, Received};
 use crate::json::{Body, content_type_is, json_body};
@@ -120,8 +120,8 @@ use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
-    Change, DocumentWrite, Fresh, PreparationWrite, Retry, Target, WriteError, Writer,
-    audit_effect, audit_rows, write_envelope, write_preparation,
+    Change, DocumentWrite, Fresh, PreparationWrite, Retry, Target, WriteError, audit_effect,
+    audit_rows, queue_mails, write_envelope, write_preparation,
 };
 
 /// The path parameter that names the envelope.
@@ -435,7 +435,7 @@ fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
 
 /// The time now: the OAuth state's clock, in UTC, in whole
 /// milliseconds (what both drivers store).
-pub(crate) fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
+pub fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
     let now = clock.now().to_offset(UtcOffset::UTC);
     now.replace_nanosecond(u32::from(now.millisecond()) * 1_000_000)
         .unwrap_or(now)
@@ -458,7 +458,7 @@ pub(crate) fn transition_error(e: TransitionError) -> ApiError {
 }
 
 /// A store error: a server fault. Store errors carry no request value.
-pub(crate) fn store_error(e: StoreError) -> ApiError {
+pub fn store_error(e: StoreError) -> ApiError {
     ApiError::internal("store", &e)
 }
 
@@ -652,9 +652,10 @@ async fn commit_new(
         status_date_time: date_time(rows.envelope.last_status_at)?,
         uri: envelope_uri(envelope_id),
     };
+    let writer = caller.writer();
     let target = Target {
         state,
-        writer: Writer::Caller(caller),
+        writer: &writer,
         envelope_id,
         now: new.now,
         client_ip: new.client_ip.take(),
@@ -679,6 +680,8 @@ async fn commit_new(
             _ => None,
         })
         .collect();
+    let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
+    queue_mails(&mut *tx, &target, None, after, false).await?;
     connect::enqueue(&mut *tx, &target, rows.envelope.sender_user_id, &events).await?;
     tx.commit()
         .await
@@ -689,9 +692,11 @@ async fn commit_new(
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
 pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
+    // Codes are not case-sensitive (D-0152).
+    let code = Secret(code.expose().to_lowercase());
     tokio::task::spawn_blocking(move || hash_password(&code))
         .await
-        .map_err(|e| ApiError::internal("access code hash task", &e))?
+        .map_err(unfinished("access code hash task"))?
         .map_err(|e| ApiError::internal("access code hash", &e))
 }
 
@@ -964,6 +969,14 @@ impl Rows {
                 delivered_at: routed.status_times.delivered,
                 completed_at: routed.status_times.completed,
                 declined_at: routed.status_times.declined,
+                auth_version: 1,
+                link_version: 1,
+                delivery_ip: None,
+                signing_ip: None,
+                user_agent: None,
+                disclosure: None,
+                decline_reason: None,
+                signed_hash: None,
             });
         }
         let custom_fields = new
@@ -1236,7 +1249,8 @@ pub(crate) async fn embedded_response(
             .map_err(store_error)?;
         // Their page lists in the same transaction (Plan 1.4b Task 9c), and
         // a draft's stored preparation error on its document (Task 10).
-        let pages = crate::documents::read_pages(&mut *tx, caller, envelope_id, &rows).await?;
+        let pages =
+            crate::documents::read_pages(&mut *tx, account, &viewer, envelope_id, &rows).await?;
         let error = crate::documents::shown_error(row, &prep);
         Some(crate::documents::response_with_error(&rows, &pages, error))
     } else {
@@ -1348,7 +1362,8 @@ pub async fn put_envelope(
     let update = check_update(&query, body.parse()?)?;
     drop(body);
 
-    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {
         send_draft(&target, &update).await?
     } else {
@@ -1473,6 +1488,7 @@ impl Update {
             envelope_id: row.id.to_string(),
         };
         let mut change = Change::new(transition, summary);
+        change.resend = self.action == Some(Action::Resend);
         if !fields.is_empty() {
             let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);
             // Before the action, so with the status before it.
@@ -1786,7 +1802,10 @@ async fn send_once(
         Ok(change)
     })
     .await;
-    if let Err(WriteError::Lost | WriteError::Refused(_)) = &written {
+    if let Err(
+        WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) | WriteError::Refused(_),
+    ) = &written
+    {
         discard_working(state, &copies).await;
         discard_pdfs(state, pdfs).await;
     }

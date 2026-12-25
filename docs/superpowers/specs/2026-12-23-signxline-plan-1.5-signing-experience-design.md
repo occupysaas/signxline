@@ -7,9 +7,9 @@
 - **Parent:** [sub-project 1 design](2026-11-06-signxline-sp1-core-api-design.md)
   ("SP1 design"), §6.1, §9, §12, §13 and §15.1
 
-Plan 1.4b ([#6](https://github.com/occupysaas/signxline/issues/6)) is still
-open. Parts that rest on it are marked **(1.4b)** and are checked again when it
-merges. No implementation starts before that.
+Parts that rest on Plan 1.4b
+([#6](https://github.com/occupysaas/signxline/issues/6)) are marked **(1.4b)**.
+It has merged; §11 says what they rest on.
 
 ## 1. Purpose
 
@@ -23,9 +23,12 @@ is the first part of signxline that signers see.
    viewport, once by email link and once by embedded view.
 2. axe reports no WCAG 2.2 AA failure on any screen, and the checks of §7.5
    that axe cannot make pass.
-3. All JS and CSS of the app, lazy parts included, is under 150 KB gzipped,
-   and the page is interactive within 5 s on a Moto G-class profile with
-   Fast-3G throttling.
+3. **Required:** all JS and CSS of the app, lazy parts included, is under 150 KB
+   gzipped. **A target, on hardware like production's:** the page is usable within
+   5 s on a Moto G-class profile with Fast-3G throttling. "Usable" is the later of
+   Lighthouse's `interactive` and the moment when the fields of the first page are
+   there and its image has loaded, after the next paint. The time depends on the
+   CPU, the RAM and the load of the machine, so it fails no build.
 4. An envelope becomes `delivered` when all who can act have opened it (§4.1).
 5. Invitations go out over SMTP, and none is lost when a process stops.
 
@@ -61,6 +64,17 @@ is the first part of signxline that signers see.
 The maintainer chose A on 2026-12-23. The first task measures a small Vue
 build, with a page image and 50 fields, against §1.1(3). If it cannot meet
 that, Preact replaces Vue and nothing else here changes.
+
+**Measured on 2026-12-24: Vue stays.** A page of 50 fields, with one image of
+960 px (164 KB), was usable after 3493, 3577 and 3722 ms: the medians of three
+series of three runs, of which the fastest was 3379 and the slowest 3976 ms. This
+was on a busy development machine, not on hardware like production's. The medians of
+`interactive` alone were 1429 to 2276 ms, but that can be the time of "Loading…";
+those of the fields were 2.0 to 2.2 s, and the rest is mostly the image. The command is
+`make signing-ui-speed`: Lighthouse 13.9.1, Chromium 161, 390×844, 4× CPU slowdown,
+Fast 3G, empty cache. The shell has 25 037 bytes of JS and CSS, gzipped
+(`make signing-ui-e2e`). The limits for trying Preact were 60 000 bytes and 3500 ms
+of `interactive`; no limit was set for "usable".
 
 ## 3. Parts
 
@@ -124,6 +138,7 @@ envelope as complete, and Connect would announce it, before Plan 1.6 can seal
 anything. So the core no longer does this by itself: the envelope stays
 `delivered`, with every signer `completed`, until a new action `Finalize`.
 Plan 1.6 calls it once the sealed document exists.
+This also applies when the last recipient is a certified delivery.
 
 ### 4.5 The recipient in the audit trail (amendment, found while planning)
 
@@ -302,6 +317,9 @@ signing when the envelope was voided doesn't have it, and ends with
   jumps.
 - Each field is a real HTML control over the page, at the tab's position. The
   page never scrolls sideways at the default zoom; pinch zoom works.
+- A clipped value or date hint shows an ellipsis. Focus expands the field,
+  upwards if it would run off the bottom of the sheet. A tap outside the
+  control reaches the field underneath the extra text.
 - A bar at the bottom shows "Field 3 of 12" and one main button. It goes to
   the next required field that is empty, zooms to it and focuses it. It
   becomes **Finish** when none is left.
@@ -324,6 +342,10 @@ signing when the envelope was voided doesn't have it, and ends with
 A switch on every screen after the overview. One field per card, with its
 label, the document and page, a native input and "Show in document". The
 documents can still be read from here. Both modes edit the same values.
+The counter follows the current card, including optional fields. Each radio
+option names its own document and page. The tab remembers simple mode for
+the signing session. After a revision conflict the new documents open in
+page view.
 
 ### 6.4 Fields (1.4b)
 
@@ -339,21 +361,33 @@ documents can still be read from here. Both modes edit the same values.
 Locked fields are read-only. A label comes from the tab's label, else from its
 type, with the document and page. The rules for a value live in
 `signxline-core`, are run by the server, and are repeated in the app only to
-help while typing.
+help while typing. For numerical fields the app checks the supplied bounds
+and shows them in the supplied locale with the currency and input format.
 
 ### 6.5 Adopting a signature
 
 - **Draw** (pointer events, smoothed), **type** (three bundled OFL script
   fonts, loaded only here) or **upload** (PNG or JPEG, light background made
   transparent). Initials work the same way.
+  The page redraws uploads, and other clients must send sRGB.
 - All three end as one PNG made in the browser. The server takes only PNG, at
   most 1 MiB and 1600×600 pixels, and decodes and rewrites it in the render
   worker's child process **(1.4b)**, never in the server process. The method
   and font are stored too.
-- Typing needs no pointer, so drawing is never the only way.
+- Each editor previews the PNG it will send. For uploads the app clears the
+  paper relative to its brightness unless the image is mostly transparent
+  or no paper was sampled. It rejects faint marks, crops before shrinking
+  and asks the signer to check that the whole signature is visible.
+  Typing needs no pointer. Long names can use two lines. If a name is
+  invisible, lacks a glyph or would be too small to read, the app explains
+  why and offers Draw and Upload.
+- Signature and initials buttons announce whether the field is signed.
+  Change says how many fields it affects and moves focus to the editor.
 - The first adoption is reused in this envelope and can be changed until the
   finish. **Each adoption has its own ID and never changes**; a field holds the
   ID. So what one device shows can't be replaced from another.
+  Keep at most 20 per signer and kind. Discard the oldest unused image first,
+  protecting every saved answer. If all are in use, refuse the new image.
 
 ### 6.6 Saving and finishing
 
@@ -368,7 +402,8 @@ help while typing.
   Without a connection the app says what isn't saved and keeps it while the
   page is open. If the session ends meanwhile, a page opened by email link opens
   a new one and saves then. An embedded view can't, and says so.
-- **Finish** sends all values and the **content revision** the app was given: a
+- **Finish** sends all values, including `null` for cleared fields, and the
+  **content revision** the app was given: a
   SHA-256 over the documents' hashes and this recipient's fields. If it no
   longer matches, nothing is signed and the app shows the new content. §4.3
   already forbids such a change; this makes sure of it.
@@ -471,8 +506,9 @@ own:
   Continue, names the pages, and points to the sender (Help) and to Decline.
 - The whole path works by keyboard, also adoption, with visible focus that the
   bar never covers.
-- Every target is at least 24×24 CSS pixels, though a checkbox on a phone-sized
-  page is drawn smaller.
+- On the page each control stays at its mark and size. Its invisible hit area
+  grows towards 24×24 CSS pixels, at most halfway across each gap. Where
+  space is tight, Next and simple mode give access to the full-size field.
 - A step change moves the focus and is announced. Errors name the field.
 - A warning comes 2 minutes before the timeout, with a way to stay.
 - Usable at 400 % zoom and 320 CSS pixels wide; simple mode is the way there.
@@ -485,7 +521,7 @@ own:
 | `view_created` | the API's user |
 | `link_opened`, `view_opened`, `access_code_accepted`, `access_code_failed`, `recipient_locked`, `disclosure_accepted` | recipient |
 | `delivered`, `completed`, `declined` (the core's names) | recipient |
-| `signature_adopted`, with the method, written with `completed` | recipient |
+| `signature_adopted`, with method and kind, written with `completed` | recipient |
 | `mail_sent`, `mail_failed` | system |
 
 Values are not in the trail, only their hash, and a decline's reason is left out, since events outlive a purge (D-0137).
@@ -505,12 +541,13 @@ Values are not in the trail, only their hash, and a decline's reason is left out
   and Firefox: email, embedded, framed from another site, access code, both
   modes, all three kinds of adoption, decline, finish later and return,
   timeout. axe on every screen.
-- **Budget:** a size check on each build, and Lighthouse with §1.1's profile.
+- **Budget:** a size check on each build. `make signing-ui-speed` prints the times of
+  §1.1's profile for whoever asks; it is optional and fails no build.
 - **By hand, before the merge:** one signing with VoiceOver on iOS and one with
   TalkBack on Android, noted in the pull request.
 
-A CI workflow runs the browser and budget checks when the app or the signing
-API changes, with a read-only token and no secrets.
+A CI workflow runs the browser checks and the size check, not the speed, when
+the app or the signing API changes, with a read-only token and no secrets.
 
 ## 9. Dependencies
 
@@ -536,14 +573,20 @@ API changes, with a read-only token and no secrets.
 The same pull request updates SP1 design §6.1 and §9.1, the matrix and the
 README.
 
-## 11. To settle when Plan 1.4b merges
+## 11. After Plan 1.4b
 
-- the tab table and types, and where the final values go (§6.4, §6.6)
-- page images, page text and their internal calls (§6.2, §7.5)
-- a render-worker request that rewrites a PNG (§6.5)
+- **Final values (§6.4, §6.6)** go into the `tab` rows, where the sender's
+  were. The sender's move to `tab.original_value`, which form data answers as
+  `originalValue`. A saved value refers to its tab and goes with it.
+- **Page images and sizes (§6.2)** come from the functions of the REST API's
+  page operations, with their cache and limits. They check only the account;
+  the signing session checks the rest.
+- **Open:** the render worker has no call for the text of a page (§7.5), and
+  none that rewrites a PNG (§6.5). The maintainer says which plan adds them.
+- **Open:** what a `required` or `locked` that the sender didn't send means for
+  each type of tab.
 
-If Plan 1.7 has merged first, this plan also raises
-`recipient-authenticationfailed` on a wrong code. Otherwise 1.7 does.
+A wrong code raises `recipient-authenticationfailed` (Plan 1.7).
 
 ## 12. Delivery
 

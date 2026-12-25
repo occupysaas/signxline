@@ -115,6 +115,13 @@ pub fn run_local(request: &RenderRequest) -> RenderOutput {
     if request.calls.is_empty() {
         return output;
     }
+    if request.calls == [Call::Signature] {
+        match convert::signature(&request.document) {
+            Ok(reply) => output.replies.push(reply),
+            Err(e) => output.error = Some((0, e)),
+        }
+        return output;
+    }
     let mut doc = match convert::open(request.document.to_vec()) {
         Ok(doc) => doc,
         Err(failure) => {

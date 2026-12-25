@@ -28,12 +28,13 @@ use crate::pages;
 use crate::recipients;
 use crate::state::ApiState;
 use crate::tabs;
+use crate::views;
 
 /// The prefix of every row of [`ROUTES`].
 pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
 
 /// The largest body, in bytes, of an operation that takes no document: an
-/// update, a list by IDs, and the operations on recipients, custom fields and
+/// update, a list by IDs, a view, and the operations on recipients, custom fields and
 /// the documents to delete (1 MiB). The limit that makes room for documents
 /// would only let a caller make the server hold that much for nothing. It is
 /// ample for what they read: a subject, a blurb and a reason, 1000 envelope
@@ -81,6 +82,7 @@ pub enum Operation {
     RecipientsDeleteRecipient,
     ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId,
     ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode,
+    ViewsPostEnvelopeRecipientView,
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
@@ -142,6 +144,7 @@ impl Operation {
             Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
                 "ConsumerDisclosure_GetConsumerDisclosureEnvelopeIdRecipientIdLangCode"
             }
+            Operation::ViewsPostEnvelopeRecipientView => "Views_PostEnvelopeRecipientView",
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
@@ -290,6 +293,11 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         Method::GET,
         "/envelopes/{envelopeId}/recipients/{recipientId}/consumer_disclosure/{langCode}",
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/views/recipient",
+        Operation::ViewsPostEnvelopeRecipientView,
     ),
     (Method::GET, "/folders", Operation::FoldersGetFolders),
     (
@@ -475,6 +483,9 @@ fn handler_for(
         }
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
             get(disclosure::get_recipient_disclosure_lang)
+        }
+        Operation::ViewsPostEnvelopeRecipientView => {
+            post(views::create_recipient_view).layer(small)
         }
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),

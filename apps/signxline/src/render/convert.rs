@@ -270,6 +270,45 @@ fn find_anchors(
 /// (`remove_form_fields` would always rewrite it).
 pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
     match call {
+        Call::Signature => Err(PdfFailure::Malformed),
+        Call::Text => {
+            let mut remaining = 4usize << 20;
+            let mut pages = Vec::new();
+            for page in doc.text().map_err(failed)? {
+                let mut text = String::new();
+                // Compare advances along the reading axis and centres across it.
+                let vertical = matches!(doc.pages()[page.page as usize - 1].rotation, 90 | 270);
+                let mut previous: Option<(f64, f64, f64, f64)> = None;
+                for glyph in page.glyphs {
+                    let b = glyph.bounds;
+                    let (x, y, w, h) = if vertical {
+                        (b.y, b.x, b.height, b.width)
+                    } else {
+                        (b.x, b.y, b.width, b.height)
+                    };
+                    if let Some((px, py, pw, ph)) = previous {
+                        let scale = ph.max(h).max(1.);
+                        let gap = (x - px - pw).max(px - x - w);
+                        let newline = (y + h / 2. - py - ph / 2.).abs() > scale * 0.65;
+                        if newline
+                            || (gap > scale * 0.2
+                                && !text.ends_with(char::is_whitespace)
+                                && !glyph.text.starts_with(char::is_whitespace))
+                        {
+                            remaining = remaining.checked_sub(1).ok_or(PdfFailure::TooComplex)?;
+                            text.push(if newline { '\n' } else { ' ' });
+                        }
+                    }
+                    previous = Some((x, y, w, h));
+                    remaining = remaining
+                        .checked_sub(glyph.text.len())
+                        .ok_or(PdfFailure::TooComplex)?;
+                    text.push_str(&glyph.text);
+                }
+                pages.push(text);
+            }
+            Ok(Reply::Text(pages))
+        }
         Call::Open => Ok(Reply::Pages(doc.pages().iter().map(page_box).collect())),
         Call::HasSignatures => doc.has_signatures().map(Reply::Signed).map_err(failed),
         Call::FormFields {
@@ -314,4 +353,50 @@ pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
             })
         }
     }
+}
+
+/// Only the worker decodes untrusted images. Keep straight alpha and the
+/// original samples, including 16-bit channels. Expand indexed transparency.
+pub fn signature(bytes: &[u8]) -> Result<Reply, PdfFailure> {
+    let bad = PdfFailure::Malformed;
+    if bytes.len() > 1024 * 1024 {
+        return Err(bad);
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().map_err(|_| bad)?;
+    let info = reader.info();
+    if info.animation_control.is_some() || info.width > 1600 || info.height > 600 {
+        return Err(bad);
+    }
+    let mut data = vec![0; reader.output_buffer_size().ok_or(bad)?];
+    let frame = reader.next_frame(&mut data).map_err(|_| bad)?;
+    reader.finish().map_err(|_| bad)?;
+    let pixels = &data[..frame.buffer_size()];
+    if matches!(
+        frame.color_type,
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+    ) {
+        let size = if frame.bit_depth == png::BitDepth::Sixteen {
+            2
+        } else {
+            1
+        };
+        if pixels
+            .chunks_exact(frame.color_type.samples() * size)
+            .all(|p| p[p.len() - size..].iter().all(|b| *b == 0))
+        {
+            return Err(bad);
+        }
+    }
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
+    encoder.set_color(frame.color_type);
+    encoder.set_depth(frame.bit_depth);
+    let mut writer = encoder.write_header().map_err(|_| bad)?;
+    writer.write_image_data(pixels).map_err(|_| bad)?;
+    writer.finish().map_err(|_| bad)?;
+    Ok(Reply::Rewritten(output.into()))
 }

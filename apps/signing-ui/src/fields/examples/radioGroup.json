@@ -1,0 +1,31 @@
+{
+  "id": "00000000-0000-0000-0000-000000000011",
+  "kind": "radioGroup",
+  "label": "radioGroup (document 1, page 1)",
+  "locked": false,
+  "options": [
+    "a",
+    "b"
+  ],
+  "places": [
+    {
+      "document": 1,
+      "height": 12.0,
+      "option": "a",
+      "page": 1,
+      "width": 12.0,
+      "x": 100.0,
+      "y": 450.0
+    },
+    {
+      "document": 1,
+      "height": 12.0,
+      "option": "b",
+      "page": 1,
+      "width": 12.0,
+      "x": 150.0,
+      "y": 450.0
+    }
+  ],
+  "required": false
+}

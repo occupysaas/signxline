@@ -61,7 +61,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, UserId};
-use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx, Viewer};
+use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::time::Instant;
@@ -76,7 +76,7 @@ use crate::prepare::{
 };
 use crate::render::{OutOfTime, run_until};
 use crate::state::ApiState;
-use crate::write::{Fresh, Retry, Target, WriteError, audit_effect, write_envelope};
+use crate::write::{Fresh, Retry, Target, WriteError, Writer, audit_effect, write_envelope};
 
 /// The job kind of the purge of a deleted draft.
 pub const PURGE_KIND: &str = "envelope.purge";
@@ -246,11 +246,8 @@ pub async fn prepare_job_within(
         return Ok(());
     };
     // The sender's own view, never an admin's (spec §9.2).
-    let viewer = Viewer {
-        user: job.sender_user_id,
-        admin: false,
-    };
-    let mut target = Target::system(state, &account, viewer, envelope_id);
+    let writer = Writer::preparing(account.clone(), job.sender_user_id);
+    let mut target = Target::new(state, &writer, envelope_id, None);
     let gathered = match Gathered::read(&target).await {
         Ok(gathered) => gathered,
         // Purged, or no longer the sender's to see: nothing to prepare.
@@ -359,7 +356,7 @@ pub async fn prepare_job_within(
             discard_copies(state, &copies).await;
             Ok(())
         }
-        Err(WriteError::Refused(_)) => {
+        Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
             discard_copies(state, &copies).await;
             Err(prepare_retry(envelope_id, "could not be written"))
         }
@@ -411,9 +408,7 @@ async fn store_failed(
             Ok(())
         }
         Err(WriteError::Lost | WriteError::Refused(ApiError::EnvelopeDoesNotExist)) => Ok(()),
-        Err(WriteError::Refused(_) | WriteError::AtCommit(_)) => {
-            Err(prepare_retry(envelope_id, "could not store its error"))
-        }
+        Err(_) => Err(prepare_retry(envelope_id, "could not store its error")),
     }
 }
 

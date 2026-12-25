@@ -363,13 +363,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             Command::Serve { role } => {
                 // A start-up refusal (exit 2); `serve` checks it again. The
-                // `api` ranges for every role: the worker's jobs read them.
-                // The `render` ranges for every role: the worker role
-                // starts render children too.
+                // `api` ranges, `email` and `signing` for every role: the worker's
+                // jobs read them. The `render` ranges for every role: the
+                // worker role starts render children too.
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
                 crate::config::check_render(&app.config.render).map_err(Failure::startup)?;
                 crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
-                if role != ServeRole::Worker {
+                if role == ServeRole::Worker {
+                    crate::config::check_mail_config(&app.config).map_err(Failure::startup)?;
+                } else {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {
                         crate::tls::server_config(tls).map_err(Failure::startup)?;
