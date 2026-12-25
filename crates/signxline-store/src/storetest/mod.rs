@@ -5,6 +5,7 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+pub mod completion;
 mod connect;
 mod seal;
 mod signing;
@@ -37,6 +38,7 @@ use crate::{
     TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
 };
 
+use completion::*;
 use connect::*;
 use seal::*;
 use signing::*;
@@ -236,6 +238,8 @@ const CASES: &[(&str, Case)] = cases![
     a_value_needs_the_signers_tab,
     filled_tabs_keep_the_original,
     cleanup_waits_for_nobody,
+    completion_rows,
+    completion_candidates,
     seal_keys_roundtrip,
     one_seal_key_in_use,
     seal_serials_are_unique,

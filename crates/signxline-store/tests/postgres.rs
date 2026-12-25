@@ -554,3 +554,27 @@ async fn migration_blocks_transform_drafts() {
     drop(store);
     drop_schema(&base, &schema).await;
 }
+
+#[tokio::test]
+async fn completion_storage() {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
+    let open = || async { Arc::new(PgStore::open(&url).await.unwrap()) };
+    storetest::completion::completion_candidates(open().await).await;
+    let mut raw = PgConnection::connect(&url).await.unwrap();
+    storetest::completion::completion_rows(open().await).await;
+    for sql in [
+        "UPDATE sealed_file SET size=0",
+        "DELETE FROM sealed_file",
+        "TRUNCATE sealed_file",
+    ] {
+        let err = sqlx::query(sql).execute(&mut raw).await.unwrap_err();
+        assert!(err.to_string().contains("immutable"), "{err}");
+    }
+    raw.close().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+}

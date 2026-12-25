@@ -28,6 +28,7 @@ pub mod convert;
 pub mod pdf;
 pub mod renderer;
 
+use signxline_store::{DateSettings, DownloadLink, DownloadSession, LaidValue, SealedFile};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -1424,11 +1425,11 @@ fault_signing_tx! {
 use signxline_core::{SealAuthorityId, SealKeyId};
 use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
-/// Writes the `SealTx` impl of [`FaultTx`], which only forwards.
-macro_rules! fault_seal_tx {
-    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+/// Forwards transaction methods without fault injection.
+macro_rules! forward_tx {
+    ($trait:ident, $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
-        impl<'a> signxline_store::SealTx for FaultTx<'a> {
+        impl<'a> signxline_store::$trait for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.inner.$name($($arg),*).await
@@ -1438,7 +1439,23 @@ macro_rules! fault_seal_tx {
     };
 }
 
-fault_seal_tx! {
+forward_tx! { CompletionTx,
+    completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
+    insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
+    sealed_files(envelope: EnvelopeId) -> Result<Vec<SealedFile>, StoreError>;
+    insert_download_link(link: &DownloadLink) -> Result<(), StoreError>;
+    download_link(hash: &[u8; 32]) -> Result<Option<DownloadLink>, StoreError>;
+    insert_download_session(session: &DownloadSession) -> Result<(), StoreError>;
+    download_session(hash: &[u8; 32]) -> Result<Option<DownloadSession>, StoreError>;
+    insert_laid_values(values: &[LaidValue]) -> Result<(), StoreError>;
+    laid_values(envelope: EnvelopeId) -> Result<Vec<LaidValue>, StoreError>;
+    keep_font(hash: &[u8; 32], bytes: &[u8]) -> Result<(), StoreError>;
+    font(hash: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError>;
+    account_dates(account: AccountId) -> Result<DateSettings, StoreError>;
+    set_account_dates(account: AccountId, dates: &DateSettings) -> Result<(), StoreError>;
+}
+
+forward_tx! { SealTx,
     seal_authority_current() -> Result<Option<SealAuthority>, StoreError>;
     seal_authorities() -> Result<Vec<SealAuthority>, StoreError>;
     insert_seal_authority(authority: &SealAuthority) -> Result<bool, StoreError>;

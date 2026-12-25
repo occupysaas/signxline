@@ -471,3 +471,25 @@ async fn next_tab_seq_uses_its_index() {
     let steps: Vec<String> = plan.iter().map(|r| sqlx::Row::get(r, "detail")).collect();
     assert!(steps.iter().any(|s| s.contains("tab_seq")), "{steps:?}");
 }
+
+#[tokio::test]
+async fn completion_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("completion.db").display()
+    );
+    let open = || async { Arc::new(SqliteStore::open(&url).await.unwrap()) };
+    storetest::completion::completion_candidates(open().await).await;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    storetest::completion::completion_rows(open().await).await;
+    for sql in [
+        "UPDATE sealed_file SET size=0",
+        "DELETE FROM sealed_file",
+        "INSERT OR REPLACE INTO sealed_file SELECT envelope_id,kind,document_id,blob_id,0,sha256 FROM sealed_file",
+    ] {
+        let err = sqlx::query(sql).execute(&mut raw).await.unwrap_err();
+        assert!(err.to_string().contains("immutable"), "{err}");
+    }
+    raw.close().await.unwrap();
+}
