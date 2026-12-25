@@ -1,0 +1,316 @@
+//! Renderers for tests (Plan 1.4b Task 9a).
+//!
+//! - [`LocalRenderer`] runs each request's calls in this process, through
+//!   the render worker's own `convert::run_call`, on Tokio's blocking pool.
+//!   It runs them as the child does (a document that does not open fails
+//!   the first call; the first error stops the calls) and ends a page
+//!   window as the pool does; it differs from the child only in where the
+//!   calls run. It enforces no frame caps, no slots and no limits.
+//! - [`ScriptedRenderer`] answers what the test sets.
+//!
+//! Both record every request. The file is included by `#[path]` outside
+//! `tests/common` too (`apps/signxline/tests/render_parity.rs`), which
+//! declares the `convert` module this file reaches as `super::convert`;
+//! hence its own `allow(dead_code)`.
+
+#![allow(dead_code)]
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use axum::body::Bytes;
+use signxline_api::render::{
+    Call, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
+    Renderer, Reply, Slot,
+};
+
+use super::convert;
+
+/// One request a renderer was asked to run.
+#[derive(Clone)]
+pub struct Recorded {
+    pub kind: RenderKind,
+    pub slot: Slot,
+    pub calls: Vec<Call>,
+    /// The document's bytes, for a test that compares them.
+    pub document: Bytes,
+    /// How many stored pages came with the request, if any.
+    pub page_sizes: Option<usize>,
+    pub window_budget: Option<u64>,
+}
+
+impl Recorded {
+    fn of(request: &RenderRequest) -> Recorded {
+        Recorded {
+            kind: request.kind,
+            slot: request.slot,
+            calls: request.calls.clone(),
+            document: request.document.clone(),
+            page_sizes: request.page_sizes.as_ref().map(Vec::len),
+            window_budget: request.window_budget,
+        }
+    }
+}
+
+/// The document by its length only; the calls as their own `Debug` shows
+/// them (kinds and numbers, a query text by its length).
+impl fmt::Debug for Recorded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorded")
+            .field("kind", &self.kind)
+            .field("slot", &self.slot)
+            .field("calls", &self.calls)
+            .field("document_len", &self.document.len())
+            .field("page_sizes", &self.page_sizes)
+            .field("window_budget", &self.window_budget)
+            .finish()
+    }
+}
+
+/// A log of requests, shared by the renderers below.
+#[derive(Default)]
+struct Log(Mutex<Vec<Recorded>>);
+
+impl Log {
+    fn push(&self, request: &RenderRequest) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Recorded::of(request));
+    }
+
+    fn all(&self) -> Vec<Recorded> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// An output with no reply yet.
+pub fn empty_output() -> RenderOutput {
+    RenderOutput {
+        replies: Vec::new(),
+        error: None,
+        window_ended: false,
+    }
+}
+
+/// Runs the calls of `request` in this process, as the child runs them,
+/// and ends a page window as the pool does: after the first image, an
+/// image whose bytes would take the window past its budget ends it, with
+/// the replies before it and `window_ended`.
+pub fn run_local(request: &RenderRequest) -> RenderOutput {
+    let mut output = empty_output();
+    if request.calls.is_empty() {
+        return output;
+    }
+    let mut doc = match convert::open(request.document.to_vec()) {
+        Ok(doc) => doc,
+        Err(failure) => {
+            output.error = Some((0, failure));
+            return output;
+        }
+    };
+    let mut used: u64 = 0;
+    let mut images = 0;
+    for (at, call) in request.calls.iter().enumerate() {
+        match convert::run_call(&mut doc, call) {
+            Ok(reply) => {
+                if let Some(budget) = request.window_budget
+                    && let Reply::Image { png, .. } = &reply
+                {
+                    let len = png.len() as u64;
+                    if images > 0 && len > budget.saturating_sub(used) {
+                        output.window_ended = true;
+                        return output;
+                    }
+                    used = used.saturating_add(len);
+                    images += 1;
+                }
+                output.replies.push(reply);
+            }
+            Err(failure) => {
+                output.error = Some((at, failure));
+                return output;
+            }
+        }
+    }
+    output
+}
+
+/// Runs every request in this process ([`run_local`]) and records it.
+#[derive(Default)]
+pub struct LocalRenderer {
+    log: Log,
+}
+
+impl LocalRenderer {
+    pub fn new() -> Arc<LocalRenderer> {
+        Arc::new(LocalRenderer::default())
+    }
+
+    /// Every request so far, in order.
+    pub fn requests(&self) -> Vec<Recorded> {
+        self.log.all()
+    }
+
+    /// Forgets the requests so far.
+    pub fn clear(&self) {
+        self.log.clear();
+    }
+}
+
+#[async_trait]
+impl Renderer for LocalRenderer {
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.log.push(&request);
+        // A panic in the library is a crash, as the child's would be.
+        tokio::task::spawn_blocking(move || run_local(&request))
+            .await
+            .map_err(|_| RenderError {
+                at: 0,
+                failure: RenderFailure::Crashed {
+                    detail: "a panic".to_owned(),
+                },
+            })
+    }
+}
+
+type Answer = Box<dyn Fn(&RenderRequest) -> Result<RenderOutput, RenderError> + Send + Sync>;
+
+/// Work a test runs before a renderer answers.
+type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Answers each request with what the test's function gives for it, and
+/// records the requests and the page-image cache reports. A request may
+/// first wait for work the test set ([`ScriptedRenderer::before_next`]).
+pub struct ScriptedRenderer {
+    answer: Answer,
+    log: Log,
+    cache: Mutex<Vec<bool>>,
+    before: Mutex<Option<Hook>>,
+}
+
+impl ScriptedRenderer {
+    pub fn new<F>(answer: F) -> Arc<ScriptedRenderer>
+    where
+        F: Fn(&RenderRequest) -> Result<RenderOutput, RenderError> + Send + Sync + 'static,
+    {
+        Arc::new(ScriptedRenderer {
+            answer: Box::new(answer),
+            log: Log::default(),
+            cache: Mutex::new(Vec::new()),
+            before: Mutex::new(None),
+        })
+    }
+
+    /// The next request, once recorded, waits until `work` has run before
+    /// it is answered (for a test of what commits meanwhile). Once only.
+    pub fn before_next(&self, work: impl Future<Output = ()> + Send + 'static) {
+        *self.before.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::pin(work));
+    }
+
+    /// Answers each call by `reply`, in order, stopping at the first error
+    /// as the child does.
+    pub fn by_call(
+        reply: impl Fn(&Call) -> Result<Reply, PdfFailure> + Send + Sync + 'static,
+    ) -> Arc<ScriptedRenderer> {
+        ScriptedRenderer::new(move |request| {
+            let mut output = empty_output();
+            for (at, call) in request.calls.iter().enumerate() {
+                match reply(call) {
+                    Ok(answer) => output.replies.push(answer),
+                    Err(failure) => {
+                        output.error = Some((at, failure));
+                        break;
+                    }
+                }
+            }
+            Ok(output)
+        })
+    }
+
+    /// Fails every request with `failure`, `at` complete replies in.
+    pub fn failing(failure: RenderFailure, at: usize) -> Arc<ScriptedRenderer> {
+        ScriptedRenderer::new(move |_| {
+            Err(RenderError {
+                at,
+                failure: failure.clone(),
+            })
+        })
+    }
+
+    /// Every request so far, in order.
+    pub fn requests(&self) -> Vec<Recorded> {
+        self.log.all()
+    }
+
+    /// Every `observe_cache` report so far, in order.
+    pub fn cache_reports(&self) -> Vec<bool> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Renderer for ScriptedRenderer {
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.log.push(&request);
+        let hook = self
+            .before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(work) = hook {
+            work.await;
+        }
+        (self.answer)(&request)
+    }
+
+    fn observe_cache(&self, hit: bool) {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_debug_hides_document() {
+        let request = RenderRequest {
+            kind: RenderKind::Prepare,
+            slot: Slot::Send,
+            document: Bytes::from_static(b"%PDF-1.7 MARKER-DOC"),
+            page_sizes: None,
+            calls: vec![
+                Call::Open,
+                Call::StampCheck {
+                    text: "MARKER-STAMP".to_owned(),
+                },
+            ],
+            window_budget: None,
+        };
+        let shown = format!("{:?}", Recorded::of(&request));
+        for marker in ["MARKER-DOC", "MARKER-STAMP", "PDF"] {
+            assert!(!shown.contains(marker), "{marker} in {shown}");
+        }
+        assert!(shown.contains("document_len: 19"), "{shown}");
+    }
+}

@@ -79,3 +79,11 @@ guid_id!(
     /// is a number, see `envelope::caller_id`).
     RecipientIdGuid
 );
+guid_id!(
+    /// A tab (Plan 1.4b spec §5.2).
+    TabId
+);
+guid_id!(
+    /// A page of a document (Plan 1.4b spec §8.2).
+    PageId
+);

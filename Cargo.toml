@@ -14,6 +14,7 @@ publish = false
 # needs; only features every user wants are set here.
 [workspace.dependencies]
 signxline-core = { path = "crates/signxline-core" }
+signxline-pdf = { path = "crates/signxline-pdf" }
 signxline-store = { path = "crates/signxline-store" }
 signxline-oauth = { path = "crates/signxline-oauth" }
 signxline-apitool = { path = "crates/signxline-apitool" }
@@ -42,7 +43,10 @@ argon2 = "0.6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a float parses back to the same bits it was written
+# from. Without it a render worker's reply (JSON over a pipe) can move an
+# anchor box by one bit (Plan 1.4b Task 9a, `render_parity`).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 serde_norway = "0.9"
 figment = { version = "0.10", features = ["yaml", "env"] }
@@ -60,6 +64,10 @@ sha2 = "0.11"
 rand = "0.10"
 base64 = "0.23"
 anyhow = "1"
+# The render worker (apps/signxline): resource limits and prctl without
+# `unsafe`, and the page images it encodes.
+rustix = { version = "1.1", features = ["process", "thread"] }
+png = "0.18"
 
 # PDF engine (signxline-pdf). hayro reads, lopdf writes.
 hayro = "0.9"
@@ -72,4 +80,9 @@ lopdf = { version = "0.47", default-features = false }
 tempfile = "3"
 assert_cmd = "2"
 tracing-test = "0.2"
-png = "0.18"
+
+# The build ID hashes the whole executable once at start (Plan 1.4b Task
+# 9a): unoptimised, SHA-256 of a debug binary took 45 s on the build
+# machine.
+[profile.dev.package.sha2]
+opt-level = 3

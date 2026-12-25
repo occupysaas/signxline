@@ -28,11 +28,19 @@
 //!   order is: `envelopeId`, `envelopeDocuments`, [`ASKED_TOP`], [`ASKED_ON_DOCUMENT`] on the items
 //!   of `documents`, then [`ASKED_ON_RECIPIENT`] on the same recipients as
 //!   above (its last [`ASKED_SIGNER_ONLY`] on a signer only).
+//! - After all of those (Plan 1.4b spec §4), on the items of
+//!   `documents` of a create and of `PUT …/documents`: `tabs` that hold a
+//!   tab, naming `tabs`, then an `applyAnchorTabs` other than absent, `null`,
+//!   `true` or `"true"` in any case, naming `applyAnchorTabs`. A signer's own
+//!   `tabs` are read by [`crate::tabs`].
 //! - A documented field outside sub-project 1 that changes only presentation
-//!   or notification ([`IGNORED_ON_CREATE`]; `envelopeIdStamping` until
-//!   1.4b, matrix) is accepted, ignored
-//!   and logged at `info`, by its name only, once per account and field name
-//!   in each process. [`IgnoredFieldLog`] remembers which pairs were logged.
+//!   or notification ([`IGNORED_ON_CREATE`] on a create, [`IGNORED_FIELDS`]
+//!   on an update: a create reads `eventNotification` (Plan 1.7), and 1.4b
+//!   stores `envelopeIdStamping` on create and update; `PUT …/documents`
+//!   ignores both ([`DOCUMENTS_IGNORED_FIELDS`]); matrix) is accepted,
+//!   ignored and logged at `info`, by its name only, once per account and
+//!   field name in each process. [`IgnoredFieldLog`] remembers which pairs
+//!   were logged.
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
@@ -50,7 +58,8 @@
 //! [`check_documents_fields`] refuses [`REFUSED_TOP`] and `recipients`, which
 //! `PUT …/documents` does not change, then by value `envelopeDocuments`,
 //! [`ASKED_TOP`] and
-//! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and [`IGNORED_FIELDS`].
+//! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and
+//! [`DOCUMENTS_IGNORED_FIELDS`].
 
 use std::collections::HashSet;
 use std::fmt;
@@ -187,21 +196,29 @@ pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_ON_RECIPIENT[7],
 ];
 
-/// The ignored fields of an update and of `PUT …/documents` that are logged,
-/// all at the top level. `eventNotification` is read by the create only.
-pub const IGNORED_FIELDS: [&str; 5] = [
+/// The ignored fields of an update ([`check_update_fields`]) that are
+/// logged, all at the top level. `eventNotification` is read by the create
+/// only (Plan 1.7). `envelopeIdStamping` is not in it: create and update
+/// store it (spec §4, D-0149).
+pub const IGNORED_FIELDS: [&str; 4] = [
     "brandId",
     "notification",
     "emailSettings",
     "eventNotification",
-    "envelopeIdStamping",
 ];
 
-/// The ignored fields of a create, which does read `eventNotification`.
-pub const IGNORED_ON_CREATE: [&str; 4] = [
+/// The ignored fields of a create ([`check_fields`]), which reads
+/// `eventNotification` and stores `envelopeIdStamping`.
+pub const IGNORED_ON_CREATE: [&str; 3] = ["brandId", "notification", "emailSettings"];
+
+/// The ignored fields that `PUT …/documents` ([`check_documents_fields`])
+/// logs, all at the top level of its body: [`IGNORED_FIELDS`], then
+/// `envelopeIdStamping`, which that operation does not store.
+pub const DOCUMENTS_IGNORED_FIELDS: [&str; 5] = [
     "brandId",
     "notification",
     "emailSettings",
+    "eventNotification",
     "envelopeIdStamping",
 ];
 
@@ -217,7 +234,10 @@ pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "do
 /// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DefinitionProbe = parse_json(body)?;
-    if let Some(field) = probe.refused() {
+    let refused = probe
+        .refused()
+        .or_else(|| later_on_documents(probe.documents.as_deref()));
+    if let Some(field) = refused {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(probe.ignored())
@@ -251,7 +271,6 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
             probe.notification,
             probe.email_settings,
             probe.event_notification,
-            probe.envelope_id_stamping,
         ],
         IGNORED_FIELDS,
     ))
@@ -274,9 +293,11 @@ pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
 /// then `recipients`, then `envelopeDocuments` or a field of [`ASKED_TOP`] or
 /// of [`ASKED_ON_DOCUMENT`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
-/// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
-/// JSON object, or whose `documents` has the wrong shape, is
-/// `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// that are present, in the order of [`DOCUMENTS_IGNORED_FIELDS`]
+/// (`envelopeIdStamping` included: this operation does not store it, unlike
+/// a create or an update). A body that is not a JSON object, or whose
+/// `documents` has the wrong shape, is `INVALID_REQUEST_BODY` as
+/// [`parse_json`] answers it.
 pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DocumentsProbe = parse_json(body)?;
     let top = [
@@ -296,6 +317,7 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
         .or_else(|| first([probe.envelope_documents], ["envelopeDocuments"]))
         .or_else(|| first(asked, ASKED_TOP))
         .or_else(|| asked_on_documents(probe.documents.as_deref()))
+        .or_else(|| later_on_documents(probe.documents.as_deref()))
     {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
@@ -307,7 +329,7 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
             probe.event_notification,
             probe.envelope_id_stamping,
         ],
-        IGNORED_FIELDS,
+        DOCUMENTS_IGNORED_FIELDS,
     ))
 }
 
@@ -377,8 +399,6 @@ struct UpdateProbe {
     email_settings: bool,
     #[serde(default, deserialize_with = "present")]
     event_notification: bool,
-    #[serde(default, deserialize_with = "present")]
-    envelope_id_stamping: bool,
 }
 
 /// True whenever the key is there, whatever its value (`null` included).
@@ -517,8 +537,6 @@ struct DefinitionProbe {
     notification: bool,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
-    #[serde(default, deserialize_with = "present")]
-    envelope_id_stamping: bool,
 }
 
 #[derive(Deserialize)]
@@ -645,6 +663,12 @@ impl RecipientProbe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentProbe {
+    /// `tabs` that hold a tab ([`tabs_asks`]).
+    #[serde(default, deserialize_with = "tabs_asks")]
+    tabs: bool,
+    /// `applyAnchorTabs` other than absent, `null`, `true` or `"true"`.
+    #[serde(default, deserialize_with = "refused_unless_true")]
+    apply_anchor_tabs: bool,
     #[serde(default, deserialize_with = "asks")]
     doc_gen_form_fields: bool,
     #[serde(default, deserialize_with = "asks")]
@@ -722,12 +746,7 @@ impl DefinitionProbe {
     /// The ignored fields present, in the order of [`IGNORED_ON_CREATE`].
     fn ignored(&self) -> Vec<&'static str> {
         all(
-            [
-                self.brand_id,
-                self.notification,
-                self.email_settings,
-                self.envelope_id_stamping,
-            ],
+            [self.brand_id, self.notification, self.email_settings],
             IGNORED_ON_CREATE,
         )
     }
@@ -791,6 +810,156 @@ fn asked_on_documents(documents: Option<&[DocumentItem]>) -> Option<&'static str
         add(&mut on_any, asked);
     }
     first(on_any, ASKED_ON_DOCUMENT)
+}
+
+/// The refusals on `documents` that come after every other one (Plan 1.4b
+/// spec §4): a document's `tabs` that hold a tab, naming `tabs`,
+/// then an `applyAnchorTabs` that is not true, naming it.
+// READING: the spec names these two for `POST /envelopes` (and
+// `applyAnchorTabs` for `PUT …/documents` too); `documents[].tabs` is
+// refused on `PUT …/documents` as well, as leaving it out would change what
+// is signed there just the same (fail closed).
+fn later_on_documents(documents: Option<&[DocumentItem]>) -> Option<&'static str> {
+    let documents = documents.unwrap_or_default();
+    if documents.iter().any(|DocumentItem(d)| d.tabs) {
+        return Some("tabs");
+    }
+    if documents.iter().any(|DocumentItem(d)| d.apply_anchor_tabs) {
+        return Some("applyAnchorTabs");
+    }
+    None
+}
+
+/// Whether a document's `tabs` hold a tab: an object one of whose lists
+/// asks for something as [`Asks`] reads it (a list with an item, `true`, a
+/// string that is not blank or `false` …). `null`, and an object whose
+/// every value asks for nothing (`{}`, `{"signHereTabs": []}`), hold none.
+/// Any other value asks, as [`Asks`] reads it.
+fn tabs_asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(TabsAsks)
+}
+
+struct TabsAsks;
+
+/// One value of a `tabs` object, read as [`Asks`] reads it.
+struct AsksValue(bool);
+
+impl<'de> Deserialize<'de> for AsksValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        asks(deserializer).map(AsksValue)
+    }
+}
+
+impl<'de> Visitor<'de> for TabsAsks {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+        Asks { neutral: None }.visit_bool(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        Asks { neutral: None }.visit_str(v)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+        Asks { neutral: None }.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut asks = false;
+        while let Some((_, AsksValue(value))) = map.next_entry::<IgnoredAny, AsksValue>()? {
+            asks |= value;
+        }
+        Ok(asks)
+    }
+}
+
+/// `applyAnchorTabs` (Plan 1.4b spec §4): absent, `null`, `true` and
+/// `"true"` in any ASCII case ask for nothing; every other value is refused.
+// READING: `null` is read as absent, as everywhere in a request body; a
+// string with white space around `true` is refused (fail closed).
+fn refused_unless_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(UnlessTrue)
+}
+
+struct UnlessTrue;
+
+impl<'de> Visitor<'de> for UnlessTrue {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+        Ok(!v)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        Ok(!v.eq_ignore_ascii_case("true"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
 }
 
 /// Sets each flag of `any` that is set in `found`.
@@ -860,9 +1029,9 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        IGNORED_FIELDS, IGNORED_ON_CREATE, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS,
-        REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe, check_documents_fields, check_fields,
-        check_recipients_fields, check_update_fields,
+        DOCUMENTS_IGNORED_FIELDS, IGNORED_FIELDS, IGNORED_ON_CREATE, IgnoredFieldLog, MAX_PAIRS,
+        REFUSED_FIELDS, REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe, check_documents_fields,
+        check_fields, check_recipients_fields, check_update_fields,
     };
     use crate::error::ApiError;
 
@@ -1091,6 +1260,24 @@ mod tests {
         }
         let body = json!({"brandId": "x", "documents": [{"documentBase64": "eA=="}], "y": 1});
         assert_eq!(check(body).unwrap(), vec!["brandId"]);
+    }
+
+    /// `PUT …/documents` does not store `envelopeIdStamping`: it still
+    /// ignores and notes it, last of its list (spec §4).
+    #[test]
+    fn documents_still_note_envelope_id_stamping() {
+        let mut body = serde_json::Map::new();
+        for field in DOCUMENTS_IGNORED_FIELDS.iter().rev() {
+            body.insert((*field).to_owned(), json!("true"));
+        }
+        body.insert("documents".into(), json!([{"documentId": "1"}]));
+        let noted = check_documents(Value::Object(body)).unwrap();
+        assert_eq!(noted, DOCUMENTS_IGNORED_FIELDS.to_vec());
+        assert_eq!(noted.last(), Some(&"envelopeIdStamping"));
+        // A create and an update store it instead: neither notes it.
+        let body = json!({"envelopeIdStamping": "true"});
+        assert!(check(body.clone()).unwrap().is_empty());
+        assert!(check_update(body).unwrap().is_empty());
     }
 
     // The fields refused only when their value asks for something, written
@@ -1351,6 +1538,68 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// Plan 1.4b spec §4: a document's `tabs` that hold a tab, then
+    /// an `applyAnchorTabs` that is not true, after every other refusal, on
+    /// a create and on `PUT …/documents`.
+    #[test]
+    fn document_tabs_and_apply_anchor_tabs_come_last() {
+        let docs = |doc: Value| json!({"documents": [{"documentId": "1"}, doc]});
+        for value in [
+            json!({"textTabs": [{}]}),
+            json!({"signHereTabs": [], "zipTabs": [{"x": 1}]}),
+            json!({"x": true}),
+            json!("x"),
+            json!([1]),
+        ] {
+            let body = docs(json!({ "tabs": value }));
+            assert_eq!(check(body.clone()).unwrap_err(), refused("tabs"), "{body}");
+            assert_eq!(check_documents(body).unwrap_err(), refused("tabs"));
+        }
+        for value in [
+            Value::Null,
+            json!({}),
+            json!({"signHereTabs": [], "textTabs": null}),
+            json!([]),
+        ] {
+            let body = docs(json!({ "tabs": value }));
+            assert_eq!(check(body.clone()), Ok(vec![]), "{body}");
+            assert_eq!(check_documents(body), Ok(vec![]));
+        }
+        for value in [
+            json!(false),
+            json!("false"),
+            json!("FALSE"),
+            json!("x"),
+            json!(" true "),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            let body = docs(json!({ "applyAnchorTabs": value }));
+            let refused = refused("applyAnchorTabs");
+            assert_eq!(check(body.clone()).unwrap_err(), refused, "{body}");
+            assert_eq!(check_documents(body).unwrap_err(), refused);
+        }
+        for value in [json!(true), json!("true"), json!("True"), Value::Null] {
+            let body = docs(json!({ "applyAnchorTabs": value }));
+            assert_eq!(check(body.clone()), Ok(vec![]), "{body}");
+            assert_eq!(check_documents(body), Ok(vec![]));
+        }
+        // Every refusal of today comes first.
+        let body = json!({
+            "documents": [{"tabs": {"textTabs": [{}]}, "applyAnchorTabs": false}],
+            "recipients": {"signers": [{"deliveryMethod": "SMS"}]},
+        });
+        assert_eq!(check(body).unwrap_err(), refused("deliveryMethod"));
+        let body = json!({"documents": [{"remoteUrl": "x", "tabs": {"textTabs": [{}]}}]});
+        assert_eq!(check(body.clone()).unwrap_err(), refused("remoteUrl"));
+        assert_eq!(check_documents(body).unwrap_err(), refused("remoteUrl"));
+        // `tabs` before `applyAnchorTabs`, on whichever document.
+        let body = json!({"documents": [{"applyAnchorTabs": false}, {"tabs": {"textTabs": [{}]}}]});
+        assert_eq!(check(body.clone()).unwrap_err(), refused("tabs"));
+        assert_eq!(check_documents(body).unwrap_err(), refused("tabs"));
     }
 
     /// Lead 2 of the Task 6 review, for the probe's own types.

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use signxline_core::Secret;
 use signxline_store::BlobConfig;
 
+pub use crate::render::config::RenderConfig;
 pub use signxline_api::ApiConfig;
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
@@ -38,6 +39,12 @@ pub struct Config {
     /// role `api` or `all` runs as well, calls it too.
     #[serde(default)]
     pub api: ApiConfig,
+    /// The render worker's slots and limits (Plan 1.4b spec §10.4).
+    /// [`check_render`] checks their ranges; `serve` runs it for every
+    /// role, as the worker role starts children too: once at the CLI's
+    /// start-up and again in `server::run`.
+    #[serde(default)]
+    pub render: RenderConfig,
     /// How webhook messages are delivered (Plan 1.7 spec §9).
     /// [`check_connect`] checks its ranges wherever [`check_api`] runs.
     #[serde(default)]
@@ -199,6 +206,7 @@ impl Default for Config {
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
             api: ApiConfig::default(),
+            render: RenderConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
         }
@@ -396,6 +404,59 @@ pub fn check_convert(convert: &ConvertConfig) -> Result<(), ConfigError> {
 
 /// The largest `api.envelope_max_bytes`: 1 GiB.
 pub const MAX_ENVELOPE_BYTES: u64 = 1 << 30;
+
+/// The ranges of `render` (Plan 1.4b spec §10.4): each kind of slot 1 to
+/// 64, `render.memory_mib` 256 to 65,536, each CPU-time and wall-clock
+/// limit 1 to 600 seconds. A refusal names the key. Every role of `serve`
+/// checks them: the worker role starts children too.
+pub fn check_render(render: &RenderConfig) -> Result<(), ConfigError> {
+    use crate::render::config::{MEMORY_MIB_RANGE, SECS_RANGE, WORKERS_RANGE};
+
+    let ranges = [
+        (
+            "render.send_workers",
+            u64::from(render.send_workers),
+            &WORKERS_RANGE,
+        ),
+        (
+            "render.job_workers",
+            u64::from(render.job_workers),
+            &WORKERS_RANGE,
+        ),
+        (
+            "render.image_workers",
+            u64::from(render.image_workers),
+            &WORKERS_RANGE,
+        ),
+        ("render.memory_mib", render.memory_mib, &MEMORY_MIB_RANGE),
+        (
+            "render.prepare_cpu_secs",
+            render.prepare_cpu_secs,
+            &SECS_RANGE,
+        ),
+        (
+            "render.prepare_wall_secs",
+            render.prepare_wall_secs,
+            &SECS_RANGE,
+        ),
+        ("render.image_cpu_secs", render.image_cpu_secs, &SECS_RANGE),
+        (
+            "render.image_wall_secs",
+            render.image_wall_secs,
+            &SECS_RANGE,
+        ),
+    ];
+    for (key, value, range) in ranges {
+        if !range.contains(&value) {
+            return Err(ConfigError::Invalid(format!(
+                "{key} is {value}; it needs {} to {}",
+                range.start(),
+                range.end()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// `hosts` is not empty and holds each name once (without case), each a
 /// bare host name.

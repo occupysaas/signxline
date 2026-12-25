@@ -29,7 +29,10 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const CONTENT: &[u8] = b"%PDF-1.7 content";
+/// The document of the envelopes sent: a PDF the render worker prepares.
+fn content() -> Vec<u8> {
+    common::pdf_noting("content")
+}
 
 struct Env {
     rest: Rest,
@@ -95,7 +98,7 @@ impl Env {
 
     /// Creates and sends an envelope to one signer.
     async fn send(&self, notification: Value) -> String {
-        self.send_document(CONTENT, notification).await
+        self.send_document(&content(), notification).await
     }
 
     async fn send_document(&self, content: &[u8], notification: Value) -> String {
@@ -189,7 +192,7 @@ async fn both_kinds_of_receiver_get_signed_events() {
         assert_eq!(summary.get("recipients").is_some(), configured);
         assert_eq!(summary.get("voidedReason").is_some(), !configured);
         let pdf = summary["envelopeDocuments"][0]["PDFBytes"].as_str();
-        assert_eq!(pdf, (!configured).then_some(&*STANDARD.encode(CONTENT)));
+        assert_eq!(pdf, (!configured).then_some(&*STANDARD.encode(content())));
         // What was sent first says how the envelope was then.
         let summary = &parse(&got[0])["data"]["envelopeSummary"];
         assert_eq!(summary["status"], "sent");
@@ -360,7 +363,9 @@ async fn the_largest_message_counts() {
             "eventData": {"version": "restv2.1"},
             "includeDocuments": "true",
         });
-        let content = [b"%PDF-1.7 ", &*vec![b'x'; length]].concat();
+        // A PDF the render worker prepares, its size grown by a note of
+        // `length` bytes.
+        let content = common::pdf_noting(&"x".repeat(length));
         e.send_document(&content, own).await;
         let got = wait_for(&r, if fits { 1 } else { 2 }).await;
         let data = &parse(got.last().unwrap())["data"];
@@ -370,6 +375,75 @@ async fn the_largest_message_counts() {
         assert_eq!(pdf.is_string(), fits, "{length}");
         assert_eq!(data["documentsOmitted"] == true, !fits, "{length}");
     }
+    e.finish().await;
+}
+
+/// Plan 1.4b Task 13a (spec §9.6): a receiver that asks for `tabs` gets each
+/// signer's tabs as `GET …/recipients/{id}/tabs` answers them; one that asks
+/// for `recipients` only gets none, from the same snapshot.
+#[tokio::test]
+async fn messages_hold_tabs_when_asked() {
+    let mut e = env().await;
+    let with_tabs = Receiver::start(StatusCode::OK).await;
+    let without = Receiver::start(StatusCode::OK).await;
+    for (r, parts) in [(&with_tabs, ["tabs"]), (&without, ["recipients"])] {
+        let body = json!({
+            "configurationType": "custom",
+            "name": "x",
+            "urlToPublishTo": r.url("/"),
+            "allowEnvelopePublish": "true",
+            "allUsers": "true",
+            "events": ["envelope-sent"],
+            "eventData": {"version": "restv2.1", "includeData": parts},
+        });
+        e.call(Method::POST, "/connect", body).await;
+    }
+    let body = json!({
+        "status": "sent",
+        "documents": [{
+            "documentId": "1",
+            "name": "a.pdf",
+            "documentBase64": STANDARD.encode(content()),
+        }],
+        "recipients": {"signers": [{
+            "recipientId": "1", "routingOrder": "1",
+            "name": "Ann", "email": "ann@example.test",
+            "tabs": {
+                "signHereTabs": [{
+                    "documentId": "1", "pageNumber": "1",
+                    "xPosition": "100", "yPosition": "100",
+                }],
+                "textTabs": [{
+                    "documentId": "1", "pageNumber": "1",
+                    "xPosition": "100", "yPosition": "200",
+                    "tabLabel": "Note", "value": "fixed text",
+                }],
+            },
+        }]},
+    });
+    let answer = e.call(Method::POST, "/envelopes", body).await;
+    let id = answer["envelopeId"].as_str().unwrap().to_owned();
+    let path = format!("/envelopes/{id}/recipients/1/tabs");
+    let expected = e.call(Method::GET, &path, Value::Null).await;
+    // The tabs sent are there to compare with.
+    assert_eq!(expected["signHereTabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(expected["textTabs"][0]["value"], "fixed text");
+    e.work();
+
+    let got = wait_for(&with_tabs, 1).await;
+    assert_eq!(events(&got), ["envelope-sent"]);
+    let body = parse(&got[0]);
+    let signer = &body["data"]["envelopeSummary"]["recipients"]["signers"][0];
+    assert_eq!(signer["recipientId"], "1");
+    assert_eq!(signer["tabs"], expected);
+    assert!(body["data"].get("tabsOmitted").is_none());
+
+    let got = wait_for(&without, 1).await;
+    assert_eq!(events(&got), ["envelope-sent"]);
+    let body = parse(&got[0]);
+    let signer = &body["data"]["envelopeSummary"]["recipients"]["signers"][0];
+    assert_eq!(signer["recipientId"], "1");
+    assert!(signer.get("tabs").is_none(), "{signer}");
     e.finish().await;
 }
 

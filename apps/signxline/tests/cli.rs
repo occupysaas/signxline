@@ -959,11 +959,11 @@ async fn serve_refuses_config_before_first_key() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     config.server.listen = port.local_addr().unwrap();
     config.server.mode = signxline::config::Mode::Prod;
-    let app = std::sync::Arc::new(
-        signxline::bootstrap(config, signxline::Boot::Migrate)
-            .await
-            .unwrap(),
-    );
+    let mut app = signxline::bootstrap(config, signxline::Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = std::sync::Arc::new(app);
     for role in [signxline::ServeRole::All, signxline::ServeRole::Api] {
         let err = signxline::server::serve(
             app.clone(),
@@ -1007,6 +1007,31 @@ fn worker_refused_api_config_exits_2() {
         "{}",
         stderr(&out)
     );
+}
+
+/// An out-of-range `render` value refuses `serve` with each of the three
+/// roles, exit 2, naming the setting, before anything starts: with roles
+/// `api` and `all` before the empty host lists are refused too. The
+/// time-out makes a role that starts fail the test, not hang it.
+#[test]
+fn render_checked_for_every_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str("render:\n  memory_mib: 255\n");
+    std::fs::write(&cfg, yaml).unwrap();
+    for role in ["api", "worker", "all"] {
+        let out = signxline(&cfg)
+            .args(["serve", "--role", role])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{role}: {err}");
+        assert!(err.contains("render.memory_mib"), "{role}: {err}");
+        assert!(!err.contains("hosts.oauth"), "{role}: {err}");
+    }
 }
 
 /// The binary exits 2 on a refused `serve` configuration, like its other

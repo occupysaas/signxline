@@ -29,22 +29,52 @@
 //! before the transaction that adds its row, so the age must stay far longer
 //! than any transaction; no transaction stays open for anything near a day.
 //!
-//! Both jobs may run more than once and do the same. A store error, a
-//! deadlock PostgreSQL broke included, is tried again; a payload that does
-//! not parse never is. Their errors and log lines carry IDs and the blob
-//! store's error text at most, never document bytes.
+//! **Prepare.** A draft's create, and every caller's write of a draft that
+//! leaves work unprepared (`write.rs`), enqueue [`PREPARE_KIND`] at the
+//! envelope's new version in their own transaction ([`schedule_prepare`],
+//! Plan 1.4b spec §9.2, reading 3). [`prepare_job`] runs it as the system,
+//! reading the envelope as its sender (a `Viewer` that is no admin): it
+//! ends at once, writing nothing, when the envelope is gone, no longer a
+//! draft, in the recycle bin, of another version than the payload's,
+//! blocked, holding a stored error, or holding a document that is not a
+//! PDF; otherwise it runs the preparer on the `Job` slot within the budget
+//! of a send that converts nothing, and writes the result at the payload's
+//! version with a compare-and-set, audited as `Actor::System`. An error that
+//! is the document's is stored instead, by a write at that version with
+//! its own `prepare` event (`error_code`, `document_id`). A write that
+//! loses ends the job: a newer job exists. A server fault (a store or blob
+//! error, the worker unavailable or out of protocol, the budget run out)
+//! is tried again and never stored. Neither write enqueues a job.
+//!
+//! The purge, the sweep and the preparation may run more than once and do
+//! the same. A store error, a deadlock PostgreSQL broke included, is tried
+//! again; a payload that does not parse never is. Their errors and log
+//! lines carry IDs, codes and the blob store's error text at most, never
+//! document bytes or a tab's value.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use signxline_core::{AccountId, EnvelopeId};
-use signxline_store::{Blobs, NewJob, Purge, Store, StoreError, Tx};
+use signxline_core::envelope::{EnvelopeStatus, Folder};
+use signxline_core::{AccountId, EnvelopeId, UserId};
+use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx, Viewer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::time::{Instant, timeout_at};
 
 use crate::config::ApiConfig;
+use crate::envelopes::{Gathered, send_budget};
+use crate::error::ApiError;
+use crate::intake::PDF;
+use crate::prepare::{
+    PREPARE_ACTION, PrepareMode, WriteInput, build_work, check_complete, plan_write,
+    put_working_copies,
+};
+use crate::state::ApiState;
+use crate::write::{Fresh, Retry, Target, WriteError, audit_effect, write_envelope};
 
 /// The job kind of the purge of a deleted draft.
 pub const PURGE_KIND: &str = "envelope.purge";
@@ -117,6 +147,247 @@ pub(crate) async fn schedule_purge(
     })
     .await?;
     Ok(())
+}
+
+/// The job kind of the preparation of a draft (Plan 1.4b spec §9.2). Its
+/// body and handler are Task 10's.
+pub const PREPARE_KIND: &str = "prepare_envelope";
+
+/// Enqueues in `tx` the preparation of the draft `envelope` of `account` at
+/// `version`, the envelope's version once `tx` commits: the payload
+/// `{accountId, envelopeId, senderUserId, version}`, so that the job writes
+/// as the system with a `Viewer` of the sender, and the dedupe key
+/// `prepare:<envelopeId>:<version>` (spec §9.2, reading 3). The caller runs
+/// it in the write that leaves the work unprepared.
+pub(crate) async fn schedule_prepare(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    envelope: EnvelopeId,
+    sender: UserId,
+    version: u64,
+) -> Result<(), StoreError> {
+    tx.enqueue_job(NewJob {
+        kind: PREPARE_KIND.to_owned(),
+        payload: json!({
+            "accountId": account.to_string(),
+            "envelopeId": envelope.to_string(),
+            "senderUserId": sender.to_string(),
+            "version": version,
+        }),
+        dedupe_key: Some(format!("prepare:{envelope}:{version}")),
+        ..NewJob::default()
+    })
+    .await?;
+    Ok(())
+}
+
+/// The payload of a prepare job, as [`schedule_prepare`] writes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreparePayload {
+    account_id: AccountId,
+    envelope_id: EnvelopeId,
+    sender_user_id: UserId,
+    version: u64,
+}
+
+/// A server fault of the prepare job of `envelope`: tried again, nothing
+/// stored. Its text names the envelope and our own words only; the cause
+/// was logged where it was met.
+fn prepare_retry(envelope: EnvelopeId, what: &str) -> JobFailure {
+    JobFailure::Retry(format!("the preparation of envelope {envelope} {what}"))
+}
+
+/// Deletes the working copies put for a write that did not commit, as a
+/// best effort; the sweep, where it is on, removes what is left.
+async fn discard_copies(state: &ApiState, copies: &[(u32, BlobMeta)]) {
+    let metas: Vec<BlobMeta> = copies.iter().map(|(_, meta)| meta.clone()).collect();
+    crate::intake::discard(&state.blobs, &metas).await;
+}
+
+/// Runs the prepare job with `payload` (module documentation; Plan 1.4b
+/// spec §9.1, §9.2). Success when the draft was prepared, its error stored,
+/// or there was nothing to do; `Retry` on a server fault; `Permanent` for a
+/// payload that does not parse.
+pub async fn prepare_job(state: &ApiState, payload: &Value) -> Result<(), JobFailure> {
+    let job = PreparePayload::deserialize(payload)
+        .map_err(|_| JobFailure::Permanent("the prepare job's payload is not valid".to_owned()))?;
+    let envelope_id = job.envelope_id;
+    let version = job.version;
+    let mut tx = state.store.begin().await.map_err(store_failure)?;
+    let account = tx
+        .get_account(job.account_id)
+        .await
+        .map_err(store_failure)?;
+    tx.rollback().await.map_err(store_failure)?;
+    let Some(account) = account else {
+        return Ok(());
+    };
+    // The sender's own view, never an admin's (spec §9.2).
+    let viewer = Viewer {
+        user: job.sender_user_id,
+        admin: false,
+    };
+    let mut target = Target::system(state, &account, viewer, envelope_id);
+    let gathered = match Gathered::read(&target).await {
+        Ok(gathered) => gathered,
+        // Purged, or no longer the sender's to see: nothing to prepare.
+        Err(ApiError::EnvelopeDoesNotExist) => return Ok(()),
+        Err(_) => return Err(prepare_retry(envelope_id, "could not read the draft")),
+    };
+    let fresh = &gathered.fresh;
+    let envelope = &fresh.envelope;
+    // READING: a draft without documents has nothing to prepare; its send
+    // refuses it.
+    if envelope.status != EnvelopeStatus::Created
+        || envelope.folder == Folder::RecycleBin
+        || envelope.version != version
+        || fresh.prep.preparation_blocked
+        || fresh.prep.preparation_error.is_some()
+        || fresh.documents.is_empty()
+    {
+        return Ok(());
+    }
+    // READING: a document that is not a PDF (Plan 1.7) is converted only
+    // by the send, which then prepares every document itself. The job never
+    // opens one with the worker, and stores no error and no block for it.
+    if fresh.documents.iter().any(|d| d.file_extension != PDF) {
+        return Ok(());
+    }
+
+    let mut documents = Vec::with_capacity(fresh.documents.len());
+    for plan in gathered.documents(state.build.as_str()) {
+        let Some(source) = &plan.source else {
+            return Err(prepare_retry(
+                envelope_id,
+                "found a document without its blob",
+            ));
+        };
+        let bytes = match state.blobs.get(&account, source).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let what = format!("could not read a document's blob: {e}");
+                return Err(prepare_retry(envelope_id, &what));
+            }
+        };
+        documents.push(plan.work(Bytes::from(bytes)));
+    }
+    let work = build_work(
+        PrepareMode::Job,
+        documents,
+        &gathered.tabs,
+        &gathered.sources,
+        gathered.recipients(),
+        None,
+    );
+    let deadline = Instant::now() + send_budget(&state.config, 0);
+    let prepared = match timeout_at(deadline, state.preparer.prepare(&work)).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err((err, document_id))) => {
+            target.stamp();
+            return store_failed(&target, version, &err, document_id).await;
+        }
+        Err(_elapsed) => return Err(prepare_retry(envelope_id, "ran out of time")),
+    };
+    // It answers server faults only (`500`): tried again.
+    if check_complete(&work, &prepared).is_err() {
+        return Err(prepare_retry(envelope_id, "gave an incomplete result"));
+    }
+    let copies = put_working_copies(state, &account, &prepared)
+        .await
+        .map_err(|_| prepare_retry(envelope_id, "could not put a working copy"))?;
+    let input = WriteInput {
+        envelope_id,
+        build: &state.build,
+        preps: &gathered.preps,
+        tabs: &gathered.tabs,
+        sources: &gathered.sources,
+        working: &copies,
+    };
+    let write = match plan_write(&input, &work, &prepared) {
+        Ok(write) => write,
+        Err((err, document_id)) => {
+            discard_copies(state, &copies).await;
+            target.stamp();
+            return store_failed(&target, version, &err, document_id).await;
+        }
+    };
+    if write.is_empty() {
+        discard_copies(state, &copies).await;
+        return Ok(());
+    }
+
+    // Preparation may take long: the write records the time after it.
+    target.stamp();
+    let written = write_envelope(&target, Retry::Never { version }, |fresh: &Fresh| {
+        let mut change = fresh.unchanged();
+        change.add_job_preparation(write.clone());
+        Ok(change)
+    })
+    .await;
+    match written {
+        Ok(()) => Ok(()),
+        // A change won since the read: its own job prepares (reading 3).
+        Err(WriteError::Lost | WriteError::Refused(ApiError::EnvelopeDoesNotExist)) => {
+            discard_copies(state, &copies).await;
+            Ok(())
+        }
+        Err(WriteError::Refused(_)) => {
+            discard_copies(state, &copies).await;
+            Err(prepare_retry(envelope_id, "could not be written"))
+        }
+        // The commit may have been applied: nothing is deleted.
+        Err(WriteError::AtCommit(_)) => {
+            Err(prepare_retry(envelope_id, "may not have been committed"))
+        }
+    }
+}
+
+/// The preparer's error `err` on `document_id`, for the job of `target` at
+/// `version`: a server fault is tried again; any other is the document's,
+/// stored as the envelope's `preparation_error` by a write at `version`
+/// with its `prepare` audit event (`error_code` and `document_id` only). A
+/// write that loses ends the job: a newer job exists.
+async fn store_failed(
+    target: &Target<'_>,
+    version: u64,
+    err: &ApiError,
+    document_id: u32,
+) -> Result<(), JobFailure> {
+    let envelope_id = target.envelope_id;
+    if err.status().is_server_error() {
+        let what = format!("failed on document {document_id}");
+        return Err(prepare_retry(envelope_id, &what));
+    }
+    let code = err.code();
+    let written = write_envelope(target, Retry::Never { version }, |fresh: &Fresh| {
+        let mut change = fresh.unchanged();
+        change.store_error = Some((code.to_owned(), document_id));
+        let details = BTreeMap::from([
+            ("error_code".to_owned(), code.to_owned()),
+            ("document_id".to_owned(), document_id.to_string()),
+        ]);
+        change
+            .events
+            .push((audit_effect(PREPARE_ACTION, details), fresh.envelope.status));
+        Ok(change)
+    })
+    .await;
+    match written {
+        Ok(()) => {
+            tracing::info!(
+                %envelope_id,
+                document_id,
+                code,
+                "a draft's preparation failed; its error is stored"
+            );
+            Ok(())
+        }
+        Err(WriteError::Lost | WriteError::Refused(ApiError::EnvelopeDoesNotExist)) => Ok(()),
+        Err(WriteError::Refused(_) | WriteError::AtCommit(_)) => {
+            Err(prepare_retry(envelope_id, "could not store its error"))
+        }
+    }
 }
 
 /// The payload of a purge job, as [`schedule_purge`] writes it.

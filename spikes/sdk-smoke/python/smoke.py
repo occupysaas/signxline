@@ -1,6 +1,6 @@
-"""signxline SDK smoke kit, Python client: the JWT grant, userinfo and the
-envelope calls of Plan 1.3 through the docusign-esign SDK (MIT), run as a test
-client against signxline.
+"""signxline SDK smoke kit, Python client: the JWT grant, userinfo, the
+envelope calls of Plan 1.3 and the tab and page calls of Plan 1.4b through the
+docusign-esign SDK (MIT), run as a test client against signxline.
 
 Prints one final line, `SMOKE python PASS` or `SMOKE python FAIL <reason>`.
 It never prints a token or a key.
@@ -23,7 +23,10 @@ from docusign_esign import (
     FoldersApi,
     FoldersRequest,
     Recipients,
+    SignHere,
     Signer,
+    Tabs,
+    Text,
     TextCustomField,
 )
 
@@ -66,11 +69,31 @@ def env(name):
 def smoke_pdf():
     """A one-page PDF with an empty page, with a correct cross-reference
     table."""
-    objects = [
+    return pdf_of([
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
-    ]
+    ])
+
+
+def anchor_pdf():
+    """A one-page PDF whose page shows the text `Sign /sn1/ here` in Helvetica
+    (a standard Type1 font), so that the server's text search finds the anchor
+    `/sn1/` (Plan 1.4b)."""
+    content = b"BT /F1 12 Tf 72 720 Td (Sign /sn1/ here) Tj ET"
+    return pdf_of([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+        b" /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+    ])
+
+
+def pdf_of(objects):
+    """A PDF of these objects, numbered from 1 (the first is the catalog),
+    with a correct cross-reference table."""
     size = len(objects) + 1
     pdf = b"%PDF-1.4\n"
     xref = b"xref\n0 %d\n0000000000 65535 f \n" % size
@@ -184,6 +207,96 @@ def envelope_calls(api, account_id):
         finish(f"FAIL {step}: {describe(e)}", 1)
 
 
+# The value of the text tab, which the form data must answer.
+TEXT_VALUE = "smoke text value"
+# The signature every PNG file starts with.
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def bytes_of(answer):
+    """The bytes of a binary answer: bytes as they are, a path the SDK wrote
+    the answer to as that file's content, other text as latin-1."""
+    if isinstance(answer, (bytes, bytearray)):
+        return bytes(answer)
+    if isinstance(answer, str):
+        if os.path.isfile(answer):
+            with open(answer, "rb") as f:
+                return f.read()
+        return answer.encode("latin-1", errors="replace")
+    return b""
+
+
+def tab_calls(api, account_id):
+    """The calls of the Plan 1.4b spec, section 14: an envelope sent at create
+    with a PDF that shows `/sn1/`, one signer with a fixed and an anchor
+    signHere tab and a text tab; its recipients with their tabs, the signer's
+    tabs, the form data and page 1's image."""
+    envelopes = EnvelopesApi(api)
+    step = "create with tabs"
+    try:
+        created = envelopes.create_envelope(account_id, envelope_definition=EnvelopeDefinition(
+            email_subject="SDK smoke tabs",
+            status="sent",
+            documents=[Document(
+                document_id="1",
+                name="anchor.pdf",
+                file_extension="pdf",
+                document_base64=base64.b64encode(anchor_pdf()).decode("ascii"),
+            )],
+            recipients=Recipients(signers=[Signer(
+                recipient_id="1", routing_order="1", name="Smoke Signer", email="signer@example.test",
+                tabs=Tabs(
+                    sign_here_tabs=[
+                        SignHere(document_id="1", page_number="1", x_position="100", y_position="600"),
+                        SignHere(anchor_string="/sn1/"),
+                    ],
+                    text_tabs=[Text(
+                        document_id="1", page_number="1", x_position="100", y_position="500",
+                        tab_label="smokeText", value=TEXT_VALUE,
+                    )],
+                ),
+            )]),
+        ))
+        envelope_id = created.envelope_id
+        check(envelope_id, "no envelopeId")
+        check(created.status == "sent", "status is not sent")
+        print("create with tabs: ok, sent", flush=True)
+
+        step = "list recipients with tabs"
+        signers = envelopes.list_recipients(account_id, envelope_id, include_tabs="true").signers or []
+        check(len(signers) == 1 and signers[0].recipient_id == "1", "not the one signer")
+        tabs = signers[0].tabs
+        check(tabs is not None, "no tabs")
+        check(len(tabs.sign_here_tabs or []) == 2, "not two signHere tabs")
+        check(len(tabs.text_tabs or []) == 1, "not one text tab")
+        print("list recipients with tabs: ok, 2 signHere and 1 text tab", flush=True)
+
+        step = "list tabs"
+        listed = envelopes.list_tabs(account_id, envelope_id, "1")
+        anchored = [t for t in (listed.sign_here_tabs or []) if t.anchor_string == "/sn1/"]
+        check(len(anchored) == 1, "not one anchor tab")
+        check(anchored[0].page_number and anchored[0].x_position and anchored[0].y_position,
+              "the anchor tab has no page or position")
+        print("list tabs: ok, the anchor tab is placed", flush=True)
+
+        step = "get form data"
+        form = envelopes.get_form_data(account_id, envelope_id)
+        check(any(item.value == TEXT_VALUE for item in (form.form_data or [])),
+              "the text tab value is not in it")
+        print("get form data: ok", flush=True)
+
+        step = "get page image"
+        image = bytes_of(envelopes.get_document_page_image(
+            account_id=account_id, document_id="1", envelope_id=envelope_id, page_number="1"
+        ))
+        check(len(image) > len(PNG_MAGIC) and image.startswith(PNG_MAGIC), "not a PNG")
+        print("get page image: ok, a PNG", flush=True)
+    except CheckFailed as e:
+        finish(f"FAIL {step}: {e}", 1)
+    except Exception as e:
+        finish(f"FAIL {step}: {describe(e)}", 1)
+
+
 def main():
     client_id = env("SMOKE_CLIENT_ID")
     user_id = env("SMOKE_USER_A_ID")
@@ -225,6 +338,7 @@ def main():
     rest = ApiClient(host=REST_BASE)
     rest.set_default_header("Authorization", "Bearer " + access)
     envelope_calls(rest, account_id)
+    tab_calls(rest, account_id)
     finish("PASS", 0)
 
 
