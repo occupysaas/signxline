@@ -64,7 +64,7 @@ export async function toPng(source: HTMLCanvasElement | ImageBitmap, background 
     let strong = 0;
     let visible = 0;
     for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] > 20) visible++;
+      if (data[i + 3] > 8) visible++;
       if (data[i + 3] > 100 && Math.min(data[i], data[i + 1], data[i + 2]) < 200) strong++;
     }
     if (strong < 4 || strong * 10 < visible) throw new Error("faint");

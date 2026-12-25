@@ -206,7 +206,10 @@ pub(crate) async fn pages(
         .map_err(failed)?;
     let text = pages::document_text(&state.api, writer.account(), f.envelope.id, id, pages.len())
         .await
-        .unwrap_or_else(|_| vec![String::new(); pages.len()]);
+        .unwrap_or_else(|_| {
+            tracing::warn!(document = id, "no text for the pages of a document");
+            vec![String::new(); pages.len()]
+        });
     Ok((pages, text))
 }
 fn readable(s: &Signer) -> Result<(), Error> {

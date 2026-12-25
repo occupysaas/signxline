@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { field, pages } from "../test/server.ts";
 import { useFields } from "./store.ts";
+import { valid } from "./order.ts";
 
 test("next wraps, skipping locked, server-set, optional and filled fields", () => {
   const a = field("A");
@@ -22,6 +23,7 @@ test("next wraps, skipping locked, server-set, optional and filled fields", () =
 });
 
 test("a stored amount, an impossible date, and a character in two UTF-16 units", () => {
+  expect(valid(field("A", "numerical"), "0".repeat(4001))).toBe(false);
   const f = useFields(pages([field("A", "numerical"), field("B", "date"),
     { ...field("C"), maxLength: 1 }]));
   f.set("A", "1,200.50");

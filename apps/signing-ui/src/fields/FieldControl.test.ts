@@ -63,6 +63,16 @@ test("a radio group spans pages and saves once under its own id", async () => {
   expect(calls[2].body).toEqual({ seq: 5, value: "B" });
 });
 
+test("radio buttons without a name of their own can be told apart", async () => {
+  const group = field("Choice", "radioGroup");
+  group.options = ["1", "2", "3", "4"];
+  const names = ["", "Same", "Same", "Other"];
+  group.places = names.map((text, i) => ({ ...group.places[0], option: String(i + 1), text }));
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([group]) });
+  const said = [...place.querySelectorAll("input")].map(input => input.getAttribute("aria-label")!.split(", ").pop());
+  expect(said).toEqual(["Option 1", "Same (option 2)", "Same (option 3)", "Other"]);
+});
+
 test.each(["signHere", "initialHere"])("the name begins with the visible action for %s", async kind => {
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([field("A", kind)]) });
   const button = place.querySelector(".target button")!;

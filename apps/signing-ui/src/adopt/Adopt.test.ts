@@ -321,6 +321,7 @@ test("white ink and a few dark specks are no signature", async () => {
   await expect.soft(upload(row(30, [255, 255, 255, 255]))).rejects.toThrow();
   // Specks of dust beside strokes that have faded.
   await expect.soft(upload([...row(5, [0, 0, 0, 255]), ...row(60, [90, 90, 90, 40])])).rejects.toThrow();
+  await expect.soft(upload([...row(5, [0, 0, 0, 255]), ...row(60, [90, 90, 90, 20])])).rejects.toThrow();
   await expect(upload([...row(20, [110, 160, 235, 255]), ...row(30, [110, 160, 235, 60])])).resolves.toBeTruthy();
 });
 

@@ -33,6 +33,7 @@ export function valid(field: Field, value: Value | null) {
   if (field.kind === "list") return choices(field).some(option => option.value === value);
   if (field.kind === "radioGroup") return field.places.some(place => place.option === value);
   if (typeof value !== "string" || !value) return true;
+  if (new TextEncoder().encode(value).length > 4000) return false;
   if (field.maxLength != null && [...value].length > field.maxLength) return false;
   switch (field.kind) {
     case "number":

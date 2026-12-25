@@ -106,6 +106,8 @@ const texts = {
   "pages.blocked": "Changes not saved. Check the fields and your connection, then try again.",
   "pages.name": "{label}, {page}",
   "pages.option": "{name}, {option}",
+  "pages.unnamed": "Option {number}",
+  "pages.same": "{option} (option {number})",
   "pages.choose": "Choose",
   "pages.date": "Filled in when you finish",
   "ink.drawn": "Draw",

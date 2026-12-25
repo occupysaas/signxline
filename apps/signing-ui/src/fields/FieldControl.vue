@@ -29,6 +29,14 @@ const fieldName = (place: Place) => t("pages.name", {
   label: label(props.field),
   page: pageName(place, props.optionDocument?.(place.document) ?? props.documentName),
 });
+// Senders can leave the names of radio buttons empty, or repeat them.
+const radioName = (place: Place) => {
+  const { places } = props.field;
+  const option = place.text?.trim();
+  const number = String(places.findIndex(other => other.option === place.option) + 1);
+  if (!option) return t("pages.unnamed", { number });
+  return places.filter(other => other.text?.trim() === option).length > 1 ? t("pages.same", { option, number }) : option;
+};
 const name = computed(() => fieldName(props.place ?? props.field.places[0]));
 const multiline = typeof props.modelValue === "string" && /[\r\n]/.test(props.modelValue);
 const options = computed(() => choices(props.field));
@@ -151,10 +159,10 @@ function input(event: Event) {
   <template v-else-if="kind === 'radioGroup'">
     <component :is="placement === 'card' ? 'label' : 'span'" v-for="(radio, index) in place ? [place] : field.places" :key="index">
       <input v-bind="attributes" type="radio" :name="field.id" :disabled="locked"
-        :aria-label="t('pages.option', { name: fieldName(radio), option: radio.text ?? '' })"
+        :aria-label="t('pages.option', { name: fieldName(radio), option: radioName(radio) })"
         :value="radio.option" :checked="modelValue === radio.option"
         @change="choose(radio.option ?? null)" @blur="emit('save')" />
-      <template v-if="placement === 'card'">{{ radio.text }}</template>
+      <template v-if="placement === 'card'">{{ radioName(radio) }}</template>
     </component>
   </template>
   <select ref="control" v-else-if="kind === 'list'" v-bind="attributes" autocomplete="off" :disabled="locked"
