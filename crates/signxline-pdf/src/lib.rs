@@ -1,8 +1,8 @@
 //! The PDF engine of signxline.
 //!
 //! hayro does all the reading, and lopdf is used only to write files. Neither
-//! crate's types are part of the public API. This crate depends on no other
-//! signxline crate.
+//! crate's types are part of the public API. The values of an envelope are drawn
+//! with krilla, as `signxline-core` laid them out with `signxline-fonts`.
 //!
 //! A panic in a dependency is returned as [`PdfError::Internal`]. Stack
 //! overflow, memory exhaustion and endless loops can't be caught, so untrusted
@@ -11,16 +11,21 @@
 //! logs stderr should set a hook that prints no message.
 #![forbid(unsafe_code)]
 
+mod active;
 mod anchor;
 mod ascent;
 mod document;
 mod error;
+mod flatten;
 mod form;
 mod geometry;
+mod layers;
+mod overlay;
 mod page_tree;
 mod render;
 mod rewrite;
 mod text;
+mod xmp;
 
 /// The PDF builder of the integration tests, for the unit tests.
 #[cfg(test)]
@@ -35,8 +40,10 @@ struct Readme;
 pub use anchor::{AnchorMatch, AnchorQuery};
 pub use document::Document;
 pub use error::PdfError;
+pub use flatten::Flattened;
 pub use form::{ChoiceOption, FieldKind, FormField};
 pub use geometry::{PageInfo, Point, Rect};
+pub use overlay::{Drawn, Meta};
 pub use render::{PageImage, RenderSize};
 pub use text::{Glyph, PageText};
 

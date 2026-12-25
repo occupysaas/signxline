@@ -2,13 +2,16 @@
 
 The PDF engine of signxline. It opens a PDF and answers questions about it:
 how big the pages are, what they look like, where a text is, which form
-fields there are. It can also write two changed versions of a file: one with
-a line of text on every page, and one without its form fields.
+fields there are. It can also write changed versions of a file: one with a
+line of text on every page, one without its form fields, one that is
+flattened, and one with values drawn on its pages.
 
-It depends on no other signxline crate and knows nothing about envelopes or
-accounts. [hayro](https://github.com/LaurenzV/hayro) does all the reading,
-and [lopdf](https://github.com/J-F-Liu/lopdf) writes files. Neither crate's
-types are part of the API.
+It knows nothing about envelopes or accounts. Of signxline it uses only the
+layout of text in `signxline-core` and the fonts of `signxline-fonts`.
+[hayro](https://github.com/LaurenzV/hayro) does all the reading,
+[krilla](https://github.com/LaurenzV/krilla) draws the values, and
+[lopdf](https://github.com/J-F-Liu/lopdf) writes files. None of their types
+are part of the API.
 
 ## Example
 
@@ -42,6 +45,23 @@ All positions are in points, 1/72 inch, in the page as it is displayed: the
 origin is at the top left, y goes down, and the crop box and the rotation are
 applied. Page numbers start at 1.
 
+## Flattening and drawing
+
+`Document::flatten` prepares a file for its values:
+
+- What form fields and other annotations show becomes a part of the page, and
+  they are removed. Links stay as bare areas.
+- Scripts, other actions, embedded files, media and XFA forms are removed.
+  Links to web addresses and to places in the document stay.
+- A claim to conform to PDF/A is removed, since it isn't true any more. The
+  tags of the document stay.
+
+`Document::draw` puts texts, images, boxes and circles over the pages of such a
+file. Texts are taken as `lay_out` of `signxline-core` made them, and their
+fonts are embedded in part, so that they can be searched and copied. The
+envelope's ID and the hash of its audit trail are written into the metadata.
+The same input always gives the same bytes.
+
 ## What can go wrong
 
 Every error is a `PdfError`. Errors and `Debug` output hold no text from the
@@ -55,6 +75,14 @@ document, so they can be logged.
   (`CannotRewrite`): the written file is compared with the original, and
   nothing may be lost or changed without being asked for. So try to write a
   file before you depend on it.
+- Flattening and drawing refuse a file with signatures (`Signed`). Flattening
+  also refuses one with a visible field or annotation that has no usable
+  appearance (`FieldWithoutAppearance`, `AnnotationWithoutAppearance`), and one
+  whose layers are shown in more than one way (`LayersNotSupported`).
+- Drawing refuses a value that can't be drawn whole (`UnusableValue`): with a
+  glyph that no font has, a damaged image, or a place that isn't on the page.
+  It gives `CannotRewrite` for a file that has annotations other than bare
+  links, since they would be shown over the values.
 - A document with too many glyphs or fields, too much text or page content, or
   a page tree that is too large, is `TooComplex`. Results are never cut short.
 
@@ -98,8 +126,10 @@ message.
 |---------|--------------|
 | `make test` | All tests, and a corpus of 99 files that are made in code |
 | `make test-corpus` | Fetches 433 real and malformed PDFs at pinned commits, checks them, and runs them |
-| `make fuzz` | Fuzzes opening, the anchor search and rewriting, one minute each. Needs a nightly toolchain and cargo-fuzz, see the `Makefile` |
-| `SIGNXLINE_BLESS=1 cargo test -p signxline-pdf --test render` | Writes the golden images again. Look at each one before you commit it |
+| `make fuzz` | Fuzzes opening, the anchor search, and rewriting with flattening and drawing, one minute each. Needs a nightly toolchain and cargo-fuzz, see the `Makefile` |
+| `SIGNXLINE_BLESS=1 cargo test -p signxline-pdf --test render --test overlay` | Writes the golden images again. Look at each one before you commit it |
 
 The design is in
-[the Plan 1.4 specification](../../docs/superpowers/specs/2026-12-03-signxline-plan-1.4-pdf-engine-design.md).
+[the Plan 1.4 specification](../../docs/superpowers/specs/2026-12-03-signxline-plan-1.4-pdf-engine-design.md),
+and that of flattening and drawing in
+[the Plan 1.6 specification](../../docs/superpowers/specs/2026-12-23-signxline-plan-1.6-completion-evidence-design.md).

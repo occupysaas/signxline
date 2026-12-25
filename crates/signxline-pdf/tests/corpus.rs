@@ -138,26 +138,26 @@ fn bad_manifests_are_refused() {
         line(&format!("{outcomes}\t{}", found.replace(from, to)))
     };
 
-    let good = line(&format!("ok\tCannotRewrite\t{found}"));
+    let good = line(&format!("ok\tCannotRewrite\tSigned\t{found}"));
     let lines = read(&good).expect("a good line");
     assert_eq!(format!("{}\n", lines[0]), good);
-    assert!(read(&line("Malformed\t-\t-")).is_ok());
+    assert!(read(&line("Malformed\t-\t-\t-")).is_ok());
     assert!(
         read(&format!(
-            "built\ta\t-\tbuilt\tApache-2.0\tok\tok\t{found}\t\n"
+            "built\ta\t-\tbuilt\tApache-2.0\tok\tok\tok\t{found}\t\n"
         ))
         .is_ok()
     );
     assert_eq!(read(""), Ok(Vec::new()));
-    let image = with("ImageTooLarge\tok", "480x621", "ImageTooLarge");
+    let image = with("ImageTooLarge\tok\tok", "480x621", "ImageTooLarge");
     assert!(read(&image).is_ok());
     let complex = found
         .replace("118", "TooComplex")
         .replace("anchors=1", "anchors=TooComplex");
-    assert!(read(&line(&format!("TooComplex\tok\t{complex}"))).is_ok());
+    assert!(read(&line(&format!("TooComplex\tok\tok\t{complex}"))).is_ok());
     // Two errors, of which the outcome of reading must be the first.
     let both = complex.replace("480x621", "ImageTooLarge");
-    assert!(read(&line(&format!("TooComplex\tok\t{both}"))).is_ok());
+    assert!(read(&line(&format!("TooComplex\tok\tok\t{both}"))).is_ok());
 
     let bad = [
         ("no header", corpus_support::parse_manifest(&good)),
@@ -178,32 +178,35 @@ fn bad_manifests_are_refused() {
         ("another commit", read(&good.replace("99b8172b901b6138314d9f53f9d2d09cc246b74e", &"0".repeat(40)))),
         ("another licence", read(&good.replace("MIT OR Apache-2.0", "MIT"))),
         ("another folder", read(&good.replace("hayro/a.pdf", "code-examples-node/a.pdf"))),
-        ("unknown outcome", read(&line(&format!("fine\tok\t{found}")))),
-        ("panic when reading", read(&line(&format!("Internal\tok\t{found}")))),
-        ("panic when rewriting", read(&line(&format!("ok\tInternal\t{found}")))),
-        ("read, but not opened", read(&line("ok\t-\t-"))),
-        ("no outcome of reading", read(&line("-\t-\t-"))),
-        ("found, but not opened", read(&line(&format!("Malformed\t-\t{found}")))),
-        ("opened, but nothing found", read(&line("ok\tok\t-"))),
-        ("nothing found at all", read(&with("ok\tok", found, ""))),
-        ("a part is missing", read(&with("ok\tok", " render=480x621", ""))),
-        ("a part too many", read(&with("ok\tok", "621", "621 more=1"))),
-        ("two spaces", read(&with("ok\tok", " ", "  "))),
-        ("another order", read(&with("ok\tok", "fields=0 signed=no", "signed=no fields=0"))),
-        ("another key", read(&with("ok\tok", "chars=", "glyphs="))),
-        ("no value", read(&with("ok\tok", "fields=0", "fields="))),
-        ("no equals sign", read(&with("ok\tok", "fields=0", "fields:0"))),
-        ("not a count", read(&with("ok\tok", "fields=0", "fields=-1"))),
-        ("not yes or no", read(&with("ok\tok", "signed=no", "signed=maybe"))),
-        ("no height", read(&with("ok\tok", "480x621", "480"))),
-        ("empty height", read(&with("ok\tok", "480x621", "480x"))),
-        ("unknown error", read(&with("ok\tok", "480x621", "Fine"))),
-        ("panic in a part", read(&with("ok\tok", "480x621", "Internal"))),
-        ("ok in place of a value", read(&with("ok\tok", "480x621", "ok"))),
-        ("pages failed", read(&with("Malformed\tok", "pages=2", "pages=Malformed"))),
-        ("read, but a part failed", read(&with("ok\tok", "480x621", "ImageTooLarge"))),
-        ("not read, but no part failed", read(&line(&format!("TooComplex\tok\t{found}")))),
-        ("not the first error", read(&line(&format!("ImageTooLarge\tok\t{both}")))),
+        ("unknown outcome", read(&line(&format!("fine\tok\tok\t{found}")))),
+        ("panic when reading", read(&line(&format!("Internal\tok\tok\t{found}")))),
+        ("panic when rewriting", read(&line(&format!("ok\tInternal\tok\t{found}")))),
+        ("panic when finishing", read(&line(&format!("ok\tok\tInternal\t{found}")))),
+        ("not finished", read(&line(&format!("ok\tok\t-\t{found}")))),
+        ("finished, but not opened", read(&line("Malformed\t-\tok\t-"))),
+        ("read, but not opened", read(&line("ok\t-\t-\t-"))),
+        ("no outcome of reading", read(&line("-\t-\t-\t-"))),
+        ("found, but not opened", read(&line(&format!("Malformed\t-\t-\t{found}")))),
+        ("opened, but nothing found", read(&line("ok\tok\tok\t-"))),
+        ("nothing found at all", read(&with("ok\tok\tok", found, ""))),
+        ("a part is missing", read(&with("ok\tok\tok", " render=480x621", ""))),
+        ("a part too many", read(&with("ok\tok\tok", "621", "621 more=1"))),
+        ("two spaces", read(&with("ok\tok\tok", " ", "  "))),
+        ("another order", read(&with("ok\tok\tok", "fields=0 signed=no", "signed=no fields=0"))),
+        ("another key", read(&with("ok\tok\tok", "chars=", "glyphs="))),
+        ("no value", read(&with("ok\tok\tok", "fields=0", "fields="))),
+        ("no equals sign", read(&with("ok\tok\tok", "fields=0", "fields:0"))),
+        ("not a count", read(&with("ok\tok\tok", "fields=0", "fields=-1"))),
+        ("not yes or no", read(&with("ok\tok\tok", "signed=no", "signed=maybe"))),
+        ("no height", read(&with("ok\tok\tok", "480x621", "480"))),
+        ("empty height", read(&with("ok\tok\tok", "480x621", "480x"))),
+        ("unknown error", read(&with("ok\tok\tok", "480x621", "Fine"))),
+        ("panic in a part", read(&with("ok\tok\tok", "480x621", "Internal"))),
+        ("ok in place of a value", read(&with("ok\tok\tok", "480x621", "ok"))),
+        ("pages failed", read(&with("Malformed\tok\tok", "pages=2", "pages=Malformed"))),
+        ("read, but a part failed", read(&with("ok\tok\tok", "480x621", "ImageTooLarge"))),
+        ("not read, but no part failed", read(&line(&format!("TooComplex\tok\tok\t{found}")))),
+        ("not the first error", read(&line(&format!("ImageTooLarge\tok\tok\t{both}")))),
     ];
     for (case, result) in bad {
         assert!(result.is_err(), "{case}");

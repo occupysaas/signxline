@@ -1,5 +1,6 @@
-//! Writes files: the stamp, and removing form fields. lopdf loads the original,
-//! changes it and saves the whole file again. It can lose or mix up objects of a
+//! Writes files: the stamp, removing form fields, and what `flatten.rs` and
+//! `overlay.rs` change. lopdf loads the original, changes it and saves the whole
+//! file again. It can lose or mix up objects of a
 //! damaged file without an error. So hayro reads the written file, and
 //! everything it finds is compared with what it finds in the original. A
 //! difference that the operation didn't ask for is `CannotRewrite`.
@@ -20,7 +21,9 @@ use hayro_syntax::xref::XRef;
 use hayro_syntax::{Pdf, PdfData};
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
 
+use crate::active::{self, Kind, LINK_ACTION};
 use crate::document::{Document, has_name};
+use crate::flatten::{self, Role, is_kept_link};
 use crate::form;
 use crate::geometry::Frame;
 use crate::text::{self, RawGlyph};
@@ -55,7 +58,7 @@ const MAX_TREE_DEPTH: usize = 257;
 /// other viewers may not load then.
 const MAX_RESERVED_NUMBER: u32 = 1_000_000;
 
-fn damaged(_: lopdf::Error) -> PdfError {
+pub(crate) fn damaged(_: lopdf::Error) -> PdfError {
     PdfError::CannotRewrite
 }
 
@@ -81,21 +84,41 @@ pub(crate) fn remove_form_fields(data: &PdfData) -> Result<Vec<u8>, PdfError> {
 
 /// What an operation may change. Everything else that can be reached in the
 /// original must be the same in the written file.
-enum Changes {
+pub(crate) enum Changes {
     /// For a file that is compared with itself, see `drawn_objects`.
     Nothing,
-    /// The `/Contents` and `/Resources` of pages.
-    Stamp {
-        font: ObjectIdentifier,
-        /// For each page, the streams before and after its content.
-        wrappers: Vec<[ObjectIdentifier; 2]>,
-    },
     /// The widgets in the `/Annots` of pages, and the `/AcroForm` of the
     /// catalog.
     RemovedFields {
         /// Other objects may still refer to these.
         deleted: HashSet<ObjectIdentifier>,
     },
+    /// What is drawn over pages, and what `flatten` takes out.
+    Edited(Edits),
+}
+
+#[derive(Default)]
+pub(crate) struct Edits {
+    /// For each page, the streams before and after its content, if something is
+    /// drawn there.
+    pub(crate) wrappers: Vec<Option<[ObjectIdentifier; 2]>>,
+    /// New objects that the resources of those pages may name.
+    pub(crate) added: HashSet<ObjectIdentifier>,
+    /// Forms of the original that they may name. One that isn't marked as a form gets
+    /// its `/Subtype`.
+    pub(crate) forms: HashSet<ObjectIdentifier>,
+    /// The new `/Metadata` of the catalog, or `Some(None)` if it is left out.
+    pub(crate) metadata: Option<Option<ObjectIdentifier>>,
+    pub(crate) flattened: Option<Flat>,
+}
+
+/// What `flatten` takes out of a file.
+#[derive(Default)]
+pub(crate) struct Flat {
+    /// Other objects may still refer to these.
+    pub(crate) deleted: HashSet<ObjectIdentifier>,
+    /// Dictionaries that keep only the entries of their role.
+    pub(crate) roles: HashMap<ObjectIdentifier, Role>,
 }
 
 /// A file in hayro that shows whether hayro has repaired its list of objects.
@@ -143,7 +166,7 @@ impl Watched {
 
 /// Loads the file with lopdf, changes it and saves it. The result differs from
 /// the original only as `edit` says, and it passes `check`.
-fn rewrite(
+pub(crate) fn rewrite(
     data: &PdfData,
     edit: impl FnOnce(&mut lopdf::Document, &Pdf) -> Result<Changes, PdfError>,
     check: impl FnOnce(&Pdf) -> Result<(), PdfError>,
@@ -192,7 +215,7 @@ fn has_same_pages(pdf: &Pdf, file: &lopdf::Document) -> bool {
     pages.eq(file.page_iter().map(|id| Some(hayro_id(id))))
 }
 
-fn hayro_id((number, generation): ObjectId) -> ObjectIdentifier {
+pub(crate) fn hayro_id((number, generation): ObjectId) -> ObjectIdentifier {
     ObjectIdentifier::new(number, i32::from(generation))
 }
 
@@ -226,9 +249,9 @@ fn reserve_numbers(file: &mut lopdf::Document) {
 }
 
 /// An entry of a dictionary or an item of an array, as hayro reads it.
-type Item<'a> = MaybeRef<syntax::Object<'a>>;
+pub(crate) type Item<'a> = MaybeRef<syntax::Object<'a>>;
 
-fn require(condition: bool) -> Result<(), PdfError> {
+pub(crate) fn require(condition: bool) -> Result<(), PdfError> {
     if condition {
         Ok(())
     } else {
@@ -238,7 +261,7 @@ fn require(condition: bool) -> Result<(), PdfError> {
 
 /// An entry of a dictionary, which is `null` if it is missing. hayro doesn't end
 /// a dictionary early, but a value can be one that it skips and can't read.
-fn entry<'a>(dict: &Dict<'a>, key: &[u8]) -> Result<Item<'a>, PdfError> {
+pub(crate) fn entry<'a>(dict: &Dict<'a>, key: &[u8]) -> Result<Item<'a>, PdfError> {
     match dict.get_raw::<syntax::Object<'a>>(key) {
         Some(value) => Ok(value),
         None if dict.contains_key(key) => Err(PdfError::CannotRewrite),
@@ -251,7 +274,7 @@ fn check_complete(array: &Array<'_>) -> Result<(), PdfError> {
     form::check_complete(array).map_err(|_| PdfError::CannotRewrite)
 }
 
-fn dictionary_of<'a>(xref: &'a XRef, item: &Item<'a>) -> Option<Dict<'a>> {
+pub(crate) fn dictionary_of<'a>(xref: &'a XRef, item: &Item<'a>) -> Option<Dict<'a>> {
     match item {
         MaybeRef::Ref(id) => xref.get::<Dict<'a>>((*id).into()),
         MaybeRef::NotRef(syntax::Object::Dict(dict)) => Some(dict.clone()),
@@ -569,6 +592,39 @@ impl<'a> Comparison<'a> {
                 return self.compare_entries(before, after, &[b"AcroForm"]);
             }
         }
+        if let Changes::Edited(edits) = self.changes {
+            if let Some(flat) = &edits.flattened {
+                if flat.deleted.contains(&id) {
+                    return require(matches!(after, syntax::Object::Null(_)));
+                }
+                if let Some(role) = flat.roles.get(&id) {
+                    let (syntax::Object::Dict(before), syntax::Object::Dict(after)) =
+                        (&before, &after)
+                    else {
+                        return Err(PdfError::CannotRewrite);
+                    };
+                    return self.compare_role(before, after, *role);
+                }
+            }
+            if edits.forms.contains(&id)
+                && let (syntax::Object::Stream(before), syntax::Object::Stream(after)) =
+                    (&before, &after)
+            {
+                self.compare_data(before, after)?;
+                require(has_name_entry(after.dict(), "Subtype", b"Form"))?;
+                let without: [&[u8]; 2] = [b"Length", b"Subtype"];
+                let entries = self.entries(before.dict(), after.dict(), &without, true)?;
+                return self.compare_lists(entries);
+            }
+            if id == self.before.xref().root_id()
+                && edits.metadata.is_some()
+                && let (syntax::Object::Dict(before), syntax::Object::Dict(after)) =
+                    (&before, &after)
+            {
+                self.compare_metadata(after)?;
+                return self.compare_entries(before, after, &[b"Metadata"]);
+            }
+        }
         self.compare(MaybeRef::NotRef(before), MaybeRef::NotRef(after))
     }
 
@@ -587,7 +643,7 @@ impl<'a> Comparison<'a> {
         after: &Dict<'a>,
         without: &[&[u8]],
     ) -> Result<(), PdfError> {
-        let entries = self.entries(before, after, without, false);
+        let entries = self.entries(before, after, without, false)?;
         self.compare_lists(entries)
     }
 
@@ -613,17 +669,33 @@ impl<'a> Comparison<'a> {
         after: &Dict<'a>,
         without: &[&[u8]],
         is_stream: bool,
-    ) -> List<'a> {
+    ) -> Result<List<'a>, PdfError> {
+        let mut gone: Vec<Name<'a>> = Vec::new();
+        if self.is_flattened() {
+            // An action that is a link keeps nothing else.
+            let is_link = !is_stream && active::kind_of(before) == Kind::Link;
+            let is_gone = |key: &Name<'a>| {
+                (is_link && !LINK_ACTION.contains(&key.as_str()))
+                    || active::is_removed_entry(before, key)
+            };
+            gone = before.keys().filter(is_gone).collect();
+            require(!gone.iter().any(|key| after.contains_key(key)))?;
+        }
+        let without = |key: &Name<'a>| without.contains(&&**key) || gone.contains(key);
         let added = after.keys().filter(|key| !before.contains_key(key));
         let keys = before.keys().chain(added);
-        let keys: Vec<Name<'a>> = keys.filter(|key| !without.contains(&&**key)).collect();
-        List::Entries {
+        let keys: Vec<Name<'a>> = keys.filter(|key| !without(key)).collect();
+        Ok(List::Entries {
             keys: keys.into_iter(),
             has_metadata: is_stream || before.get::<Name<'a>>("Type").is_some(),
             is_signature: self.is_encrypted && is_signature(before),
             before: before.clone(),
             after: after.clone(),
-        }
+        })
+    }
+
+    fn is_flattened(&self) -> bool {
+        matches!(self.changes, Changes::Edited(edits) if edits.flattened.is_some())
     }
 
     /// Returns the parts of a list, which are still to be compared.
@@ -651,14 +723,17 @@ impl<'a> Comparison<'a> {
                 return Ok(Some(List::Items(before.raw_iter(), after.raw_iter())));
             }
             (Object::Dict(before), Object::Dict(after)) => {
-                return Ok(Some(self.entries(&before, &after, &[], false)));
+                return Ok(Some(self.entries(&before, &after, &[], false)?));
             }
             (Object::Stream(before), Object::Stream(after)) => {
                 self.compare_data(&before, &after)?;
                 // lopdf corrects the length, or writes it in place of a
                 // reference.
                 let (before, after) = (before.dict(), after.dict());
-                return Ok(Some(self.entries(before, after, &[b"Length"], true)));
+                return Ok(Some(self.entries(before, after, &[b"Length"], true)?));
+            }
+            (Object::Dict(before), Object::Null(_)) => {
+                self.is_flattened() && active::kind_of(&before).is_removed()
             }
             (Object::Null(_), Object::Null(_)) => true,
             (Object::Boolean(before), Object::Boolean(after)) => before == after,
@@ -693,12 +768,26 @@ impl<'a> Comparison<'a> {
         let after = &self.after.pages()[index];
         match self.changes {
             Changes::Nothing => self.compare_entries(before.raw(), after.raw(), &[]),
-            Changes::Stamp { font, wrappers } => {
-                let changed: [&[u8]; 2] = [b"Contents", b"Resources"];
-                self.compare_entries(before.raw(), after.raw(), &changed)?;
-                let wrapper = wrappers.get(index).ok_or(PdfError::CannotRewrite)?;
-                self.compare_contents(before.raw(), after.raw(), *wrapper)?;
-                self.compare_resources(before, after, *font)
+            Changes::Edited(edits) => {
+                let wrapper = edits.wrappers.get(index).copied().flatten();
+                if edits.flattened.is_some() {
+                    self.compare_role(before.raw(), after.raw(), Role::Page)?;
+                    self.compare_links(before.raw(), after.raw())?;
+                } else {
+                    let changed: [&[u8]; 2] = [b"Contents", b"Resources"];
+                    self.compare_entries(before.raw(), after.raw(), &changed)?;
+                }
+                match wrapper {
+                    Some(wrapper) => {
+                        self.compare_contents(before.raw(), after.raw(), wrapper)?;
+                        self.compare_resources(before, after, edits)
+                    }
+                    None => [b"Contents".as_slice(), b"Resources"]
+                        .iter()
+                        .try_for_each(|key| {
+                            self.compare(entry(before.raw(), key)?, entry(after.raw(), key)?)
+                        }),
+                }
             }
             Changes::RemovedFields { deleted } => {
                 self.compare_entries(before.raw(), after.raw(), &[b"Annots"])?;
@@ -729,12 +818,13 @@ impl<'a> Comparison<'a> {
         Ok(())
     }
 
-    /// The written resources have one more font.
+    /// The written resources have more fonts and forms, and only those that were
+    /// added.
     fn compare_resources(
         &mut self,
         before: &Page<'a>,
         after: &Page<'a>,
-        font: ObjectIdentifier,
+        edits: &Edits,
     ) -> Result<(), PdfError> {
         let place = after.raw().get_ref("Resources");
         let before = self.resources.find(before)?;
@@ -743,22 +833,157 @@ impl<'a> Comparison<'a> {
         if place.is_some() && !self.shared.insert((before.data().as_ptr(), place)) {
             return Ok(());
         }
-        self.compare_entries(&before, &after, &[b"Font"])?;
+        self.compare_entries(&before, &after, &[b"Font", b"XObject"])?;
 
-        let place = after.get_ref("Font");
-        let before = before.get::<Dict<'a>>("Font").unwrap_or_default();
-        let after = after.get::<Dict<'a>>("Font");
-        let after = after.ok_or(PdfError::CannotRewrite)?;
-        if place.is_some() && !self.shared.insert((before.data().as_ptr(), place)) {
-            return Ok(());
+        for kind in [b"Font".as_slice(), b"XObject"] {
+            let place = after.get_ref(kind);
+            let Some(after) = after.get::<Dict<'a>>(kind) else {
+                self.compare(entry(&before, kind)?, entry(&after, kind)?)?;
+                continue;
+            };
+            let before = before.get::<Dict<'a>>(kind).unwrap_or_default();
+            if place.is_some() && !self.shared.insert((before.data().as_ptr(), place)) {
+                continue;
+            }
+            let added: Vec<Name<'a>> = after
+                .keys()
+                .filter(|name| !before.contains_key(name))
+                .collect();
+            for name in &added {
+                let id = after.get_ref(name).ok_or(PdfError::CannotRewrite)?;
+                let id = ObjectIdentifier::from(id);
+                if edits.forms.contains(&id) {
+                    self.follow(id, false);
+                } else {
+                    require(edits.added.contains(&id))?;
+                }
+            }
+            let added: Vec<&[u8]> = added.iter().map(|name| &**name).collect();
+            self.compare_entries(&before, &after, &added)?;
         }
-        let added = after.keys().filter(|name| !before.contains_key(name));
-        let added: Vec<Name<'a>> = added.collect();
-        let [name] = added.as_slice() else {
+        Ok(())
+    }
+
+    /// The written dictionary has only the entries of its role. What else can differ in
+    /// those is what `flatten` changes there.
+    fn compare_role(
+        &mut self,
+        before: &Dict<'a>,
+        after: &Dict<'a>,
+        role: Role,
+    ) -> Result<(), PdfError> {
+        let is_known =
+            |key: &Name<'_>| role.keeps(key) || (role == Role::Link && **key == *b"Border");
+        require(after.keys().all(|key| is_known(&key)))?;
+        let gone: Vec<Name<'a>> = before.keys().filter(|key| !role.keeps(key)).collect();
+        let mut without: Vec<&[u8]> = gone.iter().map(|key| &**key).collect();
+        match role {
+            Role::Catalog => {
+                if let Some(names) = before.get::<Dict<'a>>("Names") {
+                    without.push(b"Names");
+                    self.compare_names(before, after, &names)?;
+                }
+                if has_name_entry(before, "PageMode", b"UseAttachments") {
+                    without.push(b"PageMode");
+                    require(!after.contains_key("PageMode"))?;
+                }
+                if !flatten::has_web_base(before) {
+                    without.push(b"URI");
+                    require(!after.contains_key("URI"))?;
+                }
+                if matches!(self.changes, Changes::Edited(edits) if edits.metadata.is_some()) {
+                    without.push(b"Metadata");
+                    self.compare_metadata(after)?;
+                }
+            }
+            Role::Page => {
+                without.extend([b"Contents".as_slice(), b"Resources", b"Annots"]);
+            }
+            Role::Outline | Role::Link => {
+                let action = before.get::<Dict<'a>>("A");
+                if action.is_none_or(|action| active::kind_of(&action) != Kind::Link) {
+                    without.push(b"A");
+                    require(!after.contains_key("A"))?;
+                }
+                if role == Role::Link {
+                    without.push(b"Border");
+                    let border = after.get::<[f32; 3]>("Border");
+                    require(border == Some([0.0; 3]))?;
+                }
+            }
+            Role::Names | Role::PageTree => {}
+        }
+        self.compare_entries(before, after, &without)
+    }
+
+    /// Of the names, only those of places are left.
+    fn compare_names(
+        &mut self,
+        before: &Dict<'a>,
+        after: &Dict<'a>,
+        names: &Dict<'a>,
+    ) -> Result<(), PdfError> {
+        if !names.contains_key("Dests") {
+            return require(!after.contains_key("Names"));
+        }
+        if before.get_ref("Names").is_some() {
+            return self.compare(entry(before, b"Names")?, entry(after, b"Names")?);
+        }
+        let after = after.get::<Dict<'a>>("Names");
+        self.compare_role(names, &after.ok_or(PdfError::CannotRewrite)?, Role::Names)
+    }
+
+    fn compare_metadata(&self, after: &Dict<'a>) -> Result<(), PdfError> {
+        let Changes::Edited(edits) = self.changes else {
             return Err(PdfError::CannotRewrite);
         };
-        require(after.get_ref(name) == Some(font.into()))?;
-        self.compare_entries(&before, &after, &[name.as_ref()])
+        let written = after.get_ref("Metadata").map(ObjectIdentifier::from);
+        require(
+            edits.metadata == Some(written) && written.is_some() == after.contains_key("Metadata"),
+        )
+    }
+
+    /// The written list has only the links of the original one. With nothing in it, it
+    /// is left out.
+    fn compare_links(&mut self, before: &Dict<'a>, after: &Dict<'a>) -> Result<(), PdfError> {
+        let refused = |_| PdfError::CannotRewrite;
+        let list = form::annotations(self.before.xref(), before).map_err(refused)?;
+        let list = list.unwrap_or_default();
+        let place = after.get_ref("Annots");
+        let written = match after.get::<Array<'a>>("Annots") {
+            Some(written) => written,
+            None if after.contains_key("Annots") => return Err(PdfError::CannotRewrite),
+            None => Array::default(),
+        };
+        let is_shared = place.is_some() || !after.contains_key("Annots");
+        if is_shared && !self.shared.insert((list.data().as_ptr(), place)) {
+            return Ok(());
+        }
+        check_complete(&list)?;
+        check_complete(&written)?;
+        let mut written = written.raw_iter();
+        for item in list.raw_iter() {
+            let Some(dict) = dictionary_of(self.before.xref(), &item) else {
+                continue;
+            };
+            if !is_kept_link(&dict) {
+                continue;
+            }
+            let after = written.next().and_then(|item| item.as_obj_ref());
+            let after = after.ok_or(PdfError::CannotRewrite)?;
+            match item {
+                MaybeRef::Ref(before) => {
+                    require(before == after)?;
+                    self.follow(before.into(), false);
+                }
+                MaybeRef::NotRef(_) => {
+                    let after = self.after.xref().get::<Dict<'a>>(after.into());
+                    let after = after.ok_or(PdfError::CannotRewrite)?;
+                    self.compare_role(&dict, &after, Role::Link)?;
+                }
+            }
+        }
+        require(written.next().is_none())
     }
 
     /// The written list is the original one without its widgets. With nothing in
@@ -871,54 +1096,102 @@ fn drawn_objects(pdf: &Pdf) -> Result<HashSet<ObjectIdentifier>, PdfError> {
     Ok(walk.reached.into_keys().collect())
 }
 
-fn add(file: &mut lopdf::Document, object: impl Into<Object>) -> Result<ObjectId, PdfError> {
+pub(crate) fn add(
+    file: &mut lopdf::Document,
+    object: impl Into<Object>,
+) -> Result<ObjectId, PdfError> {
     file.try_add_object(object).map_err(damaged)
 }
 
 fn stamp(file: &mut lopdf::Document, pdf: &Pdf, text: &str) -> Result<Changes, PdfError> {
+    let font = add_stamp_font(file)?;
+    let mut layer = Layer::new();
+    let mut wrappers = Vec::new();
+    let pages: Vec<ObjectId> = file.page_iter().collect();
+    for (id, page) in pages.into_iter().zip(pdf.pages().iter()) {
+        let name = layer.name(file, id, page, "Font", font)?;
+        let content = stamp_content(Frame::new(page)?, &name, text);
+        wrappers.push(Some(layer.draw(file, pdf, id, page, content)?));
+    }
+    Ok(Changes::Edited(Edits {
+        wrappers,
+        added: HashSet::from([hayro_id(font)]),
+        ..Default::default()
+    }))
+}
+
+pub(crate) fn add_stamp_font(file: &mut lopdf::Document) -> Result<ObjectId, PdfError> {
     let font = dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
         "BaseFont" => "Helvetica",
         "Encoding" => "WinAnsiEncoding",
     };
-    let font_id = add(file, font)?;
-    let mut font = StampFont::new(font_id);
-    let mut wrappers = Vec::new();
-    let mut left = MAX_ADDED;
-    let mut content_left = MAX_CONTENT;
-    let pages: Vec<ObjectId> = file.page_iter().collect();
-    for (id, page) in pages.into_iter().zip(pdf.pages().iter()) {
-        let streams = listed_streams(file, pdf.xref(), page.raw())?;
-        let without_streams = left.checked_sub(streams.len());
-        left = without_streams.ok_or(PdfError::TooComplex)?;
-        let wrapper = wrapper_for(pdf.xref(), &streams, &mut content_left)?;
-        let without_wrapper = left.checked_sub(wrapper.operators());
-        left = without_wrapper.ok_or(PdfError::TooComplex)?;
+    add(file, font)
+}
 
-        let font = font.add_to_page(file, id, page.resources())?;
-        let end = wrapper.end() + &stamp_content(Frame::new(page)?, &font, text);
-        let start = add(
-            file,
-            Stream::new(Dictionary::new(), wrapper.start().into_bytes()),
-        )?;
-        let end = add(file, Stream::new(Dictionary::new(), end.into_bytes()))?;
-        wrappers.push([start, end].map(hayro_id));
+/// Draws over the pages of one file.
+pub(crate) struct Layer {
+    names: Additions,
+    /// How many operators, and how much content of pages, may still be read.
+    operators: usize,
+    content: usize,
+}
+
+impl Layer {
+    pub(crate) fn new() -> Self {
+        Layer {
+            names: Additions::default(),
+            operators: MAX_ADDED,
+            content: MAX_CONTENT,
+        }
+    }
+
+    /// Adds an object to the resources of a page and returns its name there.
+    pub(crate) fn name(
+        &mut self,
+        file: &mut lopdf::Document,
+        id: ObjectId,
+        page: &Page<'_>,
+        kind: &str,
+        object: ObjectId,
+    ) -> Result<String, PdfError> {
+        self.names
+            .add_to_page(file, id, page.resources(), kind, object)
+    }
+
+    /// Draws `drawing` after the content of a page, with the state that the page
+    /// starts with. Returns the streams around the old content. Once for each page.
+    pub(crate) fn draw(
+        &mut self,
+        file: &mut lopdf::Document,
+        pdf: &Pdf,
+        id: ObjectId,
+        page: &Page<'_>,
+        drawing: String,
+    ) -> Result<[ObjectIdentifier; 2], PdfError> {
+        let streams = listed_streams(file, pdf.xref(), page.raw())?;
+        let without_streams = self.operators.checked_sub(streams.len());
+        self.operators = without_streams.ok_or(PdfError::TooComplex)?;
+        let wrapper = wrapper_for(pdf.xref(), &streams, &mut self.content)?;
+        let without_wrapper = self.operators.checked_sub(wrapper.operators());
+        self.operators = without_wrapper.ok_or(PdfError::TooComplex)?;
+
+        let stream = |content: String| Stream::new(Dictionary::new(), content.into_bytes());
+        let start = add(file, stream(wrapper.start()))?;
+        let end = add(file, stream(wrapper.end() + &drawing))?;
         let contents = [start].into_iter().chain(streams).chain([end]);
         let contents: Vec<Object> = contents.map(Object::Reference).collect();
         let page = file.get_dictionary_mut(id).map_err(damaged)?;
         page.set("Contents", contents);
+        Ok([start, end].map(hayro_id))
     }
-    Ok(Changes::Stamp {
-        font: hayro_id(font_id),
-        wrappers,
-    })
 }
 
 /// The operators that draw the stamp. The matrix turns the text so that it is
 /// upright in the displayed page. The text is written in hexadecimal, which
 /// needs no escapes.
-fn stamp_content(frame: Frame, font: &str, text: &str) -> String {
+pub(crate) fn stamp_content(frame: Frame, font: &str, text: &str) -> String {
     let at = |x, y| frame.to_user(Point { x, y });
     let origin = at(LEFT, BASELINE);
     let right = at(LEFT + 1.0, BASELINE);
@@ -992,7 +1265,7 @@ fn wrapper_for(
     Wrapper::new(content, &gaps)
 }
 
-/// What is written around the content of a page, so that the stamp starts with
+/// What is written around the content of a page, so that what is drawn after it starts with
 /// the state the page started with. That includes the matrix, the clip, the
 /// colour and everything that changes how text is drawn.
 #[derive(Debug, PartialEq)]
@@ -1125,6 +1398,16 @@ impl Place {
         }
     }
 
+    fn dictionary_mut(self, file: &mut lopdf::Document) -> Option<&mut Dictionary> {
+        let dict = file.get_dictionary_mut(self.object).ok()?;
+        if self.is_entry {
+            let resources = dict.get_mut(b"Resources");
+            resources.and_then(Object::as_dict_mut).ok()
+        } else {
+            Some(dict)
+        }
+    }
+
     /// The object that holds a kind of resources, such as `/Font`.
     fn holder(self, file: &lopdf::Document, kind: &[u8]) -> Option<ObjectId> {
         let entry = self.dictionary(file)?.get(kind).ok()?;
@@ -1158,96 +1441,130 @@ fn is_same_resources(
     })
 }
 
-/// Adds the font of the stamp to pages. A dictionary that several pages or
-/// other objects can share isn't changed but copied, once for all pages that
-/// use it: with a copy for each page, the file could grow without bounds.
-struct StampFont {
-    font: ObjectId,
-    /// The copies of shared resources and `/Font` dictionaries, with the name
-    /// of the stamp's font in them.
-    resources: HashMap<Place, (ObjectId, String)>,
-    fonts: HashMap<ObjectId, (ObjectId, String)>,
+/// Adds fonts and forms to the resources of pages. A dictionary that several pages or
+/// other objects can share isn't changed but copied, once for all pages that use it:
+/// with a copy for each page, the file could grow without bounds.
+#[derive(Default)]
+struct Additions {
+    /// The copies of shared resources, and of the dictionaries of one kind in them.
+    resources: HashMap<Place, ObjectId>,
+    kinds: HashMap<(ObjectId, String), ObjectId>,
+    copies: HashSet<ObjectId>,
+    /// The pages that have resources of their own, or a copy.
+    done: HashSet<ObjectId>,
+    /// The names that were given, by the dictionary that has them.
+    names: HashMap<(Place, ObjectId), String>,
+    count: u32,
 }
 
-impl StampFont {
-    fn new(font: ObjectId) -> Self {
-        StampFont {
-            font,
-            resources: HashMap::new(),
-            fonts: HashMap::new(),
-        }
-    }
-
-    /// Returns the name of the font on the page.
+impl Additions {
+    /// Returns the name of the object on the page.
     fn add_to_page(
         &mut self,
         file: &mut lopdf::Document,
         page: ObjectId,
         read: &Resources<'_>,
+        kind: &str,
+        object: ObjectId,
     ) -> Result<String, PdfError> {
-        let place = Place::of_page(file, page);
-        if !is_same_resources(file, place, read) {
-            return Err(PdfError::CannotRewrite);
+        if !self.done.contains(&page) {
+            self.own_resources(file, page, read)?;
+            self.done.insert(page);
         }
-        let shared = place.filter(|place| !place.is_entry || place.object != page);
-        let copied = shared.and_then(|place| self.resources.get(&place).cloned());
-        let (resources, name) = match copied {
-            Some((copy, name)) => (Object::Reference(copy), name),
-            None => {
-                let resources = place.and_then(|place| place.dictionary(file));
-                let mut resources = resources.cloned().unwrap_or_default();
-                let name = self.add_to_resources(file, &mut resources)?;
-                match shared {
-                    Some(place) => {
-                        let copy = add(file, resources)?;
-                        self.resources.insert(place, (copy, name.clone()));
-                        (Object::Reference(copy), name)
-                    }
-                    None => (Object::Dictionary(resources), name),
-                }
-            }
-        };
-        let page = file.get_dictionary_mut(page).map_err(damaged)?;
-        page.set("Resources", resources);
-        Ok(name)
-    }
-
-    fn add_to_resources(
-        &mut self,
-        file: &mut lopdf::Document,
-        resources: &mut Dictionary,
-    ) -> Result<String, PdfError> {
-        let entry = resources.get(b"Font");
-        let found = entry.and_then(|entry| file.dereference(entry));
-        let (shared, fonts) = match found {
-            Ok((id, Object::Dictionary(fonts))) => (id, Some(fonts)),
-            _ => (None, None),
-        };
-        if let Some((copy, name)) = shared.and_then(|id| self.fonts.get(&id)) {
-            resources.set("Font", *copy);
+        let place = Place::of_page(file, page).ok_or(PdfError::CannotRewrite)?;
+        if let Some(name) = self.names.get(&(place, object)) {
             return Ok(name.clone());
         }
 
-        let mut fonts = fonts.cloned().unwrap_or_default();
-        let name = (1_u32..)
-            .map(|number| format!("SignxlineStamp{number}"))
-            .find(|name| !fonts.has(name.as_bytes()))
-            .ok_or(PdfError::CannotRewrite)?;
-        fonts.set(name.as_str(), self.font);
-        match shared {
-            Some(id) => {
-                let copy = add(file, fonts)?;
-                self.fonts.insert(id, (copy, name.clone()));
-                resources.set("Font", copy);
-            }
-            None => resources.set("Font", fonts),
+        let resources = place.dictionary(file).ok_or(PdfError::CannotRewrite)?;
+        let entry = resources.get(kind.as_bytes());
+        let found = entry.and_then(|entry| file.dereference(entry));
+        let (shared, mut named) = match found {
+            Ok((id, Object::Dictionary(named))) => (id, Some(named)),
+            _ => (None, None),
+        };
+        let is_ours = shared.is_some_and(|id| self.copies.contains(&id));
+        let copy = shared.and_then(|id| self.kinds.get(&(id, kind.to_owned())).copied());
+        if let Some(copy) = copy {
+            named = file.get_dictionary(copy).ok();
         }
+        let is_free = |name: &String| named.is_none_or(|named| !named.has(name.as_bytes()));
+        let name = loop {
+            self.count = self.count.checked_add(1).ok_or(PdfError::CannotRewrite)?;
+            let name = format!("Signxline{}", self.count);
+            if is_free(&name) {
+                break name;
+            }
+        };
+
+        let target = match (copy, shared) {
+            (Some(copy), _) => Some(copy),
+            (None, Some(id)) if is_ours => Some(id),
+            (None, Some(id)) => {
+                let named = named.cloned().unwrap_or_default();
+                let copy = add(file, named)?;
+                self.kinds.insert((id, kind.to_owned()), copy);
+                self.copies.insert(copy);
+                Some(copy)
+            }
+            (None, None) => None,
+        };
+        match target {
+            Some(target) => {
+                let named = file.get_dictionary_mut(target).map_err(damaged)?;
+                named.set(name.as_str(), object);
+                let resources = place.dictionary_mut(file).ok_or(PdfError::CannotRewrite)?;
+                resources.set(kind, target);
+            }
+            None => {
+                let resources = place.dictionary_mut(file).ok_or(PdfError::CannotRewrite)?;
+                let named = resources
+                    .get_mut(kind.as_bytes())
+                    .and_then(Object::as_dict_mut);
+                match named {
+                    Ok(named) => named.set(name.as_str(), object),
+                    Err(_) => resources.set(kind, dictionary! { name.as_str() => object }),
+                }
+            }
+        }
+        self.names.insert((place, object), name.clone());
         Ok(name)
+    }
+
+    /// Gives the page resources that can be changed without changing those of anything
+    /// else in the original.
+    fn own_resources(
+        &mut self,
+        file: &mut lopdf::Document,
+        page: ObjectId,
+        read: &Resources<'_>,
+    ) -> Result<(), PdfError> {
+        let place = Place::of_page(file, page);
+        require(is_same_resources(file, place, read))?;
+        let resources = match place {
+            Some(place) if place.is_entry && place.object == page => return Ok(()),
+            Some(place) => {
+                let copy = match self.resources.get(&place) {
+                    Some(copy) => *copy,
+                    None => {
+                        let resources = place.dictionary(file).cloned().unwrap_or_default();
+                        let copy = add(file, resources)?;
+                        self.resources.insert(place, copy);
+                        copy
+                    }
+                };
+                Object::Reference(copy)
+            }
+            None => Object::Dictionary(Dictionary::new()),
+        };
+        let page = file.get_dictionary_mut(page).map_err(damaged)?;
+        page.set("Resources", resources);
+        Ok(())
     }
 }
 
 /// Looks for the stamp in the written file. It is what each page draws last.
-fn check_stamp(written: &Pdf, text: &str) -> Result<(), PdfError> {
+pub(crate) fn check_stamp(written: &Pdf, text: &str) -> Result<(), PdfError> {
     let pages = text::extract(written, text::Limits::default())?;
     if pages.iter().all(|glyphs| ends_with_stamp(glyphs, text)) {
         Ok(())
@@ -1744,9 +2061,9 @@ mod tests {
             let read = open(doc.clone());
             let pages = doc.get_pages();
             let font = doc.add_object(common::helvetica());
-            let mut font = StampFont::new(font);
+            let mut additions = Additions::default();
             let resources = read.pages()[0].resources();
-            let name = font.add_to_page(&mut doc, pages[&1], resources);
+            let name = additions.add_to_page(&mut doc, pages[&1], resources, "Font", font);
             let name = name.expect("the name");
 
             let names = |page: u32| -> Vec<Vec<u8>> {

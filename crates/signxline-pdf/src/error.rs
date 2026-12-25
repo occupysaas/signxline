@@ -33,6 +33,22 @@ pub enum PdfError {
     /// The stamp text is blank or has a character that the stamp font lacks.
     #[error("the stamp text is blank or has a character that can't be drawn")]
     UnsupportedText,
+    /// The document has a digital signature, which any change breaks.
+    #[error("the PDF is digitally signed")]
+    Signed,
+    /// A visible form field can't be drawn into its page.
+    #[error("a form field of the PDF has no usable appearance")]
+    FieldWithoutAppearance,
+    /// The same for a comment, a stamp or another annotation.
+    #[error("an annotation of the PDF has no usable appearance")]
+    AnnotationWithoutAppearance,
+    /// What is seen depends on more than the default view of the layers.
+    #[error("the PDF has layers that aren't always shown the same way")]
+    LayersNotSupported,
+    /// A value can't be drawn: its fonts or characters are unknown, its image can't be
+    /// read, there is no page for it, or it isn't wholly on its page.
+    #[error("a value can't be drawn")]
+    UnusableValue,
     /// The file opened, but it can't be loaded for writing, or the written
     /// file failed its check.
     #[error("the PDF can't be rewritten")]

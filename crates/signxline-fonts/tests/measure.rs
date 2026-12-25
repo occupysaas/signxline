@@ -436,6 +436,38 @@ fn a_blank_letter_is_missing_beside_a_sign() {
     assert_eq!(runs_in(&[blank], "हिं"), Ok(vec![(0, "हिं".to_owned())]));
 }
 
+/// Some fonts have blank glyphs for signs that only join letters, or that always become
+/// a part of one: the virama of two Gondi scripts, and the dots of "が" typed apart.
+#[test]
+fn a_sign_that_joins_letters_without_ink_is_used() {
+    let whole = |text: &str| Ok(vec![(0, text.to_owned())]);
+    for (file, text) in [
+        ("gondi/a-masaram.ttf", "\u{11d0c}\u{11d45}\u{11d0d}"),
+        ("gondi/b-gunjala.ttf", "\u{11d6c}\u{11d97}\u{11d6d}"),
+        ("mark/a-kana.otf", "か\u{3099}"),
+        ("mark/a-kana.otf", "かか\u{3099}が"),
+    ] {
+        let font = fixtures().join(file);
+        assert_eq!(runs_in(&[font], text), whole(text), "{file} {text}");
+    }
+}
+
+/// Where such a sign changes nothing that is seen, it is lost.
+#[test]
+fn a_blank_sign_without_effect_is_missing() {
+    for (file, text, lost) in [
+        ("gondi/a-masaram.ttf", "\u{11d45}", '\u{11d45}'),
+        ("mark/a-kana.otf", "\u{3099}", '\u{3099}'),
+        ("mark/b-damma.ttf", "\u{64f}", '\u{64f}'),
+        ("mark/b-damma.ttf", "م\u{64f}", '\u{64f}'),
+        ("mark/b-damma.ttf", "م\u{64f}حمد", '\u{64f}'),
+    ] {
+        let font = fixtures().join(file);
+        let refused = Err(LayoutError::NoGlyph(lost));
+        assert_eq!(runs_in(&[font], text), refused, "{file} {text}");
+    }
+}
+
 /// Shapers would put a dotted circle under a sign without its letter, and between "अ"
 /// and "ॅ", which many people type for "ॲ". Nobody typed it, so there is none, in what is
 /// measured and in what is drawn.

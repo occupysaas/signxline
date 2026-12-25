@@ -13,8 +13,12 @@ None of them has a reserved font name.
 | `nastaliq/a-nastaliq.ttf` | `NotoNastaliqUrdu/full/ttf/NotoNastaliqUrdu-Regular.ttf` in [NotoNastaliqUrdu-v4.000.zip](https://github.com/notofonts/nastaliq/releases/download/NotoNastaliqUrdu-v4.000/NotoNastaliqUrdu-v4.000.zip) | `0725a7a9dfd450961b18227445cc9a5d21624d68b1f88fa52e4c6a0fe7576728` (zip) |
 | `devanagari/a-sans.ttf` | `NotoSansDevanagari/full/ttf/NotoSansDevanagari-Regular.ttf` in [NotoSansDevanagari-v2.007.zip](https://github.com/notofonts/devanagari/releases/download/NotoSansDevanagari-v2.007/NotoSansDevanagari-v2.007.zip) | `820c7da45b1e63562cb41c0a8cac5d9a4202312043a3a040ed1325857ef469b1` (zip) |
 | `devanagari/b-serif.ttf` | `NotoSerifDevanagari/full/ttf/NotoSerifDevanagari-Regular.ttf` in [NotoSerifDevanagari-v2.006.zip](https://github.com/notofonts/devanagari/releases/download/NotoSerifDevanagari-v2.006/NotoSerifDevanagari-v2.006.zip) | `b823456dfaf6ef8b438eeb906da42effe01927add1e3416ecc86c99c5f1cf098` (zip) |
+| `gondi/a-masaram.ttf` | `NotoSansMasaramGondi/full/ttf/NotoSansMasaramGondi-Regular.ttf` in [NotoSansMasaramGondi-v1.005.zip](https://github.com/notofonts/masaram-gondi/releases/download/NotoSansMasaramGondi-v1.005/NotoSansMasaramGondi-v1.005.zip) | `202202597b9a6e91f658e13409239c90664d04809d1c6b045af5042296228a2c` (zip) |
+| `gondi/b-gunjala.ttf` | `NotoSansGunjalaGondi/full/ttf/NotoSansGunjalaGondi-Regular.ttf` in [NotoSansGunjalaGondi-v1.004.zip](https://github.com/notofonts/gunjala-gondi/releases/download/NotoSansGunjalaGondi-v1.004/NotoSansGunjalaGondi-v1.004.zip) | `970bd98e16781d8509dc133a3390031ed40c26259f23b6a463a47eddafc66a61` (zip) |
 
 - Devanagari: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)
+- Masaram Gondi: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/masaram-gondi)
+- Gunjala Gondi: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/gunjala-gondi)
 - Nastaliq: Copyright 2014, 2022 The Noto Project Authors (https://github.com/notofonts/nastaliq)
 - Arabic: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
 - Han: © 2014-2021 Adobe (http://www.adobe.com/).
@@ -37,3 +41,9 @@ deletes "ح". `devanagari/a-sans.ttf` has the letters of
 "सिंह अङ्कको अॅड." and U+25CC, and `devanagari/b-serif.ttf` those of "सिंह".
 `blank-letter/a-blank-letter.ttf` has the letters of "सिंह" from
 `NotoSansDevanagari-Regular.ttf`, with an empty outline for "स".
+`gondi/a-masaram.ttf` has U+11D0C, U+11D0D and the virama U+11D45, and
+`gondi/b-gunjala.ttf` has U+11D6C, U+11D6D and the virama U+11D97; both viramas are
+blank, as in the sources. `mark/a-kana.otf` has "かが" and U+3099 from
+`NotoSansSC-Regular.otf`, with an empty outline for U+3099, and `mark/b-damma.ttf` has
+the letters of "محمد" and U+064F from `NotoNaskhArabic-Regular.ttf`, with an empty
+outline for U+064F.

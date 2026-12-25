@@ -21,7 +21,9 @@ use krilla::Document;
 use krilla::geom::Point;
 use krilla::text::KrillaGlyph;
 use sha2::{Digest, Sha256};
-use signxline_core::layout::{Direction, Extent, FontId, Metrics, is_blank, needs_no_glyph};
+use signxline_core::layout::{
+    Direction, Extent, FontId, Metrics, is_blank, is_sign, needs_no_glyph,
+};
 use skrifa::attribute::Weight;
 use skrifa::bitmap::BitmapStrikes;
 use skrifa::instance::{LocationRef, Size};
@@ -278,7 +280,8 @@ impl Face {
     /// "->" for programmers, as one glyph and leave a blank one in the place of the
     /// other character. But this is a loss:
     /// - a character that is blank on its own too, so that no rule of the font has moved
-    ///   it into another glyph;
+    ///   it into another glyph. Signs are left out, since some only join letters or
+    ///   always become a part of one, and have a blank glyph for that;
     /// - several characters with only blank glyphs;
     /// - a character that leaves no trace ([`lost`](Self::lost)).
     fn unseen(
@@ -293,7 +296,7 @@ impl Face {
         let visible = text.char_indices().filter(|(_, c)| !is_blank(*c));
         let blank: Vec<Range<usize>> = visible
             .clone()
-            .filter(|(_, c)| !self.shows_alone(font, *c, direction))
+            .filter(|(_, c)| !is_sign(*c) && !self.shows_alone(font, *c, direction))
             .map(|(at, c)| cluster.start + at..cluster.start + at + c.len_utf8())
             .collect();
         if !blank.is_empty() {

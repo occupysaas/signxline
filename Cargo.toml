@@ -65,12 +65,15 @@ unicode-bidi = "0.3"
 unicode-segmentation = "1"
 anyhow = "1"
 
-# PDF engine (signxline-pdf). hayro reads, lopdf writes.
+# PDF engine (signxline-pdf). hayro reads, lopdf writes, and krilla draws values. png
+# reads the images among them, and quick-xml the metadata.
 hayro = "0.9"
 hayro-interpret = "0.9"
 hayro-syntax = "0.9"
 hayro-font = "0.5"
 lopdf = { version = "0.47", default-features = false }
+png = "0.18"
+quick-xml = { version = "0.41", default-features = false }
 
 # Text of our own in PDFs (signxline-fonts). harfrust shapes it and krilla draws
 # those glyphs. krilla's own shaping (feature `simple-text`) stays off: it needs
@@ -84,4 +87,3 @@ skrifa = "0.49"
 tempfile = "3"
 assert_cmd = "2"
 tracing-test = "0.2"
-png = "0.18"

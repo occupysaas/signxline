@@ -1,6 +1,6 @@
 [package]
 name = "signxline-pdf"
-description = "signxline PDF engine: text, anchors, rendering and form fields"
+description = "signxline PDF engine: text, anchors, rendering, form fields, flattening and drawing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,13 @@ hayro.workspace = true
 hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
+krilla = { workspace = true, features = ["raster-images"] }
 lopdf.workspace = true
+png.workspace = true
+quick-xml.workspace = true
+signxline-core.workspace = true
+signxline-fonts.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-png.workspace = true
 sha2.workspace = true

@@ -477,7 +477,7 @@ pub fn is_blank(c: char) -> bool {
 }
 
 /// An accent, a vowel sign or the like, which belongs to the letter before it.
-fn is_sign(c: char) -> bool {
+pub fn is_sign(c: char) -> bool {
     let of = CodePointMapData::<GeneralCategory>::new();
     GeneralCategoryGroup::Mark.contains(of.get(c))
 }
