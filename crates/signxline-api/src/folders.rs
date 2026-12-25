@@ -365,6 +365,7 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            working_hashes: Default::default(),
             envelope: row.clone(),
             recipients,
             documents: Vec::new(),

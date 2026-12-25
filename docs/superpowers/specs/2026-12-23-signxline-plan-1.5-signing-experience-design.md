@@ -138,6 +138,7 @@ envelope as complete, and Connect would announce it, before Plan 1.6 can seal
 anything. So the core no longer does this by itself: the envelope stays
 `delivered`, with every signer `completed`, until a new action `Finalize`.
 Plan 1.6 calls it once the sealed document exists.
+This also applies when the last recipient is a certified delivery.
 
 ### 4.5 The recipient in the audit trail (amendment, found while planning)
 
@@ -360,6 +361,7 @@ help while typing.
 - **Draw** (pointer events, smoothed), **type** (three bundled OFL script
   fonts, loaded only here) or **upload** (PNG or JPEG, light background made
   transparent). Initials work the same way.
+  The page redraws uploads, and other clients must send sRGB.
 - All three end as one PNG made in the browser. The server takes only PNG, at
   most 1 MiB and 1600×600 pixels, and decodes and rewrites it in the render
   worker's child process **(1.4b)**, never in the server process. The method
@@ -368,6 +370,8 @@ help while typing.
 - The first adoption is reused in this envelope and can be changed until the
   finish. **Each adoption has its own ID and never changes**; a field holds the
   ID. So what one device shows can't be replaced from another.
+  Keep at most 20 per signer and kind. Discard the oldest unused image first,
+  protecting every saved answer. If all are in use, refuse the new image.
 
 ### 6.6 Saving and finishing
 
@@ -499,7 +503,7 @@ own:
 | `view_created` | the API's user |
 | `link_opened`, `view_opened`, `access_code_accepted`, `access_code_failed`, `recipient_locked`, `disclosure_accepted` | recipient |
 | `delivered`, `completed`, `declined` (the core's names) | recipient |
-| `signature_adopted`, with the method, written with `completed` | recipient |
+| `signature_adopted`, with method and kind, written with `completed` | recipient |
 | `mail_sent`, `mail_failed` | system |
 
 Values are not in the trail, only their hash, and a decline's reason is left out, since events outlive a purge (D-0137).

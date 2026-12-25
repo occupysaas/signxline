@@ -93,6 +93,14 @@ pub async fn signing_at(url: &str) -> Signing {
     signing_with(url, |_| {}).await
 }
 pub async fn signing_with(url: &str, change: impl FnOnce(&mut signxline_api::ApiState)) -> Signing {
+    let signing = with_default_disclosure(url, change).await;
+    signing.disclosure(json!({"enableEsign":"false"})).await;
+    signing
+}
+pub async fn with_default_disclosure(
+    url: &str,
+    change: impl FnOnce(&mut signxline_api::ApiState),
+) -> Signing {
     let config = SigningConfig::new(Url::parse(url).unwrap());
     let idle = config.session_idle();
     let env = env_pdf_with(|api| {
@@ -106,16 +114,13 @@ pub async fn signing_with(url: &str, change: impl FnOnce(&mut signxline_api::Api
     });
     let peer: SocketAddr = ([192, 0, 2, 7], 4711).into();
     let token = env.token_a(&env.admin_a).await;
-    let signing = Signing {
+    Signing {
         http: router(state.clone()).layer(MockConnectInfo(peer)),
         env,
         state,
         mailer: Outbox::default(),
         token,
-    };
-    // Most tests are about other steps.
-    signing.disclosure(json!({"enableEsign": "false"})).await;
-    signing
+    }
 }
 
 pub fn signer(id: u32, order: u32) -> Value {

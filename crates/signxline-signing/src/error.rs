@@ -21,6 +21,7 @@ pub enum SigningError {
     WrongStep,
     Busy,
     InvalidValue,
+    InvalidFields(Vec<uuid::Uuid>),
     MissingValues,
     BadImage,
     Conflict,
@@ -50,6 +51,7 @@ impl SigningError {
             SigningError::WrongCode => (StatusCode::FORBIDDEN, "wrong_code"),
             SigningError::Busy => (StatusCode::SERVICE_UNAVAILABLE, ""),
             SigningError::WrongStep => (StatusCode::CONFLICT, "wrong_step"),
+            SigningError::InvalidFields(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_value"),
             SigningError::InvalidValue => (StatusCode::BAD_REQUEST, "invalid_value"),
             SigningError::MissingValues => (StatusCode::BAD_REQUEST, "missing_values"),
             SigningError::BadImage => (StatusCode::BAD_REQUEST, "bad_image"),
@@ -82,6 +84,9 @@ impl From<WriteError> for SigningError {
 impl IntoResponse for SigningError {
     fn into_response(self) -> Response {
         let (status, code) = self.parts();
+        if let SigningError::InvalidFields(fields) = self {
+            return (status, Json(json!({"error":code,"fields":fields}))).into_response();
+        }
         if matches!(self, SigningError::Busy) {
             return signxline_api::pages::busy();
         }

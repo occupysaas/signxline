@@ -40,7 +40,7 @@ pub fn router(state: Arc<SigningState>) -> Router {
         )
         .route(
             "/signing/api/sessions/{id}/values/{field}",
-            axum::routing::put(crate::values::save),
+            axum::routing::put(crate::values::save).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/signing/api/sessions/{id}/finish",

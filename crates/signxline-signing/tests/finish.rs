@@ -3,6 +3,21 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    adoption_order,
+    lost_save,
+    working_revision,
+    escaped_value,
+    duplicate_choices,
+    adoption_limit,
+    foreign_cookie,
+    tab_race,
+    invalid_fields,
+    signed_view,
+    omitted_default,
+    omitted_save,
+    required_radio,
+    radio_flags,
+    currency_defaults,
     ambiguous_answers,
     unfinished_values_stay_private,
     finish_twice_is_one_signature,
@@ -19,7 +34,6 @@ on_both_databases! {
     either_order,
     bad_worker_replies,
     another_signer_declines,
-
 }
 use axum::http::{Method, StatusCode};
 use common::{Answer, Browser, Signing, signer, signing};
@@ -508,6 +522,16 @@ async fn bad_worker_replies() {
         let mut out = empty_output();
         let mut damaged = png(5);
         damaged[32] ^= 1;
+        if request.document == png(7) || request.document == png(8) {
+            return Err(RenderError {
+                at: 0,
+                failure: if request.document == png(7) {
+                    RenderFailure::Busy
+                } else {
+                    RenderFailure::Unavailable
+                },
+            });
+        }
         let bad = if request.document == png(1) {
             RenderFailure::Aborted
         } else if request.document == png(2) {
@@ -542,6 +566,13 @@ async fn bad_worker_replies() {
     s.sent(vec![signer(1, 1)]).await;
     let b = s.enter("link", &s.invitation().await).await;
     call(&s, &b, "/continue", Some(json!({}))).await;
+    for (n, status) in [(7, 503), (8, 500)] {
+        let r = upload(&s, &b, "signature", png(n)).await;
+        assert_eq!(r.status, status);
+        if status == 503 {
+            assert!(r.headers.contains_key("retry-after"));
+        }
+    }
     for n in 1..=6 {
         let answer = upload(&s, &b, "signature", png(n)).await;
         assert_eq!(answer.error(), "bad_image", "case {n}: {answer:?}");
@@ -628,4 +659,401 @@ async fn unfinished_values_stay_private() {
         204
     );
     assert_eq!(read().await, before);
+}
+async fn radio_flags() {
+    let(s,id,b,c)=setup(json!({"radioGroupTabs":[{"documentId":"1","groupName":"choice","radios":[{"pageNumber":"1","xPosition":"10","yPosition":"10","value":"a","selected":"true","locked":"true"},{"pageNumber":"1","xPosition":"40","yPosition":"10","value":"b","required":"true"}]}]})).await;
+    let f = &c["fields"][0];
+    assert_eq!(f["locked"], true);
+    assert_eq!(f["required"], true);
+    assert_eq!(call(&s,&b,"/finish",Some(json!({"revision":c["revision"],"values":{(f["id"].as_str().unwrap()):f["options"][1]}}))).await.body["step"],"done");
+    let view = s.enter("view", &s.view(id, &[]).await).await;
+    assert_eq!(
+        call(&s, &view, "/content", None).await.body["values"][f["id"].as_str().unwrap()]["value"],
+        f["options"][0]
+    );
+}
+async fn currency_defaults() {
+    for locked in ["true", "false"] {
+        common::rest::apart(async {
+            let tabs = json!({"numericalTabs":[{
+                "documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10",
+                "numericalValue":"1234.5","validationType":"currency","locked":locked
+            }]});
+            let (s, _, b, c) = setup(tabs).await;
+            let id = c["fields"][0]["id"].as_str().unwrap();
+            let v = &c["values"][id]["value"];
+            assert_eq!(v, "1234.50");
+            let body = json!({"revision":c["revision"],"values":{(id):v}});
+            assert_eq!(
+                call(&s, &b, "/finish", Some(body)).await.body["step"],
+                "done"
+            );
+        })
+        .await;
+    }
+}
+async fn signed_view() {
+    let(s,id,b,c)=setup(json!({"signHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}],"dateSignedTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"80"}]})).await;
+    let f = c["fields"][0]["id"].as_str().unwrap();
+    let date = c["fields"][1]["id"].as_str().unwrap();
+    let a = upload(&s, &b, "signature", png(90)).await;
+    let v = json!({"adopted":a.body["id"]});
+    s.advance(time::Duration::seconds(1));
+    assert_eq!(upload(&s, &b, "signature", png(91)).await.status, 201);
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{(f):v}}))
+        )
+        .await
+        .body["step"],
+        "done"
+    );
+    s.advance(time::Duration::days(3));
+    let view = s.enter("view", &s.view(id, &[]).await).await;
+    let after = call(&s, &view, "/content", None).await.body;
+    assert_eq!(after["values"][date], c["values"][date]);
+    assert_eq!(after["values"][f]["value"], v);
+    assert_eq!(after["adopted"]["signature"], a.body["id"]);
+}
+async fn omitted_default() {
+    let (s, _, b, c) = setup(text()).await;
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{}}))
+        )
+        .await
+        .body,
+        json!({"error":"missing_values","fields":[c["fields"][0]["id"]]})
+    );
+}
+async fn adoption_order() {
+    let(s,id,b,c)=setup(json!({"signHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}],"initialHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"80"}]})).await;
+    let mut values = json!({});
+    for (i, k) in ["signature", "initials"].into_iter().enumerate() {
+        let a = upload(&s, &b, k, png(90)).await;
+        values[c["fields"][i]["id"].as_str().unwrap()] = json!({"adopted":a.body["id"]});
+        s.advance(time::Duration::seconds(1));
+    }
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":values}))
+        )
+        .await
+        .body["step"],
+        "done"
+    );
+    let events = s.trail(id).await;
+    let kinds: Vec<_> = events
+        .iter()
+        .filter(|a| a.action == "signature_adopted")
+        .map(|a| a.details.get("kind").map(String::as_str))
+        .collect();
+    assert_eq!(kinds, [Some("signature"), Some("initials")]);
+}
+async fn lost_save() {
+    for (adopt, finish) in [(false, false), (true, false), (false, true), (true, true)] {
+        common::rest::apart(async {
+            let (s, id, b, c) = setup(text()).await;
+            let request = async {
+                if adopt {
+                    upload(&s, &b, "signature", png(1)).await
+                } else {
+                    save(&s, &b, c["fields"][0]["id"].as_str().unwrap(), 1, "value").await
+                }
+            };
+            let device = s.enter("view", &s.view(id, &[]).await).await;
+            let r = s
+                .after_commit(2, request, async {
+                    if finish {
+                        let field = c["fields"][0]["id"].as_str().unwrap();
+                        let body = json!({"revision":c["revision"],"values":{(field):"final"}});
+                        assert_eq!(
+                            call(&s, &device, "/finish", Some(body)).await.body["step"],
+                            "done"
+                        );
+                    } else {
+                        s.void(id).await;
+                    }
+                })
+                .await;
+            assert_eq!(
+                r.body["step"],
+                if finish { "done" } else { "voided" },
+                "{r:?}"
+            );
+        })
+        .await;
+    }
+}
+async fn working_revision() {
+    let (s, id, b, c) = setup(text()).await;
+    let pdf = common::rest::pdf::pdf(&[common::rest::pdf::Page::default()]);
+    let meta = s
+        .state
+        .api
+        .blobs
+        .put(&s.env.a, "application/pdf", &pdf)
+        .await
+        .unwrap();
+    let mut tx = s.env.store.begin().await.unwrap();
+    let v = s.env.admin_viewer();
+    let mut prep = tx
+        .document_preps(s.env.a.id, &v, id)
+        .await
+        .unwrap()
+        .remove(0);
+    tx.insert_blob_meta(&meta).await.unwrap();
+    prep.working_blob_id = Some(meta.id);
+    assert!(
+        tx.set_document_prep(s.env.a.id, &v, id, &prep)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_ne!(
+        call(&s, &b, "/content", None).await.body["revision"],
+        c["revision"]
+    );
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{}}))
+        )
+        .await
+        .status,
+        409
+    );
+}
+async fn escaped_value() {
+    let (s, _, b, c) = setup(text()).await;
+    assert_eq!(
+        save(
+            &s,
+            &b,
+            c["fields"][0]["id"].as_str().unwrap(),
+            1,
+            &"\u{1}".repeat(4000)
+        )
+        .await
+        .status,
+        204
+    );
+}
+async fn duplicate_choices() {
+    let(s,id,b,c)=setup(json!({"radioGroupTabs":[{"documentId":"1","groupName":"g","radios":[{"pageNumber":"1","xPosition":"10","yPosition":"10","value":"same"},{"pageNumber":"1","xPosition":"40","yPosition":"10","value":"same"}]}],"listTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"80","listItems":[{"text":"A","value":"same"},{"text":"B","value":"same"}]}]})).await;
+    let mut v = json!({});
+    for f in c["fields"].as_array().unwrap() {
+        let option = |i: usize| {
+            if f["kind"] == "list" {
+                &f["options"][i]["value"]
+            } else {
+                &f["options"][i]
+            }
+        };
+        assert_ne!(option(0), option(1));
+        v[f["id"].as_str().unwrap()] = option(1).clone();
+    }
+    assert_eq!(
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":v}))
+        )
+        .await
+        .body["step"],
+        "done"
+    );
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    for opts in [
+        &tabs["radioGroupTabs"][0]["radios"],
+        &tabs["listTabs"][0]["listItems"],
+    ] {
+        assert_eq!(opts[1]["selected"], "true", "{tabs}");
+    }
+}
+async fn adoption_limit() {
+    let(s,_,b,c)=setup(json!({"signHereTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]})).await;
+    let mut ids = vec![];
+    for n in 1..=21 {
+        let a = upload(&s, &b, "signature", png(n)).await;
+        assert_eq!(a.status, 201);
+        if n == 1 {
+            let path = format!(
+                "/signing/api/sessions/{}/values/{}",
+                b.id,
+                c["fields"][0]["id"].as_str().unwrap()
+            );
+            assert_eq!(
+                s.page(
+                    Method::PUT,
+                    &path,
+                    Some(&b.cookie),
+                    Some(&json!({"seq":1,"value":{"adopted":a.body["id"]}}))
+                )
+                .await
+                .status,
+                204
+            );
+        }
+        ids.push(a.body["id"].as_str().unwrap().to_owned());
+        s.advance(time::Duration::seconds(1));
+    }
+    let grant = s.grant(&b).await;
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.adopted_signatures(&grant.at).await.unwrap();
+    assert_eq!(rows.len(), 20);
+    assert!(rows.iter().any(|a| a.id.to_string() == ids[0]));
+    assert!(!rows.iter().any(|a| a.id.to_string() == ids[1]));
+    let old = rows.iter().find(|a| a.id.to_string() == ids[2]).unwrap();
+    tx.rollback().await.unwrap();
+    let path = format!(
+        "/signing/api/sessions/{}/values/{}",
+        b.id,
+        c["fields"][0]["id"].as_str().unwrap()
+    );
+    let value = json!({"seq":2,"value":{"adopted":old.id}});
+    let request = s.page(Method::PUT, &path, Some(&b.cookie), Some(&value));
+    let r = s
+        .after_commit(2, request, async {
+            assert_eq!(upload(&s, &b, "signature", png(22)).await.status, 201);
+        })
+        .await;
+    assert_eq!(r.status, 422);
+    let mut tx = s.env.store.begin().await.unwrap();
+    assert!(
+        tx.get_blob_meta(s.env.a.id, old.blob)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+async fn invalid_fields() {
+    let (s, _, b, c) = setup(text()).await;
+    let id = c["fields"][0]["id"].as_str().unwrap();
+    for r in [
+        save(&s, &b, id, 1, "\0").await,
+        call(
+            &s,
+            &b,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{(id):false}})),
+        )
+        .await,
+    ] {
+        assert_eq!(r.status, 422);
+        assert_eq!(r.body, json!({"error":"invalid_value","fields":[id]}));
+    }
+}
+async fn foreign_cookie() {
+    let (s, _, b, c) = setup(text()).await;
+    s.sent(vec![signer(2, 1)]).await;
+    let mut other = s.enter("link", &s.invitation().await).await;
+    other.id = b.id.clone();
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    let image = upload(&s, &b, "signature", png(10)).await;
+    for r in [
+        save(&s, &other, field, 1, "value").await,
+        upload(&s, &other, "signature", png(12)).await,
+        call(
+            &s,
+            &other,
+            &format!("/signatures/{}", image.body["id"].as_str().unwrap()),
+            None,
+        )
+        .await,
+        call(
+            &s,
+            &other,
+            "/finish",
+            Some(json!({"revision":c["revision"],"values":{(field):"bad"}})),
+        )
+        .await,
+        call(&s, &other, "/decline", Some(json!({"reason":"bad"}))).await,
+        call(&s, &other, "/later", Some(json!({}))).await,
+    ] {
+        assert_eq!(r.status, 401, "{r:?}");
+    }
+    assert_eq!(s.look(&b).await.body["step"], "fields");
+}
+async fn tab_race() {
+    for first in [true, false] {
+        common::rest::apart(async {
+            let (s, id, b, c) = setup(text()).await;
+            let f = c["fields"][0]["id"].as_str().unwrap();
+            let req = call(
+                &s,
+                &b,
+                "/finish",
+                Some(json!({"revision":c["revision"],"values":{(f):"signed"}})),
+            );
+            let change = || async {
+                s.rest(
+                    Method::PUT,
+                    &format!("/envelopes/{id}/recipients/1/tabs"),
+                    &json!({"textTabs":[{"tabId":f,"value":"changed"}]}),
+                )
+                .await
+            };
+            if first {
+                assert_eq!(req.await.body["step"], "done");
+                let r = change().await;
+                assert!(r.to_string().contains("ENVELOPE_INVALID_STATUS"), "{r}");
+            } else {
+                let r = s
+                    .after_commit(2, req, async {
+                        let changed = change().await;
+                        assert!(
+                            changed.to_string().contains("ENVELOPE_INVALID_STATUS"),
+                            "{changed}"
+                        );
+                    })
+                    .await;
+                assert_eq!(r.body["step"], "done", "{r:?}");
+            }
+            assert!(s.recipients(id).await[0].signed_hash.is_some());
+        })
+        .await;
+    }
+}
+async fn omitted_save() {
+    let mut tabs = text();
+    tabs["textTabs"][0]["value"] = json!("");
+    let (s, _, b, c) = setup(tabs).await;
+    let id = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(save(&s, &b, id, 1, "draft").await.status, 204);
+    let body = json!({"revision":c["revision"],"values":{}});
+    assert_eq!(
+        call(&s, &b, "/finish", Some(body)).await.body,
+        json!({"error":"missing_values","fields":[id]})
+    );
+}
+async fn required_radio() {
+    let tabs = json!({"radioGroupTabs":[{"documentId":"1","groupName":"required","radios":[
+        {"pageNumber":"1","xPosition":"10","yPosition":"10","value":"a"},
+        {"pageNumber":"1","xPosition":"40","yPosition":"10","value":"b","required":"true"}
+    ]}]});
+    let (s, _, b, c) = setup(tabs).await;
+    let body = json!({"revision":c["revision"],"values":{}});
+    assert_eq!(
+        call(&s, &b, "/finish", Some(body)).await.body,
+        json!({"error":"missing_values","fields":[c["fields"][0]["id"]]})
+    );
 }

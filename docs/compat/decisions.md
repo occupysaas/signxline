@@ -2069,6 +2069,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 2026-12-25. The pinned MIT eSignature REST 2.1 schema used by
 `make api` gives no default for the flags below. These are signxline's
 choices when a sender omits a flag.
+A silent sender has not asked for a mandatory answer or a lock. Inferring
+either could prevent signing or prevent a correction. Preserve every explicit
+flag, including a lock or requirement on any member of a radio group.
+Signatures and initials are the acts of signing, so omitting them needs an
+explicit opt-out.
 
 - Signatures and initials are required unless the sender marks them optional.
 - Company, title, text, email, number, numerical, date, checkbox and list
@@ -2092,6 +2097,10 @@ choices when a sender omits a flag.
   The recipient who declines has `declined` tabs. Saving drafts and adopting
   an image leave the tabs `active`. A radio group has no status of its own.
   The server derives this property and ignores a caller's value.
+- When filling name tabs at finish, use the recipient's recorded name.
+  The full name retains middle names. First and last use the first and last
+  words because the parts cannot be inferred reliably. A one-word name has
+  an empty last name.
 
 ## D-0180: Field names in a request match in any case
 

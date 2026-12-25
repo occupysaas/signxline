@@ -21,9 +21,14 @@ pub(crate) fn fields_of(f: &Fresh, r: &RecipientRow, date: time::Date) -> ([u8; 
     docs.sort_by_key(|d| (d.order, d.document_id));
     let hashes = docs
         .iter()
-        .map(|d| (d.document_id, d.sha256))
+        .map(|d| {
+            (
+                d.document_id,
+                *f.working_hashes.get(&d.document_id).unwrap_or(&d.sha256),
+            )
+        })
         .collect::<Vec<_>>();
-    let placed = project(f, r, date, &hashes);
+    let placed = project(f, r, Some(date), &hashes);
     (
         fields::content_revision(&hashes, &placed),
         placed.into_iter().map(|p| p.field).collect(),
@@ -54,6 +59,7 @@ pub(crate) struct SaveBody {
 
 pub(crate) async fn save(
     State(state): State<Arc<SigningState>>,
+    headers: axum::http::HeaderMap,
     s: Signer,
     Path(path): Path<FieldPath>,
     body: Result<Json<SaveBody>, JsonRejection>,
@@ -64,10 +70,11 @@ pub(crate) async fn save(
     let Json(body) = body.map_err(|_| Error::InvalidValue)?;
     let now = state.api.oauth.clock.now();
     let (_, fields) = fields_of(&s.fresh, &s.recipient, now.date());
+    let invalid = || Error::InvalidFields(vec![path.field]);
     let field = fields
         .iter()
         .find(|f| f.id == path.field && !f.locked)
-        .ok_or(Error::InvalidValue)?;
+        .ok_or_else(invalid)?;
     if !(1..=9_007_199_254_740_991).contains(&body.seq) {
         return Err(Error::InvalidValue);
     }
@@ -76,8 +83,9 @@ pub(crate) async fn save(
         validate(
             &s.fresh,
             field,
-            &serde_json::from_value(v.clone()).map_err(|_| Error::InvalidValue)?,
-        )?;
+            &serde_json::from_value(v.clone()).map_err(|_| invalid())?,
+        )
+        .map_err(|_| invalid())?;
     }
     let grant = s.writer.signer().ok_or(Error::SessionOver)?;
     let mut tx = state.api.store.begin().await.map_err(fault)?;
@@ -92,6 +100,20 @@ pub(crate) async fn save(
         )
         .await
         .map_err(fault)?;
+    // A concurrent adoption may have evicted the picture between the
+    // initial read and put_signing_value taking the envelope lock.
+    if matches!(result, Save::Saved)
+        && let Some(image) = value.as_ref().and_then(|v| v.get("adopted"))
+        && !tx
+            .adopted_signatures(&grant.at)
+            .await
+            .map_err(fault)?
+            .iter()
+            .any(|a| json!(a.id) == *image)
+    {
+        tx.rollback().await.map_err(fault)?;
+        return Err(invalid());
+    }
     tx.commit().await.map_err(fault)?;
     match result {
         Save::Saved => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -100,6 +122,6 @@ pub(crate) async fn save(
             Json(json!({"error":"behind","seq":seq})),
         )
             .into_response()),
-        Save::Refused => Err(Error::SessionOver),
+        Save::Refused => crate::session::after_refusal(&state, s.writer, &headers).await,
     }
 }

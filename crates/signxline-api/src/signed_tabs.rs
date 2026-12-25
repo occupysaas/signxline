@@ -71,12 +71,20 @@ pub(crate) fn filled(
                 let at = if clear {
                     None
                 } else {
-                    place_of(row.props.list_items.iter().map(|i| &i.value), chosen)?
+                    Some(
+                        chosen
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|i| *i < row.props.list_items.len())
+                            .ok_or_else(|| fault("unknown list item"))?,
+                    )
                 };
                 for (i, item) in row.props.list_items.iter_mut().enumerate() {
                     item.selected = Some(i) == at;
                 }
-                row.value = chosen.clone();
+                row.value = at
+                    .map(|i| row.props.list_items[i].value.clone())
+                    .unwrap_or_default();
             }
             (TabType::Numerical, Value::Text(text)) => {
                 let numerical = row
@@ -106,8 +114,7 @@ pub(crate) fn filled(
     Ok(out)
 }
 
-/// The radios of `group`, `chosen` selected: of two with the same value, the
-/// first.
+/// The selected radio is identified by tab ID even if values repeat.
 fn radios(own: &[TabRow], group: &TabRow, chosen: Option<&str>) -> Result<Vec<TabRow>, ApiError> {
     let mut radios: Vec<TabRow> = own
         .iter()
@@ -115,26 +122,18 @@ fn radios(own: &[TabRow], group: &TabRow, chosen: Option<&str>) -> Result<Vec<Ta
         .cloned()
         .collect();
     let at = chosen
-        .map(|v| place_of(radios.iter().map(|r| &r.value), v))
-        .transpose()?
-        .flatten();
+        .map(|id| {
+            radios
+                .iter()
+                .position(|r| r.tab_id.to_string() == id)
+                .ok_or_else(|| fault("unknown radio"))
+        })
+        .transpose()?;
     for (i, radio) in radios.iter_mut().enumerate() {
         radio.original_value = Some(checked_text(radio.props.selected.unwrap_or(false)));
         radio.props.selected = Some(Some(i) == at);
     }
     Ok(radios)
-}
-
-/// Where `chosen` is among `offered`: nowhere for an empty text that isn't
-/// offered, which clears.
-fn place_of<'a>(
-    mut offered: impl Iterator<Item = &'a String>,
-    chosen: &str,
-) -> Result<Option<usize>, ApiError> {
-    match offered.position(|value| value == chosen) {
-        None if !chosen.is_empty() => Err(fault("a value that isn't offered")),
-        at => Ok(at),
-    }
 }
 
 fn amount(text: &str) -> Result<Option<signxline_core::tabs::numerical::Amount>, ApiError> {

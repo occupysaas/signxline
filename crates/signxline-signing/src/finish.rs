@@ -31,16 +31,16 @@ use uuid::Uuid;
 pub(crate) struct Final {
     revision: String,
     #[serde(deserialize_with = "unique_answers")]
-    values: BTreeMap<Uuid, Option<Value>>,
+    values: BTreeMap<Uuid, Option<serde_json::Value>>,
 }
 
 // A map collected by serde would silently overwrite an earlier answer.
 fn unique_answers<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<BTreeMap<Uuid, Option<Value>>, D::Error> {
+) -> Result<BTreeMap<Uuid, Option<serde_json::Value>>, D::Error> {
     struct AnswersVisitor;
     impl<'de> serde::de::Visitor<'de> for AnswersVisitor {
-        type Value = BTreeMap<Uuid, Option<Value>>;
+        type Value = BTreeMap<Uuid, Option<serde_json::Value>>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("one answer per field")
         }
@@ -86,20 +86,43 @@ fn answers(
     }
     let mut values = Answers::new();
     let mut images = BTreeMap::new();
+    let mut invalid = Vec::new();
+    let mut omitted = Vec::new();
     let mut pending = body.values.clone();
     for field in &fields {
         let id = field.id;
         let supplied = pending.remove(&id);
+        if supplied.is_none()
+            && !field.locked
+            && (f.signing_values.iter().any(|(key, _, _)| *key == id)
+                || match &field.initial {
+                    Some(Value::Text(t)) => {
+                        !t.is_empty()
+                            || matches!(
+                                field.kind,
+                                fields::FieldKind::RadioGroup | fields::FieldKind::List
+                            )
+                    }
+                    Some(Value::Checked(true) | Value::Adopted(_)) => true,
+                    _ => false,
+                })
+        {
+            omitted.push(id);
+        }
         let value = if field.locked {
-            if supplied.is_some_and(|v| v != field.initial) {
-                return Err(Error::InvalidValue.into());
-            }
             let Some(v) = field.initial.clone() else {
                 continue;
             };
             v
         } else if let Some(v) = supplied.flatten() {
-            validate(f, field, &v)?;
+            let Ok(v) = serde_json::from_value(v) else {
+                invalid.push(id);
+                continue;
+            };
+            if validate(f, field, &v).is_err() {
+                invalid.push(id);
+                continue;
+            }
             v
         } else {
             // The final map replaces the entire editable draft, including sender defaults.
@@ -115,10 +138,16 @@ fn answers(
         }
         values.insert(id, value);
     }
-    if !pending.is_empty() {
-        return Err(Error::InvalidValue.into());
+    invalid.extend(pending.into_keys());
+    if !invalid.is_empty() {
+        return Err(Error::InvalidFields(invalid).into());
     }
-    let missing = fields::missing(&fields, &values);
+    let mut missing = fields::missing(&fields, &values);
+    for id in omitted {
+        if !missing.contains(&id) {
+            missing.push(id);
+        }
+    }
     if !missing.is_empty() {
         return Err(Problem::Missing(missing));
     }

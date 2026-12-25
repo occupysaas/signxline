@@ -344,12 +344,36 @@ mod child {
     }
 
     #[test]
+    fn signature_limits() {
+        for (w, h, accepted) in [(1600, 600, true), (1601, 1, false), (1, 601, false)] {
+            let mut bytes = Vec::new();
+            png::Encoder::new(&mut bytes, w, h)
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![42; (w * h) as usize])
+                .unwrap();
+            let (_, out) = exchange(&[Call::Signature], &bytes);
+            assert_eq!(
+                matches!(out.replies.as_slice(), [Reply::Rewritten(_)]),
+                accepted
+            );
+            assert_eq!(out.error.is_none(), accepted);
+        }
+    }
+
+    #[test]
     fn page_text_round_trip() {
+        let words = pdf::Page::default().text(125., 720., 12., "world");
+        let (_, words) = exchange(&[Call::Text], &pdf::pdf(&[words.clone(), words.rotate(90)]));
+        let [Reply::Text(lines)] = words.replies.as_slice() else {
+            panic!()
+        };
+        assert_eq!(lines, &["Hello world", "Hello world"]);
         let (_, output) = exchange(&[Call::Text], &two_pages());
         let [Reply::Text(text)] = output.replies.as_slice() else {
             panic!()
         };
-        assert_eq!(text, &["Hello/sn1/", "Hello/sn1/"]);
+        assert_eq!(text, &["Hello\n/sn1/", "Hello\n/sn1/"]);
         assert!(!format!("{output:?}").contains("/sn1/"));
     }
 

@@ -24,14 +24,12 @@ use common::rest::{Rest, rest};
 use eml::Eml;
 use serde_json::{Value, json};
 use server::{Script, Server};
-use signxline::server::{router, serve, signing_state};
-use signxline::worker::handlers;
-use signxline::{ServeRole, telemetry};
+use signxline::server::{router, signing_state};
+use signxline::telemetry;
 use signxline_mail::{Mailer, SmtpMailer, SmtpOptions, Tls};
 use signxline_signing::deliver;
 use signxline_store::DELIVER_MAIL_KIND;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 const ORIGIN: &str = "http://localhost:8080";
@@ -75,6 +73,7 @@ async fn send(e: &Rest, code: &str, client_user: Option<&str>) -> String {
         "recipients": {"signers": [{
             "recipientId": "1", "name": NAME, "email": ADDRESS, "accessCode": code,
             "clientUserId": client_user,
+            "tabs":{"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]},
         }]},
     });
     let made = e.call(Method::POST, "/envelopes", envelope).await;
@@ -150,23 +149,26 @@ async fn the_way_in_logs_no_secret() {
 
     let (code, wrong) = ("Pear-71-Quince", "Plum-28-Medlar");
     send(&e, code, None).await;
-    let stop = CancellationToken::new();
-    let jobs = handlers(&e.app.config.api);
-    let run = serve(e.app.clone(), ServeRole::Worker, jobs, stop.clone());
-    let workers = tokio::spawn(run);
-    for _ in 0..400 {
-        if !plain.seen().mails.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    stop.cancel();
-    workers.await.unwrap().unwrap();
+    let state = signing_state(&e.app).unwrap();
+    let job = e
+        .app
+        .store
+        .claim_jobs("w", &[DELIVER_MAIL_KIND], 1, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .remove(0);
+    deliver::run(
+        &state,
+        &plain.mailer(Tls::None),
+        &job,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
     let mut mails = plain.seen().mails;
     assert_eq!(mails.len(), 1);
 
     // By TLS: once with a certificate nobody vouches for, then taken.
-    let state = signing_state(&e.app).unwrap();
     for tls in [Tls::Implicit, Tls::StartTls] {
         send(&e, code, None).await;
         let server = Server::start(Script::new(tls)).await;
@@ -185,6 +187,12 @@ async fn the_way_in_logs_no_secret() {
     let tokens: Vec<_> = mails.iter().map(|mail| link_token(mail)).collect();
 
     let http = router(e.app.clone(), &render_setup());
+    e.call(
+        Method::PUT,
+        "/consumer_disclosure/en",
+        json!({"enableEsign":"false"}),
+    )
+    .await;
     let view = view(&e, code).await;
     let sessions = "/signing/api/sessions";
     let mut secrets = Vec::new();
@@ -205,6 +213,64 @@ async fn the_way_in_logs_no_secret() {
         }
         let (_, _, state) = page(&http, Method::GET, &own, &cookie, Value::Null).await;
         assert_eq!(state["envelope"]["subject"], SUBJECT);
+        let go = page(
+            &http,
+            Method::POST,
+            &format!("{own}/continue"),
+            &cookie,
+            json!({}),
+        )
+        .await;
+        assert_eq!(go.2["step"], "fields");
+        let (_, _, content) = page(
+            &http,
+            Method::GET,
+            &format!("{own}/content"),
+            &cookie,
+            Value::Null,
+        )
+        .await;
+        let field = content["fields"][0]["id"].as_str().unwrap();
+        let saved = page(
+            &http,
+            Method::PUT,
+            &format!("{own}/values/{field}"),
+            &cookie,
+            json!({"seq":1,"value":"private-field-498"}),
+        )
+        .await;
+        assert_eq!(saved.0, StatusCode::NO_CONTENT);
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 1, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[99])
+            .unwrap();
+        secrets.push(STANDARD.encode(&bytes));
+        let req = Request::post(format!(
+            "{own}/signatures/signature?method=typed&font=private-font-516"
+        ))
+        .header(header::HOST, "localhost:8080")
+        .header(header::ORIGIN, ORIGIN)
+        .header("x-signxline-signing", "1")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(bytes))
+        .unwrap();
+        let res = http.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        secrets.push(body["id"].as_str().unwrap().to_owned());
+        let declined = page(
+            &http,
+            Method::POST,
+            &format!("{own}/decline"),
+            &cookie,
+            json!({"reason":"private-reason-259"}),
+        )
+        .await;
+        assert_eq!(declined.2["step"], "declined");
         secrets.push(cookie.split_once('=').unwrap().1.to_owned());
     }
 
@@ -215,6 +281,9 @@ async fn the_way_in_logs_no_secret() {
     let other = LINES.0.lock().unwrap().clone();
     assert!(other.contains("rustls"), "rustls writes to the log crate");
     let mut hidden = vec![
+        ("a reason", "private-reason-259".to_owned()),
+        ("a value", "private-field-498".to_owned()),
+        ("a signature font", "private-font-516".to_owned()),
         ("the code", code.to_owned()),
         ("the code in lower case", code.to_lowercase()),
         ("the wrong code", wrong.to_owned()),
@@ -227,7 +296,11 @@ async fn the_way_in_logs_no_secret() {
         ("what else the view's request says", SAID.to_owned()),
     ];
     hidden.extend(tokens.into_iter().map(|token| ("a link's token", token)));
-    hidden.extend(secrets.into_iter().map(|secret| ("a cookie", secret)));
+    hidden.extend(
+        secrets
+            .into_iter()
+            .map(|secret| ("a session or signature secret", secret)),
+    );
     for (what, value) in hidden {
         assert!(!value.is_empty());
         assert!(!log.contains(&value), "{what} is in the log");
