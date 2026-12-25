@@ -5,6 +5,7 @@
 use hayro_syntax::content::Instruction;
 use hayro_syntax::object as syntax;
 
+use crate::colors::Spaces;
 use crate::rewrite::{is_default_space, require};
 use crate::{PdfError, inline};
 
@@ -73,15 +74,18 @@ pub(crate) struct Tokens<'a> {
     operands: usize,
     /// An operator that isn't in the standard, and shows where the content ends.
     end: &'static [u8],
+    /// Where two streams are joined, in order.
+    gaps: &'a [usize],
 }
 
 impl<'a> Tokens<'a> {
-    pub(crate) fn new(content: &'a [u8], end: &'static [u8]) -> Self {
+    pub(crate) fn new(content: &'a [u8], end: &'static [u8], gaps: &'a [usize]) -> Self {
         Tokens {
             content,
             at: 0,
             operands: 0,
             end,
+            gaps,
         }
     }
 
@@ -111,6 +115,7 @@ impl<'a> Tokens<'a> {
     pub(crate) fn skip_image(
         &mut self,
         image: &syntax::Stream<'_>,
+        spaces: Option<&mut Spaces<'_>>,
         left: &mut usize,
     ) -> Result<(), PdfError> {
         require(self.next_word()? == Some(b"ID"))?;
@@ -128,6 +133,7 @@ impl<'a> Tokens<'a> {
             operands,
             has_two,
             &data,
+            spaces,
             left,
         )?)
     }
@@ -148,6 +154,7 @@ impl<'a> Tokens<'a> {
                 _ if is_white_space(byte) => continue,
                 b'%' => {
                     self.skip_while(|byte| !matches!(byte, b'\r' | b'\n'));
+                    require(!self.hides_content(start))?;
                     continue;
                 }
                 b'(' => self.skip_string()?,
@@ -186,6 +193,21 @@ impl<'a> Tokens<'a> {
         Ok(None)
     }
 
+    /// Whether the comment that began at `start` goes on into another stream, with more than
+    /// comments. A viewer that joins streams with a line break finds operators there.
+    fn hides_content(&self, start: usize) -> bool {
+        let first = self.gaps.partition_point(|gap| *gap < start);
+        let gaps = self.gaps[first..].iter().take_while(|gap| **gap < self.at);
+        let mut parts = gaps.enumerate().map(|(at, gap)| {
+            let next = self.gaps.get(first + at + 1).copied().unwrap_or(self.at);
+            &self.content[gap + 1..next.min(self.at)]
+        });
+        parts.any(|part| {
+            let mut bytes = part.iter().filter(|byte| !is_white_space(**byte));
+            bytes.next().is_some_and(|byte| *byte != b'%')
+        })
+    }
+
     fn skip_while(&mut self, is_part: impl Fn(u8) -> bool) {
         while self.peek().is_some_and(&is_part) {
             self.at += 1;
@@ -210,7 +232,7 @@ impl<'a> Tokens<'a> {
 
 /// How many operands there are where no operator may be.
 pub(crate) fn count_operands(content: &[u8]) -> Result<usize, PdfError> {
-    let mut tokens = Tokens::new(content, b"");
+    let mut tokens = Tokens::new(content, b"", &[]);
     require(tokens.is_at_end()?)?;
     Ok(tokens.operands)
 }

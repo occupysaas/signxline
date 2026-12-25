@@ -24,6 +24,7 @@ use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
 use sha2::{Digest, Sha256};
 
 use crate::active::{Kind, LINK_ACTION, Rules};
+use crate::colors::{Spaces, device};
 use crate::document::{Document, has_name};
 use crate::filters::spend;
 use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
@@ -1230,7 +1231,8 @@ pub(crate) struct Layer {
     /// What was found for a list of streams, and how much content it has. Pages can share it.
     /// It is counted once, but charged for each page, since hayro reads it for each when the
     /// written file is checked.
-    wrappers: HashMap<Vec<ObjectId>, (Wrapper, usize)>,
+    /// The names of colour spaces belong to the page, so its list of them is a part of the key.
+    wrappers: HashMap<(Vec<ObjectId>, *const u8), (Wrapper, usize)>,
 }
 
 impl Layer {
@@ -1302,23 +1304,26 @@ impl Layer {
         page: &Page<'_>,
     ) -> Result<(), PdfError> {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
-        self.read(file, pdf, &streams).map(|_| ())
+        self.read(file, pdf, page, streams).map(|_| ())
     }
 
     fn read(
         &mut self,
         file: &lopdf::Document,
         pdf: &Pdf,
-        streams: &[ObjectId],
+        page: &Page<'_>,
+        streams: Vec<ObjectId>,
     ) -> Result<Wrapper, PdfError> {
-        if let Some((wrapper, size)) = self.wrappers.get(streams) {
+        let named = &page.resources().color_spaces;
+        let key = (streams, named.data().as_ptr());
+        if let Some((wrapper, size)) = self.wrappers.get(&key) {
             spend(&mut self.content, *size)?;
             return Ok(*wrapper);
         }
         let before = self.content;
-        let wrapper = wrapper_for(file, pdf.xref(), streams, &mut self.content)?;
+        let wrapper = wrapper_for(file, pdf.xref(), &key.0, named, &mut self.content)?;
         let found = (wrapper, before - self.content);
-        self.wrappers.insert(streams.to_vec(), found);
+        self.wrappers.insert(key, found);
         Ok(wrapper)
     }
 
@@ -1337,7 +1342,7 @@ impl Layer {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
         let without_streams = self.operators.checked_sub(streams.len());
         self.operators = without_streams.ok_or(PdfError::TooComplex)?;
-        let wrapper = self.read(file, pdf, &streams)?;
+        let wrapper = self.read(file, pdf, page, streams.clone())?;
         let leaves_nothing = wrapper.before == 1 && wrapper.marks == 0;
         require(leaves == Leaves::Anything || leaves_nothing)?;
         let without_wrapper = self.operators.checked_sub(wrapper.operators());
@@ -1401,6 +1406,7 @@ fn wrapper_for(
     file: &lopdf::Document,
     xref: &XRef,
     streams: &[ObjectId],
+    named: &Dict<'_>,
     content_left: &mut usize,
 ) -> Result<Wrapper, PdfError> {
     let mut decoded: HashMap<ObjectId, Vec<u8>> = HashMap::new();
@@ -1429,7 +1435,8 @@ fn wrapper_for(
         content.push(b' ');
     }
     drop(decoded);
-    Wrapper::new(content, &gaps, content_left)
+    let mut spaces = Spaces::new(file, xref, named.clone());
+    Wrapper::new(content, &gaps, Some(&mut spaces), content_left)
 }
 
 /// What is written around the content of a page, so that what is drawn after it starts with
@@ -1458,14 +1465,19 @@ struct Wrapper {
 /// Whether content that other content draws ends as it began. Viewers don't agree on what
 /// happens if it takes back a state that its user saved, or leaves something open. An error
 /// if hayro doesn't get to its end. Decoding its images counts towards what is `left`.
-pub(crate) fn ends_as_it_began(content: Vec<u8>, left: &mut usize) -> Result<bool, PdfError> {
+/// It can't have inline images if resources rename the colour spaces of the device.
+pub(crate) fn ends_as_it_began(
+    content: Vec<u8>,
+    renames_device: bool,
+    left: &mut usize,
+) -> Result<bool, PdfError> {
     const MARKS: [&[u8]; 3] = [b"BMC", b"BDC", b"EMC"];
     let has_marks = content.windows(3).any(|word| MARKS.contains(&word));
-    let end = Wrapper::new(content, &[], left)?;
+    let end = Wrapper::new(content, &[], None, left)?;
     // Ghostscript takes the data of an inline image for operators where its user hides it or
     // makes it too large. Then a part of the data, or of a text after it, could begin a layer.
     // It takes back everything else itself.
-    if end.has_images && has_marks {
+    if end.has_images && (has_marks || renames_device) {
         return Ok(false);
     }
     // States that it saves and leaves end with it.
@@ -1507,15 +1519,22 @@ impl Wrapper {
     /// the `gaps`, as hayro does it. Other viewers use a line break. That ends a
     /// comment, so they can see other operators. No wrapper is right for both
     /// then.
-    fn new(mut content: Vec<u8>, gaps: &[usize], left: &mut usize) -> Result<Wrapper, PdfError> {
+    ///
+    /// `spaces` are the colour spaces of the page. For other content they aren't known.
+    fn new(
+        mut content: Vec<u8>,
+        gaps: &[usize],
+        mut spaces: Option<&mut Spaces<'_>>,
+        left: &mut usize,
+    ) -> Result<Wrapper, PdfError> {
         content.push(b'\n');
         content.extend_from_slice(Wrapper::MARK);
-        let wrapper = Wrapper::count(&content, left)?;
+        let wrapper = Wrapper::count(&content, gaps, spaces.as_deref_mut(), left)?;
         if gaps.len() > 1 {
             for gap in gaps {
                 content[*gap] = b'\n';
             }
-            require(Wrapper::count(&content, left)? == wrapper)?;
+            require(Wrapper::count(&content, gaps, spaces, left)? == wrapper)?;
         }
         Ok(wrapper)
     }
@@ -1524,7 +1543,12 @@ impl Wrapper {
     /// that shows the page, it goes on after damage, where lopdf's stops
     /// without an error, and it finds the end of compressed inline images the
     /// same way. It also stops without an error, but only when it is lost.
-    fn count(content: &[u8], left: &mut usize) -> Result<Wrapper, PdfError> {
+    fn count(
+        content: &[u8],
+        gaps: &[usize],
+        mut spaces: Option<&mut Spaces<'_>>,
+        left: &mut usize,
+    ) -> Result<Wrapper, PdfError> {
         // The depth is counted from the lowest point so far, which is `below`
         // the start.
         let (mut below, mut depth) = (0, 0);
@@ -1533,14 +1557,16 @@ impl Wrapper {
         // How many marks were open where the outermost layer began.
         let mut layer = None;
         let mut frames = Frames::default();
+        let mut colors = Colors::default();
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
         // Other viewers have to find the same operators.
-        let mut tokens = Tokens::new(content, Wrapper::MARK);
+        let mut tokens = Tokens::new(content, Wrapper::MARK, gaps);
         while let Some(instruction) = operators.next() {
             let operator: &[u8] = instruction.operator;
             tokens.expect(&instruction)?;
             at_end = operator == Wrapper::MARK;
+            require(colors.follow(depth, &instruction))?;
             match operator {
                 // Without an `EI`, hayro gives no image and goes on inside its
                 // data. Other viewers can take the rest of the page as data, and
@@ -1554,16 +1580,18 @@ impl Wrapper {
                     // the image is too large for its numbers.
                     require(layer.is_none() && frames.is_drawable())?;
                     has_images = true;
-                    tokens.skip_image(image, left)?;
+                    tokens.skip_image(image, spaces.as_deref_mut(), left)?;
                 }
                 b"q" => depth += 1,
                 b"Q" => {
                     if depth == 0 {
                         below += 1;
                         frames = Frames::default();
+                        colors = Colors::default();
                     } else {
                         depth -= 1;
-                        frames.restore(depth);
+                        frames.0.restore(depth);
+                        colors.0.restore(depth);
                     }
                 }
                 b"cm" => frames.concat(depth, &instruction),
@@ -1617,22 +1645,84 @@ impl Wrapper {
     }
 }
 
-/// The matrices of content, for the depths of `q` where it changes them.
-#[derive(Default)]
-struct Frames(Vec<(usize, Affine)>);
+/// A part of the graphics state, for the depths of `q` where the content changes it.
+struct Saved<T>(Vec<(u32, T)>);
 
-impl Frames {
-    fn last(&self) -> Affine {
-        self.0
-            .last()
-            .map_or(Affine::IDENTITY, |(_, matrix)| *matrix)
+impl<T: Copy + PartialEq> Saved<T> {
+    /// `None` is what the content started with.
+    fn last(&self) -> Option<T> {
+        self.0.last().map(|(_, state)| *state)
+    }
+
+    fn set(&mut self, depth: usize, state: T) {
+        // The limit for content is far below it.
+        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+        match self.0.last_mut() {
+            Some((_, last)) if *last == state => {}
+            Some((changed, last)) if *changed == depth => *last = state,
+            _ => self.0.push((depth, state)),
+        }
     }
 
     /// `depth` is what is left after a `Q`.
     fn restore(&mut self, depth: usize) {
-        while self.0.last().is_some_and(|(changed, _)| *changed > depth) {
+        while matches!(self.0.last(), Some((changed, _)) if *changed as usize > depth) {
             self.0.pop();
         }
+    }
+}
+
+/// How many parts the colours for areas and for lines have, or 0 if that isn't known. It is
+/// known after an operator that sets a colour space of the device.
+struct Colors(Saved<[u8; 2]>);
+
+impl Default for Colors {
+    fn default() -> Self {
+        Colors(Saved(Vec::new()))
+    }
+}
+
+impl Colors {
+    /// Whether an operator sets a colour with as many parts as it has.
+    fn follow(&mut self, depth: usize, found: &Instruction<'_, '_>) -> bool {
+        let operator: &[u8] = found.operator;
+        let mut colors = self.0.last().unwrap_or_default();
+        let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
+        *color = match operator {
+            b"g" | b"G" => 1,
+            b"rg" | b"RG" => 3,
+            b"k" | b"K" => 4,
+            b"cs" | b"CS" => match found.operands().last() {
+                Some(syntax::Object::Name(name)) => {
+                    device(name).map_or(0, |parts| u8::try_from(parts).unwrap_or(0))
+                }
+                _ => 0,
+            },
+            b"sc" | b"scn" | b"SC" | b"SCN" => {
+                let is_number = |part| matches!(part, &syntax::Object::Number(_));
+                return *color == 0
+                    || (found.operands().count() == usize::from(*color)
+                        && found.operands().all(is_number));
+            }
+            _ => return true,
+        };
+        self.0.set(depth, colors);
+        true
+    }
+}
+
+/// The matrices of content.
+struct Frames(Saved<Affine>);
+
+impl Default for Frames {
+    fn default() -> Self {
+        Frames(Saved(Vec::new()))
+    }
+}
+
+impl Frames {
+    fn last(&self) -> Affine {
+        self.0.last().unwrap_or(Affine::IDENTITY)
     }
 
     /// Six numbers, or more before them, come with a `cm`.
@@ -1644,11 +1734,7 @@ impl Frames {
                 *part = number.as_f64();
             }
         }
-        let matrix = self.last() * Affine::new(parts);
-        match self.0.last_mut() {
-            Some((changed, last)) if *changed == depth => *last = matrix,
-            _ => self.0.push((depth, matrix)),
-        }
+        self.0.set(depth, self.last() * Affine::new(parts));
     }
 
     /// Whether a place in the unit square, where images are drawn, is so far away that a
@@ -2213,7 +2299,7 @@ mod tests {
     }
 
     fn wrapper(content: &[u8]) -> Result<Wrapper, PdfError> {
-        Wrapper::new(content.to_vec(), &[], &mut MAX_CONTENT.clone())
+        Wrapper::new(content.to_vec(), &[], None, &mut MAX_CONTENT.clone())
     }
 
     #[test]
@@ -2276,9 +2362,9 @@ mod tests {
         let start = b"BI /W 1000 /H 100 /BPC 8 /CS /G /F /Fl ID ";
         let content = [&start[..], &data, b" EI"].concat();
         let mut left = 200_000;
-        assert!(Wrapper::new(content.clone(), &[], &mut left).is_ok());
+        assert!(Wrapper::new(content.clone(), &[], None, &mut left).is_ok());
         assert!((90_000..=100_000).contains(&left));
-        let result = Wrapper::new(content, &[], &mut left);
+        let result = Wrapper::new(content, &[], None, &mut left);
         assert_eq!(result, Err(PdfError::TooComplex));
     }
 
@@ -2287,13 +2373,20 @@ mod tests {
         let join = |first: &str, second: &str| {
             let gaps = [first.len(), first.len() + 1 + second.len()];
             let content = format!("{first} {second} ").into_bytes();
-            Wrapper::new(content, &gaps, &mut MAX_CONTENT.clone())
+            Wrapper::new(content, &gaps, None, &mut MAX_CONTENT.clone())
         };
         assert!(join("q 0 g", "Q 1 g").is_ok());
-        // The comment hides nothing that counts.
-        assert!(join("q 0 g % a", "1 g\nQ").is_ok());
+        assert!(join("q 0 g % a", "\n1 g Q").is_ok());
         let refused = Err(PdfError::CannotRewrite);
+        assert_eq!(join("q 0 g % a", "1 g\nQ"), refused);
         assert_eq!(join("q 0 g % a", "Q 1 g"), refused);
+    }
+
+    /// It goes back to a state that the content doesn't know.
+    #[test]
+    fn colours_of_an_outer_state_are_not_known() {
+        assert!(wrapper(b"1 g Q 1 0 0 sc").is_ok());
+        assert!(wrapper(b"1 g q Q 1 0 0 sc").is_err());
     }
 
     /// Ghostscript passes over an image that is hidden or too large, and takes its data for

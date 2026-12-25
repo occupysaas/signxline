@@ -14,6 +14,7 @@ use hayro_syntax::xref::XRef;
 use lopdf::{Dictionary, Object, ObjectId};
 
 use crate::PdfError;
+use crate::colors::inline_device;
 use crate::filters::{Filter, spend};
 use crate::rewrite::{ends_as_it_began, hayro_id, is_default_space, paints, require};
 
@@ -97,6 +98,8 @@ impl Use {
             (Use::Form, b"Fields") => Use::Annotation,
             (Use::Form | Use::Annotation, b"DR") => Use::Resources,
             (Use::Form, b"XFA" | b"CO") => NOTHING,
+            // The icons of a button.
+            (Use::Annotation, b"MK") => Use::Objects,
             (Use::Annotation, b"AP") => Use::Looks,
             (Use::Looks, _) => Use::Look,
             (Use::Look, _) => Use::Content,
@@ -213,7 +216,12 @@ impl Nested {
 /// Checks all content of a file that other content could draw, each stream once. Nothing may
 /// be added to the file before.
 pub(crate) fn check(file: &lopdf::Document, xref: &XRef) -> Result<Nested, PdfError> {
-    require(!file.objects.values().any(names_default_space))?;
+    let any = |is_it: &dyn Fn(&Object) -> bool| {
+        let mut objects = file.objects.values();
+        objects.any(|object| has(object, &is_it))
+    };
+    require(!any(&is_default_name))?;
+    let renames_device = any(&|object| renames_device(file, object));
     let mut left = MAX_NESTED;
     let mut nested = Nested {
         paints: HashMap::new(),
@@ -225,24 +233,40 @@ pub(crate) fn check(file: &lopdf::Document, xref: &XRef) -> Result<Nested, PdfEr
             continue;
         };
         nested.paints.insert(id, paints(&content));
-        require(ends_as_it_began(content, &mut left)?)?;
+        require(ends_as_it_began(content, renames_device, &mut left)?)?;
     }
     Ok(nested)
 }
 
-/// Whether an image, a list of colours or anything else has the name of a colour space that
-/// `flatten` removes. Viewers don't agree on what they show then.
-fn names_default_space(object: &Object) -> bool {
-    match object {
-        Object::Name(name) => is_default_space(name),
-        Object::Array(items) => items.iter().any(names_default_space),
-        Object::Dictionary(dict) => dict.iter().any(|(_, value)| names_default_space(value)),
-        Object::Stream(stream) => stream
-            .dict
-            .iter()
-            .any(|(_, value)| names_default_space(value)),
-        _ => false,
-    }
+/// Whether an object or anything that is written inside it is what is looked for.
+fn has(object: &Object, is_it: &impl Fn(&Object) -> bool) -> bool {
+    let in_dict = |dict: &Dictionary| dict.iter().any(|(_, value)| has(value, is_it));
+    is_it(object)
+        || match object {
+            Object::Array(items) => items.iter().any(|item| has(item, is_it)),
+            Object::Dictionary(dict) => in_dict(dict),
+            Object::Stream(stream) => in_dict(&stream.dict),
+            _ => false,
+        }
+}
+
+/// Whether it is the name of a colour space that `flatten` removes. Viewers don't agree on what
+/// they show if an image, a list of colours or anything else has it.
+fn is_default_name(object: &Object) -> bool {
+    matches!(object, Object::Name(name) if is_default_space(name))
+}
+
+/// Whether resources have another colour space under a name of one of the device. Some viewers
+/// take that for an inline image, so it can have more data for them.
+fn renames_device(file: &lopdf::Document, object: &Object) -> bool {
+    let dict = match object {
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &stream.dict,
+        _ => return false,
+    };
+    let spaces = dict.get_deref(b"ColorSpace", file);
+    let spaces = spaces.and_then(Object::as_dict);
+    spaces.is_ok_and(|spaces| spaces.iter().any(|(name, _)| inline_device(name).is_some()))
 }
 
 /// Finds the streams. An object that is used in several ways is looked at for each.
@@ -324,6 +348,10 @@ pub(crate) fn decode(
     };
     let mut data = read.raw_data().into_owned();
     spend(left, data.len())?;
+    // Nothing comes out of nothing, also without the end that a filter needs.
+    if data.is_empty() {
+        return Ok(Some(data));
+    }
     // This is what is written.
     let is_same = |object: &Object| matches!(object, Object::Stream(own) if own.content == data);
     if !file.get_object(id).is_ok_and(is_same) {

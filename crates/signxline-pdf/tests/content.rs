@@ -252,6 +252,7 @@ fn entries_of_inline_images_are_there_once() {
     for (entries, expected) in [
         ("/F /AHx", Ok(())),
         ("/F [/AHx] /DP [null]", Ok(())),
+        ("/F [/AHx] /DP <<>>", REFUSED),
         ("/F /AHx /Filter /AHx", REFUSED),
         ("/F /AHx /DP null /DecodeParms null", REFUSED),
         ("/F /AHx /DP <</Predictor 1 /Predictor 1>>", REFUSED),
@@ -484,7 +485,8 @@ fn encoded_content_has_an_end() {
         both(filter, [&data[..], b"\n"].concat(), &Ok(()), "line break");
         // Without the checksum it is whole for all viewers.
         let sum = if filter == "FlateDecode" { 4 } else { 0 };
-        for end in 0..data.len() - sum {
+        // Without any data it is empty.
+        for end in 1..data.len() - sum {
             both(filter, data[..end].into(), &REFUSED, &format!("{end}"));
         }
         for end in data.len() - sum..data.len() {
@@ -646,6 +648,388 @@ fn inline_images_in_hexadecimal_have_an_end() {
     ] {
         assert_content(&inline(entries, b"00>"), &REFUSED);
     }
+}
+
+/// Ghostscript passes over an image with an entry of the wrong type, or with one that it
+/// knows from other images, and takes its data for operators.
+#[test]
+fn entries_of_inline_images_have_their_types() {
+    let fax = "/W 8 /H 2 /IM true /F /CCF /DP <</K -1 /Columns 8";
+    let row = [0xc0, 0x04, 0x00, 0x40];
+    for (entries, data, expected) in [
+        (
+            format!("{GRAY} /Intent /Perceptual /L 1"),
+            &b"a"[..],
+            Ok(()),
+        ),
+        (format!("{GRAY} /Interpolate true"), b"a", Ok(())),
+        (format!("{GRAY} /I 1"), b"a", REFUSED),
+        (format!("{GRAY} /Interpolate null"), b"a", REFUSED),
+        (format!("{GRAY} /Intent true"), b"a", REFUSED),
+        (format!("{GRAY} /Intent (a)"), b"a", REFUSED),
+        (format!("{GRAY} /L 1.5"), b"a", REFUSED),
+        (format!("{GRAY} /L /A"), b"a", REFUSED),
+        (format!("{GRAY} /D null"), b"a", REFUSED),
+        (format!("{GRAY} /D 1"), b"a", REFUSED),
+        (format!("{GRAY} /F null"), b"a", REFUSED),
+        (format!("{GRAY} /F 1"), b"a", REFUSED),
+        (format!("{GRAY} /DP 1"), b"a", REFUSED),
+        (format!("{GRAY} /IM null"), b"a", REFUSED),
+        (format!("{GRAY} /IM 0"), b"a", REFUSED),
+        ("/W 1.5 /H 1 /BPC 8 /CS /G".to_owned(), b"a", REFUSED),
+        ("/W 1 /H 1.5 /BPC 8 /CS /G".to_owned(), b"a", REFUSED),
+        ("/W 1 /H 1 /BPC 8.4 /CS /G".to_owned(), b"a", REFUSED),
+        ("/W 1 /H 1 /BPC 8 /CS (G)".to_owned(), b"a", REFUSED),
+        ("/W 1 /H 1 /BPC 8 /CS null".to_owned(), b"a", REFUSED),
+        ("/W 8 /H 1 /IM true /BPC 1.5".to_owned(), b"a", REFUSED),
+        // Not entries of an inline image.
+        (format!("{GRAY} /OC /A"), b"a", REFUSED),
+        (format!("{GRAY} /SMaskInData 0"), b"a", REFUSED),
+        (format!("{GRAY} /StructParent 0"), b"a", REFUSED),
+        (format!("{GRAY} /Unknown 0"), b"a", REFUSED),
+        (format!("{fax} /BlackIs1 true>>"), &row, Ok(())),
+        (format!("{fax} /BlackIs1 1>>"), &row, REFUSED),
+        (format!("{fax} /EndOfLine null>>"), &row, REFUSED),
+        (format!("{fax} /EndOfBlock 0>>"), &row, REFUSED),
+        (format!("{fax} /EncodedByteAlign 0>>"), &row, REFUSED),
+        (fax.replace("-1", "-1.5") + ">>", &row, REFUSED),
+        (fax.replace("-1", "null") + ">>", &row, REFUSED),
+        (
+            fax.replace("/Columns 8", "/Columns 8.5") + ">>",
+            &row,
+            REFUSED,
+        ),
+    ] {
+        assert_content(&inline(&entries, data), &expected);
+    }
+    for (params, expected) in [
+        ("/Predictor 1", Ok(())),
+        ("/Predictor null", REFUSED),
+        ("/Predictor 1.5", REFUSED),
+        ("/EarlyChange null", REFUSED),
+        ("/Colors 1.5", REFUSED),
+        ("/BitsPerComponent null", REFUSED),
+        ("/Columns null", REFUSED),
+    ] {
+        let entries = format!("{GRAY} /F /Fl /DP <<{params}>>");
+        assert_content(&inline(&entries, &zlib(b"a")), &expected);
+    }
+}
+
+/// Some viewers look for an `EI` that stands alone.
+#[test]
+fn inline_images_have_white_space_before_the_end() {
+    let filters: [(&str, Vec<u8>); 6] = [
+        ("", b"a".into()),
+        ("", b" ".into()),
+        ("/F /Fl", zlib(b"a")),
+        ("/F /RL", run_length(b"a")),
+        ("/F /AHx", b"61>".into()),
+        ("/F /LZW", lzw(b"a")),
+    ];
+    for (filter, data) in filters {
+        for (space, expected) in [("", REFUSED), (" ", Ok(())), ("\n", Ok(()))] {
+            let entries = format!("BI {GRAY} {filter} ID ");
+            let end = format!("{space}EI 0 0 9 9 re f");
+            let content = [entries.as_bytes(), &data, end.as_bytes()].concat();
+            assert_content(&content, &expected);
+        }
+    }
+}
+
+/// `/Rows` of the parameters, and the height of the image. Without either, a fax could be
+/// any number of rows.
+#[test]
+fn rows_of_a_fax_are_known() {
+    let data = [0xc0, 0x04, 0x00, 0x40];
+    for (columns, rows, expected) in [
+        ("8", "", Ok(())),
+        ("8", "/Rows 0", REFUSED),
+        ("8", "/Rows 2", Ok(())),
+        ("8", "/Rows 3", REFUSED),
+        ("8", "/Rows null", REFUSED),
+        ("8", "/Rows -1", REFUSED),
+        ("0", "", REFUSED),
+    ] {
+        let params = format!("/K -1 /Columns {columns} {rows}");
+        let entries = format!("/W 8 /H 2 /IM true /F /CCF /DP <<{params}>>");
+        assert_content(&inline(&entries, &data), &expected);
+    }
+}
+
+/// Some viewers join streams with a space, and others with a line break, which ends a
+/// comment.
+#[test]
+fn comments_end_with_their_stream() {
+    for (streams, expected) in [
+        (&["% a", "0 0 9 9 re f"][..], REFUSED),
+        (&["% a", "\n0 0 9 9 re f"], Ok(())),
+        (&["% a\n", "0 0 9 9 re f"], Ok(())),
+        (&["% a", "", " ", "0 0 9 9 re f"], REFUSED),
+        (&["% a", "% b", "\n0 0 9 9 re f"], Ok(())),
+        (&["% a", "% b", "0 0 9 9 re f"], REFUSED),
+        (&["0 0 9 9 re f", "% a"], Ok(())),
+        (&["(% a) Tj", "0 0 9 9 re f"], Ok(())),
+    ] {
+        let mut doc = one_page();
+        let ids = streams
+            .iter()
+            .map(|content| doc.add_object(plain(*content)));
+        let ids: Vec<Object> = ids.map(Object::from).collect();
+        page_mut(&mut doc, 1).set("Contents", ids);
+        assert_both(&doc, &expected, &format!("{streams:?}"));
+    }
+}
+
+/// A profile with nothing but its header.
+fn profile(space: &[u8; 4]) -> Vec<u8> {
+    let mut data = vec![0; 132];
+    data[3] = 132;
+    data[8] = 2;
+    data[12..16].copy_from_slice(b"mntr");
+    data[16..20].copy_from_slice(space);
+    data[20..24].copy_from_slice(b"XYZ ");
+    data[36..40].copy_from_slice(b"acsp");
+    data
+}
+
+/// Ghostscript writes small images so. Their size follows from the colour space.
+#[test]
+fn inline_images_with_a_colour_space_of_the_page() {
+    fn check(space: impl FnOnce(&mut lopdf::Document) -> Object, parts: usize, expected: bool) {
+        let mut doc = one_page();
+        let space = space(&mut doc);
+        let case = format!("{space:?}, {parts}");
+        let space = doc.add_object(space);
+        add_resource(&mut doc, 1, "ColorSpace", "R8", space);
+        let entries = "/W 1 /H 1 /BPC 8 /CS /R8";
+        set_content(&mut doc, 1, plain(inline(entries, &b"abcd"[..parts])));
+        let expected = if expected { Ok(()) } else { REFUSED };
+        assert_both(&doc, &expected, &case);
+        // Not in a form, which can have other resources.
+        let form = add_form(&mut doc, UPRIGHT, "");
+        let object = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+        let object = object.expect("the form");
+        object.set_content(inline(entries, &b"abcd"[..parts]));
+        add_resource(&mut doc, 1, "XObject", "X", form);
+        assert_both(&doc, &REFUSED, &format!("form: {case}"));
+    }
+    let icc = |entries: Dictionary, data: Vec<u8>| {
+        move |doc: &mut lopdf::Document| -> Object {
+            let stream = doc.add_object(Stream::new(entries, data));
+            vec!["ICCBased".into(), stream.into()].into()
+        }
+    };
+    let list = |items: Vec<Object>| move |_: &mut lopdf::Document| Object::from(items);
+    let white = || dictionary! { "WhitePoint" => vec![0.95.into(), 1.into(), 1.08.into()] };
+
+    for (name, parts) in [("DeviceGray", 1), ("DeviceRGB", 3), ("DeviceCMYK", 4)] {
+        check(|_| name.into(), parts, true);
+        check(list(vec![name.into()]), parts, true);
+        check(|_| name.into(), 2, false);
+    }
+    for (space, parts) in [(b"GRAY", 1), (b"RGB ", 3), (b"CMYK", 4)] {
+        let entries = || dictionary! { "N" => parts as i64 };
+        check(icc(entries(), profile(space)), parts, true);
+        check(icc(entries(), profile(space)), 2, false);
+        check(icc(entries(), profile(b"Lab ")), parts, false);
+        check(icc(entries(), b"no profile".into()), parts, false);
+        let mut short = profile(space)[..40].to_vec();
+        short[3] = 40;
+        check(icc(entries(), short), parts, false);
+        let mut missing_tag = profile(space);
+        missing_tag[131] = 1;
+        check(icc(entries(), missing_tag), parts, false);
+        check(icc(entries(), profile(space)[..131].into()), parts, false);
+        check(icc(dictionary! {}, profile(space)), parts, false);
+        let other = dictionary! { "N" => parts as i64, "Alternate" => "DeviceN" };
+        check(icc(other, profile(space)), parts, false);
+    }
+    let same = dictionary! { "N" => 3, "Alternate" => "DeviceRGB" };
+    check(icc(same, profile(b"RGB ")), 3, true);
+    let other = dictionary! { "N" => 3, "Alternate" => "DeviceGray" };
+    check(icc(other, profile(b"RGB ")), 3, false);
+    check(icc(dictionary! { "N" => 2 }, profile(b"RGB ")), 2, false);
+
+    check(list(vec!["CalGray".into(), white().into()]), 1, true);
+    check(list(vec!["CalRGB".into(), white().into()]), 3, true);
+    check(
+        list(vec!["CalGray".into(), dictionary! {}.into()]),
+        1,
+        false,
+    );
+    // Ghostscript can't use these.
+    let negative = Object::from(vec![(-1).into(), 0.into(), 0.into()]);
+    for (key, value) in [("Gamma", "A".into()), ("BlackPoint", negative)] {
+        let mut wrong = white();
+        wrong.set(key, value);
+        check(list(vec!["CalRGB".into(), wrong.into()]), 3, false);
+    }
+    let range = dictionary! { "N" => 3, "Range" => Object::Null };
+    check(icc(range, profile(b"RGB ")), 3, false);
+
+    let colors = |count: usize| Object::string_literal(vec![b'a'; count]);
+    let indexed = |base: Object, highest: Object, colors: Object| {
+        list(vec!["Indexed".into(), base, highest, colors])
+    };
+    check(indexed("DeviceRGB".into(), 1.into(), colors(6)), 1, true);
+    check(indexed("DeviceRGB".into(), 1.into(), colors(5)), 1, false);
+    check(
+        indexed("DeviceRGB".into(), 256.into(), colors(999)),
+        1,
+        false,
+    );
+    check(indexed("Pattern".into(), 1.into(), colors(6)), 1, false);
+    let from_stream = |doc: &mut lopdf::Document| -> Object {
+        let base = icc(dictionary! { "N" => 1 }, profile(b"GRAY"))(doc);
+        let colors = doc.add_object(compressed(vec![b'a'; 99]));
+        vec!["Indexed".into(), base, 98.into(), colors.into()].into()
+    };
+    check(from_stream, 1, true);
+
+    check(|_| "Pattern".into(), 1, false);
+    check(|_| Object::Null, 1, false);
+    check(
+        list(vec!["Separation".into(), "A".into(), "DeviceGray".into()]),
+        1,
+        false,
+    );
+}
+
+/// The page or a form has another colour space under the name of one of the device. Poppler
+/// reads as much data as that one needs, and so it loses what comes after the image.
+#[test]
+fn names_of_the_device_are_its_colour_spaces() {
+    for name in ["G", "DeviceGray"] {
+        let mut doc = one_page();
+        let space = doc.add_object(Object::from("DeviceRGB"));
+        add_resource(&mut doc, 1, "ColorSpace", name, space);
+        let entries = format!("/W 1 /H 1 /BPC 8 /CS /{name}");
+        set_content(&mut doc, 1, plain(inline(&entries, b"a")));
+        assert_both(&doc, &REFUSED, name);
+        for (content, expected) in [
+            (inline(&entries, b"a"), REFUSED),
+            (b"0 0 9 9 re f".to_vec(), Ok(())),
+        ] {
+            let mut doc = one_page();
+            let spaces = doc.add_object(dictionary! { name => "DeviceRGB" });
+            let form = add_form(&mut doc, UPRIGHT, "");
+            let object = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+            let object = object.expect("the form");
+            object.set_content(content);
+            let resources = dictionary! { "ColorSpace" => spaces };
+            object.dict.set("Resources", resources);
+            add_resource(&mut doc, 1, "XObject", "X", form);
+            assert_both(&doc, &expected, &format!("form, {name}"));
+        }
+    }
+}
+
+/// Viewers show different colours if there are more or fewer parts.
+#[test]
+fn colours_have_the_parts_of_their_space() {
+    for (content, expected) in [
+        ("/DeviceRGB cs 1 0 0 sc 1 0 0 scn", Ok(())),
+        ("/DeviceRGB cs 1 0 sc", REFUSED),
+        ("/DeviceRGB cs 1 0 0 0 sc", REFUSED),
+        ("/DeviceRGB cs /P scn", REFUSED),
+        ("/DeviceRGB CS 1 SC", REFUSED),
+        ("/DeviceCMYK CS 0 0 0 1 SCN", Ok(())),
+        // One for lines, and one for areas.
+        ("/DeviceRGB CS 1 sc", Ok(())),
+        ("1 g 1 0 sc", REFUSED),
+        ("0 0 0 rg q 1 g 1 sc Q 1 0 0 sc", Ok(())),
+        ("0 0 0 rg q 1 g Q 1 sc", REFUSED),
+        // Of these the parts aren't known.
+        ("1 0 0 sc", Ok(())),
+        ("/Own cs 1 0 sc", Ok(())),
+        ("/Pattern cs 1 0 /P scn", Ok(())),
+    ] {
+        assert_content(content.as_bytes(), &expected);
+    }
+}
+
+/// Ways to write that nothing has to be done for the only filter, and to write nothing.
+#[test]
+fn harmless_parameters_and_empty_streams() {
+    let one = |value: Object| Object::from(vec![value]);
+    let predictor = || dictionary! { "Predictor" => 12, "Columns" => 1 };
+    let whole = || zlib(b"0 0 9 9 re f");
+    for (filter, params, data, expected) in [
+        ("FlateDecode".into(), one(Object::Null), whole(), Ok(())),
+        (
+            "FlateDecode".into(),
+            one(dictionary! {}.into()),
+            whole(),
+            Ok(()),
+        ),
+        (
+            one("FlateDecode".into()),
+            dictionary! {}.into(),
+            whole(),
+            Ok(()),
+        ),
+        (
+            one("FlateDecode".into()),
+            predictor().into(),
+            whole(),
+            REFUSED,
+        ),
+        (
+            "FlateDecode".into(),
+            one(predictor().into()),
+            whole(),
+            REFUSED,
+        ),
+        ("FlateDecode".into(), Object::Null, Vec::new(), Ok(())),
+        (
+            one("ASCII85Decode".into()),
+            Object::Null,
+            Vec::new(),
+            Ok(()),
+        ),
+    ] {
+        let mut content = Stream::new(Dictionary::new(), data);
+        content.dict.set("Filter", filter);
+        content.dict.set("DecodeParms", params);
+        let case = format!("{content:?}");
+        let mut doc = one_page();
+        let mut form = content.clone();
+        set_content(&mut doc, 1, content);
+        assert_both(&doc, &expected, &format!("page: {case}"));
+        let mut doc = one_page();
+        let empty = add_form(&mut doc, UPRIGHT, "");
+        let object = doc.get_object_mut(empty).and_then(Object::as_stream_mut);
+        let object = object.expect("the form");
+        let length = form.content.len() as i64;
+        form.dict.extend(&object.dict);
+        form.dict.set("Length", length);
+        *object = form;
+        add_resource(&mut doc, 1, "XObject", "X", empty);
+        assert_both(&doc, &expected, &format!("form: {case}"));
+    }
+}
+
+/// The icon of a button is an image, or a form with what forms have.
+#[test]
+fn icons_of_buttons_are_no_content() {
+    let mut doc = one_page();
+    let data = doc.add_object(plain("Q Q ("));
+    let image = dictionary! {
+        "Subtype" => "Image", "Width" => 1, "Height" => 1, "BitsPerComponent" => 8,
+        "ColorSpace" => "DeviceGray",
+    };
+    let image = doc.add_object(Stream::new(image, b"(".into()));
+    let form = add_form(&mut doc, UPRIGHT, "0 0 9 9 re f");
+    let stream = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+    stream.expect("the form").dict.set("Metadata", data);
+    let look = add_form(&mut doc, UPRIGHT, "");
+    let widget = add_widget(&mut doc, 1, [9.0, 9.0, 99.0, 99.0], look);
+    let icons = dictionary! { "I" => image, "RI" => form, "BG" => vec![1.into()] };
+    let widget = doc.get_dictionary_mut(widget).expect("the widget");
+    widget.set("MK", icons);
+    let open = Document::open(common::save_classic(doc)).expect("the file must open");
+    assert_eq!(open.flatten().map(|_| ()), Ok(()));
 }
 
 fn many_pages(count: usize) -> lopdf::Document {

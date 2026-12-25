@@ -15,6 +15,7 @@ mod active;
 mod anchor;
 mod annotations;
 mod ascent;
+mod colors;
 mod document;
 mod error;
 mod filters;

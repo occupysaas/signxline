@@ -11,7 +11,7 @@ use weezl::{BitOrder, LzwStatus};
 
 use crate::PdfError;
 use crate::active::length;
-use crate::tokens::is_white_space;
+use crate::inline::is_space;
 
 /// Counts work towards a limit.
 pub(crate) fn spend(left: &mut usize, amount: usize) -> Result<(), PdfError> {
@@ -82,35 +82,22 @@ impl Filter {
         is_inline: bool,
         left: &mut usize,
     ) -> Result<Option<Vec<Filter>>, PdfError> {
-        use syntax::Object::{Array, Name, Null};
+        use syntax::Object::{Array, Dict, Name};
         let short = |key| is_inline.then(|| dict.get(key)).flatten();
         let filters = short("F").or_else(|| dict.get("Filter"));
         let params = short("DP").or_else(|| dict.get("DecodeParms"));
         let rows = short("H").or_else(|| dict.get("Height"));
         let rows = rows.and_then(|rows| whole(&rows)).unwrap_or(0);
-        for object in [&filters, &params].into_iter().flatten() {
-            spend(left, length(object))?;
-        }
         // Parameters are for one filter, or in a list as the filters are.
-        let lists = match (&filters, &params) {
-            (None | Some(Null(_)), _) => Some((Vec::new(), Vec::new())),
-            (Some(Name(_)), _) => {
-                Some((filters.into_iter().collect(), params.into_iter().collect()))
-            }
-            (Some(Array(names)), None | Some(Null(_))) => {
-                items(names).map(|names| (names, Vec::new()))
-            }
-            (Some(Array(names)), Some(Array(params))) => items(names).zip(items(params)),
-            _ => None,
-        };
-        let Some((names, params)) = lists else {
+        let is_matched = !matches!(
+            (&filters, &params),
+            (Some(Name(_)), Some(Array(_))) | (Some(Array(_)), Some(Dict(_)))
+        );
+        let (Some(names), Some(params)) = (items(filters, left)?, items(params, left)?) else {
             return Ok(None);
         };
         let mut found = Vec::new();
         for (at, name) in names.iter().enumerate() {
-            if let Some(params) = params.get(at) {
-                spend(left, length(params))?;
-            }
             match Filter::read(name, params.get(at), is_inline, rows) {
                 Some(filter) => found.push(Filter {
                     is_in_content: is_inline && at == 0,
@@ -119,7 +106,9 @@ impl Filter {
                 None => return Ok(None),
             }
         }
-        Ok(Some(found))
+        // Some viewers have no parameters otherwise. That is no matter if they say nothing.
+        let is_plain = matches!(&found[..], [only] if !is_inline && only.is_plain());
+        Ok((is_matched || is_plain).then_some(found))
     }
 
     fn read(
@@ -140,10 +129,32 @@ impl Filter {
             Some(syntax::Object::Dict(params)) => params.clone(),
             Some(_) => return None,
         };
-        let number = |key: &str, default: usize| match params.get::<syntax::Object<'_>>(key) {
-            None | Some(syntax::Object::Null(_)) => Some(default),
-            Some(value) => whole(&value),
+        // Ghostscript shows nothing if one of them has the wrong type.
+        let number = |key: &str, default: usize| {
+            let value = params.get::<syntax::Object<'_>>(key);
+            value.map_or(Some(default), |value| whole(&value))
         };
+        let flag = |key: &str, default: bool| match params.get::<syntax::Object<'_>>(key) {
+            None => Some(default),
+            Some(syntax::Object::Boolean(value)) => Some(value),
+            Some(_) => None,
+        };
+        flag("BlackIs1", false)?;
+        // hayro takes the height of the image, and other viewers the parameter.
+        let declared = number("Rows", 0)?;
+        if kind == Kind::Fax && declared == 0 && params.contains_key("Rows") {
+            return None;
+        }
+        let rows = match (rows, declared) {
+            (0, rows) if !is_inline => rows,
+            (height, rows) if rows == 0 || rows == height => height,
+            _ => return None,
+        };
+        let fax_columns = number("Columns", 1728)?;
+        // Any number of them could come out of the data.
+        if kind == Kind::Fax && (rows == 0 || fax_columns == 0) {
+            return None;
+        }
         let filter = Filter {
             kind,
             is_in_content: false,
@@ -153,15 +164,19 @@ impl Filter {
             columns: number("Columns", 1)?,
             early_change: number("EarlyChange", 1)?,
             fax: DecodeSettings {
-                columns: u32::try_from(number("Columns", 1728)?).ok()?,
+                columns: u32::try_from(fax_columns).ok()?,
                 rows: u32::try_from(rows).ok()?,
-                end_of_block: params.get("EndOfBlock").unwrap_or(true),
-                end_of_line: params.get("EndOfLine").unwrap_or(false),
-                rows_are_byte_aligned: params.get("EncodedByteAlign").unwrap_or(false),
-                encoding: match params.get::<i32>("K").unwrap_or(0) {
-                    ..0 => EncodingMode::Group4,
-                    0 => EncodingMode::Group3_1D,
-                    1.. => EncodingMode::Group3_2D,
+                end_of_block: flag("EndOfBlock", true)?,
+                end_of_line: flag("EndOfLine", false)?,
+                rows_are_byte_aligned: flag("EncodedByteAlign", false)?,
+                encoding: match params.get::<syntax::Object<'_>>("K") {
+                    None => EncodingMode::Group3_1D,
+                    Some(syntax::Object::Number(k)) if is_whole(&k) => match k.as_i64() {
+                        ..0 => EncodingMode::Group4,
+                        0 => EncodingMode::Group3_1D,
+                        1.. => EncodingMode::Group3_2D,
+                    },
+                    Some(_) => return None,
                 },
                 strict: true,
             },
@@ -182,6 +197,11 @@ impl Filter {
     /// Whether it decodes text, in which white space means nothing.
     pub(crate) fn is_text(&self) -> bool {
         matches!(self.kind, Kind::Hex | Kind::Ascii85)
+    }
+
+    /// Whether it decodes as it does without parameters.
+    fn is_plain(&self) -> bool {
+        !self.has_predictor() && self.early_change == 1 && self.kind != Kind::Fax
     }
 
     fn has_predictor(&self) -> bool {
@@ -207,9 +227,7 @@ impl Filter {
                 matches!(b, b'!'..=b'u' | b'z') || b.is_ascii_whitespace()
             }),
             Kind::RunLength => {
-                let found = run_length(data);
-                spend(left, found.size)?;
-                return Ok(found);
+                return run_length(data, left);
             }
             Kind::Flate => return inflate(data, left, !self.is_in_content),
             Kind::Lzw => return self.unpack(data, left),
@@ -219,7 +237,7 @@ impl Filter {
         spend(left, size.unwrap_or(0))?;
         Ok(Measured {
             size: size.unwrap_or(0),
-            end: (is_ended && size.is_some()).then_some(data.len()),
+            end: (is_ended && size.is_some()).then_some(data.trim_ascii_end().len()),
         })
     }
 
@@ -272,7 +290,8 @@ impl Filter {
     ) -> Result<bool, PdfError> {
         let found = self.measure(data, left)?;
         let rest = found.end.and_then(|end| data.get(end..));
-        let is_last = rest.is_some_and(|rest| rest.iter().all(|byte| is_white_space(*byte)));
+        let is_last =
+            rest.is_some_and(|rest| is_space(rest) || (rest.is_empty() && !self.is_in_content));
         Ok(is_last && found.size == self.unpredicted(bytes)?)
     }
 
@@ -369,17 +388,39 @@ fn ends_with_mark(data: &[u8]) -> bool {
     last != 0 && (last >> last.trailing_zeros()) & 0xff_ffff == 0x00_1001
 }
 
-/// The items of a list, or `None` if hayro leaves some out, because it can't read them.
-fn items<'a>(list: &syntax::Array<'a>) -> Option<Vec<syntax::Object<'a>>> {
-    let items: Vec<_> = list.iter().collect();
-    (items.len() == list.raw_iter().count()).then_some(items)
+/// An object, or the items if it is a list. `None` if hayro leaves some out, because it can't
+/// read them. Each counts towards what is `left` before it is kept: many can be the same large
+/// object.
+fn items<'a>(
+    object: Option<syntax::Object<'a>>,
+    left: &mut usize,
+) -> Result<Option<Vec<syntax::Object<'a>>>, PdfError> {
+    let list = match object {
+        None | Some(syntax::Object::Null(_)) => return Ok(Some(Vec::new())),
+        Some(syntax::Object::Array(list)) => list,
+        Some(object) => {
+            spend(left, length(&object))?;
+            return Ok(Some(vec![object]));
+        }
+    };
+    let mut items = Vec::new();
+    for item in list.iter::<syntax::Object<'_>>() {
+        spend(left, length(&item))?;
+        items.push(item);
+    }
+    Ok((items.len() == list.raw_iter().count()).then_some(items))
 }
 
-fn whole(object: &syntax::Object<'_>) -> Option<usize> {
+/// A number that isn't negative and has no fraction.
+pub(crate) fn whole(object: &syntax::Object<'_>) -> Option<usize> {
     match object {
-        syntax::Object::Number(number) => usize::try_from(number.as_i64()).ok(),
+        syntax::Object::Number(number) if is_whole(number) => usize::try_from(number.as_i64()).ok(),
         _ => None,
     }
+}
+
+pub(crate) fn is_whole(number: &syntax::Number) -> bool {
+    number.as_f64().fract() == 0.0
 }
 
 /// How much Flate data gives, and whether its decoder comes to its end. At the end of the
@@ -426,22 +467,20 @@ fn inflate(data: &[u8], left: &mut usize, may_lack_sum: bool) -> Result<Measured
     run(body, false)
 }
 
-fn run_length(data: &[u8]) -> Measured {
+/// How much run-length data gives, and where it ends. It counts towards what is `left`.
+fn run_length(data: &[u8], left: &mut usize) -> Result<Measured, PdfError> {
     let (mut at, mut size) = (0, 0);
     while let Some(length) = data.get(at).map(|byte| usize::from(*byte)) {
-        match length {
-            128 => return Measured::whole(size, at + 1),
-            0..128 => {
-                size += (length + 1).min(data.len() - at - 1);
-                at += length + 2;
-            }
-            _ => {
-                size += 257 - length;
-                at += 2;
-            }
-        }
+        let (read, more) = match length {
+            128 => return Ok(Measured::whole(size, at + 1)),
+            0..128 => (length + 2, (length + 1).min(data.len() - at - 1)),
+            _ => (2, 257 - length),
+        };
+        spend(left, more)?;
+        size += more;
+        at += read;
     }
-    Measured { size, end: None }
+    Ok(Measured { size, end: None })
 }
 
 #[cfg(test)]
@@ -511,6 +550,22 @@ mod tests {
     }
 
     #[test]
+    fn fax_streams_need_a_row_limit() {
+        for (entries, expected) in [
+            ("", None),
+            ("/Height 0", None),
+            ("/DecodeParms << /Rows 0 >>", None),
+            ("/DecodeParms << /Rows 8 >>", Some(8)),
+            ("/Height 9 /DecodeParms << /Rows 8 >>", None),
+        ] {
+            let data = format!("<< /Filter /CCITTFaxDecode {entries} >>");
+            let dict = Dict::from_bytes(data.as_bytes()).expect("dictionary");
+            let filters = Filter::list(&dict, false, &mut 10_000).expect("budget");
+            assert_eq!(filters.map(|list| list[0].fax.rows), expected, "{entries}");
+        }
+    }
+
+    #[test]
     fn rows_count_before_they_are_read() {
         let fax = |columns: u32, rows: u32| {
             let params = format!("<</K -1 /Columns {columns} /EndOfBlock false>>");
@@ -537,17 +592,29 @@ mod tests {
     fn parameters_count() {
         let dict = format!("<</F [/Fl] /DP [{}]>>", "null ".repeat(1000));
         let dict = Dict::from_bytes(dict.as_bytes()).expect("the dictionary");
-        let mut left = 10_000;
-        assert!(Filter::list(&dict, true, &mut left).is_ok_and(|found| found.is_some()));
-        assert!(left < 5_000);
-        let result = Filter::list(&dict, true, &mut left);
-        assert!(matches!(result, Err(PdfError::TooComplex)));
+        let enough = 1002 * length(&syntax::Object::Null(syntax::Null));
+        for (mut left, is_enough) in [(enough, true), (enough / 2, false)] {
+            let result = Filter::list(&dict, true, &mut left);
+            assert_eq!(result.is_ok_and(|found| found.is_some()), is_enough);
+        }
+    }
+
+    /// The limit stops the count, before it can be too large for its type.
+    #[test]
+    fn run_length_data_counts_as_it_is_read() {
+        let data = [129, 0].repeat(1000);
+        let mut left = 128 * 10 + 1;
+        assert!(matches!(
+            run_length(&data, &mut left),
+            Err(PdfError::TooComplex)
+        ));
+        assert_eq!(left, 1);
     }
 
     /// A viewer that has the image looks for its end from there.
     #[test]
     fn data_is_measured_with_a_predictor() {
-        let data = zlib(b"0123456789abcdef");
+        let data = [&zlib(b"0123456789abcdef")[..], b"\n"].concat();
         let needs = |params: &str, bytes: usize| {
             let filter = filter(&format!("/F /Fl /DP <<{params}>>"));
             filter.needs(&data, bytes, &mut 100_000).expect("no limit")
