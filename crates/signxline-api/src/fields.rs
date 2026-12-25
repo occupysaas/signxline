@@ -38,8 +38,8 @@
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
-//! - Each of these names counts in any case, and the same name twice is
-//!   `INVALID_REQUEST_BODY` ([`crate::names`], D-0180).
+//! - Each of these names counts in any case, and the same name twice with
+//!   different values is `INVALID_REQUEST_BODY` ([`crate::names`], D-0180).
 //!
 //! An update (`PUT /envelopes/{envelopeId}`) has its own check,
 //! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does

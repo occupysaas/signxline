@@ -115,7 +115,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
 |---|---|
 | `node_access_code_body` | the JSON that the pinned Node example sends, as a fixture, creates a sent envelope with its signer, access code and document |
 | `refused_fields_in_any_case` | every entry of `REFUSED_FIELDS`, `REFUSED_ON_UPDATE` and the `ASKED_*` lists, in capitals: the same answer as in the usual spelling |
-| `doubles` | `{"status":"sent","Status":"created"}` and an exact double: `INVALID_REQUEST_BODY`, at any depth, also with an escaped letter (`"\u0053tatus"`) |
+| `doubles` | `{"status":"sent","Status":"created"}` and an exact double with two values: `INVALID_REQUEST_BODY`, at any depth, also with an escaped letter (`"\u0053tatus"`). With one value it is accepted and kept once (D-0180, amended 2026-12-24) |
 | `values_are_untouched` | values, unknown names, and a key `Status` inside a free-form map are byte-equal |
 | `status_in_any_case` | `Sent`, `CREATED` on create; `Sent`, `Voided` on update; `CREATED` on an update of a sent envelope is refused like `created`; `sent ` with a space is refused |
 | `error_paths` | the path names the contract's spelling |

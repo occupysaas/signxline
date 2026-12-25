@@ -159,9 +159,10 @@ pub(crate) fn content_type_is(headers: &HeaderMap, essence: &str) -> bool {
 /// U+0000, so one that reached the store would be a server fault there and
 /// pass on SQLite.
 ///
-/// A field name of the contract matches in any case, and the same name twice
-/// in one object is `INVALID_REQUEST_BODY` ([`crate::names`], D-0180). A path
-/// has the contract's spelling.
+/// A field name of the contract matches in any case. The same name twice in
+/// one object counts once if both values are the same, and is
+/// `INVALID_REQUEST_BODY` if not ([`crate::names`], D-0180). A path has the
+/// contract's spelling.
 pub fn parse_json<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(refused(None));
@@ -215,8 +216,8 @@ fn has_nul_escape(bytes: &[u8]) -> bool {
 
 fn refused(path: Option<String>) -> ApiError {
     tracing::debug!(
-        "request body refused: not valid JSON, a NUL character, a name used twice, or a field \
-         of the wrong type"
+        "request body refused: not valid JSON, a NUL character, a name with two values, or a \
+         field of the wrong type"
     );
     ApiError::InvalidRequestBody { path }
 }

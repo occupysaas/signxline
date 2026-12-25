@@ -12,25 +12,42 @@
 //! - Everything else is copied as it is: values, names the contract doesn't
 //!   have, and all below a field that holds no type of the contract, such as a
 //!   map whose keys the caller chooses.
-//! - The same name twice in one object is refused, before a reader could keep
-//!   one of the two and drop the other. In an object of the contract, names
-//!   that differ in case only are the same. Elsewhere only equal ones are:
-//!   there the caller chose them, and no reader takes one for the other.
+//! - A name that one object has more than once is kept once, in its first
+//!   place, if all its values are exactly the same ([`crate::same`]). If one
+//!   differs, the body is refused, before a reader could keep one of them and
+//!   drop the other. In an object of the contract, names that differ in case
+//!   only are the same. Elsewhere only equal ones are: there the caller chose
+//!   them, and no reader takes one for the other.
 //!
-//! This is one pass over the text and not a serde visitor. A visitor gets
+//! What the readers get therefore has no name twice in one object.
+//!
+//! A body without a repeat is read in one pass. At the first repeat the pass
+//! starts again, once, and now also shortens white space and compares. A value
+//! is compared when it ends, after the repeats inside it are gone. If it is the
+//! same as the first one, it is dropped and never looked at again; if not,
+//! reading ends. So comparing costs no more than a multiple of the body's
+//! length `n` in all, times `log n` for sorting names, however often names are
+//! repeated and however deep they are nested. Memory is
+//! a fixed multiple of `n`: at most about 13 in the worst bodies tried, and 12
+//! in those without a repeat.
+//!
+//! This is a pass over the text and not a serde visitor. A visitor gets
 //! values, not their text, so it would write a number like `1.50` back in
 //! another form. It also couldn't skip a deeply nested field that nobody
-//! reads, which serde does. The pass checks no syntax. It changes nothing but
-//! names, each into another name, so what is no JSON stays no JSON, and the
-//! parser that runs after it refuses it.
+//! reads, which serde does. The pass checks no syntax, except
+//! that of a field it drops. It changes only names, each into another name, and
+//! white space, and drops only whole fields. So what is no JSON stays no JSON,
+//! and the parser that runs after it refuses it.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use serde::de::DeserializeOwned;
 
 pub use crate::contract_names::{ContractType, Shape};
+use crate::same::{is_space, same, string_end, value};
 
 /// A type that a JSON request body is read into: a request type, or a probe
 /// of [`crate::fields`]. All types that read the body of one operation name
@@ -39,7 +56,7 @@ pub trait RequestBody: DeserializeOwned {
     const CONTRACT: ContractType;
 }
 
-/// An object has the same name twice.
+/// An object has the same name twice, with different values.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Double<'a> {
     /// The text up to and with the second of them. It is no complete JSON, so
@@ -48,15 +65,52 @@ pub(crate) struct Double<'a> {
     pub(crate) read: Cow<'a, [u8]>,
 }
 
-/// `bytes` with every known field name in the contract's spelling; borrowed
-/// when they all are already. `body` is the type of the outermost object.
+/// `bytes` with every known field name in the contract's spelling, and each
+/// name once in an object; borrowed when it is so already. `body` is the type
+/// of the outermost object.
 pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]>, Double<'_>> {
+    match pass(bytes, body, false) {
+        Ok(read) => Ok(read),
+        Err(Stop::Double(double)) => Err(double),
+        Err(Stop::Repeat) => pass(bytes, body, true).map_err(|stop| match stop {
+            Stop::Double(double) => double,
+            Stop::Repeat => unreachable!("this pass compares repeats"),
+        }),
+    }
+}
+
+/// Why a [`pass`] ends early.
+enum Stop<'a> {
+    /// A name is repeated, and the pass doesn't compare.
+    Repeat,
+    Double(Double<'a>),
+}
+
+/// A field whose name its object has already. All places are in the text
+/// written so far.
+struct Repeat {
+    /// How many objects and lists are open around the field.
+    level: usize,
+    /// The end of the first of the two names.
+    first: usize,
+    /// The comma before this field.
+    comma: usize,
+    /// This field's name.
+    name: std::ops::Range<usize>,
+}
+
+/// [`canonical`], with or without `compare`.
+fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>, Stop<'_>> {
     let mut out = Rewrite::new(bytes);
     let mut seen = Seen::default();
     let mut open: Vec<Open> = Vec::new();
     // What the next value holds, and whether a string would be a name.
     let mut shape = Shape::Object(body);
     let mut name_next = false;
+    // The repeats whose value isn't read yet, the innermost last, and the
+    // last comma in an object.
+    let mut repeats: Vec<Repeat> = Vec::new();
+    let mut comma = 0;
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         match byte {
@@ -73,6 +127,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]
                     let name = decode(&bytes[at..end]);
                     let known = name.as_deref().and_then(|name| field(object?, name));
                     shape = known.map_or(Shape::Value, |(_, shape)| shape);
+                    let start = out.len(at);
                     let name = match (known, name) {
                         (Some((name, _)), _) => {
                             out.name(at..end, name);
@@ -83,9 +138,16 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]
                         // of this name refuses it, so it can't have two.
                         (None, name) => name,
                     };
-                    if name.is_some_and(|name| !seen.insert(name)) {
-                        return Err(Double {
-                            read: out.finish(end),
+                    let name_end = out.len(end);
+                    if let Some(first) = name.and_then(|name| seen.insert(name, name_end)) {
+                        if !compare {
+                            return Err(Stop::Repeat);
+                        }
+                        repeats.push(Repeat {
+                            level: open.len(),
+                            first,
+                            comma,
+                            name: start..name_end,
                         });
                     }
                 }
@@ -109,21 +171,70 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]
                 shape = items.map_or(Shape::Value, Shape::Object);
             }
             b'}' | b']' => {
+                out = settle(out, at, &mut repeats, open.len())?;
                 if let Some(Open::Object(_)) = open.pop() {
                     seen.close();
                 }
                 name_next = false;
             }
             b',' => match open.last() {
-                Some(Open::Object(_)) => name_next = true,
+                Some(Open::Object(_)) => {
+                    out = settle(out, at, &mut repeats, open.len())?;
+                    comma = out.len(at);
+                    name_next = true;
+                }
                 Some(Open::List(items)) => shape = items.map_or(Shape::Value, Shape::Object),
                 None => break,
             },
+            // The first value of a name is read again for each repeat, so its
+            // length must be that of its content. One space stays: without any,
+            // `1 2` would become a number.
+            b' ' | b'\t' | b'\r' | b'\n' if compare => {
+                let rest = bytes[at..].iter();
+                let run = rest.take_while(|b| is_space(b)).count();
+                out.skip(at + 1..at + run);
+                at += run;
+                continue;
+            }
             _ => {}
         }
         at += 1;
     }
     Ok(out.finish(bytes.len()))
+}
+
+/// At `at`, a field of the innermost object ends. If that was a repeat, it is
+/// dropped when its value is the same as the first one's.
+fn settle<'a>(
+    mut out: Rewrite<'a>,
+    at: usize,
+    repeats: &mut Vec<Repeat>,
+    level: usize,
+) -> Result<Rewrite<'a>, Stop<'a>> {
+    let Some(repeat) = repeats.pop_if(|repeat| repeat.level == level) else {
+        return Ok(out);
+    };
+    let text = out.text(at);
+    let blank = |text: &[u8]| text.iter().all(is_space);
+    // The first value is JSON up to its end, and this field is nothing but
+    // its name and its value, after a comma: only then it can be left out.
+    let first = value(&text[repeat.first..]);
+    let again = value(&text[repeat.name.end..]);
+    let is_same = match (first, again) {
+        (Some((first, _)), Some((again, length))) => {
+            blank(&text[repeat.comma + 1..repeat.name.start])
+                && blank(&text[repeat.name.end + length..])
+                && same(first, again)
+        }
+        _ => false,
+    };
+    if is_same {
+        out.cut(repeat.comma);
+        return Ok(out);
+    }
+    out.cut(repeat.name.end);
+    let read = out.finish(at);
+    Err(Stop::Double(Double { read }))
 }
 
 /// An object or a list the pass is inside of, and its type in the contract:
@@ -133,20 +244,6 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]
 enum Open {
     Object(Option<ContractType>),
     List(Option<ContractType>),
-}
-
-/// The end of the string that starts at `start`, after its closing quote;
-/// none if it isn't closed.
-fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut at = start + 1;
-    loop {
-        at += memchr::memchr2(b'"', b'\\', bytes.get(at..)?)?;
-        if bytes[at] == b'"' {
-            return Some(at + 1);
-        }
-        // The backslash and what it escapes.
-        at += 2;
-    }
 }
 
 /// The text of a JSON string, given with its quotes.
@@ -178,7 +275,7 @@ fn lowercase(name: Cow<'_, str>) -> Cow<'_, str> {
     }
 }
 
-/// The text written so far. It is copied from the first changed name on.
+/// The text written so far. It is copied from the first change on.
 struct Rewrite<'a> {
     bytes: &'a [u8],
     out: Vec<u8>,
@@ -195,22 +292,43 @@ impl<'a> Rewrite<'a> {
         }
     }
 
+    /// How long the text up to `at` is, no earlier than the last change.
+    fn len(&self, at: usize) -> usize {
+        self.out.len() + (at - self.copied)
+    }
+
+    /// The text up to `at`, copied.
+    fn text(&mut self, at: usize) -> &[u8] {
+        self.skip(at..at);
+        &self.out
+    }
+
+    /// What was copied ends at `len`.
+    fn cut(&mut self, len: usize) {
+        self.out.truncate(len);
+    }
+
+    /// `place` is left out.
+    fn skip(&mut self, place: std::ops::Range<usize>) {
+        if self.out.is_empty() {
+            // No change makes the text longer.
+            self.out.reserve_exact(self.bytes.len());
+        }
+        self.out
+            .extend_from_slice(&self.bytes[self.copied..place.start]);
+        self.copied = place.end;
+    }
+
     /// The string at `place` becomes `name`, a name of the contract, which
     /// has nothing to escape.
     fn name(&mut self, place: std::ops::Range<usize>, name: &str) {
         if self.bytes[place.start + 1..place.end - 1] == *name.as_bytes() {
             return;
         }
-        if self.out.is_empty() {
-            // Only an escaped name gets shorter, and none gets longer.
-            self.out.reserve_exact(self.bytes.len());
-        }
-        self.out
-            .extend_from_slice(&self.bytes[self.copied..place.start]);
+        self.skip(place);
         self.out.push(b'"');
         self.out.extend_from_slice(name.as_bytes());
         self.out.push(b'"');
-        self.copied = place.end;
     }
 
     /// The text up to `end`.
@@ -223,17 +341,18 @@ impl<'a> Rewrite<'a> {
     }
 }
 
-/// The names each open object has so far.
+/// The names each open object has so far, each with where it ends in the text
+/// written.
 #[derive(Default)]
 struct Seen<'a> {
     /// The names of all open objects, the innermost last, each with where its
     /// own start. So a small object, as nearly all are, allocates nothing.
-    names: Vec<Cow<'a, str>>,
+    names: Vec<(Cow<'a, str>, usize)>,
     starts: Vec<usize>,
     /// The names of objects with more than [`Seen::SMALL`], with how many
     /// objects were open: comparing each name with all others would take too
     /// long there.
-    large: Vec<(usize, HashSet<Cow<'a, str>>)>,
+    large: Vec<(usize, HashMap<Cow<'a, str>, usize>)>,
 }
 
 impl<'a> Seen<'a> {
@@ -252,24 +371,31 @@ impl<'a> Seen<'a> {
         }
     }
 
-    /// Adds a name to the innermost object. False if it has it already.
-    fn insert(&mut self, name: Cow<'a, str>) -> bool {
+    /// Adds a name to the innermost object. If it has it already, nothing
+    /// changes, and the end of the first one is returned.
+    fn insert(&mut self, name: Cow<'a, str>, end: usize) -> Option<usize> {
         let level = self.starts.len();
         if let Some((at, names)) = self.large.last_mut()
             && *at == level
         {
-            return names.insert(name);
+            return match names.entry(name) {
+                Entry::Occupied(first) => Some(*first.get()),
+                Entry::Vacant(new) => {
+                    new.insert(end);
+                    None
+                }
+            };
         }
         let start = self.starts.last().copied().unwrap_or_default();
-        if self.names[start..].contains(&name) {
-            return false;
+        if let Some((_, first)) = self.names[start..].iter().find(|(n, _)| *n == name) {
+            return Some(*first);
         }
-        self.names.push(name);
+        self.names.push((name, end));
         if self.names.len() - start > Self::SMALL {
             self.large
                 .push((level, self.names.drain(start..).collect()));
         }
-        true
+        None
     }
 }
 
@@ -283,6 +409,22 @@ pub fn fuzz(bytes: &[u8], body: ContractType) {
             assert_eq!(is_json(bytes), is_json(&once));
             let twice = canonical(&once, body);
             assert!(twice.is_ok_and(|twice| twice == once));
+            // A map drops nothing: no name is there twice.
+            if let Ok(map) = serde_json::from_slice::<serde_json::Value>(&once) {
+                let names = |json: &[u8]| {
+                    let mut names = 0;
+                    let mut at = 0;
+                    while let Some(&byte) = json.get(at) {
+                        names += usize::from(byte == b':');
+                        at = match byte {
+                            b'"' => string_end(json, at).unwrap_or(json.len()),
+                            _ => at + 1,
+                        };
+                    }
+                    names
+                };
+                assert_eq!(names(map.to_string().as_bytes()), names(&once));
+            }
         }
         Err(Double { read }) => assert!(!is_json(&read)),
     }
@@ -389,8 +531,11 @@ pub(crate) mod walk {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use serde_json::Value;
 
     use super::{ContractType, Double, RequestBody, canonical, walk};
     use crate::connect::ConfigInput;
@@ -522,6 +667,10 @@ mod tests {
         assert!(read(r#"{"x": {"a": 1, "A": 2}}"#).is_some());
         assert!(read(r#"{"x": {"a": 1, "a": 2}}"#).is_none());
         assert!(read(r#"{"x": {"a": 1, "\u0061": 2}}"#).is_none());
+        assert_eq!(
+            read(r#"{"x": {"a": 1, "A": 1, "\u0061": 1}}"#).as_deref(),
+            Some(r#"{"x": {"a": 1, "A": 1}}"#)
+        );
         // The same name in two objects is no double.
         assert!(read(r#"{"x": {"a": {"a": 1}, "b": {"a": 1}}, "a": {"a": 1}}"#).is_some());
         assert!(read(r#"{"documents": [{"name": 1}, {"Name": 1}], "x": "x"}"#).is_some());
@@ -530,7 +679,7 @@ mod tests {
     #[test]
     fn a_double_ends_the_reading() {
         let double = canonical(
-            br#"{"Status": "a", "x": 1, "status": "b"}"#,
+            br#"{"Status": "a", "x": 1, "status": "b", "x": 1}"#,
             ContractType::EnvelopeDefinition,
         );
         assert_eq!(
@@ -552,9 +701,335 @@ mod tests {
             }
             for last in [0, count / 2, count - 1] {
                 assert!(read(&format!(r#"{body}"naME{last}": 1}}"#)).is_none());
+                let same = format!(r#"{{"x": {{"Name{last}": 1}}, "a": 1}}"#);
+                assert_eq!(
+                    read(&format!(r#"{body}"b": 1, "naME{last}": {same}}}"#)),
+                    Some(format!(r#"{body}"b": 1}}"#))
+                );
             }
             assert!(read(&format!(r#"{body}"b": {body}"b": 1}}, "c": 1}}"#)).is_some());
             assert!(read(&format!(r#"{body}"b": {body}"b": 1}}, "NAME0": 1}}"#)).is_none());
+        }
+    }
+
+    /// Whether `a` and `b`, as values of the same name, are the same.
+    fn same(a: &str, b: &str) -> bool {
+        let [there, back] = [(a, b), (b, a)].map(|(a, b)| {
+            let read = read(&format!(r#"{{"x": {a}, "y": 0, "X" :{b} }}"#));
+            if let Some(read) = &read {
+                assert!(
+                    read.starts_with(r#"{"x": "#) && read.ends_with(r#", "y": 0}"#),
+                    "{read}"
+                );
+            }
+            read.is_some()
+        });
+        assert_eq!(there, back, "{a} and {b}");
+        there
+    }
+
+    #[test]
+    fn the_same_value_is_kept_once() {
+        for (body, expected) in [
+            // The Java SDK's form.
+            (
+                r#"{"recipients":{"signers":[{"tabs":{"signHereTabs":[{"xposition":"75","yposition":"572","name":"a","xPosition":"75","yPosition":"572"}]}}]},"usigState":"a","uSigState":"a"}"#,
+                r#"{"recipients":{"signers":[{"tabs":{"signHereTabs":[{"xPosition":"75","yPosition":"572","name":"a"}]}}]},"uSigState":"a"}"#,
+            ),
+            (r#"{"status": 1, "status": 1}"#, r#"{"status": 1}"#),
+            (
+                "{\"madeUp\" : null ,\r\n\"madeup\" : null , \"MADEUP\":null\t, \"a\": 1}",
+                "{\"madeUp\" : null , \"a\": 1}",
+            ),
+            // Repeats inside of repeats.
+            (
+                r#"{"documents": [{"name": "a", "Name": "a"}], "a": 1, "DOCUMENTS": [{"NAME": "\u0061"}]}"#,
+                r#"{"documents": [{"name": "a"}], "a": 1}"#,
+            ),
+        ] {
+            assert_eq!(read(body).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn what_is_the_same() {
+        for (a, b) in [
+            ("null", "null"),
+            ("1.50", " 1.50\n"),
+            (r#""\u0041\/\n""#, r#""A/\u000A""#),
+            ("[]", "[ ]"),
+            ("{}", "{\n}"),
+            (r#"[1, [2, {"a": [{}]}], 3]"#, r#"[1,[2,{"a":[{}]}],3]"#),
+            (
+                r#"{"a": 1, "b": {"c": [1, {"d": 1, "e": 2}], "f": {}}}"#,
+                r#"{"b": {"f": {}, "c": [1, {"\u0065": 2, "d": 1}]}, "a": 1}"#,
+            ),
+            // After the rule was applied inside.
+            (r#"{"a": 1, "b": 2, "a": 1}"#, r#"{"b": 2, "a": 1}"#),
+            (r#""\ud800""#, r#""\ud800""#),
+        ] {
+            assert!(same(a, b), "{a} and {b}");
+        }
+        for (a, b) in [
+            (r#""75""#, "75"),
+            ("1", "1.0"),
+            ("1", "10"),
+            ("100", "1e2"),
+            ("0", "-0"),
+            ("1e400", "1e401"),
+            ("9007199254740993", "9007199254740992"),
+            ("null", r#""""#),
+            ("null", "false"),
+            ("true", r#""true""#),
+            (r#""a""#, r#""A""#),
+            (r#""a""#, r#""a ""#),
+            // The same letter in two forms of Unicode.
+            (r#""\u00e9""#, r#""e\u0301""#),
+            ("[]", "{}"),
+            ("[]", "[[]]"),
+            ("[]", "[null]"),
+            ("[1, 2]", "[2, 1]"),
+            ("[1, 2]", "[1, 2, 3]"),
+            ("[[1], 2]", "[[1, 2]]"),
+            ("{}", r#"{"a": null}"#),
+            (r#"{"a": 1}"#, r#"{"A": 1}"#),
+            (r#"{"a": 1, "b": 2}"#, r#"{"a": 2, "b": 1}"#),
+            (r#"{"a": {"b": 1}, "c": 1}"#, r#"{"a": {"b": 1, "c": 1}}"#),
+            // Text that no reader could take, in two spellings.
+            (r#""\ud800""#, r#""\uD800""#),
+        ] {
+            assert!(!same(a, b), "{a} and {b}");
+        }
+        // All of them, not only two.
+        assert!(read(r#"{"x": 1, "x": 1, "X": 1}"#).is_some());
+        assert!(read(r#"{"x": 1, "x": 1, "X": 2}"#).is_none());
+        assert!(read(r#"{"x": 1, "x": 2, "X": 1}"#).is_none());
+    }
+
+    /// Leaving a repeat out never makes JSON of what is none.
+    #[test]
+    fn no_json_stays_no_json() {
+        for body in [
+            r#"{"a": 1 "a": 1}"#,
+            r#"{"a": 1,, "a": 1}"#,
+            r#"{"a": 1, x "a": 1}"#,
+            r#"{"a": 1, "a" 1}"#,
+            r#"{"a": 1, "a":: 1}"#,
+            r#"{"a" 1, "a": 1}"#,
+            r#"{"a": 1, "a": 1]"#,
+            r#"{"a": 1, "a": 1"#,
+            r#"{"a": 1, "a": "#,
+            r#"{"a": 1, "a""#,
+            r#"{"a": 1, "a": 1,}"#,
+            r#"{"a": 1, "a": }"#,
+            r#"{"a": , "a": }"#,
+            r#"{"a": 01, "a": 01}"#,
+            r#"{"a": 1, "a": 1 2}"#,
+            r#"{"a": 1 2, "a": 1}"#,
+            r#"{"a": 1, "a": 1, "b": 1  2}"#,
+            r#"{"a": 1, "b", "a": 1}"#,
+            r#"{"a": [1}, "a": [1}}"#,
+            r#"{"a": [1,], "a": [1,]}"#,
+            r#"{"a": {1}, "a": {1}}"#,
+            r#"{"a": "\x", "a": "\x"}"#,
+            // A form feed is no white space in JSON.
+            "{\"a\": 1, \x0c\"a\": 1}",
+            "{\"a\": 1, \"a\"\x0c: 1}",
+            "{\"a\": 1, \"a\": 1\x0c}",
+            "{\"a\": 1, \"a\": 1, \"b\": \x0c 1}",
+        ] {
+            let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition)
+                .unwrap_or_else(|double| double.read);
+            let is_json = serde_json::from_slice::<serde::de::IgnoredAny>(&read).is_ok();
+            assert!(!is_json, "{body}: {}", String::from_utf8_lossy(&read));
+        }
+    }
+
+    /// What a made-up body means, to compare with what `canonical` makes of it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Meaning {
+        Plain(&'static str),
+        List(Vec<Meaning>),
+        Object(BTreeMap<&'static str, Meaning>),
+    }
+
+    impl From<&Value> for Meaning {
+        fn from(value: &Value) -> Self {
+            match value {
+                Value::Array(items) => Meaning::List(items.iter().map(Meaning::from).collect()),
+                Value::Object(fields) => {
+                    let name = |name: &str| if name == "p" { "p" } else { "q" };
+                    let fields = fields.iter().map(|(n, v)| (name(n), v.into()));
+                    Meaning::Object(fields.collect())
+                }
+                Value::String(_) => Meaning::Plain("a"),
+                _ => Meaning::Plain("1"),
+            }
+        }
+    }
+
+    /// A made-up value as text, and its meaning: none if a repeat in it
+    /// differs.
+    fn made_up(next: &mut impl FnMut(usize) -> usize, depth: usize) -> (String, Option<Meaning>) {
+        let space = [" ", "", "\n\t", "        "][next(4)];
+        let kind = if depth == 0 { next(3) } else { next(9) };
+        match kind {
+            0..3 => {
+                let (text, plain) = [("1", "1"), (r#""a""#, "a"), (r#""\u0061""#, "a")][kind];
+                (format!("{space}{text}{space}"), Some(Meaning::Plain(plain)))
+            }
+            3..5 => {
+                let count = next(3);
+                let items = (0..count).map(|_| made_up(next, depth - 1));
+                let (texts, items): (Vec<_>, Vec<_>) = items.unzip();
+                let items: Option<_> = items.into_iter().collect();
+                (
+                    format!("[{space}{}]{space}", texts.join(",")),
+                    items.map(Meaning::List),
+                )
+            }
+            _ => {
+                let mut texts = Vec::new();
+                let mut values: Vec<(&str, String, Option<Meaning>)> = Vec::new();
+                let mut fields = Some(BTreeMap::new());
+                for _ in 0..next(5) {
+                    let (name, spelled) = [("p", "p"), ("q", "q"), ("q", r"\u0071")][next(3)];
+                    // Often the same again: made up anew, few would be equal.
+                    let before = values.iter().find(|(n, ..)| *n == name).cloned();
+                    let (text, value) = match before {
+                        Some((_, text, value)) if next(8) > 0 => (text, value),
+                        _ => made_up(next, depth - 1),
+                    };
+                    texts.push(format!(r#"{space}"{spelled}"{space}:{text}"#));
+                    fields = fields.zip(value.clone()).and_then(|(mut fields, value)| {
+                        let before = fields.insert(name, value.clone());
+                        before
+                            .is_none_or(|before| before == value)
+                            .then_some(fields)
+                    });
+                    values.push((name, text, value));
+                }
+                (
+                    format!("{{{space}{}}}{space}", texts.join(",")),
+                    fields.map(Meaning::Object),
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn made_up_bodies() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        let (mut kept, mut refused, mut shorter) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let (text, meaning) = made_up(&mut next, 5);
+            let body = format!(r#"{{"x":{text}}}"#);
+            let once = read(&body);
+            assert_eq!(once.is_some(), meaning.is_some(), "{body}");
+            let (Some(once), Some(meaning)) = (once, meaning) else {
+                refused += 1;
+                continue;
+            };
+            let value: Value = serde_json::from_str(&once).unwrap();
+            assert_eq!(Meaning::from(&value["x"]), meaning, "{body}");
+            // Each name is there once: a map drops none.
+            let names = |text: &str| text.matches(':').count();
+            assert_eq!(names(&value.to_string()), names(&once), "{body}");
+            assert_eq!(read(&once).as_ref(), Some(&once));
+            shorter += usize::from(names(&once) < names(&body));
+            kept += 1;
+        }
+        assert!(
+            kept > 5000 && refused > 500 && shorter > 1000,
+            "{kept} {refused} {shorter}"
+        );
+    }
+
+    /// Bodies made to take long. The work grows with a body's size times its
+    /// logarithm; if it grew with the square of the size, some of these would
+    /// take minutes. To measure, run this alone with `--release` and
+    /// `--nocapture`, and `SIGNXLINE_TEST_BODY_MB=35`, about the largest body a
+    /// server takes by default.
+    #[test]
+    fn hostile_repeats_end_soon() {
+        let megabytes = std::env::var("SIGNXLINE_TEST_BODY_MB");
+        let megabytes: usize = megabytes.map_or(1, |mb| mb.parse().unwrap());
+        let size = megabytes * 1_000_000;
+        let twice = |a: &str, b: &str| format!(r#"{{"x":{a},"x":{b}}}"#);
+        let spaces = " ".repeat(size / 2);
+        let names: Vec<String> = (0..size / 24).map(|i| format!(r#""{i:08}":1"#)).collect();
+        let reversed: Vec<String> = names.iter().rev().cloned().collect();
+        let levels = size / 26;
+        let deep = [
+            format!("{}1{}", r#"{"a":1,"b":"#.repeat(levels), "}".repeat(levels)),
+            format!(
+                "{}1{}",
+                r#"{"b":"#.repeat(levels),
+                r#","a":1}"#.repeat(levels)
+            ),
+        ];
+        let mut nested = "1".to_owned();
+        while nested.len() < size {
+            nested = twice(&nested, &nested);
+        }
+        // Each level compares again what is left of the long value.
+        let mut long = format!("[1{spaces}]");
+        let mut short = "[1]".to_owned();
+        while long.len() < size {
+            long = twice(&long, &short);
+            short = format!(r#"{{"x":{short}}}"#);
+        }
+        let lists = |space| format!("{}{space}{}", "[".repeat(size / 4), "]".repeat(size / 4));
+        let documents = |a, b| {
+            let text = "QUJD".repeat(size / 8);
+            format!(
+                r#"{{"documents":[{{"documentBase64":"{text}{a}"}}],"Documents":[{{"DocumentBase64":"{text}{b}"}}]}}"#
+            )
+        };
+        for (what, body, is_kept) in [
+            (
+                "a long value and many short ones",
+                format!(r#"{{"x":[1{spaces}]{}}}"#, r#","x":[1]"#.repeat(size / 16)),
+                true,
+            ),
+            (
+                "many equal ones",
+                format!(r#"{{"x":1{}}}"#, r#","X":1"#.repeat(size / 6)),
+                true,
+            ),
+            ("repeats in repeats", nested, true),
+            ("a long value on many levels", long, true),
+            (
+                "another order on each level",
+                twice(&deep[0], &deep[1]),
+                true,
+            ),
+            (
+                "many names in another order",
+                twice(
+                    &format!("{{{}}}", names.join(",")),
+                    &format!("{{{}}}", reversed.join(",")),
+                ),
+                true,
+            ),
+            ("lists in lists", twice(&lists(""), &lists(" ")), true),
+            ("two equal documents", documents("A", "A"), true),
+            ("two documents", documents("A", "B"), false),
+        ] {
+            assert!(body.len() >= size / 10 * 9, "{what}: {}", body.len());
+            let start = Instant::now();
+            let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition);
+            let took = start.elapsed();
+            println!("{what}: {} bytes, {took:?}", body.len());
+            assert_eq!(read.is_ok(), is_kept, "{what}");
+            let most = Duration::from_secs(10) * u32::try_from(megabytes).unwrap();
+            assert!(took < most, "{what}: {took:?}");
         }
     }
 }

@@ -191,9 +191,11 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 
 - **D-0180.** Only names that the contract knows are matched, in one place that
   both the parser and the probe of refused fields (`fields.rs`) use. Names
-  chosen by callers are left alone. The same name twice in one object, in any
-  case, is refused while the text is read, before a map could drop one. So a
-  check and its use can't see different values.
+  chosen by callers are left alone. A name that one object has more than once,
+  in any case, is kept once if all its values are exactly the same, and refused
+  if one differs (amended by the maintainer on 2026-12-24: the Java SDK writes
+  some fields twice). This is done while the text is read, before a map could
+  drop one. So a check and its use can't see different values.
 - **D-0182.** Only if a header's last quote is never closed, a final
   `;documentid=` with nothing but digits after it counts as the ID. In a correct
   header a semicolon inside quotes stays part of the name, as now.
@@ -318,7 +320,7 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 
 | ID | Decision |
 |---|---|
-| D-0180 | Field names match in any case; doubles refused (§5) |
+| D-0180 | Field names match in any case; a repeated name only with the same value (§5) |
 | D-0181 | The envelope's `status` in a request matches in any case (§5) |
 | D-0182 | The unclosed quote in a multipart header (§5) |
 | D-0183 | Names of the system folders (§5); amends D-0136 |

@@ -1224,12 +1224,21 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 ## D-0180: Field names in a request match in any case
 
 - **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
-  It rests on that decision: no public page read states how names are
-  matched.
+  Amended by the maintainer on 2026-12-24: a repeated name with the same
+  value is accepted. Both rest on these decisions: no public page read
+  states how names are matched, or what a repeated one does.
 - **Context:** Three Node examples write request fields with a capital
   (`Status`, `Signers`, `Name`, `DocumentId` and others), and the SDK sends
   them as written. signxline compares names exactly, so it finds no document
-  ID and refuses the request.
+  ID and refuses the request. The Java SDK 6.4.0 writes some fields twice,
+  under two spellings and with the same value, such as `"xposition":"75"`
+  and `"xPosition":"75"`. Its model classes annotate a private field with the
+  contract's name, and Jackson also takes a name from the getter. Tried with
+  the SDK's own mapper, these are doubled: `xPosition` and `yPosition` in 44
+  classes, `xFrameOptions` and `xFrameOptionsAllowFromUrl` of the two view
+  requests, `uSigState` of envelopes and templates, `iBAN` and
+  `eNoteConfigured`. When every repeated name was refused, no Java program
+  could set a tab's position.
 - **Sources:** `docusign/code-examples-node` commit `079c5eb2`, under
   `lib/eSignature/examples/`: `accessCodeAuthentication.js` lines 61 to 102,
   `smsAuthentication.js` 57 to 101, `kbaAuthentication.js` 61 to 102.
@@ -1240,18 +1249,34 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   in camelCase. No page read, and no published OpenAPI file of any API
   (`docusign/OpenAPI-Specifications` commit `858a3ae5`), says whether case
   matters in a field name. A search of the support site and blog showed no
-  page that does.
+  page that does. For the repeats: `docusign/docusign-esign-java-client`
+  commit `c4aee209` (tag `v6.4.0`), under
+  `src/main/java/com/docusign/esign/`: `model/SignHere.java` lines 285 and
+  2648, `model/EnvelopeDefinition.java` 299 and 2780,
+  `model/RecipientViewRequest.java` 69 and 549, `client/JSON.java`. That an
+  SDK sends this confirms nothing about how DocuSign treats it.
 - **Decision:** A name that the contract knows matches in any case. It is
   done in one place, which both the parser and the probe of refused fields
-  use. Names chosen by callers are left alone. The same name twice in one
-  object is refused while the text is read. In an object of the contract,
+  use. Names chosen by callers are left alone. A name that one object has
+  more than once is kept once if all its values are exactly the same, and
+  the request is refused if one differs. This too is done there, while the
+  text is read. The same means the same type and content: `"75"` and `75`
+  differ, and so do `1` and `1.0`. Strings are compared by their text, not
+  by how it is escaped. Objects have the same names with the same values in
+  any order, lists the same items in the same order, after this rule was
+  applied inside them. In an object of the contract,
   names that differ in case only are the same name, also where the contract
   has no such field. In a map whose keys the caller chooses, and below a
   field the contract doesn't have, only exactly equal names are. This holds
-  in fields that nobody reads too, where equal names were accepted before.
+  in fields that nobody reads too. The error is that of a body that is no
+  valid JSON, and quotes no value.
 - **Rationale:** The published how-to code only works if such names are
-  taken. Refusing doubles before a map can drop one means that a check and
-  its use can't see different values.
+  taken. What comes out of that one place has each name once, and every
+  reader reads that: the probe of refused fields, the log of ignored ones
+  and the parser. So a check and its use still can't see different values,
+  and which of the equal ones is kept doesn't matter. Comparing takes time
+  in proportion to `n log n` for a body of `n` bytes, and memory in
+  proportion to `n`, however often names repeat and however deep.
 
 ## D-0181: The envelope's status in a request matches in any case
 

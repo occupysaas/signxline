@@ -337,7 +337,10 @@ async fn doubles() {
     for body in [
         r#"{"status": "sent", "Status": "created"}"#,
         r#"{"Status": "created", "status": "sent"}"#,
-        r#"{"status": "sent", "status": "sent"}"#,
+        r#"{"status": "sent", "status": "Sent"}"#,
+        r#"{"status": "sent", "Status": "sent", "STATUS": "created"}"#,
+        r#"{"status": null, "Status": ""}"#,
+        r#"{"documents": [{"documentId": "1", "DocumentId": 1}]}"#,
         r#"{"status": "sent", "\u0053tatus": "created"}"#,
         r#"{"status": "sent", "\u0073tatus": "created"}"#,
         r#"{"documents": [{"name": "a", "NAME": "b"}]}"#,
@@ -346,10 +349,12 @@ async fn doubles() {
         r#"{"recipients": {"signers": [{"tabs": {"signHereTabs": [{"xPosition": "1", "XPosition": "2"}]}}]}}"#,
         r#"{"notification": {"useAccountDefaults": "true", "USEACCOUNTDEFAULTS": "false"}}"#,
         r#"{"madeUp": 1, "madeup": 2}"#,
-        r#"{"madeUp": [{"x": {"a": 1, "a": 1}}]}"#,
+        r#"{"madeUp": [{"x": {"a": 1, "a": 1.0}}]}"#,
     ] {
         let got = create(&e, &token, body).await;
         assert_code(&got, "INVALID_REQUEST_BODY");
+        let message = got.1["message"].as_str().unwrap();
+        assert!(!message.contains("created"), "{message}");
         // The check of the refused fields refuses it as well.
         assert!(
             matches!(
@@ -360,6 +365,83 @@ async fn doubles() {
         );
     }
     assert_eq!(e.envelope_count().await, 0);
+}
+
+/// The Java SDK (`docusign-esign-java` 6.4.0) sends some fields in two
+/// spellings with one value: the position of each tab, as here, and others
+/// such as `uSigState`, which nothing here reads.
+#[tokio::test]
+async fn a_repeat_with_the_same_value_is_accepted() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition("sent");
+    body["usigState"] = json!("x");
+    body["recipients"]["signers"][0]["tabs"] = json!({"signHereTabs": ["TAB"]});
+    let body = body.to_string().replacen('{', r#"{"uSigState":"x","#, 1);
+    let tab = r#"{"xposition":"75","yposition":"572","documentId":"1","pageNumber":"1",
+        "recipientId":"1","tabLabel":"Sign","xPosition":"75","yPosition":"572"}"#;
+    let with = |tab: &str| body.replace(r#""TAB""#, tab);
+    let (status, summary) = create(&e, &token, &with(tab)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    assert_eq!(summary["status"], "sent");
+    let id = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    assert_eq!(e.read_recipients(id).await.len(), 1);
+    assert_eq!(e.read_documents(id).await.len(), 1);
+
+    let mut others = vec![with(tab).replace(r#""usigState":"x""#, r#""usigState":"y""#)];
+    for other in [r#""xPosition":"76""#, r#""xPosition":75"#] {
+        others.push(with(&tab.replace(r#""xPosition":"75""#, other)));
+    }
+    for other in others {
+        assert_ne!(other, with(tab));
+        let got = create(&e, &token, &other).await;
+        assert_code(&got, "INVALID_REQUEST_BODY");
+    }
+    assert_eq!(e.envelope_count().await, 1);
+}
+
+/// Every field of a request twice, one of them as large as a file.
+#[tokio::test]
+async fn a_repeated_file() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let content = pdf(3_000_000);
+    let with = |content: &[u8]| {
+        let mut body = definition("sent");
+        body["documents"] = json!([inline_doc(1, content)]);
+        body
+    };
+    let twice = |first: Value, second: Value| {
+        let (first, second) = (first.to_string(), in_capitals(&second).to_string());
+        format!("{},{}", &first[..first.len() - 1], &second[1..])
+    };
+    let body = twice(with(&content), with(&content));
+    let (status, summary) = create(&e, &token, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    let documents = e.read_documents(id).await;
+    assert_eq!(documents.len(), 1);
+    assert!(e.read_content(&documents[0]).await == content);
+    assert_eq!(e.read_recipients(id).await.len(), 1);
+
+    let mut other = content.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let got = create(&e, &token, &twice(with(&content), with(&other))).await;
+    assert_code(&got, "INVALID_REQUEST_BODY");
+    assert_eq!(e.envelope_count().await, 1);
+}
+
+/// A repeated field is refused, or ignored, as if it were there once.
+#[test]
+fn a_repeat_is_checked_as_one() {
+    let field = "workflow";
+    let body = br#"{"workflow": {"a": 1, "b": 2}, "Workflow": {"b": 2, "a": 1}}"#;
+    let refused = Err(ApiError::NotImplementedInThisRelease { field });
+    assert_eq!(check_fields(body), refused);
+    let field = IGNORED_ON_CREATE[0];
+    let other = field.to_uppercase();
+    let body = format!(r#"{{"{field}": {{"a": 1}}, "{other}": {{"a": 1}}}}"#);
+    assert_eq!(check_fields(body.as_bytes()), Ok(vec![field]));
 }
 
 /// A refused field can't hide behind a second one that asks for nothing.
@@ -447,9 +529,9 @@ async fn error_paths() {
     }
     // An exact double has the path it always had: the object it is in.
     for (body, path) in [
-        (r#"{"documents": [], "documents": []}"#, None),
+        (r#"{"documents": [], "documents": [{}]}"#, None),
         (
-            r#"{"documents": [{"remoteUrl": "", "remoteUrl": ""}]}"#,
+            r#"{"documents": [{"remoteUrl": "", "remoteUrl": null}]}"#,
             Some("documents[0]"),
         ),
         // So has an error of type before a double or a syntax error.
