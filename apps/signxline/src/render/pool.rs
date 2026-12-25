@@ -375,24 +375,63 @@ pub struct RenderPool {
 }
 
 impl RenderPool {
-    async fn file_worker(&self, download: bool) -> Result<(Running, Instant), RenderError> {
-        let error = |failure| RenderError { at: 0, failure };
-        // A wall deadline alone cannot bound the memory used by a file.
-        if !cfg!(unix) {
-            return Err(error(RenderFailure::Unavailable));
-        }
-        let slot = if download {
+    fn file_slot(&self, download: bool) -> Slot {
+        if download {
             Slot::Image
         } else if self.job.is_some() {
             Slot::Job
         } else {
             Slot::Send
+        }
+    }
+
+    /// Why a file worker gave no answer. Its pipes are closed by now, so it ends
+    /// by itself. A limit it ran into is the file's fault, a crash is not.
+    async fn file_failure(
+        &self,
+        child: &mut Child,
+        timed_out: bool,
+        deadline: Instant,
+        slot: Slot,
+    ) -> RenderError {
+        let failure = if timed_out {
+            None
+        } else {
+            tokio::time::timeout_at(deadline, child.wait()).await.ok()
         };
-        let permit = self.acquire(slot).await.map_err(error)?;
+        let failure = match failure {
+            None => {
+                end(child).await;
+                RenderFailure::Wall
+            }
+            Some(Ok(status)) => exit_failure(&status, slot),
+            Some(Err(_)) => unknown_exit(),
+        };
+        let failed = Failed::new(0, failure);
+        note_failure(RenderKind::Prepare.label(), slot, &failed);
+        failed.into_error()
+    }
+
+    /// `shares` is how many times the limits of one document it may take.
+    async fn file_worker(
+        &self,
+        download: bool,
+        shares: usize,
+    ) -> Result<(Running, Instant), RenderError> {
+        let error = |failure| RenderError { at: 0, failure };
+        // A wall deadline alone cannot bound the memory used by a file.
+        if !cfg!(unix) {
+            return Err(error(RenderFailure::Unavailable));
+        }
+        let permit = self
+            .acquire(self.file_slot(download))
+            .await
+            .map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
-        let deadline = Instant::now() + Duration::from_secs(wall);
+        let times = |secs: u64| secs.saturating_mul(shares as u64);
+        let deadline = Instant::now() + Duration::from_secs(times(wall));
         let running = self
-            .start_child(cpu, false, permit, deadline)
+            .start_child(times(cpu), false, permit, deadline)
             .await
             .map_err(|_| error(RenderFailure::Unavailable))?;
         Ok((running, deadline))
@@ -404,7 +443,10 @@ impl RenderPool {
         bytes: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Space), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline) = self.file_worker(job.space == 0).await?;
+        // A combined file takes as long as all its parts together. The check
+        // makes the file again and draws the pages of the parts and the file.
+        let shares = job.parts.len().max(1) * if bytes.is_some() { 3 } else { 1 };
+        let (mut running, deadline) = self.file_worker(job.space == 0, shares).await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -412,12 +454,10 @@ impl RenderPool {
         {
             Ok(Some(result)) => result.map_err(|e| error(RenderFailure::Pdf(e))),
             failure => {
-                end(child).await;
-                Err(error(if failure.is_err() {
-                    RenderFailure::Wall
-                } else {
-                    RenderFailure::Protocol
-                }))
+                let slot = self.file_slot(job.space == 0);
+                Err(self
+                    .file_failure(child, failure.is_err(), deadline, slot)
+                    .await)
             }
         }
     }
@@ -686,7 +726,7 @@ impl Renderer for RenderPool {
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         let (mut running, deadline) = self
-            .file_worker(signxline_api::render::downloading())
+            .file_worker(signxline_api::render::downloading(), 1)
             .await?;
         let child = running
             .child()
@@ -694,12 +734,10 @@ impl Renderer for RenderPool {
         match tokio::time::timeout_at(deadline, super::finished::flatten(child, source)).await {
             Ok(Some(flat)) => flat.map_err(|e| error(RenderFailure::Pdf(e))),
             failure => {
-                end(child).await;
-                Err(error(if failure.is_err() {
-                    RenderFailure::Wall
-                } else {
-                    RenderFailure::Protocol
-                }))
+                let slot = self.file_slot(signxline_api::render::downloading());
+                Err(self
+                    .file_failure(child, failure.is_err(), deadline, slot)
+                    .await)
             }
         }
     }

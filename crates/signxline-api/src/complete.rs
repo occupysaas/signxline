@@ -1312,11 +1312,14 @@ pub(crate) async fn trial(
         .await
         .map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;
+    let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let work = run_trial(input, t, dates);
     if let Some(end) = deadline {
-        let result = tokio::time::timeout_at(end, work)
-            .await
-            .map_err(|_| ApiError::Busy)?;
+        let end = end + trial_time(pages);
+        let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
+            tracing::warn!(pages, "no time left to try the completion of an envelope");
+            ApiError::Busy
+        })?;
         if tokio::time::Instant::now() >= end {
             return Err(ApiError::Busy);
         }
@@ -1324,6 +1327,12 @@ pub(crate) async fn trial(
     } else {
         work.await
     }
+}
+
+/// What the trial adds to the time of a send. Every page is drawn several
+/// times, so 2,000 pages, the most there can be, take about a minute.
+fn trial_time(pages: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(50 * pages.min(2000) as u64)
 }
 
 async fn run_trial(

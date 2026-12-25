@@ -69,17 +69,14 @@ pub(super) async fn exchange(
         space: job.space,
     };
     let json = serde_json::to_vec(&header).ok()?;
-    if json.len() as u64 > REQUEST_CAP {
-        return None;
+    if json.len() as u64 > REQUEST_CAP || frames.iter().any(|f| f.len() as u64 > CAP) {
+        return Some(Err(PdfFailure::TooComplex));
     }
     for body in [START, &json] {
         write_frame_async(&mut input, TAG_JSON, body).await.ok()?;
     }
     let mut sent = true;
     for frame in frames {
-        if frame.len() as u64 > CAP {
-            return None;
-        }
         // An earlier part may already have failed. Only accept an
         // explicit refusal and clean exit after a short write.
         if write_frame_async(&mut input, TAG_BYTES, &frame)
@@ -239,6 +236,9 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
     };
     let at = OffsetDateTime::from_unix_timestamp(header.seconds).ok()?;
     let (bytes, space) = pdf!(output, document.with_space(header.space, at));
+    if bytes.len() as u64 > CAP {
+        pdf!(output, Err(signxline_pdf::PdfError::TooComplex));
+    }
     let space = if header.verify {
         let candidate = binary()?;
         if candidate != bytes {
