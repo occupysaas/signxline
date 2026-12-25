@@ -355,7 +355,15 @@ fn last_signature_waits_for_finalize() {
         err(&s, Action::Void { reason }),
         TransitionError::CannotVoidInvalidState
     );
-    assert!(!step(&s, Action::Finalize, 3).all_acted());
+    // The recycle bin would void it too. Once it is final it may go there.
+    let bin = Action::Move(Folder::RecycleBin);
+    assert_eq!(
+        err(&s, bin.clone()),
+        TransitionError::CannotVoidInvalidState
+    );
+    let done = step(&s, Action::Finalize, 3);
+    assert!(!done.all_acted());
+    assert_eq!(step(&done, bin, 4).status, EnvelopeStatus::Completed);
 }
 
 /// Signer 1 of order 2 has signed; the envelope waits for `Finalize`.

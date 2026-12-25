@@ -100,7 +100,7 @@ impl EnvelopeStatus {
     }
 
     /// `sent` or `delivered`: in process, open to routing and void.
-    fn is_open(self) -> bool {
+    pub fn is_open(self) -> bool {
         matches!(self, Self::Sent | Self::Delivered)
     }
 }

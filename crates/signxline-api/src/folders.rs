@@ -331,7 +331,6 @@ async fn check_moves(
         .list_envelopes(caller.account.id, &caller.viewer, &filter)
         .await
         .map_err(store_error)?;
-    tx.rollback().await.map_err(store_error)?;
 
     let by_id: HashMap<EnvelopeId, &EnvelopeRow> = rows.iter().map(|row| (row.id, row)).collect();
     let mut found = Vec::with_capacity(ids.len());
@@ -340,11 +339,18 @@ async fn check_moves(
     }
     let now = now_millis(&*state.oauth.clock);
     for row in found {
-        // The core decides a move on the envelope's status and folder alone,
-        // so the row is enough: its recipients and documents are not read.
+        // The core decides a move on the envelope's status and folder, and an
+        // open one goes to the bin only while someone can still act.
+        let recipients = if to == Folder::RecycleBin && row.status.is_open() {
+            tx.recipients(caller.account.id, &caller.viewer, row.id)
+                .await
+                .map_err(store_error)?
+        } else {
+            Vec::new()
+        };
         let fresh = Fresh {
             envelope: row.clone(),
-            recipients: Vec::new(),
+            recipients,
             documents: Vec::new(),
             custom_fields: Vec::new(),
             prep: EnvelopePrepRow::default(),
@@ -355,6 +361,7 @@ async fn check_moves(
         };
         apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
     }
+    tx.rollback().await.map_err(store_error)?;
     Ok(())
 }
 
