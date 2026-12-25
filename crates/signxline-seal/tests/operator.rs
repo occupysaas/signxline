@@ -183,7 +183,7 @@ async fn it_seals_for_all_accounts_until_it_expires() {
     clock.set(end - Duration::days(61));
     keys.warn_of_expiry();
     assert!(!logs_contain("expires soon"));
-    clock.set(end - Duration::days(59));
+    clock.set(end - Duration::days(60));
     keys.warn_of_expiry();
     assert!(logs_contain("expires soon"));
     keys.current(AccountId::new()).await.unwrap();

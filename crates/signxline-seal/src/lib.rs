@@ -85,6 +85,9 @@ impl Sealer {
     ) -> Result<Sealer, SealError> {
         let leaf = chain.first().ok_or(SealError::Key)?;
         let leaf = Certificate::from_der(leaf).map_err(|_| SealError::Key)?;
+        for certificate in &chain[1..] {
+            Certificate::from_der(certificate).map_err(|_| SealError::Key)?;
+        }
         if !key.matches(&leaf) {
             return Err(SealError::Key);
         }
@@ -148,13 +151,25 @@ fn check(pdf: &[u8], space: &Space) -> Result<(), SealError> {
 }
 
 /// The numbers in an array of plain unsigned integers. Anything else gives `None`.
-fn numbers(array: &[u8]) -> Option<Vec<usize>> {
-    std::str::from_utf8(array)
+fn numbers(array: &[u8]) -> Option<[usize; 4]> {
+    let mut parts = std::str::from_utf8(array)
         .ok()?
         .split_ascii_whitespace()
         .map(|n| {
             let digits = n.bytes().all(|b| b.is_ascii_digit());
             digits.then(|| n.parse().ok()).flatten()
-        })
-        .collect()
+        });
+    let four = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+    ];
+    parts.next().is_none().then_some(four)
+}
+
+#[test]
+fn exactly_four_numbers() {
+    assert!(numbers(b"0 10 20 30 40").is_none());
+    assert!(numbers(b"0 10 20").is_none());
 }

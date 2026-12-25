@@ -284,8 +284,18 @@ fn verify(
     if info.version != 1 || critical {
         return Err(TsaError::Malformed);
     }
+    if let Some(a) = &info.accuracy {
+        for value in [&a.millis, &a.micros].into_iter().flatten() {
+            // Signed DER INTEGER, 1 through 999 (RFC 3161 §2.4.2).
+            match value.as_bytes() {
+                [1..=127] | [0, 128..=255] | [1..=2, _] | [3, 0..=231] => {}
+                _ => return Err(TsaError::Malformed),
+            }
+        }
+    }
     let imprint = &info.message_imprint;
-    if imprint.hash_algorithm.oid != rfc5912::ID_SHA_256
+    if !absent_or_null(&imprint.hash_algorithm)
+        || imprint.hash_algorithm.oid != rfc5912::ID_SHA_256
         || imprint.hashed_message.as_bytes() != hash
     {
         return Err(TsaError::WrongImprint);
@@ -304,6 +314,14 @@ fn verify(
     let [signer] = data.signer_infos.as_slice() else {
         return Err(TsaError::Malformed);
     };
+    if !absent_or_null(&signer.digest_alg)
+        || !data
+            .digest_algorithms
+            .iter()
+            .any(|a| a.oid == signer.digest_alg.oid && absent_or_null(a))
+    {
+        return Err(TsaError::Malformed);
+    }
     let signed_by = certificates
         .iter()
         .find_map(|der| {
@@ -326,7 +344,11 @@ fn gen_time(value: &Any) -> Option<OffsetDateTime> {
     let text = std::str::from_utf8(value.value()).ok()?.strip_suffix('Z')?;
     let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if whole.len() != 14 || !digits(whole) || !digits(fraction) {
+    if (text.contains('.') && fraction.ends_with('0'))
+        || whole.len() != 14
+        || !digits(whole)
+        || !digits(fraction)
+    {
         return None;
     }
     let two = |at: usize| whole[at..at + 2].parse::<u8>().ok();
@@ -408,26 +430,45 @@ static ALGORITHMS: &[Algorithm] = &[
     algorithms::RSA_PKCS1_2048_8192_SHA256,
     algorithms::RSA_PKCS1_2048_8192_SHA384,
     algorithms::RSA_PKCS1_2048_8192_SHA512,
+    algorithms::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+    algorithms::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    algorithms::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
 ];
 
-/// Those of [`ALGORITHMS`] that a signer's identifier can stand for, one per kind of key. RSA
-/// is often named alone there, with the hash of `digest_alg`.
+fn absent_or_null(a: &AlgorithmIdentifierOwned) -> bool {
+    a.parameters.as_ref().is_none_or(|p| *p == Any::null())
+}
+
+/// Require the same SHA-2 digest for the signed attributes and the signature.
+/// For PSS match the complete webpki identifier, including MGF and salt length.
 fn algorithms_of(signer: &SignerInfo) -> Option<&'static [Algorithm]> {
-    let rsa = |hash| match hash {
-        Hash::Sha256 => &ALGORITHMS[9..10],
-        Hash::Sha384 => &ALGORITHMS[10..11],
-        Hash::Sha512 => &ALGORITHMS[11..12],
+    let alg = &signer.signature_algorithm;
+    let (ecdsa, rsa, index) = match Hash::from_oid(signer.digest_alg.oid)? {
+        Hash::Sha256 => (
+            rfc5912::ECDSA_WITH_SHA_256,
+            rfc5912::SHA_256_WITH_RSA_ENCRYPTION,
+            0,
+        ),
+        Hash::Sha384 => (
+            rfc5912::ECDSA_WITH_SHA_384,
+            rfc5912::SHA_384_WITH_RSA_ENCRYPTION,
+            1,
+        ),
+        Hash::Sha512 => (
+            rfc5912::ECDSA_WITH_SHA_512,
+            rfc5912::SHA_512_WITH_RSA_ENCRYPTION,
+            2,
+        ),
     };
-    Some(match signer.signature_algorithm.oid {
-        rfc5912::ECDSA_WITH_SHA_256 => &ALGORITHMS[0..3],
-        rfc5912::ECDSA_WITH_SHA_384 => &ALGORITHMS[3..6],
-        rfc5912::ECDSA_WITH_SHA_512 => &ALGORITHMS[6..9],
-        rfc5912::SHA_256_WITH_RSA_ENCRYPTION => rsa(Hash::Sha256),
-        rfc5912::SHA_384_WITH_RSA_ENCRYPTION => rsa(Hash::Sha384),
-        rfc5912::SHA_512_WITH_RSA_ENCRYPTION => rsa(Hash::Sha512),
-        rfc5912::RSA_ENCRYPTION => rsa(Hash::from_oid(signer.digest_alg.oid)?),
-        _ => return None,
-    })
+    if alg.oid == ecdsa && alg.parameters.is_none() {
+        return Some(&ALGORITHMS[3 * index..3 * index + 3]);
+    }
+    if (alg.oid == rsa || alg.oid == rfc5912::RSA_ENCRYPTION) && absent_or_null(alg) {
+        return Some(&ALGORITHMS[9 + index..10 + index]);
+    }
+    let pss = &ALGORITHMS[12 + index..13 + index];
+    let encoded = Any::encode_from(alg).ok()?;
+    (encoded.value() == pss[0].signature_alg_id().as_ref()).then_some(pss)
 }
 
 /// Checks that `signer`, whose certificate is `der`, signed `content` as a timestamp.
@@ -448,7 +489,10 @@ fn check_signature(signer: &SignerInfo, der: &[u8], content: &[u8]) -> Result<()
         let certs = value.decode_as::<SigningCertificateV2>()?.certs;
         let first = certs.first().ok_or(TsaError::Malformed)?;
         let hash = match &first.hash_algorithm {
-            Some(algorithm) => Hash::from_oid(algorithm.oid).ok_or(TsaError::BadSignature)?,
+            Some(algorithm) if absent_or_null(algorithm) => {
+                Hash::from_oid(algorithm.oid).ok_or(TsaError::BadSignature)?
+            }
+            Some(_) => return Err(TsaError::Malformed),
             None => Hash::Sha256,
         };
         hash.digest(der) == first.cert_hash.as_bytes()
@@ -581,6 +625,7 @@ mod tests {
             "20261225160007",
             "202612251600Z",
             "20261225160007.Z",
+            "20261225160007.070Z",
             "20261225160007.-1Z",
             "20261325160007Z",
             "20261225250007Z",
@@ -590,5 +635,95 @@ mod tests {
         ] {
             assert_eq!(read(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn digest_set_must_include_the_signer() {
+        let mut answer = ANSWERS[0].to_vec();
+        let oid = rfc5912::ID_SHA_256.to_der().unwrap();
+        let pos = answer.windows(oid.len()).position(|v| v == oid).unwrap();
+        answer[pos + oid.len() - 1] = 2;
+        assert!(check(&answer, NOW).is_err());
+    }
+
+    #[test]
+    fn signature_identifiers_agree() {
+        let token = TimeStampResp::from_der(ANSWERS[0]).unwrap().token.unwrap();
+        let data: SignedData = token.content.decode_as().unwrap();
+        let mut signer = data.signer_infos.as_slice()[0].clone();
+        signer.digest_alg.oid = rfc5912::ID_SHA_256;
+        signer.signature_algorithm.oid = rfc5912::SHA_384_WITH_RSA_ENCRYPTION;
+        assert!(algorithms_of(&signer).is_none());
+        signer.signature_algorithm.oid = rfc5912::ECDSA_WITH_SHA_256;
+        signer.signature_algorithm.parameters = Some(Any::null());
+        assert!(algorithms_of(&signer).is_none());
+    }
+
+    #[test]
+    fn invalid_accuracy_is_malformed() {
+        for bytes in [&[0][..], &[3, 232], &[255]] {
+            let mut answer = TimeStampResp::from_der(ANSWERS[0]).unwrap();
+            let token = answer.token.as_mut().unwrap();
+            let mut data: SignedData = token.content.decode_as().unwrap();
+            let content = data.encap_content_info.econtent.as_mut().unwrap();
+            let mut info = TstInfo::from_der(content.value()).unwrap();
+            info.accuracy = Some(Accuracy {
+                seconds: None,
+                millis: Some(Int::new(bytes).unwrap()),
+                micros: None,
+            });
+            *content = Any::new(Tag::OctetString, info.to_der().unwrap()).unwrap();
+            token.content = Any::encode_from(&data).unwrap();
+            assert!(matches!(
+                check(&answer.to_der().unwrap(), NOW),
+                Err(TsaError::Malformed)
+            ));
+        }
+    }
+    #[test]
+    fn pss_identifiers() {
+        let token = TimeStampResp::from_der(ANSWERS[0]).unwrap().token.unwrap();
+        let data: SignedData = token.content.decode_as().unwrap();
+        let mut signer = data.signer_infos.as_slice()[0].clone();
+        for (oid, alg) in [
+            (
+                rfc5912::ID_SHA_256,
+                algorithms::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+            ),
+            (
+                rfc5912::ID_SHA_384,
+                algorithms::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+            ),
+            (
+                rfc5912::ID_SHA_512,
+                algorithms::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+            ),
+        ] {
+            signer.digest_alg.oid = oid;
+            signer.signature_algorithm =
+                Any::new(Tag::Sequence, alg.signature_alg_id().as_ref().to_vec())
+                    .unwrap()
+                    .decode_as()
+                    .unwrap();
+            assert!(algorithms_of(&signer).is_some());
+            signer.signature_algorithm.parameters = None;
+            assert!(algorithms_of(&signer).is_none());
+        }
+    }
+
+    #[test]
+    fn openssl_pss_token_and_intermediate() {
+        let root =
+            Certificate::from_pem(include_str!("../tests/fixtures/openssl-pss-root.pem")).unwrap();
+        let answer = include_bytes!("../tests/fixtures/openssl-pss.tsr");
+        let nonce = Uint::new(&NONCE).unwrap().into();
+        verify(
+            answer,
+            &Sha256::digest("signxline"),
+            &nonce,
+            &[root],
+            datetime!(2026-12-25 17:15 UTC),
+        )
+        .unwrap();
     }
 }

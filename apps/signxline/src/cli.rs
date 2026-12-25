@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, UserId};
+use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, SealKeyId, UserId};
 use signxline_store::Role;
 use uuid::Uuid;
 
@@ -258,6 +258,9 @@ pub enum RotateKey {
         /// with it then no longer pass a check.
         #[arg(long)]
         revoke: bool,
+        /// Revoke this internal key, even after replacement. Safe to repeat.
+        #[arg(long, requires = "revoke")]
+        key: Option<SealKeyId>,
     },
 }
 
@@ -460,10 +463,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Command::Keys {
                 command:
                     KeysCommand::Rotate {
-                        key: RotateKey::Seal { account, revoke },
+                        key:
+                            RotateKey::Seal {
+                                account,
+                                revoke,
+                                key,
+                            },
                     },
             } => {
-                let out = crate::seal::rotate(&app, account, revoke)
+                let out = crate::seal::rotate(&app, account, revoke, key)
                     .await
                     .map_err(Failure::other)?;
                 for note in out.notes {

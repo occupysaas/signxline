@@ -200,6 +200,10 @@ pub(crate) fn new_authority(id: SealAuthorityId, now: OffsetDateTime) -> Result<
     )
 }
 
+pub(crate) fn seal_subject(account: AccountId) -> Result<x509_cert::name::Name, MakeError> {
+    Ok(format!("CN=signxline seal {account}").parse()?)
+}
+
 /// A seal certificate of `account` for 5 years, but no longer than its authority. `address`
 /// is where the authority's files are served, without their extension.
 pub(crate) fn new_seal(
@@ -244,7 +248,7 @@ pub(crate) fn new_seal(
     }
     let profile = Profile {
         issuer: issuer.certificate.tbs_certificate().subject().clone(),
-        subject: format!("CN=signxline seal {account}").parse()?,
+        subject: seal_subject(account)?,
         extensions,
     };
     let not_before = now - CERTIFICATE_AGE;

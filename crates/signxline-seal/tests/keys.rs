@@ -70,6 +70,18 @@ impl Db {
         db
     }
 
+    async fn execute(&self, sql: String) {
+        if self.schema.is_some() {
+            run(&self.url, &sql).await;
+        } else {
+            let pool = sqlx::SqlitePool::connect(&self.url).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
     async fn add_account(&self) -> AccountId {
         let account = Account {
             id: AccountId::new(),
@@ -442,7 +454,7 @@ async fn a_revoked_key_is_listed_at_once() {
         let done = db.keys.rotate(db.account, true).await.unwrap();
         assert_eq!(done.revoked.as_ref(), Some(&old.serial));
         assert_eq!(done.clock, None);
-        let new = done.new.unwrap();
+        let new = done.new.unwrap().unwrap();
         assert_eq!(db.key().await.id, new);
         assert!(!db.still_good(&job).await);
         assert!(db.still_good(&db.current().await.unwrap()).await);
@@ -544,19 +556,23 @@ async fn a_list_waits_for_the_lock() {
             let mut tx = db.store.begin().await.unwrap();
             tx.lock_seal_authority(authority.id).await.unwrap();
             assert!(tx.revoke_seal_key(key.id, start()).await.unwrap());
-            let other = tokio::spawn(async move {
+            let mut other = std::pin::pin!(async move {
                 match what {
                     "renewal" => assert!(server.renew_lists().await.unwrap()),
                     "reset" => drop(server.reset_lists().await.unwrap()),
                     _ => drop(server.current(second).await.unwrap()),
                 }
             });
-            // Time for the other to read too early, if it doesn't wait.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Start the operation while the first transaction holds the lock.
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(other.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
             let list = authority.crl.unwrap();
             tx.put_seal_crl(authority.id, 2, &list).await.unwrap();
             tx.commit().await.unwrap();
-            other.await.unwrap();
+            other.await;
             let after = db.authority().await;
             assert_eq!(after.crl_number, 3, "{what}");
             assert_eq!(revoked(&after), [key.serial], "{what}");
@@ -739,22 +755,18 @@ async fn a_replaced_key_can_be_revoked() {
         db.at(Duration::ZERO);
         let mut tx = db.store.begin().await.unwrap();
         tx.lock_seal_authority(authority.id).await.unwrap();
-        let server = db.server(start()).await;
-        let account = db.account;
-        let revoke = tokio::spawn(async move { server.rotate(account, true).await.unwrap() });
-        // On PostgreSQL this lets it read the key and wait for the lock; either way is right.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         tx.replace_seal_key(key.id, start()).await.unwrap();
         tx.replace_seal_authority(authority.id, start())
             .await
             .unwrap();
         tx.remove_seal_crl(authority.id).await.unwrap();
         tx.commit().await.unwrap();
-        let done = revoke.await.unwrap();
-        done.new.unwrap();
+        let done = db.keys.revoke_key(db.account, key.id, true).await.unwrap();
+        assert_eq!(done.revoked, Some(key.serial));
+        assert_eq!(done.new.unwrap(), None);
         let mut tx = db.store.begin().await.unwrap();
         let stored = tx.seal_key(key.id).await.unwrap().unwrap();
-        assert_eq!(stored.revoked_at.is_some(), done.revoked.is_some());
+        assert!(stored.revoked_at.is_some());
         let old = tx.lock_seal_authority(authority.id).await.unwrap().unwrap();
         assert_eq!(old.crl, None);
     })
@@ -888,7 +900,11 @@ async fn keys_are_stored_sealed_and_never_shown() {
                 authority.id.to_string(),
                 &authority.private_key,
             ),
-            (SecretPurpose::SealKey, key.id.to_string(), &key.private_key),
+            (
+                SecretPurpose::SealKey,
+                format!("{}:{}", key.account, key.id),
+                &key.private_key,
+            ),
         ];
         let shown = format!("{identity:?} {:?} {authority:?} {key:?}", db.keys);
         for (purpose, owner, sealed) in secrets {
@@ -922,6 +938,115 @@ async fn an_unknown_authority_is_not_found() {
         db.current().await.unwrap();
         let found = db.keys.find_authority(None).await.unwrap();
         assert_eq!(found, Some(db.authority().await));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn current_pointer_cannot_borrow_or_restore_a_key() {
+    on_each(async |db| {
+        db.current().await.unwrap();
+        let key = db.key().await;
+        let other = db.add_account().await;
+        let set = |account: AccountId| {
+            format!(
+                "UPDATE account SET seal_key_id = '{}' WHERE id = '{}'",
+                key.id, account
+            )
+        };
+        db.execute(set(other)).await;
+        assert!(db.key_of(other).await.is_none());
+        db.keys.rotate(db.account, false).await.unwrap();
+        db.execute(set(db.account)).await;
+        assert!(db.key_of(db.account).await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lookup_ignores_unrelated_damaged_authorities() {
+    on_each(async |db| {
+        db.current().await.unwrap();
+        let old = db.authority().await;
+        db.at(YEAR * 16);
+        db.current().await.unwrap();
+        let sql = format!(
+            "UPDATE seal_authority SET private_key = '{{}}' WHERE id = '{}'",
+            old.id
+        );
+        db.execute(sql).await;
+        assert!(
+            db.keys
+                .find_authority(Some(signxline_core::SealAuthorityId::new()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn named_revocation_is_scoped_and_repeatable() {
+    on_each(async |db| {
+        let identity = db.current().await.unwrap();
+        let old = db.key().await;
+        let other = db.add_account().await;
+        assert!(matches!(
+            db.keys.revoke_key(other, old.id, true).await,
+            Err(KeysError::NoKey)
+        ));
+        assert!(db.still_good(&identity).await);
+        db.keys
+            .rotate(db.account, false)
+            .await
+            .unwrap()
+            .new
+            .unwrap();
+        let current = db.key().await;
+        let result = db.keys.revoke_key(db.account, old.id, true).await.unwrap();
+        assert_eq!(result.revoked, Some(old.serial));
+        assert!(!db.still_good(&identity).await);
+        let number = db.authority().await.crl_number;
+        let again = db.keys.revoke_key(db.account, old.id, true).await.unwrap();
+        assert!(again.revoked.is_none());
+        assert_eq!(db.authority().await.crl_number, number);
+        assert_eq!(db.key().await.id, current.id);
+        db.keys
+            .revoke_key(db.account, current.id, false)
+            .await
+            .unwrap();
+        assert!(db.key_of(db.account).await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn final_check_excludes_revocation_until_commit() {
+    on_each(async |db| {
+        let identity = db.current().await.unwrap();
+        let key = db.key().await;
+        let mut tx = db.store.begin().await.unwrap();
+        assert!(db.keys.still_good(&mut *tx, &identity).await.unwrap());
+        if db.schema.is_some() {
+            let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+            let lock = || {
+                sqlx::query("SELECT id FROM seal_key WHERE id=$1 FOR UPDATE NOWAIT")
+                    .bind(key.id.to_string())
+                    .execute(&pool)
+            };
+            let e = lock().await.unwrap_err();
+            assert_eq!(
+                e.as_database_error().unwrap().code().as_deref(),
+                Some("55P03")
+            );
+            tx.commit().await.unwrap();
+            lock().await.unwrap();
+        } else {
+            tx.commit().await.unwrap();
+        }
+        db.keys.revoke_key(db.account, key.id, false).await.unwrap();
+        assert!(!db.still_good(&identity).await);
     })
     .await;
 }

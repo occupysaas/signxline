@@ -206,8 +206,11 @@ key for the JWT grant.
 - **Revoking a seal key.** `signxline keys rotate seal --account <id>`
   makes a new key, and files sealed with the old one stay good. If a key has
   leaked, add `--revoke`: the old key is on the revocation list at once and no
-  longer used. Do so at the first rotation: a key that was replaced already
-  can't be revoked with this command. Files sealed with a revoked key fail a
+  longer used. Use `--revoke --key <key-id>` to name a current or retired
+  internal key. Repeating that command is safe. Without the ID, each call
+  revokes the current key. With an operator certificate the ID is required,
+  and only the internal key is revoked. Contact the issuer to revoke the
+  operator certificate. Files sealed with a revoked key fail a
   check, as nothing shows that they are older than the revocation. A file with a timestamp from before the
   revocation still passes in some programs and not in others.
 - **The clock and the revocation lists.** Lists are valid for 30 days and

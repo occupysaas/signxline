@@ -63,6 +63,8 @@ pub enum KeysError {
     Operator(#[from] OperatorError),
     #[error("there is no account {0}")]
     NoAccount(AccountId),
+    #[error("no such seal key for this account")]
+    NoKey,
     #[error("the stored seal key or authority {0} can't be opened, or doesn't fit its row")]
     Damaged(uuid::Uuid),
     #[error(transparent)]
@@ -110,8 +112,8 @@ pub struct Rotation {
     pub revoked: Option<Vec<u8>>,
     /// Set if the list with the revocation is dated ahead of the clock.
     pub clock: Option<WrongClock>,
-    /// The new key. If it couldn't be made, the revocation stands all the same.
-    pub new: Result<SealKeyId, KeysError>,
+    /// The replacement, if requested. A failed replacement leaves the revocation in force.
+    pub new: Result<Option<SealKeyId>, KeysError>,
 }
 
 /// What [`Keys::reset_lists`] did with an authority.
@@ -229,30 +231,71 @@ impl Keys {
         let Some(id) = identity.id else {
             return Ok(true);
         };
-        let key = tx.seal_key(id).await?;
+        let key = tx.lock_seal_key(id).await?;
         Ok(key.is_some_and(|key| key.revoked_at.is_none()))
     }
 
     /// Makes a new key for the account. With `revoke` the present one is revoked first, in a
     /// transaction of its own, which no wrong clock stops.
     pub async fn rotate(&self, account: AccountId, revoke: bool) -> Result<Rotation, KeysError> {
+        self.rotate_key(account, revoke, None, true).await
+    }
+
+    /// Revoke a specific internal key. Operator installations need no replacement.
+    pub async fn revoke_key(
+        &self,
+        account: AccountId,
+        id: SealKeyId,
+        replace: bool,
+    ) -> Result<Rotation, KeysError> {
+        self.rotate_key(account, true, Some(id), replace).await
+    }
+
+    async fn rotate_key(
+        &self,
+        account: AccountId,
+        revoke: bool,
+        target: Option<SealKeyId>,
+        replace: bool,
+    ) -> Result<Rotation, KeysError> {
         let (mut revoked, mut clock) = (None, None);
         let mut tx = self.store.begin().await?;
         if tx.get_account(account).await?.is_none() {
             return Err(KeysError::NoAccount(account));
         }
-        if revoke && let Some(key) = tx.seal_key_current(account).await? {
+        let selected = match target {
+            Some(id) => Some(
+                tx.seal_key(id)
+                    .await?
+                    .filter(|k| k.account == account)
+                    .ok_or(KeysError::NoKey)?,
+            ),
+            None if revoke => tx.seal_key_current(account).await?,
+            None => None,
+        };
+        let needs_key = replace && selected.as_ref().is_none_or(|k| k.replaced_at.is_none());
+        if let Some(key) = selected {
             let now = self.now();
             let authority = self.lock(&mut *tx, key.authority).await?;
             // Also right if the key was replaced while this waited for the lock.
-            tx.revoke_seal_key(key.id, now).await?;
+            if !tx.revoke_seal_key(key.id, now).await? {
+                return Ok(Rotation {
+                    revoked: None,
+                    clock: None,
+                    new: Ok(None),
+                });
+            }
             clock = self
                 .make_list(&mut *tx, &authority, now, Reason::Revocation)
                 .await?;
             revoked = Some(key.serial);
         }
         tx.commit().await?;
-        let new = self.new_key(account).await;
+        let new = if needs_key {
+            self.new_key(account, revoke).await.map(Some)
+        } else {
+            Ok(None)
+        };
         Ok(Rotation {
             revoked,
             clock,
@@ -260,10 +303,14 @@ impl Keys {
         })
     }
 
-    async fn new_key(&self, account: AccountId) -> Result<SealKeyId, KeysError> {
+    async fn new_key(&self, account: AccountId, reuse: bool) -> Result<SealKeyId, KeysError> {
         loop {
             let mut tx = self.store.begin().await?;
             let key = tx.seal_key_current(account).await?;
+            // A worker may already have replaced the revoked key after commit.
+            if reuse && let Some(key) = &key {
+                return Ok(key.id);
+            }
             let new = self
                 .issue(&mut *tx, account, key.as_ref(), self.now())
                 .await?;
@@ -298,9 +345,11 @@ impl Keys {
         let address = address.map(|url| format!("{url}/seal/{}", authority.id));
         let made = authority::new_seal(&issuer, account, address.as_deref(), now)?;
         let id = SealKeyId::new();
-        let private_key =
-            self.ring
-                .seal_secret(SecretPurpose::SealKey, &id.to_string(), made.key.as_bytes());
+        let private_key = self.ring.seal_secret(
+            SecretPurpose::SealKey,
+            &format!("{account}:{id}"),
+            made.key.as_bytes(),
+        );
         if let Some(old) = old {
             tx.replace_seal_key(old.id, now).await?;
         }
@@ -317,7 +366,9 @@ impl Keys {
             revoked_at: None,
         };
         if !tx.insert_seal_key(&key).await? {
-            return Ok(None);
+            // We rechecked the pointer under the authority lock. An active
+            // key hidden by a damaged pointer would conflict on every retry.
+            return Err(StoreError::Conflict("account.seal_key_id".into()).into());
         }
         self.make_list(tx, &authority, now, Reason::Certificate)
             .await?;
@@ -481,14 +532,11 @@ impl Keys {
         &self,
         id: Option<SealAuthorityId>,
     ) -> Result<Option<SealAuthority>, KeysError> {
+        if let Some(id) = id {
+            return Ok(self.store.seal_authority(id).await?);
+        }
         let mut tx = self.store.begin().await?;
-        let found = match id {
-            Some(id) => {
-                let authorities = tx.seal_authorities().await?;
-                authorities.into_iter().find(|a| a.id == id)
-            }
-            None => tx.seal_authority_current().await?,
-        };
+        let found = tx.seal_authority_current().await?;
         tx.rollback().await?;
         Ok(found)
     }
@@ -503,7 +551,7 @@ impl Keys {
         let Some(operator) = &self.operator else {
             return;
         };
-        if operator.not_after - self.now() < OPERATOR_WARNING {
+        if operator.not_after - self.now() <= OPERATOR_WARNING {
             tracing::warn!(
                 expires = %shown(operator.not_after),
                 "the operator's seal certificate expires soon or has expired; \
@@ -527,7 +575,7 @@ impl Keys {
     /// Opens an account's key, and checks the row against the certificate in it.
     fn open(&self, key: &SealKey, authority: &SealAuthority) -> Result<SealIdentity, KeysError> {
         let damaged = || KeysError::Damaged(key.id.0);
-        let owner = key.id.to_string();
+        let owner = format!("{}:{}", key.account, key.id);
         let pkcs8 = self
             .ring
             .open_secret(SecretPurpose::SealKey, &owner, &key.private_key)
@@ -537,7 +585,9 @@ impl Keys {
         let certificate = Certificate::from_der(&key.certificate).map_err(|_| damaged())?;
         let tbs = certificate.tbs_certificate();
         let seconds = |t: &x509_cert::time::Time| t.to_unix_duration().as_secs() as i64;
-        let fits = private.matches(&certificate)
+        let subject = authority::seal_subject(key.account).map_err(|_| damaged())?;
+        let fits = tbs.subject() == &subject
+            && private.matches(&certificate)
             && tbs.serial_number().as_bytes() == key.serial
             && seconds(&tbs.validity().not_before) == key.not_before.unix_timestamp()
             && seconds(&tbs.validity().not_after) == key.not_after.unix_timestamp();
@@ -587,4 +637,86 @@ async fn check_clock(
         return Err(ahead(now, newest).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use signxline_core::MasterKey;
+    use signxline_oauth::FixedClock;
+    use signxline_store::{Account, store_from_url};
+
+    async fn setup(url: &str) -> (Keys, AccountId) {
+        let store = store_from_url(url).await.unwrap();
+        store.migrate().await.unwrap();
+        let ring = KeyRing::new(MasterKey::generate());
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let account = Account {
+            id: AccountId::new(),
+            name: "A".into(),
+            wrapped_key: ring.new_account_key().1,
+            settings: serde_json::json!({}),
+            created_at: now,
+        };
+        let mut tx = store.begin().await.unwrap();
+        tx.upsert_account(&account).await.unwrap();
+        tx.commit().await.unwrap();
+        (
+            Keys::new(store, ring, Arc::new(FixedClock::new(now)), None, None),
+            account.id,
+        )
+    }
+
+    #[tokio::test]
+    async fn replacement_reuses_the_workers_key() {
+        let (keys, account) = setup("sqlite::memory:").await;
+        let first = keys.current(account).await.unwrap().id.unwrap();
+        keys.revoke_key(account, first, false).await.unwrap();
+        // Run a worker precisely between revocation commit and replacement.
+        let worker = keys.current(account).await.unwrap().id.unwrap();
+        let replacement = keys.new_key(account, true).await.unwrap();
+        assert_eq!(replacement, worker);
+    }
+
+    #[tokio::test]
+    async fn certificate_must_name_the_account_even_after_rewrapping() {
+        let (keys, account) = setup("sqlite::memory:").await;
+        keys.current(account).await.unwrap();
+        let mut tx = keys.store.begin().await.unwrap();
+        let mut key = tx.seal_key_current(account).await.unwrap().unwrap();
+        let authority = tx.seal_authority_current().await.unwrap().unwrap();
+        let owner = format!("{account}:{}", key.id);
+        let bytes = Zeroizing::new(
+            keys.ring
+                .open_secret(SecretPurpose::SealKey, &owner, &key.private_key)
+                .unwrap(),
+        );
+        key.account = AccountId::new();
+        key.private_key = keys.ring.seal_secret(
+            SecretPurpose::SealKey,
+            &format!("{}:{}", key.account, key.id),
+            &bytes,
+        );
+        assert!(matches!(
+            keys.open(&key, &authority),
+            Err(KeysError::Damaged(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_missing_pointer_cannot_cause_endless_issuance() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+        let (keys, account) = setup(&url).await;
+        keys.current(account).await.unwrap();
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query("UPDATE account SET seal_key_id=NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Check one iteration, so a regression fails without a timeout.
+        let mut tx = keys.store.begin().await.unwrap();
+        let attempt = keys.issue(&mut *tx, account, None, keys.now()).await;
+        assert!(attempt.is_err(), "{attempt:?}");
+    }
 }

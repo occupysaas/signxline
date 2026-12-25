@@ -11,7 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
-use signxline_core::{AccountId, SealAuthorityId};
+use signxline_core::{AccountId, SealAuthorityId, SealKeyId};
 use signxline_oauth::SystemClock;
 use signxline_seal::{Keys, KeysError, Reset, SealError, SealIdentity, Sealer, Tsa};
 use signxline_store::{Job, SealAuthority};
@@ -206,7 +206,24 @@ pub fn router() -> Router<Arc<App>> {
     Router::new().route("/seal/{file}", get(authority_file))
 }
 
-async fn authority_file(State(app): State<Arc<App>>, UrlPath(file): UrlPath<String>) -> Response {
+async fn authority_file(state: State<Arc<App>>, file: UrlPath<String>) -> Response {
+    let mut response = read_authority_file(state, file).await;
+    let policy = if response.status().is_success() {
+        "no-cache"
+    } else {
+        "no-store"
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static(policy),
+    );
+    response
+}
+
+async fn read_authority_file(
+    State(app): State<Arc<App>>,
+    UrlPath(file): UrlPath<String>,
+) -> Response {
     let Some((id, extension)) = file.rsplit_once('.') else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -273,22 +290,36 @@ pub struct Output {
 }
 
 /// `keys rotate seal`.
-pub async fn rotate(app: &App, account: AccountId, revoke: bool) -> anyhow::Result<Output> {
+pub async fn rotate(
+    app: &App,
+    account: AccountId,
+    revoke: bool,
+    target: Option<SealKeyId>,
+) -> anyhow::Result<Output> {
     let config = &app.config.seal;
     let own = config.certificate_file.is_some() || config.pkcs12_file.is_some();
-    if own && !revoke {
+    if own && target.is_none() {
         anyhow::bail!(
-            "all accounts use the certificate of the seal section; replace its files and \
-             restart signxline instead"
+            "all accounts use the operator certificate of the seal section; replace its files and \
+             restart signxline instead. To revoke an internal key use --revoke --key <id>"
         );
     }
-    let done = keys(app, None)?.rotate(account, revoke).await?;
+    let keys = keys(app, None)?;
+    let done = match target {
+        Some(id) => keys.revoke_key(account, id, !own).await?,
+        None => keys.rotate(account, revoke).await?,
+    };
     let mut out = Output::default();
+    if own {
+        out.notes.push("Only the internal key is affected. The operator certificate remains active. Contact its issuer to revoke it.".into());
+    }
     if let Some(serial) = &done.revoked {
         let serial: String = serial.iter().map(|b| format!("{b:02x}")).collect();
         out.notes.push(format!(
             "revoked the certificate {serial}\n{AFTER_REVOCATION}"
         ));
+    } else if target.is_some() {
+        out.notes.push("the key was already revoked".into());
     } else if revoke {
         out.notes
             .push("the account has no seal key in use, so nothing was revoked".into());
@@ -300,7 +331,8 @@ pub async fn rotate(app: &App, account: AccountId, revoke: bool) -> anyhow::Resu
         ));
     }
     match done.new {
-        Ok(id) => out.result = id.to_string(),
+        Ok(Some(id)) => out.result = id.to_string(),
+        Ok(None) => {}
         // The revocation, which is what matters, is done.
         Err(e @ KeysError::WrongClock(_)) if done.revoked.is_some() => {
             out.notes

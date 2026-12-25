@@ -13,3 +13,10 @@ a time with a fraction, and all optional fields.
 
 `operator.p12` is a P-384 key with a certificate for itself, valid for 100 years, made only
 for `tests/operator.rs` with `openssl pkcs12 -export` and the password `signxline`.
+
+`openssl-pss.tsr` and `openssl-pss-root.pem` use a separate throwaway RSA
+chain. OpenSSL 4.1.1 signed the intermediate with `x509 -req` and the
+TSTInfo (same imprint and nonce as above) with `cms -sign -binary -nodetach
+-cades -md sha256 -econtent_type 1.2.840.113549.1.9.16.1.4`. Both signatures
+use `rsa_padding_mode:pss` and `rsa_pss_saltlen:digest`. The granted response
+wraps that CMS token. The private keys were discarded.

@@ -1063,6 +1063,7 @@ fault_seal_tx! {
     remove_seal_crl(id: SealAuthorityId) -> Result<(), StoreError>;
     seal_key_current(account: AccountId) -> Result<Option<SealKey>, StoreError>;
     seal_key(id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
+    lock_seal_key(id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
     seal_keys_in_use(id: SealAuthorityId) -> Result<Vec<SealKey>, StoreError>;
     insert_seal_key(key: &SealKey) -> Result<bool, StoreError>;
     replace_seal_key(id: SealKeyId, at: OffsetDateTime) -> Result<bool, StoreError>;

@@ -4,19 +4,18 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
 
 use assert_cmd::Command;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use rcgen::{CertificateParams, KeyPair, KeyUsagePurpose};
 use signxline::seal::{SEAL_LISTS_KIND, SealListsHandler};
-use signxline::worker::{WorkerPool, handlers};
+use signxline::worker::{JobHandler, handlers};
 use signxline::{App, Boot, admin, bootstrap, seal};
 use signxline_core::{AccountId, SealAuthorityId};
-use signxline_store::{JobStatus, NewJob, SealCrl};
+use signxline_store::{NewJob, SealCrl};
 use time::{Duration, OffsetDateTime};
-use tokio_util::sync::CancellationToken;
+
 use tower::ServiceExt;
 use x509_cert::Certificate;
 use x509_cert::der::{Decode, DecodePem};
@@ -39,6 +38,14 @@ async fn get(app: &Arc<App>, path: &str) -> (StatusCode, String, Vec<u8>) {
     let router = signxline::server::router(app.clone());
     let response = router.oneshot(request).await.unwrap();
     let status = response.status();
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        if status.is_success() {
+            "no-cache"
+        } else {
+            "no-store"
+        }
+    );
     let kind = response.headers().get(header::CONTENT_TYPE);
     let kind = kind.map_or("", |v| v.to_str().unwrap()).to_owned();
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -137,20 +144,8 @@ async fn the_hourly_job_renews_the_lists() {
 
     let all = handlers(&app.config.api);
     assert!(all.contains_key(SEAL_LISTS_KIND));
-    let stop = CancellationToken::new();
-    let only = [(SEAL_LISTS_KIND, Arc::new(SealListsHandler) as _)];
-    let pool = WorkerPool::new(app.clone(), only.into(), 1);
-    let pool = tokio::spawn(pool.run(stop.clone()));
-    loop {
-        let found = app.store.get_job(job).await.unwrap().unwrap();
-        match found.status {
-            JobStatus::Done => break,
-            JobStatus::Failed => panic!("{found:?}"),
-            _ => tokio::time::sleep(StdDuration::from_millis(50)).await,
-        }
-    }
-    stop.cancel();
-    pool.await.unwrap();
+    let job = app.store.get_job(job).await.unwrap().unwrap();
+    SealListsHandler.run(&app, &job).await.unwrap();
     let mut tx = app.store.begin().await.unwrap();
     let authority = tx.seal_authority_current().await.unwrap().unwrap();
     assert_eq!(authority.crl_number, 6);
@@ -292,6 +287,11 @@ fn serve_refuses_a_seal_that_cannot_work() {
     let (code, _, err) = signxline(&config, &["keys", "rotate", "seal", "--account", &id]);
     assert_eq!(code, Some(1));
     assert!(err.contains("replace its files"), "{err}");
+    let (_, _, err) = signxline(
+        &config,
+        &["keys", "rotate", "seal", "--account", &id, "--revoke"],
+    );
+    assert!(err.contains("operator"), "{err}");
 }
 
 // ------------------------------------------------------------------ commands
@@ -321,7 +321,7 @@ fn the_commands_for_seal_keys() {
     let account = good(&["account", "create", "--name", "A"]).0;
     let rotate = ["keys", "rotate", "seal", "--account", &account, "--revoke"];
 
-    let (_, err) = good(&rotate);
+    let (retired, err) = good(&rotate);
     assert!(err.contains("nothing was revoked"), "{err}");
     let (first, err) = good(&rotate[..5]);
     assert_eq!(err, "");
@@ -350,7 +350,33 @@ fn the_commands_for_seal_keys() {
     let list = CertificateList::from_pem(good(&["keys", "export-crl", "--authority", id]).0);
     let kept = list.unwrap().tbs_cert_list.revoked_certificates.unwrap();
     assert_eq!(kept, revoked);
+    let targeted = [
+        "keys",
+        "rotate",
+        "seal",
+        "--account",
+        &account,
+        "--revoke",
+        "--key",
+        &first,
+    ];
+    assert!(good(&targeted).1.contains("already revoked"));
 
+    let older = [
+        "keys",
+        "rotate",
+        "seal",
+        "--account",
+        &account,
+        "--revoke",
+        "--key",
+        &retired,
+    ];
+    let (out, notes) = good(&older);
+    assert!(out.is_empty() && notes.contains("revoked the certificate"));
+    assert!(good(&older).1.contains("already revoked"));
+    let list = CertificateList::from_pem(good(&["keys", "export-crl"]).0).unwrap();
+    assert_eq!(list.tbs_cert_list.revoked_certificates.unwrap().len(), 2);
     let nobody = AccountId::new().to_string();
     let (code, _, err) = run(&["keys", "rotate", "seal", "--account", &nobody]);
     assert_eq!(code, Some(1));

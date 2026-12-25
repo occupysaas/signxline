@@ -13,13 +13,14 @@ use crate::envelopes::{u64_from_db, u64_to_db};
 use crate::time_text::{id, json, to_json};
 use crate::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx, StoreError};
 
-const AUTHORITY_COLUMNS: &str = "id, certificate, private_key, not_before, not_after, replaced_at,
+pub(super) const AUTHORITY_COLUMNS: &str =
+    "id, certificate, private_key, not_before, not_after, replaced_at,
      crl_number, crl, crl_this_update, crl_next_update";
 
 const KEY_COLUMNS: &str = "id, authority_id, account_id, serial, certificate, private_key,
      not_before, not_after, replaced_at, revoked_at";
 
-fn authority_row(r: &SqliteRow) -> Result<SealAuthority, StoreError> {
+pub(super) fn authority_row(r: &SqliteRow) -> Result<SealAuthority, StoreError> {
     let crl = match r.try_get::<Option<Vec<u8>>, _>("crl")? {
         Some(der) => Some(SealCrl {
             der,
@@ -176,7 +177,8 @@ impl SealTx for SqliteTx {
     ) -> Result<Option<SealKey>, StoreError> {
         let sql = format!(
             "SELECT {KEY_COLUMNS} FROM seal_key
-             WHERE id = (SELECT seal_key_id FROM account WHERE id = ?1)"
+             WHERE id = (SELECT seal_key_id FROM account WHERE id = ?1)
+             AND account_id = ?1 AND replaced_at IS NULL AND revoked_at IS NULL"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account.to_string())
@@ -196,6 +198,11 @@ impl SealTx for SqliteTx {
             .as_ref()
             .map(key_row)
             .transpose()
+    }
+
+    async fn lock_seal_key(&mut self, id: SealKeyId) -> Result<Option<SealKey>, StoreError> {
+        // BEGIN IMMEDIATE already excludes writers.
+        self.seal_key(id).await
     }
 
     async fn seal_keys_in_use(&mut self, id: SealAuthorityId) -> Result<Vec<SealKey>, StoreError> {

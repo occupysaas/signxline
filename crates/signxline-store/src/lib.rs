@@ -52,6 +52,14 @@ pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub trait Store: Send + Sync {
     fn driver(&self) -> Driver;
 
+    /// Read one authority for public certificate and list downloads.
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<SealAuthority>, StoreError> {
+        self.begin().await?.lock_seal_authority(id).await
+    }
+
     /// The driver's embedded migrations, in ascending order.
     fn migrations(&self) -> &'static [Migration];
 

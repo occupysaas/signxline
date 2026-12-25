@@ -135,6 +135,23 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<crate::SealAuthority>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM seal_authority WHERE id = ?1",
+            seal::AUTHORITY_COLUMNS
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(seal::authority_row)
+            .transpose()
+    }
+
     fn driver(&self) -> Driver {
         Driver::Sqlite
     }

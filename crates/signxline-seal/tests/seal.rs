@@ -241,3 +241,51 @@ fn debug_shows_no_key() {
         "Sealer { key: PrivateKey(P-256), certificates: 2, tsa: None }"
     );
 }
+
+#[test]
+fn every_certificate_must_decode() {
+    let issued = Authority::new("issuer").issue_seal("leaf");
+    let mut chain = issued.chain();
+    chain.push(vec![5, 0]);
+    assert!(matches!(
+        Sealer::new(issued.key(), chain, None),
+        Err(SealError::Key)
+    ));
+}
+
+#[tokio::test]
+async fn decimal_boundaries_and_multiple_hash_chunks() {
+    let issued = Authority::new("issuer").issue_seal("leaf");
+    for start in [9999, 10000] {
+        let (mut file, mut space) = pdf(SIZE, true);
+        let extra = start - space.contents.start;
+        file.splice(
+            space.contents.start..space.contents.start,
+            std::iter::repeat_n(b' ', extra),
+        );
+        space.contents = start..start + space.contents.len();
+        file.resize(space.contents.end + 4_194_305, b' ');
+        support::fill_byte_range(&mut file, &space);
+        sealer(&issued).seal(&mut file, &space).await.unwrap();
+        let data = signed_data(&signature(&file, &space));
+        let signed = data
+            .signer_infos
+            .0
+            .get(0)
+            .unwrap()
+            .signed_attrs
+            .as_ref()
+            .unwrap();
+        let digest = attribute(signed, rfc5911::ID_MESSAGE_DIGEST)
+            .unwrap()
+            .decode_as::<OctetString>()
+            .unwrap();
+        file.drain(space.contents);
+        assert_eq!(digest.as_bytes(), &Sha256::digest(&file)[..]);
+        for index in [0, file.len() - 1] {
+            file[index] ^= 1;
+            assert_ne!(digest.as_bytes(), &Sha256::digest(&file)[..]);
+            file[index] ^= 1;
+        }
+    }
+}
