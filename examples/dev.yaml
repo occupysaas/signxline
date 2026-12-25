@@ -46,3 +46,13 @@ hosts:
 # folder add characters.
 # completion:
 #   font_dir: /usr/local/share/signxline/fonts
+# The seal of finished files (see README). Without files of your own signxline
+# makes its own authority and a certificate per account.
+# seal:
+#   public_url: https://sign.example.com   # where /seal/... is reached; set it before the first completion
+#   tsa_url: http://timestamp.example.com  # an RFC 3161 timestamp authority
+#   tsa_ca_file: ./tsa-ca.pem              # needed with tsa_url
+#   certificate_file: ./seal.pem           # an own certificate, with key_file
+#   key_file: ./seal.key
+#   pkcs12_file: ./seal.p12                # or both in one file
+#   pkcs12_password_file: ./seal.p12.password

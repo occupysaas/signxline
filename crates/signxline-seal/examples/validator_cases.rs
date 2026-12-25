@@ -8,10 +8,14 @@
 mod support;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use const_oid::db::rfc5280;
 use der::asn1::OctetString;
-use signxline_seal::{Sealer, Tsa};
+use signxline_core::{AccountId, KeyRing, MasterKey};
+use signxline_oauth::FixedClock;
+use signxline_seal::{Keys, Sealer, Tsa};
+use signxline_store::{Account, store_from_url};
 use support::{Authority, Issued, LIST_AGE, PAGE, answer, find, info, pdf, token, tsa};
 use time::Duration;
 
@@ -82,7 +86,56 @@ async fn main() -> std::io::Result<()> {
     changed[at] = b'1';
     write("changed", &changed, &[])?;
 
-    write("not-pdfa", &seal(&key, None, false).await, &[])
+    write("not-pdfa", &seal(&key, None, false).await, &[])?;
+    new_account(dir).await
+}
+
+/// The first file of a new account, whose authority and revocation list are from the day
+/// before, with the list that is served at that moment, and again once its key is revoked.
+async fn new_account(dir: &Path) -> std::io::Result<()> {
+    let store = store_from_url("sqlite::memory:").await.expect("a store");
+    store.migrate().await.expect("the tables");
+    let ring = KeyRing::new(MasterKey::generate());
+    let accounts = [AccountId::new(), AccountId::new()];
+    let mut tx = store.begin().await.expect("a transaction");
+    for id in &accounts {
+        let account = Account {
+            id: *id,
+            name: "test".into(),
+            wrapped_key: ring.new_account_key().1,
+            settings: serde_json::json!({}),
+            created_at: support::now(),
+        };
+        tx.upsert_account(&account).await.expect("an account");
+    }
+    tx.commit().await.expect("the accounts");
+
+    let clock = Arc::new(FixedClock::new(support::now() - Duration::DAY));
+    let url = Some("http://seal.example.test".to_owned());
+    let keys = Keys::new(store, ring, clock.clone(), url, None);
+    keys.current(accounts[0]).await.expect("yesterday's key");
+    clock.set(support::now());
+    let identity = keys.current(accounts[1]).await.expect("a key");
+    let sealer = identity.sealer(None).expect("a sealer");
+    let (mut file, space) = pdf(SIZE, true);
+    sealer.seal(&mut file, &space).await.expect("a seal");
+
+    for case in ["new-account", "new-account-revoked"] {
+        if case == "new-account-revoked" {
+            let done = keys.rotate(accounts[1], true).await.expect("a revocation");
+            assert!(done.revoked.is_some());
+        }
+        let authority = keys.find_authority(None).await.expect("the store");
+        let authority = authority.expect("the authority");
+        let dir = dir.join(case);
+        std::fs::create_dir_all(dir.join("trust"))?;
+        std::fs::create_dir_all(dir.join("crl"))?;
+        std::fs::write(dir.join("file.pdf"), &file)?;
+        std::fs::write(dir.join("trust/seal.cer"), &authority.certificate)?;
+        let list = authority.crl.expect("its list").der;
+        std::fs::write(dir.join("crl/seal.crl"), list)?;
+    }
+    Ok(())
 }
 
 async fn seal(key: &Issued, tsa: Option<Tsa>, pdfa: bool) -> Vec<u8> {

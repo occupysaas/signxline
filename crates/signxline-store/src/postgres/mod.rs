@@ -1,6 +1,7 @@
 //! The PostgreSQL driver.
 
 mod connect;
+mod seal;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
@@ -65,6 +66,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "connect",
         sql: include_str!("../../migrations/postgres/0005_connect.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "seal_keys",
+        sql: include_str!("../../migrations/postgres/0006_seal_keys.sql"),
     },
 ];
 

@@ -29,9 +29,10 @@ use crate::{App, ServeRole, telemetry};
 const REQUEST_ID: &str = "x-request-id";
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
-/// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
-/// REST routes (`/restapi`) on the REST hosts only. Both use one OAuth
-/// state (its keys, clock, hosts, rate limits and scope log).
+/// `/readyz` and the seal authorities' files (`/seal/…`) on every host, the
+/// OAuth routes on the OAuth hosts only, the REST routes (`/restapi`) on the
+/// REST hosts only. Both use one OAuth state (its keys, clock, hosts, rate
+/// limits and scope log).
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
     let shared = Arc::new(oauth_state(&app));
@@ -52,6 +53,7 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .merge(crate::seal::router())
         .with_state::<()>(app)
         .merge(oauth)
         .merge(api)
@@ -165,8 +167,8 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// up to 30 s. With any role it first refuses the `api` and `connect` ranges
 /// that [`check_api`](crate::config::check_api) and
 /// [`check_connect`](crate::config::check_connect) refuse, and a font folder
-/// that can't be loaded ([`App::fonts`]); with role `api` or `all` also a
-/// configuration that [`check_serve_config`] refuses, and a `server.tls`
+/// or a `seal` section that can't be used ([`App::fonts`], [`App::seal`]);
+/// with role `api` or `all` also a configuration that [`check_serve_config`] refuses, and a `server.tls`
 /// certificate or key that cannot be read, before it creates or binds
 /// anything. The API is served over TLS when `server.tls` is set, else as
 /// plain HTTP.
@@ -205,6 +207,7 @@ async fn run(
     crate::config::check_api(&app.config.api)?;
     crate::config::check_connect(&app.config.connect)?;
     app.fonts()?;
+    app.seal()?.keys.warn_of_expiry();
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         converter(&app.config.convert)?;

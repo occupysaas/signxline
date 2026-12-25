@@ -77,6 +77,10 @@ pdfa() {
 # The good files pass without a warning from DSS.
 row sealed B-B pass '"level": *"B-B"' '"level": *"B-B".*"signature: TOTAL_PASSED"'
 row sealed-p384 B-B pass '"level": *"B-B"' '"level": *"B-B".*"signature: TOTAL_PASSED"'
+# The server's own authority and list, both from the day before, and a new
+# account: its first file passes at once, and fails once its key is revoked.
+row new-account B-B pass '"level": *"B-B"' '"level": *"B-B".*"signature: TOTAL_PASSED"'
+row new-account-revoked B-B fail 'REVOKED' 'REVOKED_NO_POE.*The certificate is revoked'
 row timestamped B-T pass '"level": *"B-T"' '"level": *"B-T".*"signature: TOTAL_PASSED"'
 row sealed B-T fail 'level is B-B, wanted B-T' 'level is B-B, wanted B-T.*TOTAL_PASSED'
 row changed B-B fail 'HASH_FAILURE' 'HASH_FAILURE'

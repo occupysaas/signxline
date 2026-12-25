@@ -12,5 +12,8 @@ pub mod secret;
 pub mod totp;
 
 pub use crypto::{CryptoError, KeyRing, MasterKey, SealedSecret, SecretPurpose, WrappedKey};
-pub use ids::{AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, RecipientIdGuid, UserId};
+pub use ids::{
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, RecipientIdGuid, SealAuthorityId,
+    SealKeyId, UserId,
+};
 pub use secret::Secret;

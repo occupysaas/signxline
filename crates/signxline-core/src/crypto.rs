@@ -226,6 +226,10 @@ pub enum SecretPurpose {
     SigningKey,
     /// An account's Connect HMAC key; the owner is the key's ID.
     ConnectHmac,
+    /// The PKCS#8 of an authority of seal certificates; the owner is its ID.
+    SealAuthority,
+    /// The PKCS#8 of an account's seal key; the owner is the key's ID.
+    SealKey,
 }
 
 impl SecretPurpose {
@@ -237,6 +241,8 @@ impl SecretPurpose {
             SecretPurpose::Totp => "totp",
             SecretPurpose::SigningKey => "signing-key",
             SecretPurpose::ConnectHmac => "connect-hmac",
+            SecretPurpose::SealAuthority => "seal-authority",
+            SecretPurpose::SealKey => "seal-key",
         }
     }
 }

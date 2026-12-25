@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use signxline_core::{AccountId, IntegrationKeyId, MasterKey, UserId};
+use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, UserId};
 use signxline_store::Role;
 use uuid::Uuid;
 
@@ -220,19 +220,45 @@ pub enum ConsentCommand {
 pub enum KeysCommand {
     /// Prints a new master key in base64.
     GenerateMaster,
-    /// Makes a new live key and retires the old one; prints the new `kid`.
+    /// Makes a new live key and retires the old one; prints the new key's ID.
     Rotate {
-        #[arg(value_enum)]
+        #[command(subcommand)]
         key: RotateKey,
     },
+    /// Prints the certificate (PEM) of the authority that certifies the seal
+    /// keys, for those who want to trust it.
+    ExportCa {
+        /// An earlier authority; without it the one in use.
+        #[arg(long)]
+        authority: Option<SealAuthorityId>,
+    },
+    /// Prints the authority's revocation list (PEM), for those who check a
+    /// file and can't reach seal.public_url.
+    ExportCrl {
+        /// An earlier authority; without it the one in use.
+        #[arg(long)]
+        authority: Option<SealAuthorityId>,
+    },
+    /// Makes new revocation lists with the present time, after a clock that
+    /// was ahead has been corrected. Check this server's clock first.
+    ResetCrl,
 }
 
 /// The keys `keys rotate` rotates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotateKey {
     /// The access-token signing key. A retired key still verifies tokens
     /// for 8 hours.
     Token,
+    /// The key that seals an account's finished files.
+    Seal {
+        #[arg(long)]
+        account: AccountId,
+        /// Revokes the old key as well, after it has leaked. Files sealed
+        /// with it then no longer pass a check.
+        #[arg(long)]
+        revoke: bool,
+    },
 }
 
 fn parse_role(s: &str) -> Result<Role, String> {
@@ -331,6 +357,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
                 crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
                 app.fonts().map_err(Failure::startup)?;
+                app.seal().map_err(Failure::startup)?;
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {
@@ -428,6 +455,44 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)?;
                 println!("{kid}");
+                Ok(())
+            }
+            Command::Keys {
+                command:
+                    KeysCommand::Rotate {
+                        key: RotateKey::Seal { account, revoke },
+                    },
+            } => {
+                let out = crate::seal::rotate(&app, account, revoke)
+                    .await
+                    .map_err(Failure::other)?;
+                for note in out.notes {
+                    eprintln!("{note}");
+                }
+                if !out.result.is_empty() {
+                    println!("{}", out.result);
+                }
+                Ok(())
+            }
+            Command::Keys {
+                command: KeysCommand::ExportCa { authority },
+            } => {
+                let pem = crate::seal::export_ca(&app, authority).await;
+                print!("{}", pem.map_err(Failure::other)?);
+                Ok(())
+            }
+            Command::Keys {
+                command: KeysCommand::ExportCrl { authority },
+            } => {
+                let pem = crate::seal::export_crl(&app, authority).await;
+                print!("{}", pem.map_err(Failure::other)?);
+                Ok(())
+            }
+            Command::Keys {
+                command: KeysCommand::ResetCrl,
+            } => {
+                let out = crate::seal::reset_crl(&app).await;
+                println!("{}", out.map_err(Failure::other)?);
                 Ok(())
             }
             Command::Version

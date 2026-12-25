@@ -2,7 +2,11 @@
 //! timestamp B-T. This crate knows no PDF beyond offsets. Whoever calls it says where the
 //! space for the signature is, and it checks the bytes there before it signs.
 
+mod authority;
 mod cms;
+mod crl;
+mod keys;
+mod operator;
 mod tsa;
 
 use std::fmt;
@@ -12,8 +16,13 @@ use der::Decode;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
+pub use crate::authority::MakeError;
 pub use crate::cms::PrivateKey;
 use crate::cms::Signature;
+pub use crate::keys::{
+    CRL_RENEWAL_FAILED, Keys, KeysError, Reset, Rotation, SealIdentity, WrongClock,
+};
+pub use crate::operator::OperatorError;
 pub use crate::tsa::{Tsa, TsaError};
 
 /// Where the signature goes, as offsets into the file.
