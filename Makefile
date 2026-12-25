@@ -116,8 +116,9 @@ test-corpus:
 
 # Seal test files and judge them with pyHanko, EU DSS and veraPDF, in containers
 # without a network. Building the images needs the network once.
-test-validators:
-	tests/validators/run-table.sh
+test-validators: signing-ui
+	cargo build --locked -p signxline
+	SIGNXLINE_BIN="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/signxline" tests/validators/run-table.sh
 
 # Fuzz each target of signxline-pdf and signxline-api for FUZZ_SECONDS. Needs
 # this nightly toolchain, `cargo install --locked cargo-fuzz --version 0.13.2`

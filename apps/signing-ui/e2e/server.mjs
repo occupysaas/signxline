@@ -101,6 +101,7 @@ export async function start(idle, waitFor) {
     writeFileSync(join(cwd, "data/master.key"), run("keys", "generate-master"), { mode: 0o600 });
     run("dev", "certs", "--out", "certs");
     writeFileSync(join(cwd, "dev.yaml"), `
+seal: ${JSON.stringify({ tsa_url: process.env.VALIDATOR_TSA, tsa_ca_file: process.env.VALIDATOR_CA })}
 server:
   listen: 127.0.0.1:${port}
   metrics_listen: 127.0.0.1:${metricsPort}
@@ -161,8 +162,8 @@ email:
     }
     await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
 
-    /** @param {{count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string}} [options] */
-    async function send({ count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined } = {}) {
+    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string}} [options] */
+    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -179,10 +180,33 @@ email:
       });
       const made = await call("POST", "/envelopes", {
         status: "sent", emailSubject: "Test agreement", recipients: { signers },
-        documents: [{ documentId: "1", name: "Agreement", fileExtension: "pdf", documentBase64: document() }],
+        documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) => ({
+          documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document(),
+        })),
       });
       const path = "/envelopes/" + made.envelopeId;
+      /** @param {string} kind */
+      async function download(kind) {
+        const response = await api.get(account + path + "/documents/" + kind, { headers, failOnStatusCode: true });
+        return response.body();
+      }
       return {
+        download,
+        /** @param {string} output @param {Buffer} combined */
+        async saveCases(output, combined) {
+          const ca = cli("keys", "export-ca");
+          // Both validators read the list as DER.
+          const list = cli("keys", "export-crl").split("-----")[2];
+          for (const kind of ["1", "2", "combined", "certificate", "with-certificate"]) {
+            const dir = join(output, kind);
+            mkdirSync(join(dir, "trust"), { recursive: true });
+            mkdirSync(join(dir, "crl"));
+            writeFileSync(join(dir, "trust/seal.pem"), ca);
+            writeFileSync(join(dir, "crl/seal.crl"), Buffer.from(list, "base64"));
+            const query = kind === "with-certificate" ? "combined?certificate=true" : kind;
+            writeFileSync(join(dir, "file.pdf"), kind === "combined" ? combined : await download(query));
+          }
+        },
         status: async () => (await call("GET", path)).status,
         addFirst: () => call("POST", path + "/recipients", { signers: [{
           recipientId: "2", routingOrder: "1", name: "Earlier Signer", email: id + "2@example.test",

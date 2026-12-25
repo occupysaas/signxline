@@ -29,3 +29,10 @@ signing:
 email:
   driver: log
   dir: /data/mail
+# Set the public address before issuing seal certificates. Keep the authority
+# certificate and revocation list reachable there. For B-T also mount the
+# timestamp authority's PEM roots and set both tsa options.
+# seal:
+#   public_url: https://sign.example.com
+#   tsa_url: https://tsa.example.com
+#   tsa_ca_file: /run/secrets/tsa-roots.pem
