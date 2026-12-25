@@ -59,8 +59,8 @@ fn project_refuses() {
     let void = Action::Void {
         reason: "wrong price".into(),
     };
-    assert_eq!(project(&step(&all_acted(), void, 35), t(40)), None);
-    let binned = step(&all_acted(), Action::Move(Folder::RecycleBin), 35);
+    assert_eq!(project(&step(&signed(), void, 35), t(40)), None);
+    let binned = step(&signed(), Action::Move(Folder::RecycleBin), 35);
     assert_eq!(project(&binned, t(40)), None);
     let declined = step(&sent(), Action::Declined { recipient_id: 1 }, 5);
     assert_eq!(project(&declined, t(40)), None);
