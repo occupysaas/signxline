@@ -101,6 +101,7 @@ input:is([type=checkbox], [type=radio]) {
   padding: 0;
 }
 img {
+  background: white;
   max-width: 100%;
   max-height: 100%;
 }

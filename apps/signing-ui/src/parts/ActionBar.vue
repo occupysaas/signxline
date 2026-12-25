@@ -4,7 +4,7 @@ import { label } from "../fields/order.ts";
 import type { Fields } from "../fields/store.ts";
 import { t } from "../strings.ts";
 
-const props = defineProps<{ fields: Fields; busy: boolean; current?: string; readonly: boolean }>();
+const props = defineProps<{ fields: Fields; busy: boolean; current?: string; following?: boolean; readonly: boolean }>();
 const emit = defineEmits<{ next: []; finish: []; close: [] }>();
 const progress = computed(() => {
   const { done, total } = props.fields;
@@ -29,12 +29,14 @@ const message = computed(() => {
         <div class="hint" :class="{ error: Object.values(fields.status).includes('invalid') }" role="status">{{ message }}</div>
         <div v-if="fields.warning" class="error" role="alert">{{ fields.warning }}</div>
       </div>
-      <button v-if="fields.next(current)" type="button" class="main" :aria-disabled="busy"
+      <button v-if="following || fields.next(current)" type="button" class="main" :aria-disabled="busy"
         @click="!busy && emit('next')">{{ t("pages.next") }}</button>
       <button v-else type="button" class="main" :aria-disabled="busy"
         @click="!busy && emit('finish')">{{ t("pages.finish") }}</button>
     </template>
-    <button v-else type="button" class="main" :aria-disabled="busy"
+    <button v-if="readonly && following" type="button" :disabled="busy"
+      @click="emit('next')">{{ t("pages.next") }}</button>
+    <button v-if="readonly" type="button" class="main" :aria-disabled="busy"
       @click="!busy && emit('close')">{{ t("close") }}</button>
   </div>
 </template>

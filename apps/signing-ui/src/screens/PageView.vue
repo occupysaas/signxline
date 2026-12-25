@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, type ObjectDirective } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, type ObjectDirective } from "vue";
 
 import { ApiError, finish, pageImage, type Content, type Field, type Value } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
 import { imageWidth, layout, sheets } from "../fields/layout.ts";
 import { label, pageName } from "../fields/order.ts";
 import { useFields } from "../fields/store.ts";
+import ModeSwitch from "../parts/ModeSwitch.vue";
 import ActionBar from "../parts/ActionBar.vue";
 import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 import PageText from "./PageText.vue";
 
 const props = defineProps<{ content: Content }>();
-const emit = defineEmits<{ reload: []; adopt: [field: Field] }>();
+const emit = defineEmits<{ reload: [] }>();
 const { state, draft, busy, run, leave } = useSession();
 const readonly = state.value.step === "read_only";
 const fields = useFields(props.content, readonly ? new Map() : draft);
@@ -26,11 +27,52 @@ const arranged = computed(() => pages.map(page => layout(page, width.value)));
 const pixels = computed(() => imageWidth(width.value, ratio.value));
 const blocked = computed(() => busy.value || fields.waiting);
 
+const SimpleMode = defineAsyncComponent(() => import("./SimpleMode.vue"));
+const simple = ref(false);
+try {
+  simple.value = !!fields.fields.length && sessionStorage.getItem("simpleMode") === "true";
+} catch {
+  // Storage can be unavailable in an embedded view.
+}
+const index = computed(() => Math.max(0, fields.fields.findIndex(f => f.id === current.value)));
+const selected = computed(() => fields.fields[index.value]);
+const following = computed(() => simple.value ? fields.fields[index.value + 1] : undefined);
+
+async function switchMode() {
+  await fields.proceed(() => {
+    if (!simple.value) {
+      observer.disconnect();
+      visible.clear();
+    }
+    simple.value = !simple.value;
+    current.value = selected.value.id;
+    try {
+      sessionStorage.setItem("simpleMode", String(simple.value));
+    } catch {
+      // Keep the choice in this view.
+    }
+  });
+  if (root.value && !simple.value && !fields.warning) {
+    await nextTick();
+    measure();
+    observePages();
+    await focus(selected.value);
+  }
+}
+
+function move(field: Field) {
+  if (simple.value) {
+    fields.save(selected.value.id);
+    current.value = field.id;
+  } else focus(field);
+}
+
 function measure() {
   width.value = root.value?.clientWidth || window.innerWidth;
   ratio.value = window.devicePixelRatio || 1;
 }
 
+const visible = new Set<number>();
 let observer: IntersectionObserver;
 let size: ResizeObserver;
 onMounted(() => {
@@ -38,7 +80,7 @@ onMounted(() => {
   size = new ResizeObserver(measure);
   size.observe(root.value!);
   window.addEventListener("resize", measure);
-  const visible = new Set<number>();
+
   observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const index = Number((entry.target as HTMLElement).dataset.page);
@@ -47,8 +89,12 @@ onMounted(() => {
     }
     if (visible.size) first.value = Math.min(...visible);
   });
-  root.value!.querySelectorAll("[data-page]").forEach(el => observer.observe(el));
+  observePages();
 });
+
+function observePages() {
+  root.value!.querySelectorAll("[data-page]").forEach(el => observer.observe(el));
+}
 onBeforeUnmount(() => {
   size.disconnect();
   images.clear();
@@ -86,18 +132,47 @@ function retry(index: number) {
 
 async function focus(field: Field) {
   current.value = field.id;
+  if (simple.value) return;
   const { document, page } = field.places[0];
   first.value = pages.findIndex(p => p.document === document && p.page === page);
   await nextTick();
-  const target = [...root.value!.querySelectorAll<HTMLElement>("[data-field]")]
+  if (!root.value) return;
+  const target = [...root.value.querySelectorAll<HTMLElement>("[data-field]")]
     .find(el => el.dataset.field === field.id);
   target?.querySelector<HTMLElement>("input, select, button, output")?.focus({ preventScroll: true });
   target?.scrollIntoView({ block: "center" });
 }
 
+const Adopt = defineAsyncComponent(() => import("../adopt/Adopt.vue"));
+const adopting = ref<Field>();
+const adopted = { ...props.content.adopted };
+const which = (field: Field) => field.kind === "signHere" ? "signature" : "initials";
+
+function apply(field: Field, id: string) {
+  fields.set(field.id, { adopted: id });
+  fields.save(field.id);
+}
+
 function adopt(field: Field) {
-  fields.warning = t("pages.adopt");
-  emit("adopt", field);
+  const id = adopted[which(field)];
+  if (id && !fields.values[field.id]) apply(field, id);
+  else adopting.value = field;
+}
+
+function replace(id: string) {
+  const target = adopting.value!;
+  adopted[which(target)] = id;
+  for (const field of fields.fields) {
+    if (!field.locked && field.kind === target.kind && (field.id === target.id || fields.values[field.id])) {
+      apply(field, id);
+    }
+  }
+  adopting.value = undefined;
+}
+
+function existing(field: Field) {
+  const value = fields.values[field.id];
+  return value && typeof value === "object" ? value.adopted : undefined;
 }
 
 async function complete() {
@@ -131,28 +206,35 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 
 <template>
   <div ref="root">
-    <section v-for="(page, i) in arranged" :key="i" :data-page="i">
-      <h2>{{ pageName(page, page.name) }}</h2>
-      <PageText :document="page.document" :page="page.page" :has-text="page.hasText" />
-      <div v-if="failed.has(i)">
-        <p class="error">{{ t("pages.image") }}</p>
-        <button type="button" @click="retry(i)">{{ t("retry") }}</button>
-      </div>
-      <div class="sheet" :style="{ height: page.bottom + 'px' }">
-        <div v-if="!failed.has(i) && width && Math.abs(i - first) <= 3" :key="pixels" v-image="i"
-          class="picture" :style="{ height: page.height + 'px' }"></div>
-        <div v-for="({ field, place, style }, index) in page.targets" :key="index"
-          class="target" :style="style" :data-field="field.id" @focusin="current = field.id">
-          <FieldControl placement="page" :field="field" :place="place" :document-name="page.name"
-            :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
-            :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
-            @save="fields.save(field.id)" @adopt="adopt" />
+    <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked" @switch="switchMode" />
+    <SimpleMode v-if="simple" :field="selected" :fields="fields" :content="content" :readonly="readonly"
+      :busy="blocked" @back="move(fields.fields[index - 1])" @show="switchMode" @adopt="adopt" />
+    <div v-else>
+      <section v-for="(page, i) in arranged" :key="i" :data-page="i">
+        <h2>{{ pageName(page, page.name) }}</h2>
+        <PageText :document="page.document" :page="page.page" :has-text="page.hasText" />
+        <div v-if="failed.has(i)">
+          <p class="error">{{ t("pages.image") }}</p>
+          <button type="button" @click="retry(i)">{{ t("retry") }}</button>
         </div>
-      </div>
-    </section>
+        <div class="sheet" :style="{ height: page.bottom + 'px' }">
+          <div v-if="!failed.has(i) && width && Math.abs(i - first) <= 3" :key="pixels" v-image="i"
+            class="picture" :style="{ height: page.height + 'px' }"></div>
+          <div v-for="({ field, place, style }, index) in page.targets" :key="index"
+            class="target" :style="style" :data-field="field.id" @focusin="current = field.id">
+            <FieldControl placement="page" :field="field" :place="place" :document-name="page.name"
+              :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
+              :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
+              @save="fields.save(field.id)" @adopt="adopt" />
+          </div>
+        </div>
+      </section>
+    </div>
     <p v-if="readonly && fields.warning" role="alert" class="error">{{ fields.warning }}</p>
+    <Adopt v-if="adopting" :which="which(adopting)" :existing="existing(adopting)"
+      @close="adopting = undefined" @apply="replace" />
     <ActionBar :fields="fields" :current="current" :busy="blocked" :readonly="readonly"
-      @next="focus(fields.next(current)!)" @finish="complete"
+      :following="!!following" @next="move(following ?? fields.next(current)!)" @finish="complete"
       @close="leave().catch(e => fields.warning = problemText(e))" />
   </div>
 </template>
