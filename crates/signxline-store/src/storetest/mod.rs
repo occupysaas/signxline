@@ -6,6 +6,7 @@
 //! ```
 
 mod connect;
+mod seal;
 mod signing;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -37,6 +38,7 @@ use crate::{
 };
 
 use connect::*;
+use seal::*;
 use signing::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -234,6 +236,13 @@ const CASES: &[(&str, Case)] = cases![
     a_value_needs_the_signers_tab,
     filled_tabs_keep_the_original,
     cleanup_waits_for_nobody,
+    seal_keys_roundtrip,
+    one_seal_key_in_use,
+    seal_serials_are_unique,
+    seal_authority_lock,
+    seal_key_replaced_and_revoked,
+    seal_authority_replaced,
+    seal_crl_number_only_grows,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,

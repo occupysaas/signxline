@@ -9,9 +9,11 @@ use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Yaml};
 use serde::{Deserialize, Serialize};
 use signxline_core::Secret;
+use signxline_fonts::Fonts;
 use signxline_store::BlobConfig;
 
 pub use crate::render::config::RenderConfig;
+pub use crate::seal::SealConfig;
 pub use signxline_api::ApiConfig;
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
@@ -62,6 +64,12 @@ pub struct Config {
     /// §5). `serve` needs it ([`signing_config`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningConfig>,
+    /// The files made of a signed envelope (Plan 1.6 spec §5).
+    /// [`App::fonts`](crate::App::fonts) reads it.
+    #[serde(default)]
+    pub completion: CompletionConfig,
+    #[serde(default)]
+    pub seal: SealConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,6 +188,14 @@ pub struct CryptoConfig {
     pub master_key_file: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionConfig {
+    /// A folder with fonts for characters that the bundled ones lack. `serve`
+    /// refuses one with a font file that it can't use.
+    pub font_dir: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
@@ -227,6 +243,8 @@ impl Default for Config {
             convert: ConvertConfig::default(),
             email: None,
             signing: None,
+            completion: CompletionConfig::default(),
+            seal: SealConfig::default(),
         }
     }
 }
@@ -463,6 +481,13 @@ pub fn check_convert(convert: &ConvertConfig) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// The fonts of `completion.font_dir`, all of whose font files can be used, and the
+/// bundled ones. [`App::fonts`](crate::App::fonts) keeps them.
+pub(crate) fn load_fonts(completion: &CompletionConfig) -> Result<Fonts, ConfigError> {
+    Fonts::load(completion.font_dir.as_deref())
+        .map_err(|e| ConfigError::Invalid(format!("completion.font_dir: {e}")))
 }
 
 /// The largest `api.envelope_max_bytes`: 1 GiB.

@@ -3,19 +3,20 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
+use signxline_fonts::Fonts;
 
 use crate::ascent::FontIndex;
 use crate::form::white_space;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
 use crate::{
-    AnchorMatch, AnchorQuery, FormField, Glyph, PageImage, PageInfo, PageText, PdfError,
-    RenderSize, anchor, form, page_tree, render, rewrite,
+    AnchorMatch, AnchorQuery, Drawn, Flattened, FormField, Glyph, Meta, PageImage, PageInfo,
+    PageText, PdfError, RenderSize, anchor, flatten, form, overlay, page_tree, render, rewrite,
 };
 
 /// An open PDF with at least one page.
 pub struct Document {
-    data: PdfData,
+    pub(crate) data: PdfData,
     pages: Vec<PageInfo>,
 }
 
@@ -148,7 +149,8 @@ impl Document {
     /// can have the printable characters of ASCII only. Other characters and a
     /// blank text are `UnsupportedText`. Text that is wider than the page is cut
     /// off there. Pages with too much content are `TooComplex`. A file that opens
-    /// can still be impossible to write again, which is `CannotRewrite`.
+    /// can still be impossible to write again, which is `CannotRewrite`. So is one with a
+    /// form, a pattern or the like that could hide the text.
     pub fn stamp_all_pages(&self, text: &str) -> Result<Vec<u8>, PdfError> {
         guarded(|| rewrite::stamp_all_pages(&self.data, text))
     }
@@ -160,6 +162,43 @@ impl Document {
     /// `CannotRewrite`.
     pub fn remove_form_fields(&self) -> Result<Vec<u8>, PdfError> {
         guarded(|| rewrite::remove_form_fields(&self.data))
+    }
+
+    /// Makes the document ready to be drawn on, and returns the new file. Pages look
+    /// as [`render`](Self::render) shows them, and then:
+    ///
+    /// - Form fields and visible annotations are part of the page. One that can't be
+    ///   drawn is `FieldWithoutAppearance` or `AnnotationWithoutAppearance`. Hidden ones
+    ///   are deleted. Links stay, without an appearance or a border of their own.
+    /// - Nothing in the file acts any more but links to web addresses and to places in
+    ///   the document. Scripts, automatic actions, media and embedded files are gone.
+    /// - It doesn't say any more that it conforms to PDF/A or PDF/UA.
+    /// - Colours of the device are only that. What the file has as a default for them,
+    ///   which `render` doesn't use, is gone.
+    ///
+    /// A document with a digital signature is `Signed`. One whose layers can be shown
+    /// in another way than by default, without anybody choosing that, is
+    /// `LayersNotSupported`. The file isn't encrypted. A file that opens can still be
+    /// impossible to write again, which is `CannotRewrite`. So is one with a page that
+    /// leaves a state behind in which its annotations would look different, or with a form,
+    /// a pattern or the like that could change what is drawn after it.
+    ///
+    /// Borders of links are drawn too, which page images of the original don't show. So
+    /// show people the flattened document.
+    pub fn flatten(&self) -> Result<Flattened, PdfError> {
+        guarded(|| flatten::flatten(&self.data))
+    }
+
+    /// Draws values over the pages of a flattened document, in their order, and writes
+    /// the envelope's ID and the hash of its audit trail into the metadata. Returns the
+    /// new file. The same input always gives the same bytes.
+    ///
+    /// Annotations are drawn over the page by every viewer, so a document that still has
+    /// any but bare links is `CannotRewrite`, as is one where something else would hide a
+    /// value, or could in some viewer. A value that can't be drawn whole is `UnusableValue`. The ID can have the
+    /// printable characters of ASCII only, otherwise it is `UnsupportedText`.
+    pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError> {
+        guarded(|| overlay::draw(&self.data, items, fonts, meta))
     }
 }
 

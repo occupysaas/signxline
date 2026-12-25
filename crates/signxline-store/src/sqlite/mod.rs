@@ -1,6 +1,7 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
 mod connect;
+mod seal;
 mod signing;
 
 use std::collections::{BTreeSet, HashSet};
@@ -91,6 +92,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "signing",
         sql: include_str!("../../migrations/sqlite/0008_signing.sql"),
     },
+    Migration {
+        version: 9,
+        name: "seal_keys",
+        sql: include_str!("../../migrations/sqlite/0009_seal_keys.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -156,6 +162,23 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<crate::SealAuthority>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM seal_authority WHERE id = ?1",
+            seal::AUTHORITY_COLUMNS
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(seal::authority_row)
+            .transpose()
+    }
+
     fn driver(&self) -> Driver {
         Driver::Sqlite
     }

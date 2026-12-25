@@ -67,7 +67,9 @@ can create and send envelopes through the API. To sign one, build from
 - Plan 1.5 (signing) is built. Recipients open the
   [signing page](apps/signing-ui/README.md) from an email or inside an app.
   After the last recipient finishes, the envelope stays `delivered`.
-  Plan 1.6 will seal the PDF, issue the certificate and complete the envelope.
+- Plan 1.6 (the sealed PDF) is being built. Its parts are in: drawing the
+  values, merging documents, the seal with its keys, and the certificate of
+  completion. Nothing uses them yet, so no envelope is sealed or completed.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -323,6 +325,15 @@ it.
   to open. It is the default in `dev` mode; in `prod` mode `serve` refuses to
   start until a driver is chosen. **A link in a mail is a key to its envelope.**
   Keep the files and mail archives private. Do not forward invitations.
+- **Fonts.** What signers enter will be drawn with bundled fonts for Latin,
+  Greek, Cyrillic and Hebrew. `completion.font_dir` names a folder with fonts
+  for other scripts (`.ttf`, `.otf`, `.ttc` or `.otc`, not in folders below it),
+  used in the order of their file names. `serve` doesn't start with a font file
+  that is broken, has a wrong checksum for one of its tables (some fonts are
+  shipped that way), has no outlines to draw, or is larger than 128 MiB, or with
+  more than 512 MiB of them. Every process keeps all of these files in memory, so
+  put only the fonts there that you need. Coloured and picture glyphs, such as
+  emoji, aren't used. All processes of a deployment need the same folder.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For
@@ -340,6 +351,68 @@ it.
 - **Signing keys.** `signxline keys rotate token` makes a new
   access-token signing key and retires the old one, which still verifies
   tokens for 8 hours.
+- **Seal keys.** For Plan 1.6; no file is sealed yet. A finished file is
+  sealed with a key of its account. At
+  first use signxline makes an authority of its own for this, and a
+  certificate per account. It replaces both in good time: a certificate a
+  year before its end, the authority when it has less than 5 years left.
+  Programs show an unknown signer until somebody trusts the authority's
+  certificate, which `signxline keys export-ca` prints. Set `seal.public_url`
+  to the address this server has from outside, such as
+  `https://sign.example.com`, **before the first envelope is completed**: the
+  certificates name the revocation list
+  (`<public_url>/seal/<authority>.crl`) and the authority's certificate
+  (`.cer`) there. Certificates that exist don't change. Keep the address
+  reachable for as long as files are checked. Without it, give
+  `signxline keys export-crl` and `keys export-ca` to whoever checks a file.
+- **Revoking a seal key.** `signxline keys rotate seal --account <id>`
+  makes a new key, and files sealed with the old one stay good. If a key has
+  leaked, add `--revoke`: the old key is on the revocation list at once and no
+  longer used. Without more, each call revokes the key in use. To revoke a
+  certain key, also one that was replaced before, use `--revoke --key <id>`,
+  which is safe to repeat. `signxline keys list seal --account <id>` shows
+  the IDs of all keys of an account, each with its certificate's serial
+  number, dates and state (in use, replaced or revoked), and `keys rotate
+  seal` prints the ID of the key that it replaced. With your own seal
+  certificate the ID is required, and only signxline's own key is revoked: ask
+  your certificate's issuer to revoke that one. Files sealed with a revoked
+  key fail a check, as nothing shows that they are older than the revocation.
+  A file with a timestamp from before the revocation still passes in some
+  programs and not in others.
+- **If a seal key can't be revoked.** The authority signs the revocation list,
+  so `--revoke` fails, and changes nothing, if the authority's private key can't
+  be opened: its row in the database is damaged, or the master key is lost, in
+  which case no command that needs the database works. **The leaked key then
+  stays in use.** Stop the workers, so that nothing more is sealed with it.
+  Restore the table `seal_authority`, or the whole database, from a backup, with
+  the master key that belongs to it, and run the command again. If there is no
+  such backup, no list can ever name the key. Then tell everybody who trusts the
+  authority's certificate (`keys export-ca`) to stop trusting it, which ends the
+  trust in all files sealed under it. To go on without waiting, set your own
+  seal certificate, which replaces all of signxline's keys.
+- **The clock and the revocation lists.** Lists are valid for 30 days and
+  renewed weekly by an hourly job of the workers. If the clock was ahead and
+  has been corrected, signxline makes no new seal certificate or list that
+  would be older than the last; revoking still works. The warning names both
+  times, and the metric `signxline_crl_renewal_failed` is 1 until a run finds
+  nothing wrong. Each process has its own value of it. For a few minutes'
+  difference, wait. Otherwise check the clock and run `signxline keys
+  reset-crl`.
+- **Your own seal certificate.** `seal.certificate_file` and `seal.key_file`
+  (PEM), or `seal.pkcs12_file` with `seal.pkcs12_password_file`, replace
+  signxline's for all accounts: ECDSA P-256 or P-384, with the authorities
+  between it and its root. `serve` doesn't start if they don't fit each other,
+  aren't for signing or aren't valid. It logs the chain and the issuer at which
+  that ends: if that issuer isn't a root, its certificate is missing in the
+  file. A warning is logged from 60 days before
+  the end; after it no envelope can be completed. Restart to read new files.
+  The certificate's issuer answers for revocation.
+- **Timestamps.** `seal.tsa_url` names an RFC 3161 timestamp authority and
+  `seal.tsa_ca_file` the certificates (PEM) to trust for it. Each of
+  them needs to be an authority's, or `serve` doesn't start. The timestamp
+  authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
+  seal can't be judged with confidence once its certificate has expired. While
+  the authority doesn't answer, no envelope is completed.
 
 ## Documentation
 

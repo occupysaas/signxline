@@ -620,10 +620,15 @@ fn debug_shows_only_the_page_count() {
 }
 
 #[test]
-fn no_signxline_dependency() {
+fn only_layout_and_fonts_of_signxline() {
     let manifest = include_str!("../Cargo.toml");
     let name = "name = \"signxline-pdf\"\n";
     assert_eq!(manifest.matches(name).count(), 1);
-    let rest = manifest.replacen(name, "", 1);
+    // What draws values. This crate knows nothing about envelopes or accounts.
+    let mut rest = manifest.replacen(name, "", 1);
+    for name in ["signxline-core.workspace", "signxline-fonts.workspace"] {
+        assert_eq!(rest.matches(name).count(), 1, "{name}");
+        rest = rest.replacen(name, "", 1);
+    }
     assert!(!rest.contains("signxline-"), "{rest}");
 }

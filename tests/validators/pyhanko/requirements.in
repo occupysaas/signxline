@@ -1,0 +1,4 @@
+pyHanko==0.38.2
+pyhanko-certvalidator==0.33.1
+# Later versions are under MIT-0, which CLEAN_ROOM.md doesn't list.
+cffi==2.0.0

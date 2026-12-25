@@ -80,6 +80,14 @@ guid_id!(
     RecipientIdGuid
 );
 guid_id!(
+    /// An authority that issues seal certificates.
+    SealAuthorityId
+);
+guid_id!(
+    /// An account's seal key.
+    SealKeyId
+);
+guid_id!(
     /// A tab (Plan 1.4b spec §5.2).
     TabId
 );

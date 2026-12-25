@@ -3,13 +3,15 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use signxline_api::BuildId;
 use signxline_core::{KeyRing, MasterKey};
+use signxline_fonts::Fonts;
 use signxline_store::{BlobError, Blobs, SchemaState, Store, StoreError, store_from_url};
 
-use crate::config::{Config, StoreConfig};
+use crate::config::{Config, ConfigError, StoreConfig, load_fonts};
+use crate::seal::{self, Seal};
 
 /// Everything a running signxline needs.
 pub struct App {
@@ -33,6 +35,48 @@ pub struct App {
     /// this file instead of the running executable's.
     #[doc(hidden)]
     pub build_from: Option<PathBuf>,
+    fonts: OnceLock<Fonts>,
+    seal: OnceLock<Seal>,
+}
+
+impl App {
+    /// This app on another store, for tests. Fonts and seal are loaded anew.
+    #[doc(hidden)]
+    pub fn on_store(&self, store: Arc<dyn Store>) -> App {
+        App {
+            config: self.config.clone(),
+            store,
+            blobs: self.blobs.clone(),
+            keys: self.keys.clone(),
+            render_exe: self.render_exe.clone(),
+            build: self.build.clone(),
+            build_from: self.build_from.clone(),
+            fonts: OnceLock::new(),
+            seal: OnceLock::new(),
+        }
+    }
+
+    /// The fonts that values are drawn with. The first call loads them, which
+    /// `serve` does before it starts anything, in every role: the API lays out
+    /// what a signer enters, and the worker draws it. The other commands need
+    /// none.
+    pub fn fonts(&self) -> Result<&Fonts, ConfigError> {
+        if let Some(fonts) = self.fonts.get() {
+            return Ok(fonts);
+        }
+        let fonts = load_fonts(&self.config.completion)?;
+        Ok(self.fonts.get_or_init(|| fonts))
+    }
+
+    /// What finished files are sealed with. The first call reads the files of
+    /// the `seal` section, which `serve` does before it starts anything.
+    pub fn seal(&self) -> Result<&Seal, ConfigError> {
+        if let Some(seal) = self.seal.get() {
+            return Ok(seal);
+        }
+        let seal = seal::load(self)?;
+        Ok(self.seal.get_or_init(|| seal))
+    }
 }
 
 /// What start-up does to the database schema.
@@ -198,6 +242,8 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         render_exe: None,
         build: None,
         build_from: None,
+        fonts: OnceLock::new(),
+        seal: OnceLock::new(),
     })
 }
 

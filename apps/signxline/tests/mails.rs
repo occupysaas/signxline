@@ -14,7 +14,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::rest::{Rest, rest};
 use serde_json::{Value, json};
-use signxline::App;
 use signxline::worker::{WorkerPool, mail_handlers};
 use signxline_core::{EnvelopeId, JobId, UserId};
 use signxline_mail::{Driver as MailDriver, EmailConfig, Tls};
@@ -278,15 +277,7 @@ fn first(action: &str) -> (String, Option<String>) {
 /// `answer` waits to be recorded. Returns the job as another worker has it, once
 /// the pool has stopped.
 async fn lose_the_lease(e: &Rest, slow: &Slow, gate: &Arc<Gate>, answer: &'static str) -> Job {
-    let app = Arc::new(App {
-        config: e.app.config.clone(),
-        store: gate.clone(),
-        blobs: e.app.blobs.clone(),
-        keys: e.app.keys.clone(),
-        render_exe: e.app.render_exe.clone(),
-        build: e.app.build.clone(),
-        build_from: e.app.build_from.clone(),
-    });
+    let app = Arc::new(e.app.on_store(gate.clone()));
     let stop = CancellationToken::new();
     let pool = WorkerPool::new(app.clone(), mail_handlers(&app).unwrap(), 1);
     let run = tokio::spawn(pool.run(stop.clone()));

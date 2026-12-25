@@ -154,7 +154,10 @@ and the longest value of each tab, and drops the result.
 
 ### 5.1 What happens to a document (D-0160)
 
-In the worker, starting from the working copy **(1.4b)**:
+Steps 1 and 2 (flattening) run in the worker **at the send**. Their output becomes the
+envelope's working copy, `working_blob_id` **(1.4b)**, and page images are rendered from
+it. So signers see the very bytes that steps 3 and 4 complete, and at the completion
+only those two run.
 
 1. **Form fields that are left** are drawn as the page images of the signing
    page show them, then removed. A visible field without a usable appearance is
@@ -162,13 +165,25 @@ In the worker, starting from the working copy **(1.4b)**:
    annotations (comments, stamps, drawings) are drawn into the page in the same
    way and removed, since a reader would paint them over the signatures. Links
    stay as bare areas: an appearance or border of their own is drawn into the
-   page too and then taken off the link. An annotation that can't be drawn is
-   refused at the send.
+   page too and then taken off the link. Borders are simplified, for example a
+   bevelled one to a plain frame. An annotation that can't be drawn is refused at
+   the send, as is a page whose content would change how its annotations look.
 2. **Active content is removed:** JavaScript, `OpenAction` and other automatic
    actions, launch, submit and import actions, XFA, sound, video, 3D and
-   embedded files. Links to web addresses and to places in the document stay.
+   embedded files. Links to web addresses (`http`, `https`, `mailto`) and to
+   places in the document stay, relative addresses only if the document names a
+   web address as their base. A claim to conform to PDF/A or PDF/UA is removed.
    Because nobody saw an embedded file while signing, the certificate says how
-   many were left out.
+   many were left out. `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are removed from
+   all resources too: some viewers use them and the page images don't, so a page could
+   show other people a different text. The colours of a colour-managed document may
+   shift slightly against the original. A document whose content or images use one of
+   the three by its name is refused. Signers see and sign the result.
+   Content that viewers could read in different ways is refused at the send too, also if
+   no page uses it: operators without their operands, colours with more or fewer parts than
+   their colour space has, compressed data without an end, and inline images whose end isn't
+   certain. A wrong number of parts can hide a text on the signing page that other viewers
+   show. The crate's README lists the rules.
 3. **Values are drawn** (§5.2), and the envelope ID if `envelopeIdStamping` is
    set.
 4. Metadata gets the envelope ID and the audit hash (§6.4).
@@ -225,6 +240,7 @@ is included when `certificate=true` and that the default is `false`.
   direct target), and layers with the states of the document's default view.
 - **What is not:** page labels, further layer views and automatic layer states,
   and tags for screen readers. Each document's own sealed file keeps its tags.
+  The combined file does not keep output intents from the catalog or pages.
 - A document whose visible layers depend on more than its default view is
   refused at the send, since a reader could show something else than was
   signed.
@@ -283,21 +299,97 @@ certificate says so.
   that it is still valid and not revoked.
 - **Revocation.** A strict validator asks whether the seal certificate was
   revoked, and without an answer it may not give a full pass. So each authority
-  signs a revocation list: made with the authority, again at once when a key is
-  revoked, and else weekly, valid for 30 days. If renewal fails, a warning and
-  a metric say so. All authorities' lists are served at
+  signs a revocation list: made with the authority, **again whenever it issues a
+  seal certificate**, at once when a key is revoked, and else weekly, valid for
+  30 days. All authorities' lists are served at
   `<seal.public_url>/seal/<authority>.crl`, and the certificates name that
   address. It must stay reachable for as long as files are checked.
+- **How a list is made.** Always in one transaction that locks the authority and
+  reads the revoked certificates under that lock, whether the reason is a new
+  certificate, a revocation, the weekly renewal or the command below. Otherwise
+  a renewal could overwrite a revocation. A new certificate or a revocation is
+  written in the same transaction as its list.
+- **Times.** DSS refuses a list whose `thisUpdate` is before the certificate's
+  `notBefore`. pyHanko refuses one whose `thisUpdate` is more than a second
+  ahead of its own clock. So every certificate starts one hour before now, the
+  authority's too. A list's `thisUpdate` is the latest of: five minutes before
+  now, the newest `notBefore` of the authority and its certificates in use, and
+  the `thisUpdate` of the list it replaces. Normally that is five minutes before
+  now, so it is after every `notBefore`, and clocks may differ by up to five
+  minutes. The date of a revocation is the real time.
+- **A wrong clock.** If the stored list's `thisUpdate` or the newest `notBefore`
+  is ahead of the server's clock, one of the clocks is or was wrong. Then no
+  certificate is issued and no list is renewed. The error names the server's
+  time, the stored time and `keys reset-crl`. A completion that needs a new certificate, or whose
+  certificate hasn't started yet, fails and is retried (§4.1). If a small
+  difference was the cause, a later attempt works by itself.
+- **A revocation always works,** also with a wrong clock, since a key may have
+  leaked. In one transaction under the authority's lock the key is marked revoked
+  and taken out of use, and the new list is made. If a stored time is ahead of
+  the clock, the list takes that time as its `thisUpdate`, by the rule above, and
+  the command warns, naming both times and `keys reset-crl`. pyHanko refuses such
+  a list, but no list shows the revoked certificate as good. The account's new
+  certificate then has to wait for the clock or for `keys reset-crl`; the
+  revocation doesn't wait for it.
+- **The one exception: the authority's key can't be opened,** because its row is
+  damaged or the master key is lost. Then the list can't be signed, the
+  transaction ends without a change, and the leaked key stays in use. The key is
+  not marked revoked without its list, since the database would then say more
+  than anybody who checks a file can see. The operator stops the workers and
+  restores the row from a backup with the master key that belongs to it. Without
+  such a backup, those who trust the authority have to stop trusting it, and the
+  operator goes on with their own certificate. The README says so. Marking a
+  key as revoked without a list would need a separate, explicit command, which
+  this plan doesn't have.
+- **`keys reset-crl`** is the way out after a clock that was far ahead has been
+  corrected. It prints the server's time and makes a new list for each authority
+  as above, but without regard to the time of the list it replaces. Its number
+  still grows, and the revoked certificates stay on it. Certificates that start
+  in the future are taken out of use, and the next completion makes new ones; an
+  authority that starts in the future is replaced in the same way, and has to be
+  trusted anew. Files sealed with such a certificate don't pass before its start.
+- **A replaced authority that hasn't started** has no list: `keys reset-crl`
+  removes the one it had and keeps the number. Until its `notBefore` it gets no
+  new list, its address answers 404, and it raises no warning. A revocation still
+  marks its key. Once it has started, the hourly job makes its next list, with a
+  higher number and all revoked certificates, and from then on it is renewed like
+  any other.
+- **The hourly job looks at every authority on every run.** A list's age is not
+  the only trigger: the job also checks whether a stored time is ahead of the
+  clock, as above, even if no renewal is due. Otherwise a list dated a year ahead
+  would go unnoticed for a year.
+- **If a list can't be made, or a stored time is ahead**, a warning is logged and
+  the metric `signxline_crl_renewal_failed` is raised. It goes back when a run
+  finds nothing wrong.
+- **What the certificates and the list hold.** Authority: basic constraints (CA,
+  path length 0) and key usage `keyCertSign` and `cRLSign`, both critical, and a
+  subject key identifier. Seal certificate: basic constraints (not a CA), key
+  usage `digitalSignature` and `nonRepudiation`, critical, an authority key
+  identifier, and the addresses of the list and of the authority's certificate.
+  List: version 2, `thisUpdate`, `nextUpdate`, an authority key identifier and a
+  number that only grows.
+- **The authority's certificate** is served like the list, at
+  `<seal.public_url>/seal/<authority>.cer`. The seal certificate names that
+  address as its issuer's (authority information access).
+- **After a revocation** a B-B file no longer passes in either validator, since
+  nothing shows when it was sealed. A B-T file that was stamped before the
+  revocation still passes in DSS, but not in pyHanko as our tests run it. The
+  README and `keys rotate seal --revoke` say so.
 - A server without a public address leaves `seal.public_url` empty. Its
-  certificates name no list, and `keys export-crl` gives it to whoever checks a
-  file.
+  certificates name neither address, and `keys export-crl` and `keys export-ca`
+  give list and certificate to whoever checks a file.
 - An operator can use their own certificate and key instead
   (`seal.certificate_file`, `seal.key_file` as PEM, or `seal.pkcs12_file`):
   ECDSA P-256 or P-384, for all accounts. Key and certificate must match, the
   certificate must allow signing and be valid, or `serve` refuses to start. It
   is checked again for each job, and a warning is logged from 60 days before it
-  expires. Its issuer answers for revocation.
-- `keys rotate seal --account <id>` makes a new seal key;
+  expires. Its issuer answers for revocation. An authority from the file goes into
+  the signature only if its key signed the certificate below it; if the file has
+  only others of that name, `serve` refuses to start. At the start it logs the
+  chain and the issuer at which that ends, since a missing one can't be told from
+  a root that was left out.
+- `keys rotate seal --account <id>` makes a new seal key and prints the old one's
+  ID. `keys list seal --account <id>` lists an account's keys;
   `--revoke` also puts the old one on the list. `keys export-ca` prints the
   authority's certificate, for people who want to trust it. Without that trust
   Adobe Reader shows "unknown signer", which the README explains.
@@ -305,13 +397,19 @@ certificate says so.
 ### 6.3 Timestamps
 
 - `seal.tsa_url` names an RFC 3161 authority; `seal.tsa_ca_file` the
-  certificates to trust for it. What is stamped is the SHA-256 of the
+  certificates to trust for it, each of which has to be an authority's that the
+  server can use, or `serve` refuses to start. What is stamped is the SHA-256 of the
   **signature value** in the CMS; the token becomes its unsigned attribute
   `signature-time-stamp`. Nothing else is sent.
 - The answer must be granted, for our hash and our random number, signed by a
   certificate that chains to that file and whose only extended use, marked
   critical, is timestamping. Its time may differ from the server's by at most
   5 minutes. The request ends after 15 seconds or 64 KB.
+- These checks are the server's own: neither validator noticed a timestamping
+  use that isn't marked critical.
+- A full pass as B-T also needs the revocation list of the timestamp authority,
+  or another answer about its certificate. That authority provides it, not
+  signxline.
 - **If the authority fails, the job fails and is retried.** A file is never
   quietly sealed at the lower level.
 - Without `seal.tsa_url` the seal is B-B and rests on the server's clock. The
@@ -444,8 +542,14 @@ One migration, numbered at merge time:
   `combined_certificate`, `certificate`), document number (0 where there is
   none, so that the unique key over envelope, kind and number works on both
   databases), blob, size, SHA-256
-- `seal_authority` and `seal_key`: certificate, wrapped key, times, revoked at;
-  `account.seal_key_id`
+- `seal_authority`: certificate, wrapped key, start and end, replaced at; the
+  number of its newest list; the list with its `thisUpdate` and `nextUpdate`, or
+  none
+- `seal_key`: authority, account, serial number, certificate, wrapped key, start
+  and end, replaced at, revoked at; `account.seal_key_id` names the one in use.
+  *Replaced* means out of use, but still good for the files it sealed. *Revoked*
+  means out of use and on the list. Only one authority and one key per account
+  are in use at a time
 - `download_link`: hash, envelope, recipient with `link_version` or sender with
   address, times
 - `download_session`: hash, envelope, kind, recipient with `auth_version` or
@@ -466,7 +570,9 @@ when it is moved to the recycle bin; its evidence doesn't.
 - **Validators in CI:** pyHanko and DSS, pinned, in containers without a
   network. Each gets the trusted certificates **and the current revocation
   lists** of the seal and the timestamp authority as files. DSS runs with a
-  pinned policy. Checked apart: the verdict, the level, the timestamp. B-B and
+  pinned policy. Checked apart: the verdict, the level, the timestamp. The
+  timestamp's own result must be read, because DSS reports `TOTAL_PASSED` for
+  the signature even if the timestamp is for another hash. B-B and
   B-T; each kind of file; and files that must fail: one byte changed, a foreign authority, a
   revoked certificate, a timestamp for another hash.
 - **Values:** golden renders per tab type; long text, every script of the

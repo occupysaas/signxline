@@ -1110,6 +1110,32 @@ fn render_checked_for_every_role() {
     }
 }
 
+/// A font file that can't be used stops `serve` in every role (exit 2), with
+/// the setting and the file's name.
+#[test]
+fn serve_refuses_a_broken_font() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let fonts = dir.path().join("fonts");
+    std::fs::create_dir(&fonts).unwrap();
+    std::fs::write(fonts.join("half.otf"), "OTTO").unwrap();
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str(&format!("completion:\n  font_dir: {}\n", fonts.display()));
+    std::fs::write(&cfg, yaml).unwrap();
+    for role in ["worker", "api", "all"] {
+        let out = signxline(&cfg)
+            .args(["serve", "--role", role])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("completion.font_dir"), "{err}");
+        assert!(err.contains("half.otf"), "{err}");
+    }
+}
+
 /// The binary exits 2 on a refused `serve` configuration, like its other
 /// start-up refusals, and names the setting.
 #[test]
