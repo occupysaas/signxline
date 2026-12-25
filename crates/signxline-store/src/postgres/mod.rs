@@ -1,6 +1,7 @@
 //! The PostgreSQL driver.
 
 mod connect;
+mod seal;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
@@ -65,6 +66,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "connect",
         sql: include_str!("../../migrations/postgres/0005_connect.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "seal_keys",
+        sql: include_str!("../../migrations/postgres/0006_seal_keys.sql"),
     },
 ];
 
@@ -148,6 +154,23 @@ impl PgStore {
 
 #[async_trait]
 impl Store for PgStore {
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<crate::SealAuthority>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM seal_authority WHERE id = $1",
+            seal::AUTHORITY_COLUMNS
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(seal::authority_row)
+            .transpose()
+    }
+
     fn driver(&self) -> Driver {
         Driver::Postgres
     }

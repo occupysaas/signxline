@@ -10,6 +10,7 @@ mod migrate;
 mod model;
 mod oauth;
 pub mod postgres;
+mod seal;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
@@ -44,11 +45,20 @@ pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
 };
+pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 
 /// A database: SQLite or PostgreSQL.
 #[async_trait]
 pub trait Store: Send + Sync {
     fn driver(&self) -> Driver;
+
+    /// Read one authority for public certificate and list downloads.
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<SealAuthority>, StoreError> {
+        self.begin().await?.lock_seal_authority(id).await
+    }
 
     /// The driver's embedded migrations, in ascending order.
     fn migrations(&self) -> &'static [Migration];
@@ -126,9 +136,9 @@ pub trait Store: Send + Sync {
 }
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect
-/// part is [`ConnectTx`].
+/// part is [`ConnectTx`], its seal keys' [`SealTx`].
 #[async_trait]
-pub trait Tx: ConnectTx {
+pub trait Tx: ConnectTx + SealTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 

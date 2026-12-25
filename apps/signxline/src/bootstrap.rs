@@ -8,6 +8,7 @@ use signxline_fonts::Fonts;
 use signxline_store::{BlobError, Blobs, SchemaState, Store, StoreError, store_from_url};
 
 use crate::config::{Config, ConfigError, load_fonts};
+use crate::seal::{self, Seal};
 
 /// Everything a running signxline needs.
 pub struct App {
@@ -16,6 +17,7 @@ pub struct App {
     pub blobs: Blobs,
     pub keys: KeyRing,
     fonts: OnceLock<Fonts>,
+    seal: OnceLock<Seal>,
 }
 
 impl App {
@@ -29,6 +31,16 @@ impl App {
         }
         let fonts = load_fonts(&self.config.completion)?;
         Ok(self.fonts.get_or_init(|| fonts))
+    }
+
+    /// What finished files are sealed with. The first call reads the files of
+    /// the `seal` section, which `serve` does before it starts anything.
+    pub fn seal(&self) -> Result<&Seal, ConfigError> {
+        if let Some(seal) = self.seal.get() {
+            return Ok(seal);
+        }
+        let seal = seal::load(self)?;
+        Ok(self.seal.get_or_init(|| seal))
     }
 }
 
@@ -162,5 +174,6 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         blobs,
         keys,
         fonts: OnceLock::new(),
+        seal: OnceLock::new(),
     })
 }

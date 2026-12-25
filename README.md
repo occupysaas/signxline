@@ -190,6 +190,49 @@ key for the JWT grant.
 - **Signing keys.** `signxline keys rotate token` makes a new
   access-token signing key and retires the old one, which still verifies
   tokens for 8 hours.
+- **Seal keys.** A finished file is sealed with a key of its account. At
+  first use signxline makes an authority of its own for this, and a
+  certificate per account. It replaces both in good time: a certificate a
+  year before its end, the authority when it has less than 5 years left.
+  Programs show an unknown signer until somebody trusts the authority's
+  certificate, which `signxline keys export-ca` prints. Set `seal.public_url`
+  to the address this server has from outside, such as
+  `https://sign.example.com`, **before the first envelope is completed**: the
+  certificates name the revocation list
+  (`<public_url>/seal/<authority>.crl`) and the authority's certificate
+  (`.cer`) there. Certificates that exist don't change. Keep the address
+  reachable for as long as files are checked. Without it, give
+  `signxline keys export-crl` and `keys export-ca` to whoever checks a file.
+- **Revoking a seal key.** `signxline keys rotate seal --account <id>`
+  makes a new key, and files sealed with the old one stay good. If a key has
+  leaked, add `--revoke`: the old key is on the revocation list at once and no
+  longer used. Use `--revoke --key <key-id>` to name a current or retired
+  internal key. Repeating that command is safe. Without the ID, each call
+  revokes the current key. With an operator certificate the ID is required,
+  and only the internal key is revoked. Contact the issuer to revoke the
+  operator certificate. Files sealed with a revoked key fail a
+  check, as nothing shows that they are older than the revocation. A file with a timestamp from before the
+  revocation still passes in some programs and not in others.
+- **The clock and the revocation lists.** Lists are valid for 30 days and
+  renewed weekly by an hourly job of the workers. If the clock was ahead and
+  has been corrected, signxline makes no new seal certificate or list that
+  would be older than the last; revoking still works. The warning names both
+  times, and the metric `signxline_crl_renewal_failed` is 1 until a run finds
+  nothing wrong. Each process has its own value of it. For a few minutes'
+  difference, wait. Otherwise check the clock and run `signxline keys
+  reset-crl`.
+- **Your own seal certificate.** `seal.certificate_file` and `seal.key_file`
+  (PEM), or `seal.pkcs12_file` with `seal.pkcs12_password_file`, replace
+  signxline's for all accounts: ECDSA P-256 or P-384, with the authorities
+  between it and its root. `serve` doesn't start if they don't fit each other,
+  aren't for signing or aren't valid. A warning is logged from 60 days before
+  the end; after it no envelope can be completed. Restart to read new files.
+  The certificate's issuer answers for revocation.
+- **Timestamps.** `seal.tsa_url` names an RFC 3161 timestamp authority and
+  `seal.tsa_ca_file` the certificates (PEM) to trust for it. It gets a hash of
+  the signature and nothing else. This is recommended: without a timestamp a
+  seal can't be judged with confidence once its certificate has expired. While
+  the authority doesn't answer, no envelope is completed.
 
 ## Documentation
 

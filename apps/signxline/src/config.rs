@@ -12,6 +12,7 @@ use signxline_core::Secret;
 use signxline_fonts::Fonts;
 use signxline_store::BlobConfig;
 
+pub use crate::seal::SealConfig;
 pub use signxline_api::ApiConfig;
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
@@ -50,6 +51,8 @@ pub struct Config {
     /// [`App::fonts`](crate::App::fonts) reads it.
     #[serde(default)]
     pub completion: CompletionConfig,
+    #[serde(default)]
+    pub seal: SealConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +218,7 @@ impl Default for Config {
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
             completion: CompletionConfig::default(),
+            seal: SealConfig::default(),
         }
     }
 }

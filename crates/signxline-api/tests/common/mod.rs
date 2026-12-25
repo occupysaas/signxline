@@ -1036,6 +1036,41 @@ fault_connect_tx! {
     delete_finished_deliveries(before: OffsetDateTime) -> Result<u64, StoreError>;
 }
 
+use signxline_core::{SealAuthorityId, SealKeyId};
+use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
+
+/// Writes the `SealTx` impl of [`FaultTx`], which only forwards.
+macro_rules! fault_seal_tx {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> signxline_store::SealTx for FaultTx<'a> {
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_seal_tx! {
+    seal_authority_current() -> Result<Option<SealAuthority>, StoreError>;
+    seal_authorities() -> Result<Vec<SealAuthority>, StoreError>;
+    insert_seal_authority(authority: &SealAuthority) -> Result<bool, StoreError>;
+    lock_seal_authority(id: SealAuthorityId) -> Result<Option<SealAuthority>, StoreError>;
+    replace_seal_authority(id: SealAuthorityId, at: OffsetDateTime) -> Result<bool, StoreError>;
+    put_seal_crl(id: SealAuthorityId, number: u64, crl: &SealCrl) -> Result<(), StoreError>;
+    remove_seal_crl(id: SealAuthorityId) -> Result<(), StoreError>;
+    seal_key_current(account: AccountId) -> Result<Option<SealKey>, StoreError>;
+    seal_key(id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
+    lock_seal_key(id: SealKeyId) -> Result<Option<SealKey>, StoreError>;
+    seal_keys_in_use(id: SealAuthorityId) -> Result<Vec<SealKey>, StoreError>;
+    insert_seal_key(key: &SealKey) -> Result<bool, StoreError>;
+    replace_seal_key(id: SealKeyId, at: OffsetDateTime) -> Result<bool, StoreError>;
+    revoke_seal_key(id: SealKeyId, at: OffsetDateTime) -> Result<bool, StoreError>;
+    revoked_seal_certificates(id: SealAuthorityId) -> Result<Vec<RevokedCertificate>, StoreError>;
+}
+
 fault_tx! {
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;

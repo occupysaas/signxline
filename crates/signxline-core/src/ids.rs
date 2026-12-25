@@ -79,3 +79,11 @@ guid_id!(
     /// is a number, see `envelope::caller_id`).
     RecipientIdGuid
 );
+guid_id!(
+    /// An authority that issues seal certificates.
+    SealAuthorityId
+);
+guid_id!(
+    /// An account's seal key.
+    SealKeyId
+);

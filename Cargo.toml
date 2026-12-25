@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-fonts", "crates/signxline-api", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-fonts", "crates/signxline-seal", "crates/signxline-api", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -20,6 +20,7 @@ signxline-apitool = { path = "crates/signxline-apitool" }
 signxline-connect = { path = "crates/signxline-connect" }
 signxline-convert = { path = "crates/signxline-convert" }
 signxline-fonts = { path = "crates/signxline-fonts" }
+signxline-seal = { path = "crates/signxline-seal" }
 signxline-api = { path = "crates/signxline-api" }
 
 tokio = { version = "1.54", features = ["full"] }
@@ -85,6 +86,21 @@ quick-xml = { version = "0.41", default-features = false }
 harfrust = "0.15"
 krilla = { version = "0.8", default-features = false }
 skrifa = "0.49"
+
+# The seal (signxline-seal): CMS, certificates and keys. `cms` is a release
+# candidate, so it is pinned exactly. Its feature `builder` stays off: it needs
+# the crate `rsa` (RUSTSEC-2023-0071).
+cms = { version = "=0.3.0-rc.2", default-features = false }
+const-oid = { version = "0.10", features = ["db"] }
+der = { version = "0.8", features = ["alloc", "derive", "oid", "pem", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pkcs8", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pkcs8", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls-pki-types = "1"
+p12-keystore = "0.4"
+spki = "0.8"
+x509-cert = { version = "0.3", features = ["builder"] }
+zeroize = "1"
 
 # Dev and test only.
 tempfile = "3"
