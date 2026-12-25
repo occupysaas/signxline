@@ -59,13 +59,13 @@ watch([text, font], ([value, face]) => {
   ctx.font = size + "px " + face;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  lines.forEach((line, i) => ctx.fillText(line, 800, lines.length === 1 ? 300 : 150 + 300 * i));
+  lines.forEach((line, i) => ctx.fillText(line, 800, lines.length === 1 ? 300 : 300 + size * 1.2 * (i - 0.5)));
   emit("preview", toPng(canvas), face);
 }, { flush: "sync" });
 </script>
 
 <template>
-  <label>{{ t("ink.typed") }}
+  <label>{{ t("ink.name") }}
     <input v-model="text" maxlength="150" autocomplete="off" dir="auto" />
   </label>
   <label>{{ t("ink.font") }}

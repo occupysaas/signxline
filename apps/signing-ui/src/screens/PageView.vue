@@ -368,6 +368,26 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 }
 .target :deep(input:checked::before) {
   background: var(--accent);
+  forced-color-adjust: none;
+}
+/* 0.7 of the mark by 1.4 is one line that fits, whole letters and all. */
+.target :deep(output) {
+  line-height: 1.4;
+}
+/* The tick, and the dot of a radio button. */
+.target :deep(input:checked::after) {
+  content: "";
+  position: absolute;
+  left: clamp(0px, var(--cx) - var(--mark) / 2, 100% - var(--mark));
+  top: clamp(0px, var(--cy) - var(--mark) / 2, 100% - var(--mark));
+  width: var(--mark);
+  height: var(--mark);
+  background: var(--background);
+  clip-path: polygon(17% 53%, 28% 42%, 43% 57%, 73% 24%, 84% 35%, 43% 79%);
+  forced-color-adjust: none;
+}
+.target :deep(input[type=radio]:checked::after) {
+  clip-path: circle(22%);
 }
 .target :deep(.more) {
   position: absolute;

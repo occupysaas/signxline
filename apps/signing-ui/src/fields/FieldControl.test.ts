@@ -263,6 +263,22 @@ test("a native list can hide its selected label without reporting scroll overflo
   expect(place.querySelector(".target .more")).toBeTruthy();
 });
 
+test("a date that is cut has the sign, and one that only reports more height has none", async () => {
+  const body = pages([field("Day", "date")]);
+  body.values.Day.value = "01/05/2027";
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(17);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(19);
+  let needed = 40;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function(this: HTMLElement) {
+    return this.style.width === "max-content" ? needed : 60;
+  });
+  const fits = await openApp("/s/t", opened(at("fields")), { body });
+  expect.soft(fits.place.querySelector(".target .more")).toBeNull();
+  needed = 90;
+  const cut = await openApp("/s/t", opened(at("fields")), { body });
+  expect(cut.place.querySelector(".target .more")).toBeTruthy();
+});
+
 test("the server examples render every place in the document", async () => {
   const examples = import.meta.glob<import("../api.ts").Field>("./examples/*.json", { eager: true, import: "default" });
   const fields = Object.values(examples);

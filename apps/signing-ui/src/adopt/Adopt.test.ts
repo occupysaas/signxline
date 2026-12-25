@@ -293,6 +293,8 @@ test.each(["serif", "sans-serif"])("blank and alternate missing boxes in %s", as
   expect.soft(missingGlyph("A\ue123", face)).toBe(true);
   expect.soft(missingGlyph("AB", face)).toBe(true);
   expect(missingGlyph("A\u0301\u200d\ufe0f ", face)).toBe(false);
+  // Pasted text can hold direction marks and soft hyphens.
+  expect(missingGlyph("A\u200e\u00ad", face)).toBe(false);
 });
 
 test("faint pencil cannot become a nearly invisible upload", async () => {
@@ -303,6 +305,23 @@ test("faint pencil cannot become a nearly invisible upload", async () => {
   data.set([200,200,200,255]);
   context.getImageData = () => ({ width: 10, height: 10, data });
   await expect(toPng({ width: 10, height: 10 } as ImageBitmap, true)).rejects.toThrow();
+});
+
+test("white ink and a few dark specks are no signature", async () => {
+  const context = canvas();
+  const { toPng } = await import("./image.ts");
+  const upload = (pixels: number[][]) => {
+    const data = new Uint8ClampedArray(400);
+    pixels.forEach((pixel, i) => data.set(pixel, i * 4));
+    context.getImageData = () => ({ width: 10, height: 10, data });
+    return toPng({ width: 10, height: 10 } as ImageBitmap, true);
+  };
+  const row = (count: number, pixel: number[]) => Array.from({ length: count }, () => pixel);
+  // Made for a dark background: not to be seen on the white of a page.
+  await expect.soft(upload(row(30, [255, 255, 255, 255]))).rejects.toThrow();
+  // Specks of dust beside strokes that have faded.
+  await expect.soft(upload([...row(5, [0, 0, 0, 255]), ...row(60, [90, 90, 90, 40])])).rejects.toThrow();
+  await expect(upload([...row(20, [110, 160, 235, 255]), ...row(30, [110, 160, 235, 60])])).resolves.toBeTruthy();
 });
 
 test("transparent ink retains its opacity with and without paper samples", async () => {
@@ -320,7 +339,11 @@ test("a long name fits on two lines in the preview", async () => {
   const name = "María del Carmen Fernández de la Vega Rodríguez";
   await fill(place.querySelector("dialog input")!, name);
   await settle();
-  expect(context.fillText.mock.calls.slice(-2).map(([line]) => line).join(" ")).toBe(name);
+  const lines = context.fillText.mock.calls.slice(-2) as unknown as [string, number, number][];
+  expect(lines.map(([line]) => line).join(" ")).toBe(name);
+  // As far apart as lines of text are.
+  const size = parseFloat(context.font);
+  expect((lines[1]![2] - lines[0]![2]) / size).toBeCloseTo(1.2);
   expect(place.querySelector("[data-preview]:not([hidden])")).toBeTruthy();
 });
 

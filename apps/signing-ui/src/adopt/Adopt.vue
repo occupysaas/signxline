@@ -99,9 +99,12 @@ async function submit() {
 
 <style scoped>
 fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+fieldset > button:not(.main) { margin: 0 0.5rem 0.75rem 0; }
+[data-preview] { margin-top: 0.75rem; }
+fieldset > .main { display: block; margin: 0.75rem 0; }
 /* Keep the pad still when the preview disappears at the start of a stroke. */
 .drawing { height: 6rem; text-align: center; }
 .drawing canvas { max-height: 100%; }
 canvas, img { max-width: 100%; background: white; }
-button[aria-pressed=true] { text-decoration: underline; font-weight: bold; }
+button[aria-pressed=true] { text-decoration: underline; font-weight: bold; box-shadow: inset 0 0 0 2px var(--accent); }
 </style>

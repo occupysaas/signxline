@@ -111,6 +111,7 @@ const texts = {
   "ink.drawn": "Draw",
   "ink.typed": "Type",
   "ink.uploaded": "Upload",
+  "ink.name": "Your name",
   "ink.clear": "Clear",
   "ink.font": "Font",
   "ink.adopt": "Adopt",

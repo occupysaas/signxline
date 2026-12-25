@@ -37,13 +37,18 @@ const asOutput = computed(() => kind.value === "note" || kind.value === "dateSig
   (locked.value && (kind.value === "list" || !valid(props.field, props.modelValue))));
 const display = computed(() => options.value[selection.value]?.text ?? props.modelValue);
 const control = ref<HTMLElement>();
-// Native selects can clip without scrolling. Measure just the selected
-// option with the same font and the browser's own picker arrow.
-function listClipped(element: HTMLSelectElement) {
-  const option = element.selectedOptions[0];
-  if (!option) return false;
-  const probe = element.cloneNode(false) as HTMLSelectElement;
-  probe.append(option.cloneNode(true));
+// Native lists and dates cut their text without scrolling, and can report more
+// height than they have. Measure a copy with the same font and the browser's own
+// arrow or picker, a list's with just the selected option.
+function pickerClipped(element: HTMLSelectElement | HTMLInputElement) {
+  const probe = element.cloneNode(false) as typeof element;
+  if (element instanceof HTMLSelectElement) {
+    const option = element.selectedOptions[0];
+    if (!option) return false;
+    probe.append(option.cloneNode(true));
+  } else {
+    probe.value = element.value;
+  }
   probe.style.position = "absolute";
   probe.style.visibility = "hidden";
   probe.style.width = "max-content";
@@ -62,8 +67,9 @@ watchPostEffect(onCleanup => {
   const measure = () => {
     if (props.focused) return;
     preview.value = (value !== null || kind.value === "dateSigned") &&
-      (clipped(element.clientWidth, element.clientHeight, element.scrollWidth, element.scrollHeight) ||
-        (element instanceof HTMLSelectElement && listClipped(element)));
+      (element instanceof HTMLSelectElement || (element instanceof HTMLInputElement && element.type === "date")
+        ? pickerClipped(element)
+        : clipped(element.clientWidth, element.clientHeight, element.scrollWidth, element.scrollHeight));
   };
   measure();
   const observer = new ResizeObserver(measure);

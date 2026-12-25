@@ -58,12 +58,16 @@ export async function toPng(source: HTMLCanvasElement | ImageBitmap, background 
   const image = ctx.getImageData(0, 0, original.width, original.height);
   if (background) {
     clearBackground(image);
-    // A few isolated specks can survive even when all the strokes have faded.
+    // Ink must stand out from a white page. Specks can survive when the strokes
+    // have faded, so a share of all that is left must, not just some of it.
+    const { data } = image;
     let strong = 0;
-    for (let i = 3; i < image.data.length && strong < 4; i += 4) {
-      if (image.data[i] > 100) strong++;
+    let visible = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] > 20) visible++;
+      if (data[i + 3] > 100 && Math.min(data[i], data[i + 1], data[i + 2]) < 200) strong++;
     }
-    if (strong < 4) throw new Error("faint");
+    if (strong < 4 || strong * 10 < visible) throw new Error("faint");
   }
   const { left, top, width, height } = crop(image);
   if (background) ctx.putImageData(image, 0, 0, left, top, width, height);

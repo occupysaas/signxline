@@ -40,7 +40,7 @@ export function missingGlyph(text: string, face: string) {
     if (/\s/u.test(character)) continue;
     const data = pixels(character);
     if (!data.some(Boolean)) {
-      if (/[\p{M}\p{Join_Control}\p{Variation_Selector}]/u.test(character)) continue;
+      if (/[\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(character)) continue;
       return true;
     }
     if (/\p{Cn}/u.test(character) || boxes.some(box => data.every((v, i) => v === box[i]))) return true;
