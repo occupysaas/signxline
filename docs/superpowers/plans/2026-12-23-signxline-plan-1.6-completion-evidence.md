@@ -39,8 +39,10 @@ Reviewed by codex3 on 2026-12-23; its findings are worked in.
 - Limits, exact: 2000 pages and 10,000 tabs per envelope; text shrinks to 6
   points; signature space = certificates + 16 KB, doubled up to 128 KB; TSA 15 s,
   64 KB, 5 minutes of clock difference; authority 20 years, seal certificate 5,
-  renewed 1 year before its end, authority renewed below 5 years; CRL weekly,
-  valid 30 days; 10 attempts, then an hourly rescue; download link 90 days;
+  renewed 1 year before its end, authority renewed below 5 years; CRL with each
+  seal certificate, at a revocation and weekly, valid 30 days; certificates start
+  1 hour before now, lists 5 minutes before now (spec §6.2); 10 attempts,
+  then an hourly rescue; download link 90 days;
   download session 20 minutes; recorded client text 256 characters.
 - One migration, `NNNN_completion.sql`, the same number in both folders of
   `crates/signxline-store/migrations`, taken at merge time. Every storage
@@ -122,12 +124,13 @@ This can stop the design, so it comes first. It uses the spike, not product code
 validators in containers with `--network none`; prints one JSON line per
 validator, `{"validator","verdict","level","timestamp","detail"}`; exit 0 only
 if both give a full pass at exactly that level. `make test-validators` runs the
-table below; Tasks 8, 10 and 15 add their files to it. A veraPDF image is pinned
+table below; Tasks 8, 9, 10 and 15 add their files to it. A veraPDF image is pinned
 here too.
 
 - [ ] **Step 1:** Images: pyHanko 0.38.2, DSS 6.5.2, pinned with digests and
   lock files. The DSS main loads trust anchors and CRLs from the folders,
-  switches off all online sources, and uses a policy file in the repository.
+  switches off all online sources, and uses DSS's own default policy from the
+  pinned library; the repository holds only the policy's SHA-256.
 - [ ] **Step 2:** Extend the spike: an authority, a leaf with a CRL
   distribution point, an empty CRL, and a timestamp from a local test authority
   with a CRL of its own.
@@ -158,21 +161,48 @@ beside them. Modify: `lib.rs`.
 /// None if someone still has to act or the envelope is final.
 pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeState>;
 
-/// One shaped run, as `krilla` will draw it. None: a character has no glyph.
-pub trait Metrics { fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent>; }
+pub enum Direction { LeftToRight, RightToLeft }
+/// One run, shaped in this direction, as `krilla` will draw it. None: the font
+/// wouldn't show a character. Extents are in proportion to the size.
+pub trait Metrics {
+    fn measure(&self, font: &FontId, size: f32, run: &str, direction: Direction) -> Option<Extent>;
+    /// The parts that the font wouldn't show, judged on the shaped run: without a glyph,
+    /// blank also on their own, or leaving no trace beside others. A blank glyph alone is
+    /// no loss: fonts leave one where they draw two characters as one glyph ("सिंह", "->").
+    /// A sign without its letter is drawn as typed, without a dotted circle. `measure` finds
+    /// only the plain cases; `lay_out` asks here about each run that it gives, and chooses
+    /// the fonts anew for what is missing. White space and what `needs_no_glyph` names
+    /// (characters that Unicode has renderers ignore) are never missing for being blank.
+    fn missing(&self, font: &FontId, run: &str, direction: Direction) -> Vec<Range<usize>>;
+}
 /// `advance` moves the pen; `ink_*` bound what is visible, from the pen's start.
 pub struct Extent { pub advance: f32, pub ink_left: f32, pub ink_right: f32,
     pub ascent: f32, pub descent: f32 }
 pub struct FontId { pub sha256: [u8; 32], pub index: u32 } // of the font file's bytes
-pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+/// `one_line`: the tab has no height; its text isn't wrapped and has no line breaks.
+/// The area then reaches to the page's end; text shrinks only for its width, and the
+/// line takes the height its fonts need, from the top (`TooLong` past the page's end).
+pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub one_line: bool }
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
-pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<(FontId, String)> }
-pub enum LayoutError { NoGlyph(char), TooLong }
+/// `runs` from left to right, as they are drawn; `Line::text()` has the entered order.
+pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<Run> }
+/// One font, one direction, one script. `text` in the entered order; `at`: its place in the
+/// line's text, in bytes.
+pub struct Run { pub font: FontId, pub direction: Direction, pub text: String, pub at: usize }
+/// `NotDrawable`: a font refuses a run though it has each character.
+/// `BadNumber`: a size (6 to 72), area or measure out of range; not the text's fault.
+/// Debug and Display never show the character or, for `Run`, the text.
+pub enum LayoutError { NoGlyph(char), NotDrawable, LineBreak, TooLong, BadNumber }
 pub fn area(tab: &TabBox, others: &[TabBox], page: (f32, f32)) -> Area;
 pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metrics)
     -> Result<Laid, LayoutError>;
 ```
 `TabBox` has position, optional width and height, and the font size.
+Runs are ordered by UAX #9 (`unicode-bidi`), each paragraph in the direction of
+its first strong letter; lines still start at the area's left edge. Characters
+that force a direction (U+202A–202E, U+2066–2069) or are blank letters (U+115F, U+1160,
+U+2800, U+3164, U+FFA0) are refused as `NoGlyph`, and so is a value of only
+invisible characters.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -180,15 +210,16 @@ pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metr
 |---|---|
 | `project_equals_finalize` | the same state as applying `Finalize` at that time, carbon copies included |
 | `project_refuses` | `None` with an open signer; `None` when voided or completed |
-| `area_from_the_tab` | both given: exactly those; no height: one line; no width: to the next tab on that line, else to the page's edge |
+| `area_from_the_tab` | both given: exactly those; no height: one line, down to the page's end; no width: to the next tab on that line, else to the page's edge |
 | `wraps_at_spaces_then_letters` | a long word is broken; no character is lost: joined lines equal the text without the breaking spaces |
 | `shrinks_to_six_points` | fits at 7: size 7; fits only at 5.9: `TooLong` |
 | `falls_back_per_character` | "Nguyễn 李" with two fonts gives two runs; without the second, `NoGlyph('李')` |
+| `runs_stand_in_visual_order` | Hebrew, Arabic, Latin and digits in one text, at many widths: the runs of each line as UAX #9 orders them |
 | `line_breaks_in_the_text` | `\r\n`, `\n` start a line; other control characters are refused as `NoGlyph` |
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
 - [ ] **Step 3:** Implement. Sizes fall in steps of 0.5. The first font in the
-  list that has a character draws it. A line fits only if its advance, its
+  list that shows a word draws it, or else letter by letter. A line fits only if its advance, its
   ink from left to right, and its height from ascent to descent all do.
 - [ ] **Step 4:** Run again — PASS. **Step 5:** Commit:
   `feat(core): final state and layout of values`.
@@ -205,22 +236,56 @@ pub struct SealedFile { pub envelope: EnvelopeId, pub kind: SealedKind, pub docu
     pub blob: BlobId, pub size: u64, pub sha256: [u8; 32] }
 insert_sealed_files(&[SealedFile]); sealed_files(EnvelopeId) -> Vec<SealedFile>
 completable(limit: u32) -> Vec<(EnvelopeId, u64)>     // Store: open, nobody left to act, no live job
-seal_authority_current(); insert_seal_authority(..) -> bool; seal_authorities()
-seal_key_current(AccountId); insert_seal_key(..) -> bool; seal_key(id); revoke_seal_key(id, at)
+pub struct SealAuthority { pub id: SealAuthorityId, pub certificate: Vec<u8>, pub private_key: SealedSecret,
+    pub not_before: OffsetDateTime, pub not_after: OffsetDateTime, pub replaced_at: Option<OffsetDateTime>,
+    pub crl_number: u64, pub crl: Option<SealCrl> }      // crl_number: the highest ever used, 0 before the first
+pub struct SealCrl { pub der: Vec<u8>, pub this_update: OffsetDateTime, pub next_update: OffsetDateTime }
+pub struct SealKey { pub id: SealKeyId, pub authority: SealAuthorityId, pub account: AccountId, pub serial: Vec<u8>,
+    pub certificate: Vec<u8>, pub private_key: SealedSecret, pub not_before: OffsetDateTime, pub not_after: OffsetDateTime,
+    pub replaced_at: Option<OffsetDateTime>, pub revoked_at: Option<OffsetDateTime> }
+pub struct RevokedCertificate { pub serial: Vec<u8>, pub revoked_at: OffsetDateTime }
+seal_authority_current() -> Option<SealAuthority>; seal_authorities() -> Vec<SealAuthority>
+insert_seal_authority(&SealAuthority) -> bool
+lock_seal_authority(SealAuthorityId) -> Option<SealAuthority>      // locks the row until the transaction ends, then reads it
+replace_seal_authority(SealAuthorityId, at: OffsetDateTime) -> bool // out of use; false if it already was
+put_seal_crl(SealAuthorityId, number: u64, &SealCrl)               // Conflict unless number is above crl_number
+remove_seal_crl(SealAuthorityId)                                   // crl_number stays
+seal_key_current(AccountId) -> Option<SealKey>; seal_key(SealKeyId) -> Option<SealKey>
+seal_keys_in_use(SealAuthorityId) -> Vec<SealKey>
+insert_seal_key(&SealKey) -> bool                                  // sets account.seal_key_id
+replace_seal_key(SealKeyId, at: OffsetDateTime) -> bool            // out of use, not revoked; false if it already was
+revoke_seal_key(SealKeyId, at: OffsetDateTime) -> bool             // out of use and revoked, also if replaced before; false if revoked before
+revoked_seal_certificates(SealAuthorityId) -> Vec<RevokedCertificate>
 insert_download_link(..); download_link(&[u8; 32]); insert_download_session(..); download_session(&[u8; 32])
 insert_laid_values(..); laid_values(EnvelopeId)
 keep_font(&[u8; 32], &[u8]); font(&[u8; 32]) -> Option<Vec<u8>>   // one row per font file ever used
 account_dates(AccountId) -> DateSettings; set_account_dates(AccountId, &DateSettings)
 ```
 Columns as in spec §9, and a table `font_file` (hash, bytes). The two `insert_seal_*` return `false` when another
-transaction made the current one first.
+transaction made the current one first. Whoever makes a list, or changes a key of an authority,
+calls `lock_seal_authority` first and reads the rest after it. `replace_seal_key` and
+`revoke_seal_key` clear `account.seal_key_id` if it names that key. PostgreSQL locks with
+`FOR UPDATE`; SQLite's `BEGIN IMMEDIATE` already does. `SealAuthorityId` and `SealKeyId`
+are new, made like `IntegrationKeyId`; `SealedSecret` is the store's type for the token keys.
 
 - [ ] **Step 1: Write the failing cases** in `storetest`: a second
   `(envelope, kind, document)` is `Conflict`; `UPDATE` and `DELETE` on
   `sealed_file` fail in the database itself; two current keys for one account
   can't exist, tried at once on two connections; `completable` skips envelopes
   with a queued or running job, voided ones and those with an open signer, and
-  finds one without a job; wrapped keys never appear in `Debug`.
+  finds one without a job; wrapped keys never appear in `Debug`. For the seal keys,
+  on both databases:
+  - the lock: while one transaction holds `lock_seal_authority`, a second one that
+    asks for it waits; after the first has revoked a key, put a list and
+    committed, the second reads the new `crl_number` and the revoked certificate
+  - a replaced key: not in `seal_key_current` or `seal_keys_in_use`, still found by
+    `seal_key`, not in `revoked_seal_certificates`, and a new key can be inserted
+  - a revoked key: the same, but in `revoked_seal_certificates` with its time,
+    also if it was replaced before; a second revocation keeps the first time
+  - a replaced authority: not current, still in `seal_authorities`, its list can be
+    renewed, and a new authority can be inserted
+  - `put_seal_crl` with the same or a lower number is `Conflict`, also after
+    `remove_seal_crl`
 - [ ] **Step 2:** `cargo test -p signxline-store` — FAIL. **Step 3:** Implement.
 - [ ] **Step 4:** `make test`, `make test-pg` — PASS. **Step 5:** Commit:
   `feat(store): sealed files, seal keys and download links`.
@@ -232,16 +297,21 @@ transaction made the current one first.
 
 **Interfaces — Produces:**
 `Fonts::load(extra: Option<&Path>) -> Result<Fonts, FontError>`;
-`Fonts::with(&self, kept: Vec<Vec<u8>>) -> Fonts`;
+`Fonts::with(&self, kept: Vec<Vec<u8>>) -> Result<Fonts, FontError>` (an error for a
+kept font that can't be used); `App::fonts(&self) -> Result<&Fonts, ConfigError>`: the
+folder's fonts, loaded once;
 `impl Metrics for Fonts`; `Fonts::chain(name: &str, bold: bool) -> Vec<FontId>`;
-`Fonts::bytes(&FontId) -> &[u8]`.
+`Fonts::bytes(&FontId) -> &[u8]`;
+`Fonts::shape(&FontId, run: &str, Direction) -> Option<Vec<KrillaGlyph>>`: the
+glyphs that were measured, from left to right, for `krilla`'s `draw_glyphs`. `krilla`'s own shaping stays off,
+since it needs `rustybuzz`, which is unmaintained (RUSTSEC-2026-0206).
 
 - [ ] **Step 1: Failing tests:** each documented tab font name gives a chain
   whose first font has the metrics class of that name (sans, serif, fixed); an
   unknown name gives the default; every bundled font covers Latin Extended-A,
   Greek and Cyrillic; an extra folder adds "李"; a broken file in it stops
   `serve` with its name in the message; the same folder gives the same order;
-  `measure`'s advance equals that of the run `krilla` shapes, and its ink bounds
+  `measure`'s advance equals that of the run `krilla` draws, and its ink bounds
   those of the rendered pixels within 0.5 points, for kerned, combining,
   overhanging and right-to-left runs and one with a trailing space.
 - [ ] **Step 2:** FAIL. **Step 3:** Choose fonts under OFL-1.1 with metrics that
@@ -258,23 +328,32 @@ transaction made the current one first.
 
 **Interfaces — Produces:**
 ```rust
-pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32, pub pdfa_claim_removed: bool }
+pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32, pub claim_removed: bool }
 impl Document {
     pub fn flatten(&self) -> Result<Flattened, PdfError>;                        // §5.1 1–2
     pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError>; // §5.1 3–4
 }
-pub enum Drawn { Text { page: u32, laid: Laid }, Image { page: u32, area: Area, png: Vec<u8> },
+pub enum Drawn { Text { page: u32, area: Area, laid: Laid }, Image { page: u32, area: Area, png: Vec<u8> },
     Check { page: u32, area: Area, on: bool }, Radio { page: u32, area: Area, on: bool } }
 pub struct Meta { pub envelope_id: String, pub audit_hash: Option<[u8; 32]>, pub stamp: bool }
 ```
+Each `Run` of a line is drawn with `Fonts::shape(&run.font, &run.text,
+run.direction)` and `krilla`'s `draw_glyphs`, in the order of `runs`: the pen starts
+at `Line::x` and moves by the run's `advance`.
+
 New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearance`,
-`LayersNotSupported`.
+`LayersNotSupported`, `UnusableValue`.
+
+**When they run** (spec §5.1): `flatten` at the send. Its output is stored as the
+envelope's working copy (1.4b's `working_blob_id`), from which page images are rendered,
+together with `attachments_removed` for the certificate. The completion runs `draw`
+alone, on that copy.
 
 - [ ] **Step 1: Failing tests**
 
 | Test | Asserts |
 |---|---|
-| `active_content_is_gone` | one fixture per kind in spec §5.1(2); a scan of all reachable objects finds none; URI and GoTo links work as before |
+| `active_content_is_gone` | one fixture per kind in spec §5.1(2); a scan of all reachable objects finds none; `http`, `https`, `mailto` and GoTo links work as before, relative ones only with a base on the web |
 | `fields_look_the_same` | render before and after differ by no more than the golden tolerance of `tests/render.rs`; checkbox state and rotated widgets included |
 | `field_without_appearance` | `FieldWithoutAppearance`; a hidden one is just removed |
 | `an_annotation_never_covers_a_value` | an opaque stamp under a signature: the signature's pixels are visible; the same for a link with an appearance |
@@ -282,7 +361,9 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
 | `image_keeps_its_shape` | 1600×600 into 100×50: undistorted, bottom left |
 | `only_that_changed` | the object comparison of `rewrite.rs`, with exactly the pages, form, names and metadata excepted |
 | `signed_input` | `Signed` |
-| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `pdfa_claim_removed` set; the completion job then logs it with envelope and document ID (asserted in Task 11's tests) |
+| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `claim_removed` set, and the same for PDF/UA; the preparation at the send then logs it with envelope and document ID (asserted in Task 12's tests) |
+| `colors_of_the_device_stay` | `DefaultGray`, `DefaultRGB` and `DefaultCMYK` are gone from all resources, and pages look the same as before in the page images |
+| `tests/content.rs` | content that viewers read in different ways is `CannotRewrite` in both calls, on a page, in a form, a glyph, a pattern and a soft mask: operands, inline images, data without an end, names of the default colour spaces. Too much content is `TooComplex`, counted in bytes and never in seconds |
 | `tags_stay` | a tagged input keeps its structure tree and its references |
 | `golden_per_tab_type` | one golden render for each tab type of spec §5.2, with bold, a fallback font, a list's `text` and a formatted number |
 | `text_is_searchable` | `Document::text` finds the drawn value |
@@ -292,7 +373,7 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
   values; its page becomes a form XObject at the end of the content, inside
   `q … Q` around the old content.
 - [ ] **Step 4:** PASS, and `make test-corpus`: every file either flattens or
-  gives one of the named errors. Add both calls to the fuzz targets and run
+  gives one of the named errors. Add a fuzz target `finish` for both calls and run
   `make fuzz FUZZ_SECONDS=60`.
 - [ ] **Step 5:** Commit: `feat(pdf): flatten documents and draw values`.
 
@@ -394,18 +475,59 @@ pub struct Tsa { pub url: Url, pub roots: Vec<Certificate>, pub client: reqwest:
 hourly and daily jobs, `README.md`.
 
 **Interfaces — Produces:** `Keys::current(&self, AccountId) -> Result<SealIdentity>`
-(makes authority and key when missing or due), `Keys::still_good(&mut dyn Tx,
-&SealIdentity) -> Result<bool>`; `GET /seal/{authority}.crl` with
-`application/pkix-crl`; commands `keys rotate seal --account <id> [--revoke]`,
-`keys export-ca`, `keys export-crl`; config `seal.{public_url, tsa_url,
+(makes authority and key when missing or due);
+`Keys::still_good(&mut dyn Tx, &SealIdentity) -> Result<bool>` (not revoked, and
+valid now; a replaced key may finish its job); `GET /seal/{authority}.crl` with
+`application/pkix-crl` and `GET /seal/{authority}.cer` with
+`application/pkix-cert` (DER); commands `keys rotate seal --account <id> [--revoke]`,
+`keys export-ca`, `keys export-crl`, `keys reset-crl`; config `seal.{public_url, tsa_url,
 tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
+
+**Interfaces — Consumes:** Task 3's seal functions. One function makes every list
+(spec §6.2: new certificate, revocation, renewal, command): `lock_seal_authority`,
+then `seal_keys_in_use` and `revoked_seal_certificates`, then `put_seal_crl` with
+`crl_number + 1`. `--revoke` calls `revoke_seal_key` in that transaction. `keys
+reset-crl` uses `replace_seal_key` for certificates from the future, and
+`replace_seal_authority` with `remove_seal_crl` for such an authority. The hourly
+job goes through `seal_authorities` on every run.
 
 - [ ] **Step 1: Failing tests:** two servers at first use make one authority and
   one key; a certificate never outlives its authority; renewal with 364 days
   left, none with 366; an authority with less than 5 years left is replaced, and
   the old one's list is still served and renewed; `--revoke` puts the serial on
   the list at once; a job that began with the revoked key fails `still_good`;
-  empty `public_url`: no distribution point; with a moved clock: the list is
+  issuing a seal certificate signs a new list in the same transaction, with a
+  higher number; a certificate starts one hour before now and the list five
+  minutes before now; two accounts at once from servers whose clocks differ by 4
+  minutes: both work, and the list isn't before either `notBefore` nor ahead of
+  either clock;
+  a clock that was ahead, then corrected, by 10 seconds: no error, and
+  `thisUpdate` doesn't go back; by 6 minutes: an error that names both times and
+  the command, the metric goes up, no certificate or list is written, and the same
+  call works two minutes later; by 3 days: the same error for a new certificate
+  and the renewal, still after ten minutes; then `keys reset-crl`: a
+  list five minutes before now with a higher number and the same revoked
+  certificates, the certificate from the future out of use, and the account's
+  next file sealed with a new one; an authority from the future is replaced;
+  that replaced authority, a year ahead: no list, its address answers 404, and the
+  hourly job neither warns nor raises the metric, which `keys reset-crl` had
+  cleared by its next run; a key revoked meanwhile is marked; once the clock has
+  passed its `notBefore`, the job makes a list with a higher number that contains
+  the key, and renews it after 7 days;
+  a stored list a year ahead, in an authority that has started, no renewal due:
+  the next hourly run warns with both times and raises the metric, and so does the
+  run after it; a list five minutes back does neither;
+  `--revoke` while the stored list is a day ahead: it succeeds, the key is
+  unusable at once (`still_good` fails), the new list contains it, with a higher
+  number and the stored list's `thisUpdate`, and the warning names both times and
+  `keys reset-crl`; no new certificate until then; after `keys reset-crl` the list
+  is five minutes before now and still contains it;
+  a renewal and `--revoke` at once, in both orders, on both databases: the last
+  list has the revoked certificate and the highest number; the same for
+  `keys reset-crl` and for a new certificate at once with `--revoke`; the
+  extensions and list fields of spec §6.2, each checked; both addresses in the
+  certificate answer with the list and the authority's certificate; empty
+  `public_url`: neither address in the certificate; with a moved clock: the list is
   renewed after 7 days, and a failed renewal logs a warning and raises
   `signxline_crl_renewal_failed`; an operator certificate that expires while the
   server runs fails the next job, and warns from 60 days before; stored keys
@@ -413,7 +535,13 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   operator files: wrong key, RSA,
   expired, no signing usage each stop `serve` with a clear message; no key in any
   log or `Debug`.
-- [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, `make test-pg`.
+  In `make test-validators`: with an authority and a list from the day before, a
+  new account's first file passes both validators at once, B-B, with the list
+  served at that moment and without a warning from DSS; after `--revoke` the same
+  file fails in both as revoked.
+- [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, `make test-pg`,
+  `make test-validators`. `--revoke` prints what happens to files sealed with the
+  old key (spec §6.2).
 - [ ] **Step 5:** Commit: `feat(seal): seal certificates and revocation list`.
 
 ### Task 10: The certificate of completion
@@ -448,12 +576,14 @@ Modify: the finish and `route` callers that leave nobody to act, `jobs.rs`,
 **Order of making,** since the certificate names the hash of each sealed
 document (spec §6.5):
 
-1. each document: make, verify, seal, hash
+1. each document: make from the working copy, which the send flattened (Task 5), with
+   `draw` alone; verify, seal, hash
 2. the certificate from those hashes: make, verify, seal
 3. `combined` without and with the certificate, from the unsealed parts: make,
    verify, seal; with one document the first is that document's sealed file
 
-**Interfaces — Consumes:** Tasks 2, 3, 7 to 10. **Produces:** `MailKind::Completed`
+**Interfaces — Consumes:** Tasks 2, 3, 7 to 10; of Task 9 `Keys::current` before the first
+seal and `Keys::still_good` in the last transaction. **Produces:** `MailKind::Completed`
 with its recipients (spec §8.1), the `download_link` rows and the queued mails, in
 the last transaction (template and page are Task 14);
 `COMPLETE_KIND = "complete_envelope"`, `NewJob` with dedupe key
@@ -472,6 +602,8 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 | `a_void_wins` | voided between steps 2 and 4: no `completed`, no files, no mail |
 | `stops_before_the_commit` | a failure injected after each step up to the commit, blob store full included: still `delivered`, then completes |
 | `unclear_commit` | the commit succeeds but reports an error: `completed`, files kept, next run ends quietly, one mail each |
+| `clock_ahead` | the account needs a new seal certificate and the stored list is 3 days ahead: `delivered`, no files; completes after `keys reset-crl` |
+| `revoked_with_a_wrong_clock` | the key is revoked between steps 2 and 4 while the stored list is a day ahead: no `completed`, no files with that key; completes with a new certificate after `keys reset-crl` |
 | `tsa_down` | ten failures: `delivered`, metric 1; the rescue completes it when the authority is back |
 | `rescue_finds_old_ones` | an envelope finished before this plan, without a job, completes |
 | `space_too_small` | a long chain: made again with twice the space; above 128 KB the job fails |
@@ -493,6 +625,9 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 `fn cost(laid: &[Laid], images: &[u64], fonts: &Fonts) -> u64` (each font at full
 size, once per document).
 
+**Before the trial** the send flattens each document (Task 5) and stores the result as its
+working copy, with the number of embedded files left out. It logs a removed claim of PDF/A
+or PDF/UA with envelope and document ID. Page images come from this copy.
 **What the trial makes:** every output of Task 11, in its order, with a test key.
 **With what:** the stored documents; real names, subject and custom data; the
 longest value each tab allows, in the widest glyph of its font; for every signer
@@ -503,7 +638,9 @@ changes a recipient or a tab, before its commit. Values already signed keep
 their `Laid`. This is in addition to 1.4b's marks, which stay valid for
 everything else.
 
-- [ ] **Step 1: Failing tests:** each new `PdfError` of Task 5 and 6 at the send
+- [ ] **Step 1: Failing tests:** the working copy after the send is flattened, page
+  images are rendered from it, and the completed file is `draw` on the same bytes;
+  each new `PdfError` of Task 5 and 6 at the send
   gives `UNABLE_TO_LOAD_DOCUMENT` for `Signed` and `PDF_VALIDATION_FAILED`
   otherwise, naming the document, and commits nothing; 2001 pages or 10,001 tabs
   are refused; a value, a recipient's name or the subject without a glyph is
@@ -584,7 +721,9 @@ done screen, `templates.rs`, `strings.ts`, e2e tests.
 - [ ] **Step 3:** M1 by one test: an SDK-shaped call creates and sends, the
   browser signs, `combined` passes both validators.
 - [ ] **Step 4:** Write D-0160 to D-0168, the matrix, the amended SP1 design §10
-  and the README: trusting the authority, the address of the revocation list, a
+  and the README: trusting the authority, the addresses of the revocation list and
+  the authority's certificate, what a revocation does to sealed files,
+  synchronised clocks and `keys reset-crl`, a
   timestamp authority, and what the seal doesn't protect against (spec §6.1).
 - [ ] **Step 5:** Run every suite once. Open a sealed file in Adobe Reader and
   another reader, by hand, and note what each says.

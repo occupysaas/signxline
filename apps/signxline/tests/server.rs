@@ -322,6 +322,15 @@ async fn worker_checks_connect_limits() {
     worker_refuses("connect.workers", |config| config.connect.workers = 0).await;
 }
 
+/// The fonts are checked in `serve` too, not only by the command.
+#[tokio::test]
+async fn worker_checks_the_font_folder() {
+    worker_refuses("completion.font_dir", |config| {
+        config.completion.font_dir = Some("no-such-folder".into());
+    })
+    .await;
+}
+
 async fn worker_refuses(key: &str, change: impl FnOnce(&mut signxline::config::Config)) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::config(dir.path());

@@ -3,7 +3,8 @@
 //! handler for [`CLEANUP_KIND`] also enqueues that job once an hour; one with
 //! the handler for [`SWEEP_KIND`] enqueues the blob sweep once a day; one
 //! with those of Connect's own chores, [`REPAIR_KIND`] and
-//! [`CONNECT_CLEANUP_KIND`], enqueues them every five minutes and once a day.
+//! [`CONNECT_CLEANUP_KIND`], enqueues them every five minutes and once a day;
+//! one with that of the seal's lists, [`SEAL_LISTS_KIND`], once an hour.
 //!
 //! Webhook messages have a pool of their own ([`connect_handlers`]): a few
 //! receivers that hang must not keep the other jobs waiting. Nor each other:
@@ -30,6 +31,7 @@ use tracing::Instrument;
 
 use crate::App;
 use crate::config::email_config;
+use crate::seal::{SEAL_LISTS_KIND, SealListsHandler};
 use crate::server::signing_state;
 
 /// How often the workers look for what a dead one has left: access codes whose
@@ -66,6 +68,8 @@ const SWEEP_DELAY: Duration = Duration::from_secs(60);
 pub const REPAIR_KIND: &str = "connect.repair";
 
 const REPAIR_PERIOD: Duration = Duration::from_secs(5 * 60);
+
+const SEAL_LISTS_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 /// How many streams the repair takes in one transaction.
 const REPAIR_CHUNK: u32 = 100;
@@ -142,6 +146,7 @@ impl WorkerPool {
         for (kind, period) in [
             (REPAIR_KIND, REPAIR_PERIOD),
             (CONNECT_CLEANUP_KIND, CONNECT_CLEANUP_PERIOD),
+            (SEAL_LISTS_KIND, SEAL_LISTS_PERIOD),
         ] {
             if self.handlers.contains_key(kind) {
                 let store = self.app.store.clone();
@@ -469,6 +474,7 @@ pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
     handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
     handlers.insert(REPAIR_KIND, Arc::new(RepairHandler));
     handlers.insert(CONNECT_CLEANUP_KIND, Arc::new(ConnectCleanupHandler));
+    handlers.insert(SEAL_LISTS_KIND, Arc::new(SealListsHandler));
     if api.sweep_orphans {
         handlers.insert(SWEEP_KIND, Arc::new(SweepHandler));
     }

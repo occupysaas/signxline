@@ -9,6 +9,7 @@ pub mod config;
 pub mod devcerts;
 pub mod healthcheck;
 pub mod render;
+pub mod seal;
 pub mod seed;
 pub mod server;
 pub mod telemetry;

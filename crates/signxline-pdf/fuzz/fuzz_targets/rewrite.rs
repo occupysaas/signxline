@@ -1,6 +1,6 @@
-//! Opens the input, stamps it and removes its form fields. Every error is
-//! fine, but a file that is written must open again with as many pages as the
-//! input, and a file without form fields must have none. A panic fails, too.
+//! Opens the input, stamps it and removes its form fields. Every error is fine,
+//! but a file that is written must open again with as many pages as the input,
+//! and a file without form fields must have none. A panic fails, too.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

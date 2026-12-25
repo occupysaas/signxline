@@ -10,6 +10,7 @@ mod migrate;
 mod model;
 mod oauth;
 pub mod postgres;
+mod seal;
 mod signing;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
@@ -46,6 +47,7 @@ pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
 };
+pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
     DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
@@ -61,6 +63,14 @@ pub use tabs::{
 #[async_trait]
 pub trait Store: Send + Sync {
     fn driver(&self) -> Driver;
+
+    /// Read one authority for public certificate and list downloads.
+    async fn seal_authority(
+        &self,
+        id: signxline_core::SealAuthorityId,
+    ) -> Result<Option<SealAuthority>, StoreError> {
+        self.begin().await?.lock_seal_authority(id).await
+    }
 
     /// The driver's embedded migrations, in ascending order.
     fn migrations(&self) -> &'static [Migration];
@@ -146,7 +156,8 @@ pub trait Store: Send + Sync {
 }
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect
-/// part is [`ConnectTx`], its signing part [`SigningTx`].
+/// part is [`ConnectTx`], its signing part [`SigningTx`],
+/// its seal keys' [`SealTx`].
 ///
 /// Visibility (an envelope is the account's and visible to the viewer) is
 /// checked by a method's first statement that touches the envelope's rows.
@@ -156,7 +167,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx {
+pub trait Tx: ConnectTx + SigningTx + SealTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 

@@ -100,3 +100,17 @@ fn concurrent_migrate_processes_both_succeed() {
         }
     }
 }
+
+/// `serve` checks the fonts by loading them, and later uses get the same ones.
+#[tokio::test]
+async fn the_fonts_are_loaded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("fonts");
+    std::fs::create_dir(&folder).unwrap();
+    let mut config = common::config(dir.path());
+    config.completion.font_dir = Some(folder.clone());
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let first: *const _ = app.fonts().unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    assert!(std::ptr::eq(first, app.fonts().unwrap()));
+}

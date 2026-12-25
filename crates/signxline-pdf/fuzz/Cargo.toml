@@ -10,6 +10,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
+signxline-core = { path = "../../signxline-core" }
+signxline-fonts = { path = "../../signxline-fonts" }
 signxline-pdf = { path = ".." }
 
 # A workspace of its own, like spikes/. The main workspace excludes this folder.
@@ -36,6 +38,13 @@ bench = false
 [[bin]]
 name = "rewrite"
 path = "fuzz_targets/rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finish"
+path = "fuzz_targets/finish.rs"
 test = false
 doc = false
 bench = false

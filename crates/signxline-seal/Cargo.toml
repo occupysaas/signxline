@@ -1,0 +1,45 @@
+[package]
+name = "signxline-seal"
+description = "signxline seal: PAdES signatures, timestamps and seal certificates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+cms.workspace = true
+const-oid.workspace = true
+der.workspace = true
+metrics.workspace = true
+p12-keystore.workspace = true
+p256.workspace = true
+p384.workspace = true
+reqwest.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+sha2.workspace = true
+signxline-core.workspace = true
+signxline-oauth.workspace = true
+signxline-store.workspace = true
+spki.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+metrics-exporter-prometheus.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+tempfile.workspace = true
+time = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }

@@ -14,11 +14,13 @@ use std::fs;
 use std::panic;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{LazyLock, Mutex, Once};
 use std::thread;
 
 use sha2::{Digest, Sha256};
-use signxline_pdf::{AnchorQuery, Document, PdfError, RenderSize};
+use signxline_core::layout::{Area, lay_out};
+use signxline_fonts::Fonts;
+use signxline_pdf::{AnchorQuery, Document, Drawn, Meta, PdfError, RenderSize};
 
 pub const ANCHOR: &str = "/sn1/";
 const STAMP: &str = "Envelope ID: 00000000-0000-4000-8000-000000000001";
@@ -28,9 +30,9 @@ const THREADS: usize = 2;
 pub const PREAMBLE: &str = "\
 # The PDF corpus. Made by the example corpus_outcomes, which keeps the notes.
 # No file of the fetched sets is in this repository.
-set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfound\tnote
+set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfinish\tfound\tnote
 ";
-const HEADER: &str = "set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfound\tnote";
+const HEADER: &str = "set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfinish\tfound\tnote";
 
 pub const BUILT: &str = "built";
 pub const MUTATED: &str = "mutated";
@@ -43,7 +45,7 @@ const SETS: [&str; 5] = [BUILT, MUTATED, HAYRO, HAYRO_LOAD, DOCUSIGN];
 const OWN_LICENCE: &str = "Apache-2.0";
 
 /// The outcomes a manifest can expect. `Internal` is never one of them.
-const OUTCOMES: [&str; 11] = [
+const OUTCOMES: [&str; 15] = [
     OK,
     "PasswordRequired",
     "UnsupportedEncryption",
@@ -55,10 +57,14 @@ const OUTCOMES: [&str; 11] = [
     "TooComplex",
     "UnsupportedText",
     "CannotRewrite",
+    "Signed",
+    "FieldWithoutAppearance",
+    "AnnotationWithoutAppearance",
+    "LayersNotSupported",
 ];
 const OK: &str = "ok";
 const INTERNAL: &str = "Internal";
-/// The outcome of rewriting and what was found in a file that doesn't open, and
+/// The outcomes of rewriting and finishing, what was found in a file that doesn't open, and
 /// the SHA-256 of a file that is made in code.
 const NONE: &str = "-";
 /// The keys of what was found in a file that opens, in their order.
@@ -173,11 +179,12 @@ impl Line {
             licence,
             read,
             rewrite,
+            finish,
             found,
             note,
         ] = fields[..]
         else {
-            return Err(format!("{} columns instead of 9", fields.len()));
+            return Err(format!("{} columns instead of 10", fields.len()));
         };
         let line = Line {
             set: set.into(),
@@ -188,6 +195,7 @@ impl Line {
             expected: Outcomes {
                 read: read.into(),
                 rewrite: rewrite.into(),
+                finish: finish.into(),
                 found: found.into(),
             },
             note: note.into(),
@@ -244,6 +252,7 @@ impl fmt::Display for Line {
             &self.licence,
             &self.expected.read,
             &self.expected.rewrite,
+            &self.expected.finish,
             &self.expected.found,
             &self.note,
         ];
@@ -417,6 +426,8 @@ pub struct Outcomes {
     pub read: String,
     /// `-` if the file doesn't open.
     pub rewrite: String,
+    /// Flattening it and drawing values on it, `-` if the file doesn't open.
+    pub finish: String,
     /// What reading found, `-` if the file doesn't open. Otherwise the parts
     /// `pages=`, `chars=`, `anchors=`, `fields=`, `signed=` and `render=`, in
     /// this order and separated by spaces, for example `pages=2 chars=118
@@ -436,6 +447,13 @@ impl Outcomes {
         let is_unopened = self.rewrite == NONE && self.read != OK;
         if !is_unopened && !OUTCOMES.contains(&self.rewrite.as_str()) {
             return Err(format!("bad outcome of rewriting: {:?}", self.rewrite));
+        }
+        let is_expected = match is_unopened {
+            true => self.finish == NONE,
+            false => OUTCOMES.contains(&self.finish.as_str()),
+        };
+        if !is_expected {
+            return Err(format!("bad outcome of finishing: {:?}", self.finish));
         }
         // Only a file that opens has been read.
         match (is_unopened, self.found == NONE) {
@@ -495,7 +513,7 @@ fn is_number(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Opens a file, reads it in every way and rewrites it. An error doesn't end
+/// Opens a file, reads it in every way, rewrites it and finishes it. An error doesn't end
 /// this, so a panic is noticed in any step.
 pub fn examine(line: &Line, bytes: Vec<u8>) -> Outcomes {
     without_panic_messages(line, || match Document::open(bytes) {
@@ -504,12 +522,14 @@ pub fn examine(line: &Line, bytes: Vec<u8>) -> Outcomes {
             Outcomes {
                 read,
                 rewrite: rewrite(&doc),
+                finish: finish(&doc),
                 found,
             }
         }
         Err(error) => Outcomes {
             read: name(&error),
             rewrite: NONE.into(),
+            finish: NONE.into(),
             found: NONE.into(),
         },
     })
@@ -589,6 +609,78 @@ fn rewrite(doc: &Document) -> String {
     }
 }
 
+/// Flattens a file, and draws values on every page of the result.
+fn finish(doc: &Document) -> String {
+    let pages = doc.pages().len();
+    let flat = match doc.flatten() {
+        Ok(flat) => flat,
+        Err(error) => return name(&error),
+    };
+    let drawn = reopen(flat.bytes.clone(), pages).and_then(|written| {
+        match written.form_fields() {
+            Ok(fields) if fields.is_empty() => {}
+            Ok(fields) => return Err(format!("{} form fields are left", fields.len())),
+            Err(error) => return Err(format!("its form fields give {}", name(&error))),
+        }
+        // Nothing is left to do.
+        let again = written.flatten().map_err(|error| name(&error))?;
+        if again.attachments_removed != 0 || again.claim_removed {
+            return Err("something was left in it".into());
+        }
+        Ok(written.draw(&values(&written), &FONTS, &meta()))
+    });
+    match drawn {
+        Err(fault) => format!("flattened file: {fault}"),
+        Ok(Err(error)) => name(&error),
+        Ok(Ok(bytes)) => match reopen(bytes, pages) {
+            Ok(_) => OK.into(),
+            Err(fault) => format!("file with values: {fault}"),
+        },
+    }
+}
+
+static FONTS: LazyLock<Fonts> = LazyLock::new(|| Fonts::load(None).expect("the bundled fonts"));
+
+fn meta() -> Meta {
+    Meta {
+        envelope_id: STAMP.replace("Envelope ID: ", ""),
+        audit_hash: Some([7; 32]),
+        stamp: true,
+    }
+}
+
+/// A text and a mark for every page where they fit.
+fn values(doc: &Document) -> Vec<Drawn> {
+    let mut values = Vec::new();
+    for info in doc.pages() {
+        let (page, width, height) = (info.number, info.width as f32, info.height as f32);
+        let area = |x: f32, width: f32| Area {
+            x,
+            y: height / 4.0,
+            width,
+            height: height / 2.0,
+            one_line: true,
+        };
+        let on = true;
+        let mark = area(width / 8.0, width / 8.0);
+        values.push(Drawn::Check {
+            page,
+            area: mark,
+            on,
+        });
+        let chain = FONTS.chain("Arial", false);
+        let place = area(width / 4.0, width / 2.0);
+        if let Ok(laid) = lay_out("Ada Lovelace", &chain, 12.0, place, &*FONTS) {
+            values.push(Drawn::Text {
+                page,
+                area: place,
+                laid,
+            });
+        }
+    }
+    values
+}
+
 /// Opens a written file, which must have as many pages as the original.
 fn reopen(bytes: Vec<u8>, pages: usize) -> Result<Document, String> {
     let doc = Document::open(bytes).map_err(|error| format!("opening gives {}", name(&error)))?;
@@ -665,11 +757,13 @@ pub fn differences(
                 Ok(actual) if actual == line.expected => continue,
                 Ok(actual) => format!(
                     "read: expected {}, got {}; rewrite: expected {}, got {}; \
-                     found: expected {}, got {}",
+                     finish: expected {}, got {}; found: expected {}, got {}",
                     line.expected.read,
                     actual.read,
                     line.expected.rewrite,
                     actual.rewrite,
+                    line.expected.finish,
+                    actual.finish,
                     line.expected.found,
                     actual.found
                 ),

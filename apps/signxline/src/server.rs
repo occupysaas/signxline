@@ -55,7 +55,8 @@ pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
 }
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
-/// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
+/// `/readyz` and the seal authorities' files (`/seal/…`) on every host, the
+/// OAuth routes on the OAuth hosts only, the
 /// REST routes (`/restapi`) on the REST hosts only, the signing routes on the
 /// host of `signing.url` only. All use `state`, and its one OAuth state
 /// (`state.oauth`).
@@ -77,6 +78,7 @@ pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .merge(crate::seal::router())
         .with_state::<()>(app)
         .merge(oauth)
         .merge(api)
@@ -243,7 +245,8 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// [`check_connect`](crate::config::check_connect),
 /// [`check_render`](crate::config::check_render) and
 /// [`check_mail_config`](crate::config::check_mail_config) refuse and, outside
-/// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; with role `api` or
+/// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; or a font folder or a `seal`
+/// section that can't be used ([`App::fonts`], [`App::seal`]); with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read. After these checks,
 /// and still before it creates or binds anything, it reads the build ID
@@ -301,6 +304,10 @@ async fn run(
              (render.allow_unenforced_memory_limit is true)"
         );
     }
+    app.fonts()?;
+    let seal = app.seal()?;
+    seal.keys.log_operator();
+    seal.keys.warn_of_expiry();
     // The checks of the API roles, mail's among them. They return the TLS
     // configuration.
     let tls = if role == ServeRole::Worker {

@@ -19,7 +19,8 @@
 
 use cms::builder::{SignedDataBuilder, SignerInfoBuilder};
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
-use cms::signed_data::{EncapsulatedContentInfo, SignerIdentifier};
+use cms::content_info::ContentInfo;
+use cms::signed_data::{EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfos};
 use const_oid::ObjectIdentifier;
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode, Sequence};
@@ -30,6 +31,9 @@ use x509_cert::Certificate;
 use x509_cert::attr::Attribute;
 use x509_cert::ext::pkix::name::{GeneralName, GeneralNames};
 use x509_cert::serial_number::SerialNumber;
+
+pub mod authority;
+pub mod cases;
 
 pub struct SealKey {
     pub cert_der: Vec<u8>,
@@ -69,37 +73,8 @@ fn cms_err(e: impl std::fmt::Display) -> SealError {
 /// with `digitalSignature` and `nonRepudiation` key usage. Generated fresh on
 /// every call; never persisted.
 pub fn test_ca_and_seal_key() -> (Vec<u8>, SealKey) {
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
-        date_time_ymd,
-    };
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
-    let mut ca = CertificateParams::default();
-    ca.distinguished_name.push(DnType::CommonName, "signxline spike test CA");
-    ca.distinguished_name.push(DnType::OrganizationName, "signxline spike");
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
-    ca.not_before = date_time_ymd(2026, 1, 1);
-    ca.not_after = date_time_ymd(2030, 1, 1);
-    let ca_cert = ca.self_signed(&ca_key).expect("CA cert");
-    let issuer = Issuer::new(ca, ca_key);
-
-    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
-    let mut leaf = CertificateParams::default();
-    leaf.distinguished_name.push(DnType::CommonName, "signxline spike seal");
-    leaf.distinguished_name.push(DnType::OrganizationName, "signxline spike");
-    leaf.is_ca = IsCa::ExplicitNoCa;
-    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::ContentCommitment];
-    leaf.not_before = date_time_ymd(2026, 1, 1);
-    leaf.not_after = date_time_ymd(2029, 1, 1);
-    let leaf_cert = leaf.signed_by(&leaf_key, &issuer).expect("leaf cert");
-
-    use p256::pkcs8::DecodePrivateKey;
-    let key = p256::ecdsa::SigningKey::from_pkcs8_der(&leaf_key.serialize_der()).expect("PKCS#8 -> p256");
-    (
-        ca_cert.pem().into_bytes(),
-        SealKey { cert_der: leaf_cert.der().to_vec(), chain_der: vec![ca_cert.der().to_vec()], key },
-    )
+    let authority = authority::Authority::new("signxline spike test CA");
+    (authority.cert_pem.clone().into_bytes(), authority.issue_seal("signxline spike seal"))
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +82,9 @@ pub fn test_ca_and_seal_key() -> (Vec<u8>, SealKey) {
 
 /// `id-aa-signingCertificateV2` (RFC 5035 §3).
 pub const ID_AA_SIGNING_CERTIFICATE_V2: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
+
+/// `id-aa-timeStampToken` (RFC 3161 appendix A).
+pub const ID_AA_TIME_STAMP_TOKEN: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 
 /// `IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber CertificateSerialNumber }`
 #[derive(Clone, Debug, Sequence)]
@@ -145,21 +123,42 @@ fn signing_certificate_v2(cert: &Certificate, cert_der: &[u8]) -> Result<Attribu
     Ok(Attribute { oid: ID_AA_SIGNING_CERTIFICATE_V2, values })
 }
 
-/// Detached CMS SignedData (DER) over a precomputed SHA-256 digest.
-fn build_cms(digest: &[u8], key: &SealKey) -> Result<Vec<u8>, SealError> {
+/// Gives the RFC 3161 token (DER) for a signature value.
+pub type Timestamper<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+
+/// Detached CMS SignedData (DER) over a precomputed SHA-256 digest. With a
+/// timestamper, its token becomes the unsigned attribute `signature-time-stamp`
+/// (RFC 3161 appendix A), which makes the seal B-T.
+fn build_cms(digest: &[u8], key: &SealKey, timestamper: Option<Timestamper>) -> Result<Vec<u8>, SealError> {
+    let eci = EncapsulatedContentInfo { econtent_type: const_oid::db::rfc5911::ID_DATA, econtent: None };
+    let signed = sign_cms(&eci, Some(digest), key)?;
+    let Some(timestamper) = timestamper else {
+        return signed.to_der().map_err(cms_err);
+    };
+    let mut data: SignedData = signed.content.decode_as().map_err(cms_err)?;
+    let mut signer = data.signer_infos.0.get(0).ok_or_else(|| cms_err("no signer"))?.clone();
+    let token = Any::from_der(&timestamper(signer.signature.as_bytes())).map_err(cms_err)?;
+    let stamp = Attribute { oid: ID_AA_TIME_STAMP_TOKEN, values: SetOfVec::try_from(vec![token]).map_err(cms_err)? };
+    signer.unsigned_attrs = Some(vec![stamp].try_into().map_err(cms_err)?);
+    data.signer_infos = SignerInfos(SetOfVec::try_from(vec![signer]).map_err(cms_err)?);
+    ContentInfo { content_type: signed.content_type, content: Any::encode_from(&data).map_err(cms_err)? }.to_der().map_err(cms_err)
+}
+
+/// CMS SignedData with one ECDSA P-256 signer. `digest` is the SHA-256 of
+/// detached content; without it, the content in `eci` is signed.
+fn sign_cms(eci: &EncapsulatedContentInfo, digest: Option<&[u8]>, key: &SealKey) -> Result<ContentInfo, SealError> {
     let cert = Certificate::from_der(&key.cert_der).map_err(cms_err)?;
     let sha256 = AlgorithmIdentifierOwned { oid: const_oid::db::rfc5912::ID_SHA_256, parameters: None };
-    let eci = EncapsulatedContentInfo { econtent_type: const_oid::db::rfc5911::ID_DATA, econtent: None };
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: cert.tbs_certificate().issuer().clone(),
         serial_number: cert.tbs_certificate().serial_number().clone(),
     });
     // contentType and messageDigest are added by the builder (cms 0.3 builder.rs
     // `finalize`); it adds no signingTime.
-    let mut si = SignerInfoBuilder::new(sid, sha256.clone(), &eci, Some(digest)).map_err(cms_err)?;
+    let mut si = SignerInfoBuilder::new(sid, sha256.clone(), eci, digest).map_err(cms_err)?;
     si.add_signed_attribute(signing_certificate_v2(&cert, &key.cert_der)?).map_err(cms_err)?;
 
-    let mut sd = SignedDataBuilder::new(&eci);
+    let mut sd = SignedDataBuilder::new(eci);
     sd.add_digest_algorithm(sha256).map_err(cms_err)?;
     sd.add_certificate(CertificateChoices::Certificate(cert)).map_err(cms_err)?;
     for c in &key.chain_der {
@@ -167,7 +166,7 @@ fn build_cms(digest: &[u8], key: &SealKey) -> Result<Vec<u8>, SealError> {
             .map_err(cms_err)?;
     }
     sd.add_signer_info::<_, p256::ecdsa::DerSignature>(si, &key.key).map_err(cms_err)?;
-    sd.build().map_err(cms_err)?.to_der().map_err(cms_err)
+    sd.build().map_err(cms_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +269,16 @@ fn find_after(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// Seal `pdf` with a PAdES B-B signature in an incremental update.
 pub fn seal(pdf: &[u8], key: &SealKey, placeholder_bytes: usize) -> Result<Vec<u8>, SealError> {
+    seal_with(pdf, key, placeholder_bytes, None)
+}
+
+/// Like [`seal`]; with a timestamper the seal is B-T.
+pub fn seal_with(
+    pdf: &[u8],
+    key: &SealKey,
+    placeholder_bytes: usize,
+    timestamper: Option<Timestamper>,
+) -> Result<Vec<u8>, SealError> {
     let mut err = None;
     let mut out = incremental::append_incremental(pdf, |doc| {
         if let Err(e) = add_signature_objects(doc, placeholder_bytes) {
@@ -310,7 +319,7 @@ pub fn seal(pdf: &[u8], key: &SealKey, placeholder_bytes: usize) -> Result<Vec<u
     h.update(&out[end..]);
     let digest = h.finalize();
 
-    let cms = build_cms(&digest, key)?;
+    let cms = build_cms(&digest, key, timestamper)?;
     if cms.len() > placeholder_bytes {
         return Err(SealError::PlaceholderTooSmall { needed: cms.len(), have: placeholder_bytes });
     }

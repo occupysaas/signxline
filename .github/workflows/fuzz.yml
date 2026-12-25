@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [read, anchor, rewrite, json]
+        target: [read, anchor, rewrite, finish, json]
         # Each job searches from another random start.
         part: ${{ fromJSON(github.event_name == 'schedule' && '[1, 2]' || '[1]') }}
         # What belongs to each target; these add no jobs.
@@ -40,6 +40,7 @@ jobs:
           - { target: read, crate: signxline-pdf }
           - { target: anchor, crate: signxline-pdf }
           - { target: rewrite, crate: signxline-pdf }
+          - { target: finish, crate: signxline-pdf }
           - { target: json, crate: signxline-api, seeds: tests/fixtures }
     steps:
       - uses: actions/checkout@v4

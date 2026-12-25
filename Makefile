@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz conformance conformance-prepare conformance-test conformance-matrix \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz conformance conformance-prepare conformance-test conformance-matrix \
 	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-size signing-ui-e2e signing-ui-speed signing-ui-deny
@@ -113,12 +113,17 @@ test-corpus:
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
 
+# Seal test files and judge them with pyHanko, EU DSS and veraPDF, in containers
+# without a network. Building the images needs the network once.
+test-validators:
+	tests/validators/run-table.sh
+
 # Fuzz each target of signxline-pdf and signxline-api for FUZZ_SECONDS. Needs
 # this nightly toolchain, `cargo install --locked cargo-fuzz --version 0.13.2`
 # and a C++ compiler.
 fuzz:
 	cargo run -p signxline-pdf --example fuzz_seeds
-	cd crates/signxline-pdf && for target in read anchor rewrite; do \
+	cd crates/signxline-pdf && for target in read anchor rewrite finish; do \
 		cargo +$(FUZZ_TOOLCHAIN) fuzz run $$target -- \
 			-max_total_time=$(FUZZ_SECONDS) -timeout=60 || exit 1; \
 	done

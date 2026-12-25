@@ -174,7 +174,7 @@ pub fn add_filled_field(doc: &mut Document, page: u32, rect: [f64; 4], text: &st
 }
 
 /// Puts a text field on a page, with this form XObject as its appearance.
-pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) {
+pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) -> ObjectId {
     let widget = dictionary! {
         "FT" => "Tx",
         "T" => Object::string_literal("field"),
@@ -182,7 +182,7 @@ pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: Obj
         "Rect" => numbers(&rect),
         "AP" => dictionary! { "N" => appearance },
     };
-    add_field(doc, page, widget);
+    add_field(doc, page, widget)
 }
 
 /// Puts a widget with these entries on a page. Without a `/Rect` it is at
@@ -270,6 +270,408 @@ pub fn type3_font(doc: &mut Document) -> Dictionary {
         "Widths" => numbers(&[500.0]),
         "Resources" => Dictionary::new(),
     }
+}
+
+/// The ways in which the content of a page can draw other content.
+pub const WAYS: [&str; 9] = [
+    "form",
+    "form in a form",
+    "form with borrowed names",
+    "glyph",
+    "font of a state",
+    "pattern",
+    "mask",
+    "mask in a glyph",
+    "mask of a shading",
+];
+
+/// Puts content into something that the first page can draw, and returns the operators that
+/// draw it. The content can use `/Clear gs` and `/OC /Hidden BDC`.
+pub fn nest(doc: &mut Document, way: &str, content: &str) -> &'static str {
+    let layer = add_layer(doc, false);
+    let clear = dictionary! { "ca" => 0, "CA" => 0 };
+    let resources = dictionary! {
+        "Properties" => dictionary! { "Hidden" => layer },
+        "ExtGState" => dictionary! { "Clear" => clear },
+    };
+    let stream = |dict: Dictionary| Stream::new(dict, content.into());
+    let form = |resources: Dictionary| {
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => numbers(&[0.0, 0.0, 612.0, 792.0]),
+            "Resources" => resources,
+        }
+    };
+    let mask = |doc: &mut Document| {
+        let mut group = form(resources.clone());
+        group.set(
+            "Group",
+            dictionary! { "S" => "Transparency", "CS" => "DeviceGray" },
+        );
+        let group = doc.add_object(stream(group));
+        dictionary! { "SMask" => dictionary! { "S" => "Luminosity", "G" => group } }
+    };
+    let glyph = |doc: &mut Document, dict: Dictionary, content: Vec<u8>| {
+        let glyph = doc.add_object(Stream::new(dict, content));
+        let mut font = type3_font(doc);
+        font.set("CharProcs", dictionary! { "a" => glyph });
+        font.set("Resources", resources.clone());
+        font
+    };
+    match way {
+        "form" => {
+            let form = doc.add_object(stream(form(resources)));
+            add_resource(doc, 1, "XObject", "Nested", form);
+            "/Nested Do"
+        }
+        "form in a form" => {
+            let inner = doc.add_object(stream(form(resources.clone())));
+            let outer = dictionary! { "XObject" => dictionary! { "Inner" => inner } };
+            let outer = doc.add_object(Stream::new(form(outer), b"/Inner Do".to_vec()));
+            add_resource(doc, 1, "XObject", "Nested", outer);
+            "/Nested Do"
+        }
+        "form with borrowed names" => {
+            let inner = doc.add_object(stream(form(resources.clone())));
+            add_resource(doc, 1, "XObject", "Inner", inner);
+            let mut outer = form(Dictionary::new());
+            outer.remove(b"Resources");
+            let outer = doc.add_object(Stream::new(outer, b"/Inner Do".to_vec()));
+            add_resource(doc, 1, "XObject", "Nested", outer);
+            "/Nested Do"
+        }
+        "glyph" => {
+            let content = format!("500 0 d0 {content}");
+            let font = glyph(doc, Dictionary::new(), content.into());
+            add_resource(doc, 1, "Font", "Nested", font);
+            "BT /Nested 9 Tf (a) Tj ET"
+        }
+        "font of a state" => {
+            let content = format!("500 0 d0 {content}");
+            let font = glyph(doc, Dictionary::new(), content.into());
+            let font = doc.add_object(font);
+            let state = dictionary! { "Font" => vec![font.into(), 9.into()] };
+            add_resource(doc, 1, "ExtGState", "Nested", state);
+            "BT /Nested gs (a) Tj ET"
+        }
+        "pattern" => {
+            let pattern = dictionary! {
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => numbers(&[0.0, 0.0, 5.0, 5.0]),
+                "XStep" => 5,
+                "YStep" => 5,
+                "Resources" => resources,
+            };
+            let pattern = doc.add_object(stream(pattern));
+            add_resource(doc, 1, "Pattern", "Nested", pattern);
+            "/Pattern cs /Nested scn 0 0 9 9 re f"
+        }
+        "mask" => {
+            let state = mask(doc);
+            add_resource(doc, 1, "ExtGState", "Nested", state);
+            "q /Nested gs 0 0 9 9 re f Q"
+        }
+        "mask in a glyph" => {
+            let own = dictionary! { "ExtGState" => dictionary! { "Masked" => mask(doc) } };
+            let own = dictionary! { "Resources" => own };
+            let content = b"500 0 d0 /Masked gs 0 0 9 9 re f".to_vec();
+            let font = glyph(doc, own, content);
+            add_resource(doc, 1, "Font", "Nested", font);
+            "BT /Nested 9 Tf (a) Tj ET"
+        }
+        "mask of a shading" => {
+            let shading = dictionary! {
+                "ShadingType" => 2,
+                "ColorSpace" => "DeviceGray",
+                "Coords" => numbers(&[0.0, 0.0, 9.0, 9.0]),
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => numbers(&[0.0, 1.0]),
+                    "N" => 1,
+                },
+            };
+            let pattern = dictionary! {
+                "PatternType" => 2, "Shading" => shading, "ExtGState" => mask(doc),
+            };
+            add_resource(doc, 1, "Pattern", "Nested", pattern);
+            "/Pattern cs /Nested scn 0 0 9 9 re f"
+        }
+        _ => panic!("{way}"),
+    }
+}
+
+/// Content that can change what is drawn after the content that uses it, in one viewer or
+/// another.
+pub const LEAVING: [&str; 25] = [
+    "Q",
+    "Q Q Q Q 0 0 1 1 re W n",
+    "Q Q Q Q Q Q /Clear gs",
+    "Q 0 0 1 1 re W n q",
+    "/OC /Hidden BDC",
+    "BT 7 Tr",
+    "0 0 1 1 re W",
+    "0 0 9 9 re",
+    // Nobody knows what comes after these.
+    "BI /W 1 /H 1 /BPC 8 /CS /G ID a",
+    "(a",
+    "<< /A",
+    // Only some viewers see the end of the marked content here.
+    "/OC /Hidden BDC E#4dC",
+    "/OC /Hidden BDC -EMC",
+    "/OC /Hidden BDC 1EMC",
+    "/OC /Hidden BDC endstream EMC",
+    "/OC /Hidden BDC {EMC}",
+    "/OC /Hidden BDC [EMC]",
+    "/OC /Hidden BDC <4z> EMC",
+    "/OC /Hidden BDC ) EMC",
+    "/OC /Hidden BDC BI /W 1 /H 1 /BPC 8 /CS /G ID a EI 0 EI EMC",
+    "/OC /Hidden BDC BI /W 100 /H 1 /BPC 8 /CS /G ID a EI EMC",
+    "Unknown",
+    // Poppler doesn't see the end here, and other viewers end more than there is.
+    "/OC /Hidden BDC 1 cm EMC",
+    "/OC /Hidden BDC BI /W 1 /Width 9 /H 1 /BPC 8 /CS /G ID a EI EMC",
+    "/OC /Hidden BDC EMC EMC",
+];
+
+/// Content that can't.
+pub const BALANCED: [&str; 6] = [
+    "q q 0 0 1 1 re W n /Clear gs",
+    "/OC /Hidden BDC EMC",
+    "BT 7 Tr ET q Q",
+    "0 0 1 1 re W n 0 0 9 9 re f",
+    "BI /W 1 /H 1 /BPC 8 /CS /G ID a EI % (",
+    "/P <</A(\\)(EMC))/B[<4 1>true .5-1]>>BDC[(a)-1]0 d%EMC\rEMC",
+];
+
+/// Files in which only some viewers find the way to content that opens a hidden layer.
+pub fn hidden_ways() -> Vec<(&'static str, Document)> {
+    let ways = [
+        "font as a state",
+        "form as a font",
+        "null in the way",
+        "nothing in the way",
+        "form as a glyph",
+        "comment",
+        "other page",
+        "unknown entry",
+        "content of a page",
+        "image as a glyph",
+        "font file as a form",
+        "dictionary of a stream",
+        "mask of an image",
+        "data without an end",
+        "compressed data without an end",
+    ];
+    let build = |way: &'static str| {
+        let mut doc = document(&[Page::default(), Page::default()]);
+        let layer = add_layer(&mut doc, false);
+        let open = b"9 0 d0 /OC /Hidden BDC".to_vec();
+        let resources = dictionary! { "Properties" => dictionary! { "Hidden" => layer } };
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => numbers(&[0.0, 0.0, 612.0, 792.0]),
+            "Resources" => resources.clone(),
+        };
+        let bad = doc.add_object(Stream::new(dict.clone(), open.clone()));
+        let mut font = type3_font(&mut doc);
+        let mut contents = vec!["/X Do BT /X 9 Tf (a) Tj ET"];
+        match way {
+            "font as a state" => {
+                font.set("CharProcs", dictionary! { "a" => bad });
+                let font = doc.add_object(font);
+                add_resource(&mut doc, 1, "ExtGState", "X", font);
+                add_resource(&mut doc, 1, "Font", "X", font);
+            }
+            "form as a font" => {
+                add_resource(&mut doc, 1, "Font", "A", bad);
+                add_resource(&mut doc, 1, "XObject", "X", bad);
+            }
+            "null in the way" | "nothing in the way" => {
+                let gone = if way == "null in the way" {
+                    Object::Null
+                } else {
+                    Object::Reference((9999, 0))
+                };
+                let user = add_form(&mut doc, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "/Y Do");
+                let names = dictionary! { "XObject" => dictionary! { "Y" => gone } };
+                let stream = doc.get_object_mut(user).and_then(Object::as_stream_mut);
+                stream.expect("the form").dict.set("Resources", names);
+                add_resource(&mut doc, 1, "XObject", "Y", bad);
+                add_resource(&mut doc, 1, "XObject", "X", user);
+            }
+            "form as a glyph" => {
+                let inner = dictionary! { "XObject" => dictionary! {} };
+                let user = add_form(&mut doc, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "9 0 d0 /Y Do");
+                let stream = doc.get_object_mut(user).and_then(Object::as_stream_mut);
+                stream.expect("the form").dict.set("Resources", inner);
+                font.set("CharProcs", dictionary! { "a" => user });
+                let names = dictionary! { "XObject" => dictionary! { "Y" => bad } };
+                font.set("Resources", names);
+                add_resource(&mut doc, 1, "XObject", "X", user);
+                add_resource(&mut doc, 1, "Font", "X", font);
+            }
+            "comment" => {
+                contents = vec!["%", "/X Do"];
+                add_resource(&mut doc, 1, "XObject", "X", bad);
+            }
+            "other page" => add_resource(&mut doc, 2, "XObject", "X", bad),
+            "unknown entry" => page_mut(&mut doc, 1).set("Unknown", vec![bad.into()]),
+            "content of a page" => {
+                let content = doc.add_object(Stream::new(Dictionary::new(), open));
+                page_mut(&mut doc, 2).set("Contents", content);
+                add_resource(&mut doc, 1, "XObject", "X", content);
+            }
+            "image as a glyph" => {
+                let image = dictionary! { "Subtype" => "Image", "Width" => 1, "Height" => 1 };
+                let image = doc.add_object(Stream::new(image, open));
+                font.set("CharProcs", dictionary! { "a" => image });
+                add_resource(&mut doc, 1, "XObject", "X", image);
+                add_resource(&mut doc, 1, "Font", "X", font);
+            }
+            "font file as a form" => {
+                let file = doc.add_object(Stream::new(Dictionary::new(), open));
+                font.set("FontDescriptor", dictionary! { "FontFile" => file });
+                add_resource(&mut doc, 1, "Font", "X", font);
+                add_resource(&mut doc, 1, "XObject", "X", file);
+            }
+            "dictionary of a stream" => {
+                let names = dictionary! { "X" => bad };
+                let names = doc.add_object(Stream::new(names, Vec::new()));
+                let page = page_mut(&mut doc, 1);
+                page.set("Resources", dictionary! { "XObject" => names });
+            }
+            // Ghostscript runs a mask that doesn't say that it is an image.
+            "mask of an image" => {
+                let mask = dictionary! { "Resources" => resources };
+                let mask = doc.add_object(Stream::new(mask, open));
+                let image = add_image(&mut doc, 1, 1, vec![0, 0, 0]);
+                let stream = doc.get_object_mut(image).and_then(Object::as_stream_mut);
+                stream.expect("the image").dict.set("SMask", mask);
+                add_resource(&mut doc, 1, "XObject", "X", image);
+            }
+            // Poppler loses the last bytes, which end the marked content.
+            "data without an end" | "compressed data without an end" => {
+                let blanks = " ".repeat(500);
+                let content = format!("/OC /Hidden BDC 0 0 1 1 re f EMC{blanks}");
+                let mut stream = Stream::new(dict, content.into_bytes());
+                if way == "data without an end" {
+                    let text = br#"02FqX01]efA7]X$6:=0`0H`%l0d&1nEb-A*+<X*I6N"#;
+                    stream.dict.set("Filter", "ASCII85Decode");
+                    stream.content = text.to_vec();
+                } else {
+                    stream.compress().expect("the data");
+                    stream.content.truncate(stream.content.len() - 5);
+                }
+                let bad = doc.add_object(stream);
+                add_resource(&mut doc, 1, "XObject", "X", bad);
+            }
+            _ => panic!("{way}"),
+        }
+        let contents: Vec<Object> = contents
+            .into_iter()
+            .map(|content| doc.add_object(Stream::new(Dictionary::new(), content.into())))
+            .map(Object::from)
+            .collect();
+        page_mut(&mut doc, 1).set("Contents", contents);
+        (way, doc)
+    };
+    ways.map(build).into()
+}
+
+/// A file with streams that look like bad content, all where nothing runs them.
+pub fn other_streams() -> Document {
+    let mut doc = document(&[Page::default()]);
+    let mut data = |dict: Dictionary| -> Object {
+        doc.add_object(Stream::new(dict, b"Q Q (".to_vec())).into()
+    };
+    let image = dictionary! {
+        "Subtype" => "Image", "Width" => 1, "Height" => 1,
+        "ColorSpace" => vec!["ICCBased".into(), data(dictionary! { "N" => 1 })],
+        "SMask" => data(dictionary! { "Subtype" => "Image" }),
+        "Metadata" => data(Dictionary::new()),
+    };
+    let image = data(image);
+    let thumb = data(dictionary! { "Subtype" => "Image" });
+    let font = dictionary! {
+        "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "A",
+        "ToUnicode" => data(Dictionary::new()),
+        "FontDescriptor" => dictionary! { "FontFile2" => data(Dictionary::new()) },
+    };
+    let states = dictionary! {
+        "TR" => data(dictionary! { "FunctionType" => 4 }),
+        "HT" => data(dictionary! { "HalftoneType" => 6 }),
+    };
+    let shading = data(dictionary! { "ShadingType" => 4 });
+    let pattern = dictionary! { "PatternType" => 2, "Shading" => shading.clone() };
+    let private = dictionary! { "Private" => data(Dictionary::new()) };
+    let metadata = data(dictionary! { "Type" => "Metadata" });
+    let page = page_mut(&mut doc, 1);
+    page.set("Thumb", thumb);
+    page.set("PieceInfo", dictionary! { "Program" => private });
+    page.set("Metadata", metadata);
+    for (kind, value) in [
+        ("XObject", image),
+        ("Font", font.into()),
+        ("ExtGState", states.into()),
+        ("Shading", shading),
+        ("Pattern", pattern.into()),
+    ] {
+        add_resource(&mut doc, 1, kind, "A", value);
+    }
+    doc
+}
+
+/// Lets all colours of the device mean white on the first page. hayro ignores that.
+pub fn add_white_defaults(doc: &mut Document) {
+    for (name, count) in [("DefaultGray", 1), ("DefaultRGB", 3), ("DefaultCMYK", 4)] {
+        let domain: Vec<Object> = [0, 1].repeat(count).into_iter().map(Object::from).collect();
+        let dict = dictionary! {
+            "FunctionType" => 4,
+            "Domain" => domain,
+            "Range" => numbers(&[0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+        };
+        let code = format!("{{{} 1 1 1}}", "pop ".repeat(count));
+        let function = doc.add_object(Stream::new(dict, code.into_bytes()));
+        let inks: Vec<Object> = (0..count)
+            .map(|at| Object::from(format!("Ink{at}").as_str()))
+            .collect();
+        let space: Vec<Object> = vec![
+            "DeviceN".into(),
+            inks.into(),
+            "DeviceRGB".into(),
+            function.into(),
+        ];
+        add_resource(doc, 1, "ColorSpace", name, space);
+    }
+}
+
+/// How many forms say that the colours of the device are what they are.
+pub fn plain_defaults(doc: &Document) -> usize {
+    let is_plain = |object: &&Object| {
+        let resources = object.as_stream().ok()?.dict.get_deref(b"Resources", doc);
+        let spaces = resources
+            .ok()?
+            .as_dict()
+            .ok()?
+            .get_deref(b"ColorSpace", doc);
+        let spaces = spaces.ok()?.as_dict().ok()?;
+        let name = |key: &[u8]| spaces.get(key).and_then(Object::as_name).ok();
+        let names = [
+            name(b"DefaultGray"),
+            name(b"DefaultRGB"),
+            name(b"DefaultCMYK"),
+        ];
+        let plain: [&[u8]; 3] = [b"DeviceGray", b"DeviceRGB", b"DeviceCMYK"];
+        (names == plain.map(Some)).then_some(())
+    };
+    doc.objects
+        .values()
+        .filter(|object| is_plain(object).is_some())
+        .count()
 }
 
 /// A composite font with two-byte codes, not embedded and without `/ToUnicode`.
