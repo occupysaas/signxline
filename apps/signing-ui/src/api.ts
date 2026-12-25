@@ -17,6 +17,7 @@ export type Step =
   | "voided"
   // The page's own.
   | "opening"
+  | "checking"
   | "leaving"
   | "over"
   | "later"
@@ -129,14 +130,47 @@ export class ApiError extends Error {
   }
 }
 
-/** When the server last answered for the session: its idle time starts anew then. */
-export const answered = ref(0);
+/**
+ * The last request that renewed the session, here or in another tab. The server started its
+ * idle time anew somewhere between the two moments.
+ */
+export const answered = ref({ sent: 0, received: 0 });
+/** The other tabs of this session. */
+let others: BroadcastChannel | undefined;
 
 const SESSIONS = "/signing/api/sessions";
 /** Enough for a signature of 1 MiB on a slow phone. */
 const PATIENCE = 60_000;
 
 let session = SESSIONS;
+
+function renewed(times: { sent: number; received: number }) {
+  answered.value = {
+    sent: Math.max(answered.value.sent, times.sent),
+    received: Math.max(answered.value.received, times.received),
+  };
+}
+
+/** From here on, the calls are for the session `id`. */
+function use(id: string) {
+  session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  others?.close();
+  others = undefined;
+  // Safari before 15.4 has none. Its tabs then each know of their own requests only.
+  if (typeof BroadcastChannel !== "undefined") {
+    others = new BroadcastChannel(session);
+    others.onmessage = ({ data }) => renewed(data);
+  }
+}
+
+function tell(sent: number) {
+  const times = { sent, received: Date.now() };
+  renewed(times);
+  others?.postMessage(times);
+}
+
+/** By these errors the server refused the session itself, not what was asked of it. */
+const NOT_RENEWED = ["session_over", "no_cookie", "unknown_link"];
 
 async function request(method: string, url: string, body?: unknown): Promise<any> {
   // The server refuses a change without this header.
@@ -147,6 +181,7 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   }
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), PATIENCE);
+  const sent = Date.now();
   let status: number;
   let text: string;
   try {
@@ -163,22 +198,26 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   } finally {
     clearTimeout(timer);
   }
-  if (status < 500 && status !== 401 && status !== 404) {
-    answered.value = Date.now();
-  }
-  if (status === 204) {
-    return;
-  }
+  const good = status >= 200 && status < 300;
   let given: any;
   try {
     given = JSON.parse(text);
   } catch {
     // Left empty.
   }
-  if (status >= 200 && status < 300 && given) {
+  const code = typeof given?.error === "string" ? given.error : "fault";
+  if (url === SESSIONS) {
+    if (good && given?.id) {
+      use(given.id);
+      tell(sent);
+    }
+  } else if (good || !["fault", ...NOT_RENEWED].includes(code)) {
+    tell(sent);
+  }
+  if (good && (given || status === 204)) {
     return given;
   }
-  throw new ApiError(typeof given?.error === "string" ? given.error : "fault", given);
+  throw new ApiError(code, given);
 }
 
 const get = (path: string) => request("GET", session + path);
@@ -188,20 +227,16 @@ const post = (path: string, body?: unknown) => request("POST", session + path, b
  * Uses the token of a link or view. The answer has no `id` if there is no session: then
  * either nothing is left to do, or the page goes to `redirect`.
  */
-export async function open(
+export function open(
   kind: "link" | "view",
   token: string,
 ): Promise<{ id?: string; state?: State; redirect?: string }> {
-  const answer = await request("POST", SESSIONS, { kind, token });
-  if (answer.id) {
-    session = `${SESSIONS}/${encodeURIComponent(answer.id)}`;
-  }
-  return answer;
+  return request("POST", SESSIONS, { kind, token });
 }
 
 /** Goes on with the session `id`, after a reload. */
 export function resume(id: string): Promise<State> {
-  session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  use(id);
   return getState();
 }
 

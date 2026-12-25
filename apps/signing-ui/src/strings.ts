@@ -63,7 +63,7 @@ const texts = {
   "voided.title": "These documents were withdrawn",
   "voided.text": "The sender doesn’t need them signed any more. You can close this page.",
   "over.title": "Signing has ended",
-  "over.text": "This page wasn’t used for a while, or the sender has changed something.",
+  "over.text": "This page wasn’t used for a while, you chose to finish later, or the sender has changed something.",
   "later.title": "You can finish later",
   "later.text": "You haven’t finished signing yet.",
 
@@ -80,7 +80,7 @@ const texts = {
     "This page only works in the browser where you started, and only for a while. If you see this each time, your browser may be blocking cookies.",
   "problem.still": "That didn’t help yet.",
   "problem.offline.title": "No connection",
-  "problem.offline.text": "Check your internet connection, then try again.",
+  "problem.offline.text": "Check your internet connection. This page goes on by itself when it’s back.",
   "problem.too_many.title": "Too many tries",
   "problem.too_many.text": "Please wait a minute, then try again.",
   "problem.fault.title": "Something went wrong",

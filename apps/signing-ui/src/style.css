@@ -97,8 +97,7 @@ dialog h2 {
 }
 
 /* Lines are short enough to read on a wide screen too. */
-main :is(p, dl, ul, form, .given),
-dialog .given {
+main :is(p, dl, ul, form, .given) {
   max-width: 40rem;
 }
 
@@ -186,6 +185,12 @@ button {
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+}
+
+/* While a call is under way. The words "One moment…" say why. */
+[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
 }
 
 button.main {

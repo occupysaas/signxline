@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "./strings.ts";
-import { ID, at, openApp, opened, press, refused, settle, type Answer } from "./test/server.ts";
+import { ID, at, fill, held, openApp, opened, press, refused, settle, type Answer } from "./test/server.ts";
 
 const LINK = "/s/token";
 const text = { language: "en", company: "Example Homes", text: "The terms.", hash: "h1" };
@@ -39,17 +39,17 @@ test("before the code nothing of the envelope is asked for or missing", async ()
 
 test("focus moves to the heading at a new step, and it is announced", async () => {
   const { place } = await openApp(LINK, opened(at("overview")), { body: at("fields") });
-  const said = () => place.querySelector('[role="status"]')?.textContent;
+  const said = () => place.querySelector(".only-read")?.textContent;
   expect(document.activeElement).toBe(heading(place));
   expect(said()).toBe(t("overview.title"));
   expect(document.title).toContain(t("overview.title"));
-  const region = place.querySelector('[role="status"]');
+  const region = place.querySelector(".only-read");
 
   await press(place, t("continue"));
   expect(document.activeElement).toBe(heading(place));
   expect(said()).toBe(t("problem.no_pages.title"));
   // Only a region that was there before is read.
-  expect(place.querySelector('[role="status"]')).toBe(region);
+  expect(place.querySelector(".only-read")).toBe(region);
 });
 
 test("markup is text", async () => {
@@ -109,4 +109,37 @@ test("while the page is sent away, it says so", async () => {
   const { place, replace } = await openApp(`/signing/s/${ID}`, refused(401, "session_over", { redirect: "https://app.example/" }));
   expect(heading(place)?.textContent).toBe(t("leaving.title"));
   expect(replace).toHaveBeenCalledOnce();
+});
+
+test("waiting for an answer is told, by regions that were there before", async () => {
+  const slow = held();
+  const { place } = await openApp(LINK, opened(at("overview")), slow.answer);
+  const region = place.querySelector('header [role="status"]');
+  expect(region?.textContent).toBe("");
+  await press(place, t("continue"));
+  expect(region?.textContent).toBe(t("wait"));
+  expect(place.querySelector("header [role='status']")).toBe(region);
+  expect(place.querySelector("main .main")?.getAttribute("aria-disabled")).toBe("true");
+  await slow.give("offline");
+  expect(region?.textContent).toBe("");
+  expect(place.querySelector("main .main")?.getAttribute("aria-disabled")).toBe("false");
+});
+
+test("behind a dialog the page is silent, so the dialog tells it", async () => {
+  const slow = held();
+  const { place } = await openApp(LINK, opened(at("overview")), slow.answer);
+  await press(place, t("decline"));
+  const region = place.querySelector('dialog [role="status"]');
+  expect(region?.textContent).toBe("");
+  await fill(place.querySelector("textarea")!, "No");
+  await press(place, t("decline.send"));
+  expect(region?.textContent).toBe(t("wait"));
+});
+
+test("an error of Finish later doesn't stay at the next step", async () => {
+  const { place } = await openApp(LINK, opened(at("overview")), "offline", { body: at("fields") });
+  await press(place, t("later"));
+  expect(place.querySelector(".others .error")).not.toBeNull();
+  await press(place, t("continue"));
+  expect(place.querySelector(".others .error")).toBeNull();
 });

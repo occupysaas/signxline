@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { SESSION, at, fill, openApp, opened, press, refused, type Answer } from "../test/server.ts";
+import { SESSION, at, fill, held, openApp, opened, press, refused, type Answer } from "../test/server.ts";
 
 async function open(...answers: Answer[]) {
   const app = await openApp("/s/t", opened(at("overview")), ...answers);
@@ -61,4 +61,18 @@ test.each([
   await press(dialog, t("decline.send"));
   expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(words);
   expect(field.value).toBe("No");
+});
+
+test("the dialog stays open until the answer is there", async () => {
+  const slow = held();
+  const { place, dialog, field } = await open(slow.answer);
+  await fill(field, "No");
+  await press(dialog, t("decline.send"));
+  await press(dialog, t("back"));
+  dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+  await slow.give("offline");
+  expect(place.querySelector("dialog")).toBe(dialog);
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(t("error.offline"));
+  await press(dialog, t("back"));
+  expect(place.querySelector("dialog")).toBeNull();
 });

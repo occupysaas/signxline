@@ -21,6 +21,9 @@ const shown = computed(() => words[state.value.step] ?? (["over.title", "over.te
 const step = computed(() => state.value.step);
 
 async function look() {
+  if (busy.value) {
+    return;
+  }
   error.value = "";
   await run(getState).then(
     () => {

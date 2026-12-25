@@ -16,7 +16,7 @@ import Problem from "./screens/Problem.vue";
 import { useSession } from "./session.ts";
 import { problemText, t } from "./strings.ts";
 
-const { state, busy, start, leave } = useSession();
+const { state, busy, live, start, leave } = useSession();
 
 const screens: Partial<Record<Step, Component>> = {
   access_code: AccessCode,
@@ -36,7 +36,6 @@ const error = ref("");
 const announcement = ref("");
 
 const canLeave = computed(() => ["disclosure", "overview", "fields"].includes(state.value.step));
-const ends = computed(() => canLeave.value || ["access_code", "read_only"].includes(state.value.step));
 
 watch(
   // Not at each answer: Stay keeps the step, an open dialog and the focus.
@@ -62,8 +61,8 @@ start();
 
 <template>
   <Shell :busy="busy">
-    <template v-if="state.step === 'opening'">
-      <h1>{{ t("opening.title") }}</h1>
+    <template v-if="['opening', 'checking'].includes(state.step)">
+      <h1 tabindex="-1">{{ t("opening.title") }}</h1>
       <p>{{ t("wait") }}</p>
     </template>
     <component :is="screens[state.step] ?? Ended" v-else :key="state.step" />
@@ -76,7 +75,7 @@ start();
   </Shell>
   <DeclineDialog v-if="dialog === 'decline'" v-model="reason" @close="dialog = undefined" />
   <HelpDialog v-if="dialog === 'help'" @close="dialog = undefined" />
-  <IdleWarning v-if="ends" />
+  <IdleWarning v-if="live" />
   <Announcer :text="announcement" />
 </template>
 

@@ -1,6 +1,6 @@
 <!-- Why nothing can be opened, and what helps. -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { useSession } from "../session.ts";
 import { t } from "../strings.ts";
@@ -12,10 +12,22 @@ const passes = computed(() => ["offline", "too_many", "fault"].includes(problem.
 const still = ref(false);
 
 async function again() {
+  if (busy.value) {
+    return;
+  }
   still.value = false;
   await start();
   still.value = true;
 }
+
+function online() {
+  if (problem.value === "offline") {
+    again();
+  }
+}
+
+onMounted(() => window.addEventListener("online", online));
+onBeforeUnmount(() => window.removeEventListener("online", online));
 </script>
 
 <template>
