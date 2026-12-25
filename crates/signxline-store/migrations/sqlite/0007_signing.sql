@@ -98,17 +98,22 @@ CREATE TABLE code_lock (
     PRIMARY KEY (recipient_guid, last_number)
 );
 
--- What a signer has filled in so far, by the ID of the field. That ID has no
--- foreign key, as there is no table of fields (tabs) before Plan 1.4b; whoever
--- saves a value checks it against the recipient's fields. A `value` of NULL
--- was cleared; its row stays, so that a late save doesn't bring it back.
+-- What the sender had set in a tab, once a signer's finish has written over
+-- it; NULL until then. For a checkbox and a radio `true` or `false`, for a
+-- list the selected item's value, for a numerical tab its amount.
+ALTER TABLE tab ADD COLUMN original_value TEXT;
+
+-- What a signer has filled in so far, by the ID of the tab (the group's, for
+-- radios). A `value` of NULL was cleared; its row stays, so that a late save
+-- doesn't bring it back.
 CREATE TABLE signing_value (
     recipient_guid TEXT NOT NULL REFERENCES recipient (recipient_id_guid) ON DELETE CASCADE,
-    field_id TEXT NOT NULL,
+    field_id TEXT NOT NULL REFERENCES tab (tab_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     value TEXT,
     PRIMARY KEY (recipient_guid, field_id)
 );
+CREATE INDEX signing_value_field ON signing_value (field_id);
 
 -- Never updated: a field holds the ID of the one it was signed with.
 CREATE TABLE adopted_signature (

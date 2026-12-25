@@ -184,6 +184,10 @@ pub struct TabRow {
     pub position: Option<TabPosition>,
     pub label: String,
     pub value: String,
+    /// What the sender had set, once a signer's finish has written over it:
+    /// see [`SigningTx::fill_tabs`](crate::SigningTx::fill_tabs), the only
+    /// writer. The other methods that take a row don't write it.
+    pub original_value: Option<String>,
     pub locked: Option<bool>,
     pub required: Option<bool>,
     pub tab_order: Option<u32>,

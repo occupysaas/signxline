@@ -24,12 +24,13 @@ use crate::signing::{
     SaveStep, address_hash, idle_cutoff, mail_from_db, mail_kind, missing, new_session, save_over,
     session_holds,
 };
+use crate::tabs::props_to_json;
 use crate::time_text::{id, json, to_json};
 use crate::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
     LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus, MailTarget, RecipientAt,
     RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled, SigningLinkRow,
-    SigningSessionRow, SigningTx, StoreError, ViewUse, Viewer,
+    SigningSessionRow, SigningTx, StoreError, TabRow, ViewUse, Viewer,
 };
 
 const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url,
@@ -833,9 +834,12 @@ impl SigningTx for SqliteTx {
         if let SaveStep::Answer(answer) = save_over(stored, seq, value) {
             return Ok(answer);
         }
-        sqlx::query(
+        let done = sqlx::query(
             "INSERT INTO signing_value (recipient_guid, field_id, seq, value)
-             VALUES (?1, ?2, ?3, ?4)
+             SELECT r.recipient_id_guid, t.tab_id, ?3, ?4
+             FROM recipient r
+             JOIN tab t ON t.envelope_id = r.envelope_id AND t.recipient_id = r.recipient_id
+             WHERE r.recipient_id_guid = ?1 AND t.tab_id = ?2
              ON CONFLICT (recipient_guid, field_id) DO UPDATE SET
                 seq = excluded.seq, value = excluded.value",
         )
@@ -845,6 +849,9 @@ impl SigningTx for SqliteTx {
         .bind(value.map(to_json))
         .execute(&mut *self.tx)
         .await?;
+        if done.rows_affected() != 1 {
+            return Err(missing("the field"));
+        }
         Ok(Save::Saved)
     }
 
@@ -877,6 +884,38 @@ impl SigningTx for SqliteTx {
             return Ok(Checked::Refused);
         }
         delete_values(&mut self.tx, &grant.at.guid.to_string()).await?;
+        Ok(Checked::Done)
+    }
+
+    async fn fill_tabs(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        tabs: &[TabRow],
+    ) -> Result<Checked, StoreError> {
+        if !session_holds(self, grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
+        for t in tabs {
+            let done = sqlx::query(
+                "UPDATE tab SET value = ?1, props = ?2,
+                                original_value = coalesce(original_value, ?3)
+                 WHERE envelope_id = ?4 AND recipient_id = ?5 AND tab_id = ?6 AND tab_type = ?7",
+            )
+            .bind(&t.value)
+            .bind(to_json(&props_to_json(&t.props)?))
+            .bind(&t.original_value)
+            .bind(grant.at.envelope.to_string())
+            .bind(i64::from(grant.at.recipient))
+            .bind(t.tab_id.to_string())
+            .bind(t.tab_type.as_str())
+            .execute(&mut *self.tx)
+            .await?;
+            if done.rows_affected() != 1 {
+                return Err(missing("the tab"));
+            }
+        }
         Ok(Checked::Done)
     }
 

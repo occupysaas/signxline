@@ -40,6 +40,7 @@ pub mod prepare;
 pub mod recipients;
 pub mod render;
 pub mod routes;
+mod signed_tabs;
 pub mod state;
 pub mod tabs;
 pub mod views;

@@ -54,11 +54,11 @@ use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
     SealedSecret, TabId, UserId,
 };
-use signxline_oauth::token;
 use signxline_oauth::{
     AccessClaims, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthState, ScopeLog,
     TokenKeys,
 };
+use signxline_oauth::{random, token};
 use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
@@ -1379,6 +1379,7 @@ fault_signing_tx! {
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
+    fill_tabs(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, tabs: &[TabRow]) -> Result<Checked, StoreError>;
     insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
@@ -1622,4 +1623,48 @@ fault_tx! {
         now: OffsetDateTime,
     ) -> Result<Purge, StoreError>;
     blob_ids_present(blobs: &[(AccountId, BlobId)]) -> Result<HashSet<BlobId>, StoreError>;
+}
+
+/// The writer that recipient `recipient_id` is in a new session.
+pub async fn signer_writer(
+    e: &Env,
+    id: EnvelopeId,
+    recipient_id: u32,
+) -> signxline_api::write::Writer {
+    let rows = e.read_recipients(id).await;
+    let row = rows
+        .iter()
+        .find(|r| r.recipient_id == recipient_id)
+        .unwrap();
+    let (token, secret_hash) = (link(e, row).await, [7; 32]);
+    let mut tx = e.store.begin().await.unwrap();
+    let hash = random::hash(&token);
+    let opened = tx.open_signing_link(hash, uuid::Uuid::new_v4(), secret_hash, t0());
+    let LinkUse::Opened(session, at) = opened.await.unwrap() else {
+        panic!("the link opens");
+    };
+    tx.commit().await.unwrap();
+    let grant = SessionGrant {
+        session: session.id,
+        secret_hash,
+        at,
+    };
+    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+}
+
+/// The token of a new link of the recipient.
+pub async fn link(e: &Env, row: &RecipientRow) -> String {
+    let token = random::token().expose().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_signing_link(&SigningLinkRow {
+        token_hash: random::hash(&token),
+        guid: row.recipient_id_guid,
+        link_version: row.link_version,
+        created_at: t0(),
+        expires_at: t0() + Duration::days(1),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    token
 }

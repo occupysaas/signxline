@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use signxline_core::fields::{
     Field, FieldKind, Place, PlacedField, Value, ValueError, check, content_revision, effective,
     missing, signed_hash,
 };
+use signxline_core::tabs::numerical::{LocalePolicy, Numerical, NumericalInput, check_numerical};
 use uuid::Uuid;
 
 /// The hashes of `hashes_pinned`, in lower-case hex. Computed once outside
@@ -30,6 +31,7 @@ fn field(kind: FieldKind) -> Field {
         max_length: None,
         options: Vec::new(),
         initial: None,
+        numerical: None,
     }
 }
 
@@ -188,12 +190,14 @@ fn length_is_counted_in_characters() {
 
 #[test]
 fn malformed_texts_are_refused() {
+    let grouped = (FieldKind::Numerical, text("-1,234,567.8"));
+    assert_eq!(check(&field(grouped.0), &grouped.1), Ok(()));
     for kind in [FieldKind::Number, FieldKind::Numerical] {
         for good in ["0", "007", "-1", "3.14"] {
             assert_eq!(check(&field(kind), &text(good)), Ok(()), "{good}");
         }
         for bad in [
-            "-", ".", "1.", ".5", "+1", "1,000", "1e3", "NaN", " 1", "--1", "1.2.3", "1.-2",
+            "-", ".", "1.", ".5", "+1", "1,00", "1e3", "NaN", " 1", "--1", "1.2.3", "1.-2",
             "\u{661}",
         ] {
             assert_eq!(
@@ -462,4 +466,77 @@ fn hashes_pinned() {
     ]);
     let signed = signed_hash(&revision, &values, &BTreeMap::from([(id(7), [7; 32])]));
     assert_eq!(hex(&signed), PINNED_SIGNED);
+}
+
+/// The amounts of a `numericalTabs` tab with these bounds and currency.
+fn numerical(min: &str, max: &str, currency: &str) -> Numerical {
+    check_numerical(&NumericalInput {
+        min_numerical_value: Some(min.to_owned()),
+        max_numerical_value: Some(max.to_owned()),
+        locale_policy: LocalePolicy {
+            culture: Some("fr".to_owned()),
+            currency_code: Some(currency.to_owned()),
+            ..LocalePolicy::default()
+        },
+        ..NumericalInput::default()
+    })
+    .unwrap()
+}
+
+/// A signer's amount follows the rule of a sender's, whatever the locale.
+#[test]
+fn an_amount_keeps_to_its_bounds() {
+    let bounded = Field {
+        numerical: Some(numerical("-5", "1000", "EUR")),
+        ..field(FieldKind::Numerical)
+    };
+    for good in ["-5.00", "0", "999.9", "1,000"] {
+        assert_eq!(check(&bounded, &text(good)), Ok(()), "{good}");
+    }
+    for (bad, error) in [
+        ("-5.01", ValueError::OutOfBounds),
+        ("1000.01", ValueError::OutOfBounds),
+        ("1.234", ValueError::NotANumber),
+        ("12,50", ValueError::NotANumber),
+        ("1 000", ValueError::NotANumber),
+    ] {
+        assert_eq!(check(&bounded, &text(bad)), Err(error), "{bad}");
+    }
+    let unbounded = field(FieldKind::Numerical);
+    assert_eq!(check(&unbounded, &text("999999999.99")), Ok(()));
+    assert_eq!(
+        check(&unbounded, &text("1000000000")),
+        Err(ValueError::OutOfBounds)
+    );
+}
+
+#[test]
+fn a_value_fits_a_tab() {
+    let fits = "é".repeat(2000);
+    assert_eq!(check(&field(FieldKind::Text), &text(&fits)), Ok(()));
+    let long = format!("{fits}.");
+    assert_eq!(
+        check(&field(FieldKind::Text), &text(&long)),
+        Err(ValueError::TooLong)
+    );
+}
+
+/// The bounds and the way an amount is shown are part of what is signed.
+#[test]
+fn the_revision_holds_the_amounts_rules() {
+    let revision = |numerical| {
+        let field = Field {
+            numerical,
+            ..field(FieldKind::Numerical)
+        };
+        content_revision(&[], &[placed(field)])
+    };
+    let all = [
+        revision(None),
+        revision(Some(numerical("0", "10", "EUR"))),
+        revision(Some(numerical("1", "10", "EUR"))),
+        revision(Some(numerical("0", "11", "EUR"))),
+        revision(Some(numerical("0", "10", "USD"))),
+    ];
+    assert_eq!(BTreeSet::from(all).len(), all.len());
 }

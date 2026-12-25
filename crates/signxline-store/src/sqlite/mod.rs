@@ -979,7 +979,8 @@ const PAGE_COLUMNS: &str = "p.document_id, p.page, p.page_id, p.width, p.height,
 
 const TAB_COLUMNS: &str = "t.envelope_id, t.tab_id, t.recipient_id, t.tab_type, t.parent_tab_id,
      t.origin, t.anchor_source_id, t.transform_document_id, t.document_id, t.page, t.x, t.y,
-     t.width, t.height, t.label, t.value, t.locked, t.required, t.tab_order, t.props, t.seq";
+     t.width, t.height, t.label, t.value, t.original_value, t.locked, t.required, t.tab_order,
+     t.props, t.seq";
 
 const SOURCE_COLUMNS: &str = "s.envelope_id, s.source_id, s.recipient_id, s.group_tab_id,
      s.tab_type, s.anchor, s.fields, s.state";
@@ -1079,6 +1080,7 @@ fn tab_row(r: &SqliteRow) -> Result<TabRow, StoreError> {
         )?,
         label: r.try_get("label")?,
         value: r.try_get("value")?,
+        original_value: r.try_get("original_value")?,
         locked: r.try_get("locked")?,
         required: r.try_get("required")?,
         tab_order: opt_u32(r, "tab_order")?,

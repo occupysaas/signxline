@@ -110,6 +110,7 @@ use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientStatus, RecipientTimes,
     StatusTimes, Transition,
 };
+use signxline_core::fields;
 use signxline_core::geometry::{PageBox, on_page};
 use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
 use signxline_core::{AccountId, BlobId, EnvelopeId, TabId, UserId};
@@ -129,6 +130,7 @@ use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::intake;
 use crate::mails;
+use crate::signed_tabs;
 use crate::state::ApiState;
 use crate::tabs::{ADD_TABS_ACTION, PlacedTabs, TabWrites};
 
@@ -316,6 +318,9 @@ pub struct Fresh {
     pub(crate) prep: EnvelopePrepRow,
     /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
+    /// The signer's own tabs, by `seq`: a radio group and each of its radios
+    /// are rows. Empty for a user.
+    pub tabs: Vec<TabRow>,
     /// What the signer has saved so far, by field ID. Empty for a user.
     pub signing_values: Vec<(Uuid, Value)>,
     /// The signer's adoptions, newest first. Empty for a user.
@@ -445,14 +450,15 @@ impl Fresh {
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
-        let (signing_values, adopted) = match &target.writer.signer {
+        let (tabs, signing_values, adopted) = match &target.writer.signer {
             Some(grant) => (
+                own_tabs(&mut *tx, target, grant.at.recipient).await?,
                 tx.signing_values(&grant.at).await.map_err(store_error)?,
                 tx.adopted_signatures(&grant.at)
                     .await
                     .map_err(store_error)?,
             ),
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         Ok(Fresh {
             envelope,
@@ -461,6 +467,7 @@ impl Fresh {
             custom_fields,
             prep,
             session: None,
+            tabs,
             signing_values,
             adopted,
         })
@@ -637,10 +644,11 @@ pub struct SigningChange {
     /// The signer's own row, as it will be.
     pub recipient: RecipientRow,
     /// The values they finished with, by field ID. The saved ones are then
-    /// deleted, in the same transaction. Until Plan 1.4b writes tabs there is
-    /// nowhere to store final values, so a map that isn't empty is refused as
-    /// a fault, rather than lost.
-    pub values: Option<BTreeMap<Uuid, Value>>,
+    /// deleted, in the same transaction. They are written into the signer's
+    /// tabs as they are ([`crate::signed_tabs`]): whoever sets them has
+    /// checked them. A tab that isn't named keeps the sender's value, so a
+    /// cleared field is named, with an empty text.
+    pub values: Option<BTreeMap<Uuid, fields::Value>>,
     pub session: SessionChange,
 }
 
@@ -1337,6 +1345,26 @@ pub(crate) async fn append_audit(
     Ok(())
 }
 
+/// The tabs of the recipient, by `seq`.
+async fn own_tabs(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    recipient: u32,
+) -> Result<Vec<TabRow>, ApiError> {
+    let own = TabFilter {
+        recipient: Some(recipient),
+        ..TabFilter::default()
+    };
+    tx.tabs(
+        target.account().id,
+        &target.viewer(),
+        target.envelope_id,
+        &own,
+    )
+    .await
+    .map_err(store_error)
+}
+
 /// Writes the signing rows of a signer's change in `tx`. Their recipient's row
 /// is written with the others.
 async fn write_signing(
@@ -1344,10 +1372,6 @@ async fn write_signing(
     target: &Target<'_>,
     signing: &SigningChange,
 ) -> Result<(), WriteError> {
-    if signing.values.as_ref().is_some_and(|v| !v.is_empty()) {
-        let what = "final values can't be stored before Plan 1.4b writes tabs";
-        return Err(ApiError::internal("write", &what).into());
-    }
     let row = &signing.recipient;
     let grant = target
         .writer
@@ -1358,7 +1382,12 @@ async fn write_signing(
     // it in this transaction, and its row is locked.
     let (idle, now) = (target.state.session_idle, target.now);
     let mut done = Vec::new();
-    if signing.values.is_some() {
+    if let Some(values) = &signing.values {
+        if !values.is_empty() {
+            let own = own_tabs(&mut *tx, target, row.recipient_id).await?;
+            let filled = signed_tabs::filled(&own, values)?;
+            done.push(tx.fill_tabs(&grant, idle, now, &filled).await);
+        }
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
     match signing.session {

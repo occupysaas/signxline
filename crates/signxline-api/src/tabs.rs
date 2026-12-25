@@ -112,6 +112,7 @@ use crate::prepare::{
     check_complete, invalid_on,
 };
 use crate::recipients::{RecipientsInput, RecipientsResponse, checked_id, takes_tabs};
+use crate::signed_tabs::{Original, Originals};
 use crate::state::ApiState;
 use crate::write::{
     Change, Fresh, Held, PagesWrite, Retry, TabEdits, Target, corners_on, page_boxes,
@@ -655,6 +656,7 @@ impl TabWrites {
                 }),
                 label: tab.label.clone(),
                 value: tab.value.clone(),
+                original_value: None,
                 locked: tab.locked,
                 required: tab.required,
                 tab_order: tab.tab_order,
@@ -700,6 +702,7 @@ impl TabWrites {
             position: None,
             label: group.label.clone(),
             value: group.value.clone(),
+            original_value: None,
             locked: group.locked,
             required: group.required,
             tab_order: group.tab_order,
@@ -737,6 +740,7 @@ impl TabWrites {
                     }),
                     label: String::new(),
                     value: radio.value.clone(),
+                    original_value: None,
                     locked: radio.locked,
                     required: radio.required,
                     tab_order: None,
@@ -1501,6 +1505,7 @@ pub(crate) async fn place_after_send(
                 }),
                 label: source.fields.label.clone(),
                 value: source.fields.value.clone(),
+                original_value: None,
                 locked: source.fields.locked,
                 required: source.fields.required,
                 tab_order: source.fields.tab_order,
@@ -2208,6 +2213,8 @@ pub(crate) struct FormDataItem {
     list_selected_value: Option<String>,
     /// On a `numerical` tab only: its amount as `stored_text`.
     numerical_value: Option<String>,
+    /// What the sender had set, once a signer's value has taken its place.
+    original: Option<Original>,
 }
 
 impl fmt::Debug for FormDataItem {
@@ -2223,26 +2230,30 @@ impl fmt::Debug for FormDataItem {
                 "numerical_value_len",
                 &self.numerical_value.as_ref().map(String::len),
             )
+            .field("signed", &self.original.is_some())
             .finish()
     }
 }
 
 impl FormDataItem {
-    /// The contract's `formDataItem`: `originalValue` the same as `value`,
-    /// and `originalNumericalValue` as `numericalValue` (spec §5.8: until
-    /// 1.5 keeps what a signer enters, the stored value is both). No
+    /// The contract's `formDataItem`: `originalValue` and
+    /// `originalNumericalValue` are the sender's, the same as `value` and
+    /// `numericalValue` until the signer finishes (spec §5.8). No
     /// `errorDetails`: no item has an error of its own.
     fn json(&self) -> Value {
         let mut m = Map::new();
         set(&mut m, "name", self.name.as_str());
         set(&mut m, "value", self.value.as_str());
-        set(&mut m, "originalValue", self.value.as_str());
+        let original = self.original.as_ref();
+        let sent = original.map_or(&self.value, |o| &o.value);
+        set(&mut m, "originalValue", sent.as_str());
         if let Some(selected) = &self.list_selected_value {
             set(&mut m, "listSelectedValue", selected.as_str());
         }
         if let Some(amount) = &self.numerical_value {
             set(&mut m, "numericalValue", amount.as_str());
-            set(&mut m, "originalNumericalValue", amount.as_str());
+            let sent = original.and_then(|o| o.amount.as_ref()).unwrap_or(amount);
+            set(&mut m, "originalNumericalValue", sent.as_str());
         }
         Value::Object(m)
     }
@@ -2271,7 +2282,7 @@ fn selected_value(entries: Option<&Value>) -> String {
 // READING: a `numerical` tab with no amount stored answers
 // `numericalValue` and `originalNumericalValue` as `""`, as nothing is
 // stored (spec §5.8), rather than leaving them out.
-fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
+fn form_data_item(t: TabType, tab: &Map<String, Value>, originals: &Originals<'_>) -> FormDataItem {
     let name = if t == TabType::RadioGroup {
         text_of(tab, "groupName")
     } else {
@@ -2281,10 +2292,20 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
         TabType::Checkbox => bool_text(text_of(tab, "selected") == "true"),
         TabType::RadioGroup => selected_value(tab.get("radios")),
         TabType::List => selected_value(tab.get("listItems")),
-        // The text-like types, and `numerical` (its display, spec §5.5).
-        _ if t.value_settable() => text_of(tab, "value").to_owned(),
-        // The nine types the signer or completion fills (spec §5.3).
-        _ => String::new(),
+        // A signature is an image: no value stands for it.
+        TabType::SignHere | TabType::InitialHere => String::new(),
+        // `numerical` as its display (spec §5.5). The other types a sender
+        // can't set are empty until the signer finishes (spec §5.3).
+        _ => text_of(tab, "value").to_owned(),
+    };
+    let original = match t {
+        TabType::SignHere | TabType::InitialHere => None,
+        TabType::RadioGroup => {
+            let radios = tab.get("radios").and_then(Value::as_array);
+            let radios = radios.into_iter().flatten().filter_map(Value::as_object);
+            originals.group(radios.map(|r| text_of(r, "tabId")))
+        }
+        _ => originals.tab(text_of(tab, "tabId")),
     };
     FormDataItem {
         name: name.to_owned(),
@@ -2292,6 +2313,7 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
         numerical_value: (t == TabType::Numerical)
             .then(|| text_of(tab, "numericalValue").to_owned()),
         value,
+        original,
     }
 }
 
@@ -2300,19 +2322,20 @@ fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
 /// …/recipients/{recipientId}/tabs`, read in the same transaction. One item
 /// per tab, unplaced anchor source and radio group, in that answer's order
 /// (spec §5.6, "Order"): the lists in the order of [`TabType::ALL`], each
-/// list as answered. The one place items are built (1.5 changes it).
+/// list as answered. `originals` are those of the same tabs. The one place
+/// items are built.
 // READING: the items are read from the built answer rather than from the
 // rows, so that the two cannot differ in order or in which tabs they hold
 // (an unplaced source once, each placed match once, a `deleted` source or
 // a dropped anchor not at all).
-fn form_data_items(tabs: &Map<String, Value>) -> Vec<FormDataItem> {
+fn form_data_items(tabs: &Map<String, Value>, originals: &Originals<'_>) -> Vec<FormDataItem> {
     let mut items = Vec::new();
     for t in TabType::ALL {
         let Some(list) = tabs.get(t.list_name()).and_then(Value::as_array) else {
             continue;
         };
         for tab in list.iter().filter_map(Value::as_object) {
-            items.push(form_data_item(t, tab));
+            items.push(form_data_item(t, tab, originals));
         }
     }
     items
@@ -2346,6 +2369,7 @@ pub async fn get_form_data(
     let envelope = &fresh.envelope;
     let guids = guids_of(&fresh.recipients);
     let listed = crate::recipients::response(&fresh.recipients, envelope.current_routing_order)?;
+    let originals = Originals::of(&tabs);
     let mut all = Vec::new();
     let mut recipients = Vec::new();
     let in_order = listed
@@ -2364,7 +2388,7 @@ pub async fn get_form_data(
             pages: None,
         };
         let held = tabs_object(scope, &tabs, &sources, &guids)?;
-        let items: Vec<Value> = form_data_items(&held)
+        let items: Vec<Value> = form_data_items(&held, &originals)
             .iter()
             .map(FormDataItem::json)
             .collect();
@@ -3018,6 +3042,7 @@ fn probe_row(envelope_id: EnvelopeId, holder: u32, document_id: u32) -> TabRow {
         }),
         label: String::new(),
         value: String::new(),
+        original_value: None,
         locked: None,
         required: None,
         tab_order: None,
@@ -4693,6 +4718,7 @@ mod tests {
             }),
             label: source.fields.label.clone(),
             value: source.fields.value.clone(),
+            original_value: None,
             locked: source.fields.locked,
             required: source.fields.required,
             tab_order: source.fields.tab_order,
@@ -4814,6 +4840,10 @@ mod tests {
             value: "MARKER-11".to_owned(),
             list_selected_value: Some("MARKER-11".to_owned()),
             numerical_value: Some("MARKER-11".to_owned()),
+            original: Some(Original {
+                value: "MARKER-11".to_owned(),
+                amount: Some("MARKER-11".to_owned()),
+            }),
         };
         let shown = format!("{item:?}");
         assert!(!shown.contains("MARKER-11"), "{shown}");
@@ -4832,7 +4862,7 @@ mod tests {
     fn form_data_items_follow_the_answer() {
         let tabs = json!({
             "signHereTabs": [{"tabLabel": "signHere", "value": "ignored"}],
-            "companyTabs": [{"tabLabel": "co", "value": "ignored"}],
+            "companyTabs": [{"tabLabel": "co", "value": ""}],
             "textTabs": [{"tabLabel": "t", "value": "v"}],
             "numericalTabs": [
                 {"tabLabel": "n", "value": "($1.00)", "numericalValue": "-1.00"},
@@ -4854,7 +4884,7 @@ mod tests {
         let Value::Object(tabs) = tabs else {
             panic!("an object");
         };
-        let got: Vec<Value> = form_data_items(&tabs)
+        let got: Vec<Value> = form_data_items(&tabs, &Originals::default())
             .iter()
             .map(FormDataItem::json)
             .collect();

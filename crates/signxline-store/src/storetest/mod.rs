@@ -230,6 +230,8 @@ const CASES: &[(&str, Case)] = cases![
     invited_at_this_address,
     expired_signing_rows_go,
     a_removed_recipient_leaves_only_the_trail,
+    a_value_needs_the_signers_tab,
+    filled_tabs_keep_the_original,
     cleanup_waits_for_nobody,
 ];
 
@@ -4506,6 +4508,7 @@ fn fixed_tab(e: EnvelopeId, kind: TabType, document: u32, page: u32) -> TabRow {
         }),
         label: "Label".to_owned(),
         value: String::new(),
+        original_value: None,
         locked: None,
         required: Some(true),
         tab_order: None,

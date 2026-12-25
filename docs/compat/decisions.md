@@ -1268,12 +1268,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       item, and neither a `deleted` source nor a dropped anchor. A
       recipient without tabs has an empty list.
     - An item's `name` is the tab's `tabLabel` as stored, a radio group's
-      its `groupName`. Its `value` and `originalValue` are both the stored
-      value, until Plan 1.5 keeps what a signer enters: a check box
+      its `groupName`. Its `value` is the stored one and its
+      `originalValue` what the sender had set, the same until the signer
+      finishes (Plan 1.5): a check box
       `"true"` or `"false"`, a radio group its selected radio's `value`, a
       list its selected item's `value`, also in `listSelectedValue`, and
-      `""` when nothing is stored or selected and for the nine types whose
-      value cannot be set. `numericalValue` and `originalNumericalValue`
+      `""` when nothing is stored or selected and for `signHere` and
+      `initialHere`; the other types whose value cannot be set are `""`
+      until the signer finishes. `numericalValue` and `originalNumericalValue`
       appear on numerical tabs only.
     - The envelope's `formData` holds the items of every recipient, one
       recipient after the other in the same order.

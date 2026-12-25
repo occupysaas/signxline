@@ -28,7 +28,7 @@ use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{RecipientRow, StoreError, Viewer};
+use crate::{RecipientRow, StoreError, TabRow, Viewer};
 
 /// The job kind that sends a mail. Its payload is `{mail}`.
 pub const DELIVER_MAIL_KIND: &str = "deliver_mail";
@@ -515,7 +515,9 @@ pub trait SigningTx: Send {
     /// cleared it, if `seq` is above the stored one. The same number with the
     /// same value is `Saved` again. `Refused` unless the signer may fill in
     /// fields: the session has given the access code, if there is one, and is
-    /// not read-only, and the recipient is `delivered` in an open envelope.
+    /// not read-only, and the recipient is `delivered` in an open envelope. A
+    /// `field` that is no tab of the signer is a fault: whoever saves checks
+    /// the value against the signer's fields first.
     async fn put_signing_value(
         &mut self,
         grant: &SessionGrant,
@@ -533,6 +535,20 @@ pub trait SigningTx: Send {
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
+
+    /// Writes what the signer finished with into their `tabs`: the `value`,
+    /// the `props` and, if there is none yet, the `original_value` of each.
+    /// Nothing else of a row is written. A row that is no tab of the signer,
+    /// or of another type than the stored one, is a fault. Asks only that the
+    /// session holds, not that the recipient is `delivered`: a finish writes
+    /// the recipient first.
+    async fn fill_tabs(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        tabs: &[TabRow],
     ) -> Result<Checked, StoreError>;
 
     /// Stores an adoption of the signer. `Refused` as in

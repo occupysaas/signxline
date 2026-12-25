@@ -13,68 +13,23 @@ use time::{Date, Month};
 use uuid::Uuid;
 
 use crate::email::email_is_valid;
+use crate::tabs::MAX_VALUE_BYTES;
+use crate::tabs::numerical::{MAX_AMOUNT, MIN_AMOUNT, Numerical, parse_amount};
 
-/// What a field asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FieldKind {
-    SignHere,
-    InitialHere,
-    DateSigned,
-    FullName,
-    FirstName,
-    LastName,
-    /// The recipient's own address, which the server sets.
-    EmailAddress,
-    /// An address the signer types.
-    Email,
-    Company,
-    Title,
-    Text,
-    Number,
-    Numerical,
-    Date,
-    Checkbox,
-    RadioGroup,
-    List,
-    Note,
-}
+/// What a field asks for: the type of its tab.
+pub use crate::tabs::TabType as FieldKind;
 
-impl FieldKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SignHere => "signHere",
-            Self::InitialHere => "initialHere",
-            Self::DateSigned => "dateSigned",
-            Self::FullName => "fullName",
-            Self::FirstName => "firstName",
-            Self::LastName => "lastName",
-            Self::EmailAddress => "emailAddress",
-            Self::Email => "email",
-            Self::Company => "company",
-            Self::Title => "title",
-            Self::Text => "text",
-            Self::Number => "number",
-            Self::Numerical => "numerical",
-            Self::Date => "date",
-            Self::Checkbox => "checkbox",
-            Self::RadioGroup => "radioGroup",
-            Self::List => "list",
-            Self::Note => "note",
-        }
-    }
-
-    /// Whether the server sets the value, whatever the signer sends.
-    fn is_server_set(self) -> bool {
-        matches!(
-            self,
-            Self::DateSigned
-                | Self::FullName
-                | Self::FirstName
-                | Self::LastName
-                | Self::EmailAddress
-                | Self::Note
-        )
-    }
+/// Whether the server sets the value, whatever the signer sends.
+fn is_server_set(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::DateSigned
+            | FieldKind::FullName
+            | FieldKind::FirstName
+            | FieldKind::LastName
+            | FieldKind::EmailAddress
+            | FieldKind::Note
+    )
 }
 
 /// A field of a recipient.
@@ -90,6 +45,9 @@ pub struct Field {
     pub options: Vec<String>,
     /// The sender's value, or the server's own.
     pub initial: Option<Value>,
+    /// The bounds and formats of a `numerical` tab. Its own `value` counts for
+    /// nothing here: the sender's is in `initial`.
+    pub numerical: Option<Numerical>,
 }
 
 impl fmt::Debug for Field {
@@ -103,13 +61,14 @@ impl fmt::Debug for Field {
             .field("max_length", &self.max_length)
             .field("options_len", &self.options.len())
             .field("initial", &self.initial)
+            .field("numerical", &self.numerical)
             .finish()
     }
 }
 
 impl Field {
     fn is_read_only(&self) -> bool {
-        self.locked || self.kind.is_server_set()
+        self.locked || is_server_set(self.kind)
     }
 }
 
@@ -207,6 +166,8 @@ pub enum ValueError {
     TooLong,
     #[error("the value is not a number")]
     NotANumber,
+    #[error("the amount is not within the field's bounds")]
+    OutOfBounds,
     #[error("the value is not a date (MM/dd/yyyy)")]
     NotADate,
     #[error("the value is not an email address")]
@@ -247,15 +208,17 @@ fn check_text(field: &Field, text: &str) -> Result<(), ValueError> {
         };
     }
     let max = field.max_length.and_then(|max| usize::try_from(max).ok());
-    if max.is_some_and(|max| text.chars().count() > max) {
+    if text.len() > MAX_VALUE_BYTES || max.is_some_and(|max| text.chars().count() > max) {
         return Err(ValueError::TooLong);
     }
     if text.is_empty() {
         return Ok(());
     }
+    if field.kind == FieldKind::Numerical {
+        return check_amount(field, text);
+    }
     let (valid, error) = match field.kind {
         FieldKind::Number => (is_decimal(text), ValueError::NotANumber),
-        FieldKind::Numerical => (is_numerical(text), ValueError::NotANumber),
         FieldKind::Date => (is_date(text), ValueError::NotADate),
         FieldKind::Email => (email_is_valid(text), ValueError::NotAnEmail),
         _ => return Ok(()),
@@ -272,10 +235,20 @@ fn is_decimal(text: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A plain decimal number for now: Plan 1.4b's rule for `numericalTabs`, which
-/// knows the field's locale, replaces this when that plan merges.
-fn is_numerical(text: &str) -> bool {
-    is_decimal(text)
+/// An amount as a sender's `numericalValue` is one, within the same bounds.
+/// It is typed the same way under every `localePolicy`, which only says how it
+/// is shown (Plan 1.4b spec §5.5).
+fn check_amount(field: &Field, text: &str) -> Result<(), ValueError> {
+    let amount = parse_amount(text).map_err(|_| ValueError::NotANumber)?;
+    let (min, max) = match &field.numerical {
+        Some(n) => (n.min, n.max),
+        None => (MIN_AMOUNT, MAX_AMOUNT),
+    };
+    if (min..=max).contains(&amount) {
+        Ok(())
+    } else {
+        Err(ValueError::OutOfBounds)
+    }
 }
 
 /// A day of the calendar as `MM/dd/yyyy`, from the year 1 on.
@@ -422,9 +395,10 @@ impl Encoder {
             max_length,
             options,
             initial,
+            numerical,
         } = field;
         self.bytes(id.as_bytes());
-        self.bytes(kind.as_str().as_bytes());
+        self.bytes(kind.type_name().as_bytes());
         self.number((*required).into());
         self.number((*locked).into());
         self.option(*max_length, |hash, max| hash.number(max.into()));
@@ -433,6 +407,33 @@ impl Encoder {
             self.bytes(option.as_bytes());
         }
         self.option(initial.as_ref(), Self::value);
+        // Only this kind has it, and the kind is in the hash already.
+        if *kind == FieldKind::Numerical {
+            self.option(numerical.as_ref(), Self::numerical);
+        }
+    }
+
+    fn numerical(&mut self, numerical: &Numerical) {
+        let Numerical {
+            // In `initial`.
+            value: _,
+            min,
+            max,
+            validation_type,
+            // What it asks for is in the fields below, but for one flag.
+            policy,
+            currency_code,
+            positive_format,
+            negative_format,
+        } = numerical;
+        for amount in [min, max] {
+            self.bytes(&amount.0.to_be_bytes());
+        }
+        self.bytes(validation_type.as_str().as_bytes());
+        self.number(policy.long_currency.into());
+        for name in [currency_code, positive_format, negative_format] {
+            self.bytes(name.as_bytes());
+        }
     }
 
     fn place(&mut self, place: &Place) {

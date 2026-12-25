@@ -17,7 +17,10 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, t0};
+use common::{
+    CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, link,
+    signer_writer, t0,
+};
 use serde_json::{Value, json};
 use signxline_api::entry::{CodeEntry, Door, Opened, Opening, enter_code, leave, open};
 use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
@@ -33,14 +36,16 @@ use signxline_api::write::{
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
 use signxline_core::envelope::{Action, EnvelopeStatus, Folder, RecipientStatus, apply};
+use signxline_core::fields;
 use signxline_core::mail::MailKind;
-use signxline_core::{EnvelopeId, UserId};
+use signxline_core::tabs::{TabProps, TabType};
+use signxline_core::{EnvelopeId, TabId, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{FixedClock, random};
 use signxline_store::{
     Account, AdoptedSignatureRow, BlobMeta, Checked, CodeAttempt, DELIVER_MAIL_KIND,
-    EnvelopeFilter, EnvelopeRow, LinkUse, MailTarget, RecipientRow, RecipientViewRow, Role, Save,
-    SessionGrant, Settled, SigningLinkRow, Store, User, Viewer,
+    EnvelopeFilter, EnvelopeRow, MailTarget, RecipientRow, RecipientViewRow, Role, Save, Settled,
+    Store, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, User, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -2974,46 +2979,6 @@ async fn void_reaches_those_invited_before() {
 
 // ----------------------------------------------------- signers as writers
 
-/// The writer that recipient `recipient_id` is in a new session.
-async fn signer_writer(e: &Env, id: EnvelopeId, recipient_id: u32) -> Writer {
-    let rows = read_recipients(e, id).await;
-    let row = rows
-        .iter()
-        .find(|r| r.recipient_id == recipient_id)
-        .unwrap();
-    let (token, secret_hash) = (link(e, row).await, [7; 32]);
-    let mut tx = e.store.begin().await.unwrap();
-    let hash = random::hash(&token);
-    let opened = tx.open_signing_link(hash, uuid::Uuid::new_v4(), secret_hash, t0());
-    let LinkUse::Opened(session, at) = opened.await.unwrap() else {
-        panic!("the link opens");
-    };
-    tx.commit().await.unwrap();
-    let grant = SessionGrant {
-        session: session.id,
-        secret_hash,
-        at,
-    };
-    Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
-}
-
-/// The token of a new link of the recipient.
-async fn link(e: &Env, row: &RecipientRow) -> String {
-    let token = random::token().expose().to_owned();
-    let mut tx = e.store.begin().await.unwrap();
-    tx.insert_signing_link(&SigningLinkRow {
-        token_hash: random::hash(&token),
-        guid: row.recipient_id_guid,
-        link_version: row.link_version,
-        created_at: t0(),
-        expires_at: t0() + Duration::days(1),
-    })
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    token
-}
-
 /// Applies `action` of the writer's recipient as the signing page will, and
 /// sets their user agent.
 async fn sign(
@@ -3070,16 +3035,10 @@ async fn a_signer_writes_with_their_session() {
     assert_eq!(row.status, RecipientStatus::Delivered);
     assert_eq!(row.user_agent.as_deref(), Some("A browser"));
 
+    let field = field_of(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
     let value = json!("x");
-    let saved = tx.put_signing_value(
-        &grant,
-        SESSION_IDLE,
-        t0(),
-        uuid::Uuid::new_v4(),
-        1,
-        Some(&value),
-    );
+    let saved = tx.put_signing_value(&grant, SESSION_IDLE, t0(), field, 1, Some(&value));
     assert_eq!(saved.await.unwrap(), Save::Saved);
     tx.commit().await.unwrap();
 
@@ -3184,24 +3143,84 @@ async fn a_signing_change_is_the_signers_own() {
     assert_eq!(after, before);
 }
 
-/// Until the write of tabs exists (Plan 1.4b), final values would be lost.
+/// A new field of the recipient on document 1, made in the store.
+async fn field_of(e: &Env, id: EnvelopeId, recipient_id: u32) -> uuid::Uuid {
+    let tab = TabRow {
+        envelope_id: id,
+        tab_id: TabId::new(),
+        recipient_id,
+        tab_type: TabKind::Tab(TabType::Text),
+        parent_tab_id: None,
+        origin: TabOrigin::Fixed,
+        document_id: Some(1),
+        position: Some(TabPosition {
+            page: 1,
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 20,
+        }),
+        label: "a field".to_owned(),
+        value: "sent".to_owned(),
+        original_value: None,
+        locked: None,
+        required: None,
+        tab_order: None,
+        props: TabProps::default(),
+        seq: 0,
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.insert_tab(e.a.id, &e.admin_viewer(), id, &tab)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    tab.tab_id.0
+}
+
+/// A finish writes its values into the signer's tabs. One that names anything
+/// else writes nothing at all.
 #[tokio::test]
-async fn final_values_are_refused_for_now() {
+async fn final_values_go_into_the_signers_tabs() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "sent").await;
+    let (own, theirs) = (field_of(&e, id, 1).await, field_of(&e, id, 2).await);
     let writer = signer_writer(&e, id, 1).await;
-    let before = (read_envelope(&e, id).await, read_recipients(&e, id).await);
     let target = Target::new(&e.api, &writer, id, None);
     let now = target.now;
+    let text = |t: &str| fields::Value::Text(t.to_owned());
+    let tabs = async || {
+        let mut tx = e.store.begin().await.unwrap();
+        let all = TabFilter::default();
+        let tabs = tx.tabs(e.a.id, &e.admin_viewer(), id, &all).await.unwrap();
+        tx.rollback().await.unwrap();
+        tabs
+    };
+    let before = (read_envelope(&e, id).await, tabs().await);
     let values = [
-        (BTreeMap::from([(uuid::Uuid::new_v4(), json!("x"))]), false),
+        (
+            BTreeMap::from([(own, text("x")), (theirs, text("x"))]),
+            false,
+        ),
+        (BTreeMap::from([(uuid::Uuid::new_v4(), text("x"))]), false),
+        (BTreeMap::from([(own, fields::Value::Checked(true))]), false),
+        // As they continue, and as they finish.
         (BTreeMap::new(), true),
+        (BTreeMap::from([(own, text("signed"))]), true),
     ];
     for (values, accepted) in values {
+        let action = if accepted && !values.is_empty() {
+            completed(1)
+        } else {
+            delivered(1)
+        };
         let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
-            let next = apply(&fresh.state(), &delivered(1), now)
-                .map_err(|_| ApiError::EnvelopeInvalidStatus)?;
+            let seen: Vec<_> = fresh.tabs.iter().map(|t| t.tab_id.0).collect();
+            assert_eq!(seen, [own], "only the signer's own");
+            let next =
+                apply(&fresh.state(), &action, now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
             let mut change = Change::new(next, ());
             change.signing = Some(SigningChange {
                 recipient: fresh.recipients[0].clone(),
@@ -3218,10 +3237,13 @@ async fn final_values_are_refused_for_now() {
                 matches!(written, Err(WriteError::Refused(ApiError::Internal))),
                 "{written:?}"
             );
-            let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
-            assert_eq!(after, before);
+            assert_eq!((read_envelope(&e, id).await, tabs().await), before);
         }
     }
+    let mut expected = before.1;
+    expected[0].value = "signed".to_owned();
+    expected[0].original_value = Some("sent".to_owned());
+    assert_eq!(tabs().await, expected);
 }
 
 /// Stores an image and the signer's adoption of it, and what they typed.
@@ -3238,7 +3260,8 @@ async fn fill_in(e: &Env, writer: &Writer) -> BlobMeta {
         sha256: image.sha256,
         created_at: t0(),
     };
-    let (field, value) = (uuid::Uuid::new_v4(), json!("x"));
+    let field = field_of(e, grant.at.envelope, grant.at.recipient).await;
+    let value = json!("x");
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_blob_meta(&image).await.unwrap();
     let done = tx.insert_adopted_signature(&grant, SESSION_IDLE, t0(), &adopted);

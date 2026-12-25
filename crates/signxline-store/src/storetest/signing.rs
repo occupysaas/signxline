@@ -48,12 +48,13 @@ fn at(n: i64) -> OffsetDateTime {
 
 /// Every store method that writes for a signer. The last two fill in the
 /// envelope and need more than a session.
-const SIGNER_WRITES: [&str; 7] = [
+const SIGNER_WRITES: [&str; 8] = [
     "attempt",
     "settle",
     "read only",
     "end",
     "clear",
+    "fill",
     "value",
     "adoption",
 ];
@@ -63,7 +64,18 @@ const NO_CODE_FILLS_IN: &[&str] = &["attempt", "settle", "value", "adoption"];
 /// What one that is asked for a code, and may not fill in, is refused.
 const ASKED: &[&str] = &["settle", "value", "adoption"];
 
-/// A sent envelope with two signers, the first of whom has opened it.
+/// Runs `$body` in a transaction of its own named `$tx`, and commits it.
+macro_rules! tx {
+    ($s:expr, $tx:ident => $body:expr) => {{
+        let mut $tx = $s.store.begin().await.unwrap();
+        let out = $body.await.unwrap();
+        $tx.commit().await.unwrap();
+        out
+    }};
+}
+
+/// A sent envelope with a document and two signers, the first of whom has
+/// opened it.
 struct Signing {
     store: Arc<dyn Store>,
     team: Team,
@@ -98,17 +110,12 @@ async fn signing(store: Arc<dyn Store>) -> Signing {
     for r in [&s.first, &s.second] {
         s.insert(r).await;
     }
+    let blob = blob_meta(&s.team.account);
+    tx!(s, tx => tx.insert_blob_meta(&blob));
+    let row = document(s.envelope.id, 1, 1, &blob);
+    let v = s.team.sender();
+    assert!(tx!(s, tx => tx.insert_document(s.account(), &v, s.envelope.id, &row)));
     s
-}
-
-/// Runs `$body` in a transaction of its own named `$tx`, and commits it.
-macro_rules! tx {
-    ($s:expr, $tx:ident => $body:expr) => {{
-        let mut $tx = $s.store.begin().await.unwrap();
-        let out = $body.await.unwrap();
-        $tx.commit().await.unwrap();
-        out
-    }};
 }
 
 impl Signing {
@@ -231,6 +238,40 @@ impl Signing {
             secret_hash: s.secret_hash,
             at: self.at(recipient_id).await,
         }
+    }
+
+    async fn insert_tab(&self, tab: &TabRow) {
+        let v = self.team.sender();
+        assert!(tx!(self, tx => tx.insert_tab(self.account(), &v, self.envelope.id, tab)));
+    }
+
+    /// The tab as stored.
+    async fn tab(&self, tab_id: TabId) -> TabRow {
+        let v = self.team.sender();
+        tx!(self, tx => tx.tabs(self.account(), &v, self.envelope.id, &TabFilter::default()))
+            .into_iter()
+            .find(|t| t.tab_id == tab_id)
+            .unwrap()
+    }
+
+    /// A new text tab of the recipient, not stored.
+    fn text_tab(&self, recipient_id: u32) -> TabRow {
+        TabRow {
+            recipient_id,
+            ..fixed_tab(self.envelope.id, TabType::Text, 1, 1)
+        }
+    }
+
+    /// The ID of a new field of the recipient; of none if there is no such
+    /// recipient.
+    async fn field(&self, recipient_id: u32) -> Uuid {
+        let v = self.team.sender();
+        let rows = tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id));
+        let tab = self.text_tab(recipient_id);
+        if rows.iter().any(|r| r.recipient_id == recipient_id) {
+            self.insert_tab(&tab).await;
+        }
+        tab.tab_id.0
     }
 
     async fn save(
@@ -422,8 +463,8 @@ impl Signing {
         let check = check(&code_hash("h"), true);
         let mut out = Vec::new();
         for what in SIGNER_WRITES {
+            let field = self.field(grant.at.recipient).await;
             let mut tx = self.store.begin().await.unwrap();
-            let field = Uuid::new_v4();
             let refused = match what {
                 "attempt" => {
                     let tried = tx.begin_code_attempt(grant, IDLE, now).await.unwrap();
@@ -443,6 +484,10 @@ impl Signing {
                 "clear" => {
                     let cleared = tx.delete_signing_values(grant, IDLE, now).await;
                     cleared.unwrap() == Checked::Refused
+                }
+                "fill" => {
+                    let filled = tx.fill_tabs(grant, IDLE, now, &[]).await;
+                    filled.unwrap() == Checked::Refused
                 }
                 "value" => {
                     let saved = tx.put_signing_value(grant, IDLE, now, field, 1, Some(&value));
@@ -1459,7 +1504,8 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let session = s.session(1, None).await;
     let grant = s.grant(1, &session).await;
-    let (field, other) = (Uuid::from_u128(2), Uuid::from_u128(1));
+    let (a, b) = (s.field(1).await, s.field(1).await);
+    let (field, other) = (a.max(b), a.min(b));
     let text = |t: &str| Some(json!({ "text": t }));
     let behind = |seq| Save::Behind { seq };
 
@@ -1508,6 +1554,93 @@ pub(super) async fn higher_seq_wins(store: Arc<dyn Store>) {
     assert_eq!(s.values(&grant.at).await.len(), 2);
     s.clear(&grant).await;
     assert!(s.values(&grant.at).await.is_empty());
+}
+
+/// A value belongs to a tab of the signer, and goes with it.
+pub(super) async fn a_value_needs_the_signers_tab(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let grant = s.come_in(1).await;
+    let (own, theirs) = (s.field(1).await, s.field(2).await);
+    let value = json!("x");
+    for field in [theirs, Uuid::new_v4()] {
+        for value in [Some(&value), None] {
+            let mut tx = s.store.begin().await.unwrap();
+            let saved = tx.put_signing_value(&grant, IDLE, at(1), field, 1, value);
+            assert!(saved.await.is_err(), "{field}");
+            tx.rollback().await.unwrap();
+        }
+    }
+    assert_eq!(s.save(&grant, own, 1, Some(value)).await, Save::Saved);
+    assert_eq!(s.values(&grant.at).await.len(), 1);
+
+    let v = s.team.sender();
+    assert!(tx!(s, tx => tx.delete_tab(s.account(), &v, s.envelope.id, TabId(own))));
+    assert!(s.values(&grant.at).await.is_empty());
+}
+
+/// What a signer finished with goes into their tabs; what the sender had set
+/// stays beside it, also when the tab is written again.
+pub(super) async fn filled_tabs_keep_the_original(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    let grant = s.come_in(1).await;
+    let sent = TabRow {
+        value: "sent".to_owned(),
+        original_value: Some("not stored by an insert".to_owned()),
+        ..s.text_tab(1)
+    };
+    let (untouched, theirs) = (s.text_tab(1), s.text_tab(2));
+    for tab in [&sent, &untouched, &theirs] {
+        s.insert_tab(tab).await;
+    }
+    let sent = s.tab(sent.tab_id).await;
+    let (untouched, theirs) = (s.tab(untouched.tab_id).await, s.tab(theirs.tab_id).await);
+    assert_eq!(sent.original_value, None);
+
+    // Only the value, the props and the original are written.
+    let filled = TabRow {
+        value: "signed".to_owned(),
+        original_value: Some("sent".to_owned()),
+        props: TabProps {
+            selected: Some(true),
+            ..TabProps::default()
+        },
+        ..sent.clone()
+    };
+    let with_more = TabRow {
+        label: "other".to_owned(),
+        locked: Some(true),
+        ..filled.clone()
+    };
+    let fill = async |tab: &TabRow| {
+        let tabs = [tab.clone()];
+        tx!(s, tx => tx.fill_tabs(&grant, IDLE, at(1), &tabs))
+    };
+    assert_eq!(fill(&with_more).await, Checked::Done);
+    assert_eq!(s.tab(sent.tab_id).await, filled);
+    let again = TabRow {
+        value: "again".to_owned(),
+        original_value: Some("signed".to_owned()),
+        ..filled.clone()
+    };
+    assert_eq!(fill(&again).await, Checked::Done);
+    let kept = TabRow {
+        original_value: Some("sent".to_owned()),
+        ..again
+    };
+    assert_eq!(s.tab(sent.tab_id).await, kept);
+
+    // Another's tab, or one of another type, is a fault.
+    let of_another_type = TabRow {
+        tab_type: TabKind::Tab(TabType::Note),
+        ..untouched.clone()
+    };
+    for wrong in [theirs.clone(), of_another_type] {
+        let mut tx = s.store.begin().await.unwrap();
+        assert!(tx.fill_tabs(&grant, IDLE, at(1), &[wrong]).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+    assert_eq!(s.tab(theirs.tab_id).await, theirs);
+    assert_eq!(s.tab(untouched.tab_id).await, untouched);
 }
 
 pub(super) async fn signer_writes_check_the_session(store: Arc<dyn Store>) {
@@ -1670,6 +1803,7 @@ async fn fill_in(
     s: &Signing,
     tx: &mut dyn crate::Tx,
     grant: &SessionGrant,
+    field: Uuid,
     adoption: bool,
 ) -> bool {
     if adoption {
@@ -1678,7 +1812,7 @@ async fn fill_in(
         stored.await.unwrap() == Checked::Refused
     } else {
         let value = json!("x");
-        let saved = tx.put_signing_value(grant, IDLE, at(1), Uuid::new_v4(), 1, Some(&value));
+        let saved = tx.put_signing_value(grant, IDLE, at(1), field, 1, Some(&value));
         saved.await.unwrap() == Save::Refused
     }
 }
@@ -1690,6 +1824,7 @@ pub(super) async fn a_void_waits_for_a_save(store: Arc<dyn Store>) {
         return;
     }
     let s = signing(store).await;
+    let field = s.field(1).await;
     let (a, v) = (s.account(), s.team.sender());
     let grant = s.come_in(1).await;
     let voided = EnvelopeRow {
@@ -1698,7 +1833,7 @@ pub(super) async fn a_void_waits_for_a_save(store: Arc<dyn Store>) {
     };
     for adoption in [false, true] {
         let mut saving = s.store.begin().await.unwrap();
-        assert!(!fill_in(&s, &mut *saving, &grant, adoption).await);
+        assert!(!fill_in(&s, &mut *saving, &grant, field, adoption).await);
         let voiding = async {
             let mut tx = s.store.begin().await.unwrap();
             let won = tx.update_envelope_if_version(a, &v, &voided, 1).await;
@@ -1722,6 +1857,7 @@ pub(super) async fn a_save_waits_for_a_void(store: Arc<dyn Store>) {
         return;
     }
     let s = signing(store).await;
+    let field = s.field(1).await;
     let (a, v) = (s.account(), s.team.sender());
     let grant = s.come_in(1).await;
     let voided = EnvelopeRow {
@@ -1733,7 +1869,7 @@ pub(super) async fn a_save_waits_for_a_void(store: Arc<dyn Store>) {
     assert!(won.unwrap());
     let save = async |adoption| {
         let mut tx = s.store.begin().await.unwrap();
-        let refused = fill_in(&s, &mut *tx, &grant, adoption).await;
+        let refused = fill_in(&s, &mut *tx, &grant, field, adoption).await;
         tx.commit().await.unwrap();
         refused
     };
@@ -1760,6 +1896,7 @@ pub(super) async fn a_lookup_and_a_save_overlap(store: Arc<dyn Store>) {
         return;
     }
     let s = signing(store).await;
+    let field = s.field(1).await;
     let session = s.session(1, None).await;
     let grant = s.grant(1, &session).await;
     for adoption in [false, true] {
@@ -1768,7 +1905,7 @@ pub(super) async fn a_lookup_and_a_save_overlap(store: Arc<dyn Store>) {
         assert!(held.await.unwrap().is_some());
         let other = async {
             let mut tx = s.store.begin().await.unwrap();
-            let refused = fill_in(&s, &mut *tx, &grant, adoption).await;
+            let refused = fill_in(&s, &mut *tx, &grant, field, adoption).await;
             tx.commit().await.unwrap();
             refused
         };
@@ -1777,7 +1914,7 @@ pub(super) async fn a_lookup_and_a_save_overlap(store: Arc<dyn Store>) {
         let early = timeout(Duration::from_millis(300), &mut other).await;
         assert!(early.is_err(), "no wait: {adoption}");
         let both = async {
-            let refused = fill_in(&s, &mut *slow, &grant, adoption).await;
+            let refused = fill_in(&s, &mut *slow, &grant, field, adoption).await;
             slow.commit().await.unwrap();
             refused
         };
@@ -1794,7 +1931,7 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     }
     let s = signing(store).await;
     let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
-    let (field, value) = (Uuid::new_v4(), json!("x"));
+    let (field, value) = (s.field(1).await, json!("x"));
     // Long enough for a statement that doesn't wait.
     let waits = Duration::from_millis(300);
 
@@ -1845,7 +1982,7 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let session = s.session(1, None).await;
     let grant = s.grant(1, &session).await;
-    let field = Uuid::new_v4();
+    let field = s.field(1).await;
     assert_eq!(s.save(&grant, field, 1, Some(json!(1))).await, Save::Saved);
 
     let (finished, wait) = oneshot::channel();
@@ -1948,10 +2085,14 @@ pub(super) async fn a_new_person_finds_nothing(store: Arc<dyn Store>) {
     let s = signing(store).await;
     s.change(2, |r| r.status = RecipientStatus::Delivered).await;
     let fill_in = async |grant: &SessionGrant| {
-        let saved = s.save(grant, Uuid::new_v4(), 1, Some(json!("x"))).await;
+        let (filled, cleared) = (
+            s.field(grant.at.recipient).await,
+            s.field(grant.at.recipient).await,
+        );
+        let saved = s.save(grant, filled, 1, Some(json!("x"))).await;
         assert_eq!(saved, Save::Saved);
         // A cleared field has a row too.
-        let saved = s.save(grant, Uuid::new_v4(), 1, None).await;
+        let saved = s.save(grant, cleared, 1, None).await;
         assert_eq!(saved, Save::Saved);
         let adopted = s.adoption(grant.at.guid).await;
         s.adopt(grant, &adopted).await;
@@ -2026,7 +2167,8 @@ pub(super) async fn a_new_person_finds_nothing(store: Arc<dyn Store>) {
 pub(super) async fn images_go_with_their_adoption(store: Arc<dyn Store>) {
     let s = signing(store).await;
     let (a, v, e) = (s.account(), s.team.sender(), s.envelope.id);
-    let mut document_id = 0;
+    // Document 1 is there already.
+    let mut document_id = 1;
     for removed in [false, true] {
         let grant = s.come_in(1).await;
         let (own, shared, source) = (
@@ -2386,7 +2528,7 @@ async fn everything(s: &Signing) -> (SigningLinkRow, RecipientViewRow, SessionGr
     let view = s.view(1).await;
     let session = s.session(1, Some(&view)).await;
     let grant = s.grant(1, &session).await;
-    let saved = s.save(&grant, Uuid::new_v4(), 1, Some(json!(1))).await;
+    let saved = s.save(&grant, s.field(1).await, 1, Some(json!(1))).await;
     assert_eq!(saved, Save::Saved);
     let adopted = s.adoption(grant.at.guid).await;
     let done = tx!(s, tx => tx.insert_adopted_signature(&grant, IDLE, at(1), &adopted));
