@@ -7,9 +7,9 @@
 - **Parent:** [sub-project 1 design](2026-11-06-signxline-sp1-core-api-design.md)
   ("SP1 design"), §6.1, §9, §12, §13 and §15.1
 
-Plan 1.4b ([#6](https://github.com/occupysaas/signxline/issues/6)) is still
-open. Parts that rest on it are marked **(1.4b)** and are checked again when it
-merges. No implementation starts before that.
+Parts that rest on Plan 1.4b
+([#6](https://github.com/occupysaas/signxline/issues/6)) are marked **(1.4b)**.
+It has merged; §11 says what they rest on.
 
 ## 1. Purpose
 
@@ -551,14 +551,20 @@ the app or the signing API changes, with a read-only token and no secrets.
 The same pull request updates SP1 design §6.1 and §9.1, the matrix and the
 README.
 
-## 11. To settle when Plan 1.4b merges
+## 11. After Plan 1.4b
 
-- the tab table and types, and where the final values go (§6.4, §6.6)
-- page images, page text and their internal calls (§6.2, §7.5)
-- a render-worker request that rewrites a PNG (§6.5)
+- **Final values (§6.4, §6.6)** go into the `tab` rows, where the sender's
+  were. The sender's move to `tab.original_value`, which form data answers as
+  `originalValue`. A saved value refers to its tab and goes with it.
+- **Page images and sizes (§6.2)** come from the functions of the REST API's
+  page operations, with their cache and limits. They check only the account;
+  the signing session checks the rest.
+- **Open:** the render worker has no call for the text of a page (§7.5), and
+  none that rewrites a PNG (§6.5). The maintainer says which plan adds them.
+- **Open:** what a `required` or `locked` that the sender didn't send means for
+  each type of tab.
 
-If Plan 1.7 has merged first, this plan also raises
-`recipient-authenticationfailed` on a wrong code. Otherwise 1.7 does.
+A wrong code raises `recipient-authenticationfailed` (Plan 1.7).
 
 ## 12. Delivery
 
