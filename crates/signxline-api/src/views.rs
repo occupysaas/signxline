@@ -351,9 +351,10 @@ fn origins(given: Option<Vec<String>>, dev: bool) -> Result<Vec<String>, ApiErro
 
 /// The origin `text` is, written as a browser writes it; None if it is
 /// anything more or less. A URL may have a `;` or `,` in its host, which in a
-/// header would begin something else, so only letters, digits, `-` and `_` pass,
-/// in names between single dots. An IPv6 address and a dot at the end don't:
-/// `frame-ancestors` has no such host.
+/// header would begin something else, so only letters, digits and `-` pass, in
+/// names between single dots: the characters a host has in `frame-ancestors`. An
+/// IPv6 address has others. CSP Level 3 allows a dot at the end, but it is
+/// refused: to a browser that is another origin than the name without it.
 fn origin(text: &str, dev: bool) -> Option<String> {
     if text.len() > MAX_ORIGIN {
         return None;
@@ -364,7 +365,7 @@ fn origin(text: &str, dev: bool) -> Option<String> {
         None => (rest, None),
     };
     let label = |label: &str| {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
         label.bytes().all(plain) && label.bytes().any(|b| b != b'-')
     };
     let digits = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());

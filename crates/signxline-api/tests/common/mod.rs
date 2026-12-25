@@ -17,11 +17,13 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
@@ -107,11 +109,12 @@ pub struct Env {
 
 tokio::task_local! {
     /// The database of the environments a test makes, if it is PostgreSQL.
-    static POSTGRES: String;
+    pub static POSTGRES: String;
 }
 
 /// Runs `test` with its environments in one schema of its own in the database of
-/// `SIGNXLINE_TEST_PG_URL`. Skipped without the variable; `make test-pg` sets it.
+/// `SIGNXLINE_TEST_PG_URL`, which is dropped also when it panics. Skipped without
+/// the variable; `make test-pg` sets it.
 pub async fn on_postgres(test: impl Future<Output = ()>) {
     use sqlx::Connection;
     let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
@@ -124,9 +127,27 @@ pub async fn on_postgres(test: impl Future<Output = ()>) {
     sqlx::raw_sql(create).execute(&mut admin).await.unwrap();
     let sep = if base.contains('?') { '&' } else { '?' };
     let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
-    POSTGRES.scope(url, test).await;
-    let drop = sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"));
-    sqlx::raw_sql(drop).execute(&mut admin).await.unwrap();
+    let ended = unwound(POSTGRES.scope(url, test)).await;
+    // What a failed test left running may still hold a lock.
+    let drop = sqlx::AssertSqlSafe(format!(
+        "SET lock_timeout = '10s'; DROP SCHEMA {schema} CASCADE"
+    ));
+    let dropped = sqlx::raw_sql(drop).execute(&mut admin).await;
+    // The test's own panic comes first: it says what is wrong.
+    if let Err(panic) = ended {
+        resume_unwind(panic);
+    }
+    dropped.unwrap();
+}
+
+/// Runs `test` to its end, or to its panic, which is the error.
+async fn unwound(test: impl Future<Output = ()>) -> std::thread::Result<()> {
+    let mut test = Box::pin(test);
+    poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx)));
+        polled.map_or_else(|panic| Poll::Ready(Err(panic)), |poll| poll.map(Ok))
+    })
+    .await
 }
 
 /// Makes a test on each database of the functions named, which take no

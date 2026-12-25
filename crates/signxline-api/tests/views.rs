@@ -356,7 +356,7 @@ async fn return_url() {
 }
 
 /// Neither an origin nor the header made of it may be anything else.
-const NO_ORIGINS: [&str; 37] = [
+const NO_ORIGINS: [&str; 39] = [
     "https://a.test; script-src *",
     "https://a.test;script-src",
     "https://a.test,https://b.test",
@@ -368,8 +368,12 @@ const NO_ORIGINS: [&str; 37] = [
     "https://.",
     "https://a..test",
     "https://.a.test",
-    // `frame-ancestors` has no such name.
+    // CSP Level 3 allows this one. It is refused all the same: to a browser it is
+    // another origin than the name without the dot.
     "https://a.test.",
+    // `_` is no character of a host there.
+    "https://a_b.test",
+    "https://_a.test",
     "https://-",
     "https://a.-.test",
     "https://a.---",
@@ -621,4 +625,37 @@ on_both_databases! {
     frame_ancestors,
     plain_http_only_on_loopback_in_dev,
     authentication_is_in_the_audit,
+}
+
+/// A failed test says why, and leaves nothing in the database.
+#[tokio::test]
+async fn a_panic_drops_the_schema() {
+    use sqlx::{Connection, PgConnection, query_scalar};
+    let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
+        println!("skipped: SIGNXLINE_TEST_PG_URL unset");
+        return;
+    };
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let failing = tokio::spawn(common::on_postgres(async {
+        let _e = env().await;
+        let mut c = PgConnection::connect(&common::POSTGRES.get())
+            .await
+            .unwrap();
+        let schema: String = query_scalar("SELECT current_schema()::text")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        tell.send(schema).unwrap();
+        panic!("the test's own words");
+    }));
+    let schema = told.await.unwrap();
+    let panic = failing.await.unwrap_err().into_panic();
+    assert_eq!(panic.downcast_ref(), Some(&"the test's own words"));
+    let mut c = PgConnection::connect(&base).await.unwrap();
+    let left: i64 = query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = $1")
+        .bind(schema)
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

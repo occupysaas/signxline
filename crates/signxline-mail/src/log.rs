@@ -13,6 +13,9 @@ use uuid::Uuid;
 use crate::message::message_id;
 use crate::{EmailConfig, MailError, Mailer, Message};
 
+/// In place of a panic's own text.
+const PANICKED: &str = "the writing task panicked";
+
 /// The files hold working links, so only their owner may read them: the folder
 /// is made with mode 0700 and each file with 0600. A folder that is there
 /// already and that others can open is refused, not changed: it may be in use
@@ -41,12 +44,16 @@ impl Mailer for LogMailer {
     async fn send(&self, message: &Message) -> Result<(), MailError> {
         let mail = message.to_email(&self.from)?.formatted();
         let dir = self.dir.clone();
-        let written = tokio::task::spawn_blocking(move || write(&dir, &mail)).await;
-        written
-            .map_err(io::Error::other)
-            .flatten()
-            .map_err(|e| MailError::Retry(format!("can't write the mail to email.dir: {e}")))
+        run(move || write(&dir, &mail)).await
     }
+}
+
+/// Runs `write` where it may block.
+async fn run(write: impl FnOnce() -> io::Result<()> + Send + 'static) -> Result<(), MailError> {
+    tokio::task::spawn_blocking(write)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::other(PANICKED)))
+        .map_err(|e| MailError::Retry(format!("can't write the mail to email.dir: {e}")))
 }
 
 /// Makes the folder if it isn't there, and refuses one that others can open.
@@ -98,6 +105,18 @@ fn write_as(dir: &Path, name: &str, mail: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of a panic can quote the mail.
+    #[tokio::test]
+    async fn a_panic_is_not_quoted() {
+        let link = "https://sign.example.com/s/Marigold".to_owned();
+        let error = run(move || panic!("can't write {link}")).await.unwrap_err();
+        assert!(matches!(error, MailError::Retry(_)));
+        assert_eq!(
+            error.to_string(),
+            MailError::Retry(format!("can't write the mail to email.dir: {PANICKED}")).to_string()
+        );
+    }
 
     #[test]
     fn a_failed_write_leaves_no_file() {

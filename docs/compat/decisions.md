@@ -1033,10 +1033,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     470 characters is refused, not cut.
   - **`frameAncestors`:** at most 20 origins of at most 300 characters, by the
     same rule for the scheme. Refused are wildcards, IPv6 addresses, names
-    with other characters than letters, digits, `.`, `-` and `_`, and names with
-    an empty part, as `a..test` or one that ends with a dot, or a part of `-`
-    alone. An international name is given in its `xn--` form. Without any
-    origin, no page may frame the view.
+    with other characters than letters, digits, `.` and `-` (`_` is no
+    character of a host in a CSP), and names with an empty part, as `a..test`
+    or one that ends with a dot, or a part of `-` alone. An international name
+    is given in its `xn--` form. Without any origin, no page may frame the view.
   - **`authenticationMethod`** is required: any text that is not blank. It and
     the optional `authenticationInstant`, `assertionId` and `securityDomain` are
     at most 255 characters without control characters, and are kept in the audit
