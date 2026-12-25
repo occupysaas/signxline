@@ -174,8 +174,9 @@ function onFocus(event: FocusEvent, field: Field) {
   current.value = field.id;
   const target = event.currentTarget as HTMLElement;
   // Moving a button between pointer down and up can cancel its click.
-  if (target.matches(":active")) return;
-  target.scrollIntoView({ block: "center" });
+  const center = () => target.scrollIntoView({ block: "center" });
+  if (target.matches(":active")) target.addEventListener("pointerup", center, { once: true });
+  else center();
 }
 
 const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
@@ -271,7 +272,9 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
             class="picture" :style="{ height: page.height + 'px' }"></div>
           <label v-for="({ field, place, style }, index) in page.targets" :key="index"
             class="target" :style="style" :data-field="field.id" @focusin="onFocus($event, field)">
-            <FieldControl placement="page" :field="field" :place="place" :document-name="page.name"
+            <FieldControl placement="page" :focused="editing === field.id"
+              :mark-width="parseFloat(style.width)" :mark-height="parseFloat(style.height)"
+              :field="field" :place="place" :document-name="page.name"
               :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
               :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
               @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="adopt" />
@@ -301,16 +304,18 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 .target {
   position: absolute;
   isolation: isolate;
+  --expanded: min(var(--column), max(100%, 15rem));
   margin: 0;
   font-weight: inherit;
 }
+.target :deep(span) { display: block; height: 100%; }
 .target::before {
   content: "";
   position: absolute;
   inset: calc(-1 * var(--above)) calc(-1 * var(--after)) calc(-1 * var(--below)) calc(-1 * var(--before));
   z-index: -1;
 }
-.target :deep(:is(input, textarea, span, button, output, select)) {
+.target :deep(:is(input, textarea, button, output, select)) {
   width: 100%;
   min-width: 0;
   min-height: 0;
@@ -319,7 +324,16 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
   padding: 0;
   margin: 0;
   overflow: auto;
-  font-size: min(1rem, var(--mark));
+  font-size: min(1rem, calc(0.7 * var(--mark)));
+  line-height: 1;
+  border: none;
+  outline: 1px solid var(--border);
+}
+.target :deep([aria-invalid=true]:not([type=radio])) {
+  outline: 2px solid var(--danger);
+}
+.target :deep(input[type=radio][aria-invalid=true]::before) {
+  border-color: var(--danger);
 }
 .target :deep(input:is([type=checkbox], [type=radio])) {
   width: 100%;
@@ -328,6 +342,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
   appearance: none;
   position: relative;
   border: none;
+  outline: revert;
   background: transparent;
   cursor: pointer;
 }
@@ -348,11 +363,30 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 .target :deep(input:checked::before) {
   background: var(--accent);
 }
+.target :deep(.more) {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  background: var(--accent);
+  color: var(--background);
+  font-size: min(1rem, var(--mark));
+  line-height: 1;
+  pointer-events: none;
+}
+.target:focus-within :deep(.more) {
+  display: none;
+}
+.target :deep(.full) {
+  position: relative;
+  width: var(--expanded);
+  left: min(0px, var(--room) - var(--expanded));
+  padding: 0.5rem;
+  outline: 1px solid var(--accent);
+}
 .target:focus-within {
   z-index: 2;
 }
 .target :deep(:is(input:not([type=checkbox], [type=radio]), textarea, select, output, button):focus) {
-  --expanded: min(var(--column), max(100%, 15rem));
   position: relative;
   width: var(--expanded);
   left: min(0px, var(--room) - var(--expanded));
@@ -362,7 +396,6 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 }
 .target :deep(output:focus) {
   height: auto;
-  white-space: pre-wrap;
 }
 section :deep(button) {
   scroll-margin-bottom: 30vh;

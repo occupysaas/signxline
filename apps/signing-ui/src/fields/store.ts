@@ -13,6 +13,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
   const required = fields.filter(f => f.required && !fixed(f));
   const values = reactive<Record<string, Value | null>>({});
   const status = reactive<Record<string, Status>>({});
+  const failed = reactive(new Set<string>());
   const byId = new Map(fields.map(f => [f.id, f]));
   const seq: Record<string, number> = {};
   const running = new Map<string, Promise<void>>();
@@ -51,6 +52,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
     if (!field || fixed(field) || disposed || waiting.value) return;
     cancel(id);
     warning.value = "";
+    failed.delete(id);
     values[id] = value;
     status[id] = !incomplete && valid(field, value) ? "unsaved" : "invalid";
     draft.set(id, { value, incomplete, seq: seq[id], label: label(field), revision: content.revision });
@@ -76,6 +78,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
         if (!saved || disposed) return;
         delays.delete(id);
         if (draft.get(id) === change) {
+          failed.delete(id);
           savedDraft();
           confirmed.value = true;
           status[id] = "saved";
@@ -94,6 +97,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
           status[id] = "invalid";
         } else {
           status[id] = "unsaved";
+          failed.add(id);
           retry(id);
         }
         return;
@@ -148,7 +152,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
   }
 
   return reactive({
-    fields, values, status, set, save, next, flush, proceed, warning, waiting, confirmed,
+    fields, values, status, failed, set, save, next, flush, proceed, warning, waiting, confirmed,
     total: required.length,
     done: computed(() => required.filter(f => !missing(f)).length),
   });

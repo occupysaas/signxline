@@ -14,7 +14,7 @@ const progress = computed(() => {
 const message = computed(() => {
   const { fields, status, waiting } = props.fields;
   for (const state of ["invalid", "unsaved"] as const) {
-    const names = fields.filter(f => status[f.id] === state && (state !== "unsaved" || f.id !== props.editing))
+    const names = fields.filter(f => status[f.id] === state && (state !== "unsaved" || f.id !== props.editing || props.fields.failed.has(f.id)))
       .map(f => {
         const value = props.fields.values[f.id];
         return state === "invalid" && typeof value === "string" && ["date", "radioGroup", "list"].includes(f.kind)

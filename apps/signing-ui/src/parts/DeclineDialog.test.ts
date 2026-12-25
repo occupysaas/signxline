@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { SESSION, at, fill, held, openApp, opened, press, refused, type Answer } from "../test/server.ts";
+import { SESSION, pages, at, fill, held, openApp, opened, press, refused, type Answer } from "../test/server.ts";
 
 async function open(...answers: Answer[]) {
   const app = await openApp("/s/t", opened(at("overview")), ...answers);
@@ -75,4 +75,17 @@ test("the dialog stays open until the answer is there", async () => {
   expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(t("error.offline"));
   await press(dialog, t("back"));
   expect(place.querySelector("dialog")).toBeNull();
+});
+
+test.each([false, true])("declining discards edits without a lost list, redirect %s", async back => {
+  const redirect = "https://back.example/declined";
+  const { place, replace } = await openApp("/s/t", opened(at("fields")), { body: pages() },
+    { body: back ? { redirect } : at("declined") });
+  await fill(place.querySelector("input")!, "draft");
+  await press(place, t("decline"));
+  await fill(place.querySelector("dialog textarea")!, "No");
+  await press(place, t("decline.send"));
+  if (back) expect(replace).toHaveBeenCalledWith(redirect);
+  else expect(place.textContent).toContain(t("declined.title"));
+  expect(place.textContent).not.toContain(t("pages.lost"));
 });

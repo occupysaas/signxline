@@ -117,3 +117,34 @@ test("keyboard focus scrolls the field clear of the bar", async () => {
   place.querySelector("input")!.focus();
   expect(scroll).toHaveBeenCalledWith({ block: "center" });
 });
+
+test.each([320, 390, 1280])("multiline values signal more and show every line on focus at %i", async width => {
+  vi.stubGlobal("innerWidth", width);
+  const body = pages();
+  const value = "first\nsecond\nthird";
+  Object.values(body.values)[0].value = value;
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  expect(place.querySelector(".target .more")?.textContent).toBe("…");
+  place.querySelector("textarea")!.focus();
+  await settle();
+  expect(place.querySelector(".target .full")?.textContent).toBe(value);
+});
+
+test("pointer focus scrolls only after release", async () => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const target = place.querySelector<HTMLElement>(".target")!;
+  const scroll = vi.spyOn(target, "scrollIntoView");
+  vi.spyOn(target, "matches").mockImplementation(selector => selector === ":active");
+  const input = place.querySelector("input")!;
+  input.focus();
+  expect(scroll).not.toHaveBeenCalled();
+  input.dispatchEvent(new Event("pointerup", { bubbles: true }));
+  await settle();
+  expect(scroll).toHaveBeenCalledWith({ block: "center" });
+});
+
+test("the visible radio mark carries the invalid colour", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync("src/screens/PageView.vue", "utf8");
+  expect(source.match(/input\[type=radio\]\[aria-invalid=true\]::before\)\s*\{[^}]+/u)?.[0]).toContain("var(--danger)");
+});

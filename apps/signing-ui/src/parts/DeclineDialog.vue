@@ -37,7 +37,10 @@ async function send() {
     field.value?.focus();
     return;
   }
-  await run(() => decline(given)).catch((e) => (error.value = problemText(e)));
+  await run(async () => {
+    const result = await decline(given);
+    return result.redirect && !result.step ? { ...result, step: "declined" as const } : result;
+  }).catch((e) => (error.value = problemText(e)));
 }
 </script>
 

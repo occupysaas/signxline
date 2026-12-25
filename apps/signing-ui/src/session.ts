@@ -43,6 +43,7 @@ export function useSession() {
 
 function show(next: State) {
   if (next.step !== state.value.step || next.redirect) generation++;
+  if (next.step === "declined") draft.clear();
   if (next.step === "over" && draft.size) {
     if (link && !replaced) {
       replaced = reopening = true;

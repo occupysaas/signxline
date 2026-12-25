@@ -134,3 +134,70 @@ test.each([false, true])("partial date never saves as empty, simple %s", async s
   expect(date.getAttribute("aria-invalid")).toBe("true");
   expect(place.textContent).toMatch(/enter.*again/i);
 });
+
+test.each([false, true])("blur catches partial entry without input, simple %s", async simple => {
+  const body = pages([{ ...field("Day", "date"), required: false }]);
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body });
+  if (simple) {
+    await press(place, "Simple mode");
+    await vi.dynamicImportSettled();
+  }
+  const date = place.querySelector("input")!;
+  Object.defineProperty(date, "validity", { value: { badInput: true } });
+  date.dispatchEvent(new Event("blur"));
+  await settle();
+  expect(date.getAttribute("aria-invalid")).toBe("true");
+  expect(place.querySelector(".bar")?.textContent).toContain("Next");
+  expect(calls).toHaveLength(2);
+});
+
+test.each([false, true])("blur saves the last cleared date part, simple %s", async simple => {
+  const body = pages([{ ...field("Day", "date"), required: false }]);
+  body.values.Day.value = "01/05/2027";
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body }, { status: 204 });
+  if (simple) {
+    await press(place, "Simple mode");
+    await vi.dynamicImportSettled();
+  }
+  const date = place.querySelector("input")!;
+  expect(date.value).toBe("2027-01-05");
+  const validity = { badInput: true };
+  Object.defineProperty(date, "validity", { value: validity });
+  await fill(date, "");
+  validity.badInput = false;
+  date.dispatchEvent(new Event("blur"));
+  await settle();
+  expect(calls[2]?.body).toMatchObject({ value: null });
+  expect(place.querySelector(".bar")?.textContent).toContain("Finish");
+});
+
+test.each([false, true])("failed checkbox save is visible while focused, simple %s", async simple => {
+  vi.useFakeTimers();
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([field("Agree", "checkbox")]) }, "offline");
+  if (simple) {
+    await press(place, "Simple mode");
+    await vi.dynamicImportSettled();
+  }
+  const box = place.querySelector("input")!;
+  box.focus();
+  await settle();
+  box.click();
+  await settle();
+  expect(document.activeElement).toBe(box);
+  expect(place.querySelector(".bar")?.textContent).toContain("Changes not saved for Agree");
+});
+
+test("a small locked list shows its full label once in each view", async () => {
+  vi.stubGlobal("innerWidth", 320);
+  const text = "Paying yearly in advance";
+  const body = pages([{ ...field("Plan", "list"), locked: true, options: [{ text, value: "year" }] }]);
+  body.values.Plan.value = "year";
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  expect(place.querySelector(".target .more")).toBeTruthy();
+  place.querySelector("output")!.focus();
+  await settle();
+  expect(place.querySelector(".target")?.textContent?.split(text)).toHaveLength(2);
+  await press(place, "Simple mode");
+  await vi.dynamicImportSettled();
+  expect(place.querySelector(".card")?.textContent?.split(text)).toHaveLength(2);
+});

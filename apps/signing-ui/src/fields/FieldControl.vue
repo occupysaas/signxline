@@ -9,6 +9,9 @@ const props = defineProps<{
   modelValue: Value | null;
   placement: "page" | "card";
   place?: Place;
+  focused?: boolean;
+  markWidth?: number;
+  markHeight?: number;
   documentName?: string;
   optionDocument?: (id: number) => string | undefined;
   readonly?: boolean;
@@ -31,6 +34,17 @@ const name = computed(() => fieldName(props.place ?? props.field.places[0]));
 const multiline = typeof props.modelValue === "string" && /[\r\n]/.test(props.modelValue);
 const options = computed(() => choices(props.field));
 const selection = computed(() => options.value.findIndex(option => option.value === props.modelValue));
+const asOutput = computed(() => kind.value === "note" || kind.value === "dateSigned" ||
+  (locked.value && (kind.value === "list" || !valid(props.field, props.modelValue))));
+const display = computed(() => options.value[selection.value]?.text ?? props.modelValue);
+const preview = computed(() => {
+  const text = display.value;
+  if (typeof text !== "string" || !text || (kind.value === "radioGroup" && !asOutput.value)) return false;
+  // Allow a full em per character and room for native picker buttons.
+  const picker = kind.value === "list" || kind.value === "date";
+  return multiline || (props.markHeight ?? 48) < 20 ||
+    [...text].length * 18 + (picker ? 48 : 0) > (props.markWidth ?? 240);
+});
 const attributes = computed(() => ({
   "aria-label": name.value,
   "aria-invalid": props.invalid || undefined,
@@ -53,6 +67,19 @@ function choose(value: Value | null) {
   emit("save");
 }
 
+function blur(event: FocusEvent) {
+  if (type.value === "date" && !locked.value) {
+    // Browsers can leave the value empty through several edits without firing input.
+    const date = event.target as HTMLInputElement;
+    if (date.validity.badInput) {
+      emit("incomplete");
+      return;
+    }
+    if (!date.value && props.modelValue === null && props.invalid) update(null);
+  }
+  emit("save");
+}
+
 function input(event: Event) {
   const { value, validity } = event.target as HTMLInputElement;
   if (type.value === "date" && validity.badInput) {
@@ -64,9 +91,8 @@ function input(event: Event) {
 </script>
 
 <template>
-  <output v-if="kind === 'note' || kind === 'dateSigned' ||
-    (locked && !valid(field, modelValue))" :aria-label="name" tabindex="0" dir="auto">{{
-    modelValue || (kind === 'dateSigned' ? t("pages.date") : "")
+  <output v-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
+    display || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
     :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name + t(modelValue ? 'ink.signed' : 'ink.empty')" :disabled="locked" @click="emit('adopt', field)">
@@ -91,13 +117,30 @@ function input(event: Event) {
     <option v-for="(option, index) in options" :key="index" :value="String(index)">{{ option.text }}</option>
   </select>
   <textarea v-else-if="multiline && type !== 'date'" v-bind="attributes" :readonly="locked"
-    :value="String(modelValue ?? '')" @input="input" @blur="emit('save')" />
+    :value="String(modelValue ?? '')" @input="input" @blur="blur" />
   <input v-else v-bind="attributes" :type="type" :inputmode="mode" :autocomplete="auto[kind] ?? 'off'"
     :readonly="locked" :value="type === 'date' ? toISO(String(modelValue ?? '')) : modelValue ?? ''"
-    @input="input" @blur="emit('save')" />
+    @input="input" @blur="blur" />
+  <template v-if="preview">
+    <b v-if="placement === 'page'" class="more" aria-hidden="true">…</b>
+    <bdi v-if="!asOutput && (placement === 'card' || focused)" class="full" aria-hidden="true">{{ display }}</bdi>
+  </template>
 </template>
 
 <style scoped>
+.full {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--background);
+}
+output {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+input[type=radio][aria-invalid=true] {
+  outline: 2px solid var(--danger);
+}
 output, select {
   display: block;
   background: var(--background);
