@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 
-import { ID, SESSION, at, fresh, opened, refused, serve, visit, type Answer } from "./test/server.ts";
+import { ID, SESSION, at, fresh, held, opened, refused, serve, visit, type Answer } from "./test/server.ts";
 
 const TOKEN = "a-secret-token";
 const BACK = "https://app.example/back?event=";
@@ -156,13 +156,12 @@ test("what the screen can explain is left to it", async () => {
 });
 
 test("a second tap sends nothing", async () => {
-  let answer = (_: Answer) => {};
-  const slow = new Promise<Answer>((resolve) => (answer = resolve));
-  const { api, busy, calls, run, state } = await begin(`/signing/s/${ID}`, { body: at("overview") }, slow);
+  const slow = held();
+  const { api, busy, calls, run, state } = await begin(`/signing/s/${ID}`, { body: at("overview") }, slow.answer);
   const first = run(api.goOn);
   expect(busy.value).toBe(true);
   await run(api.goOn);
-  answer({ body: at("fields") });
+  await slow.give({ body: at("fields") });
   await first;
   expect(calls).toHaveLength(2);
   expect(state.value.step).toBe("fields");
@@ -176,4 +175,34 @@ test("finishing later goes back, or says how to come back", async () => {
   const link = await begin(`/signing/s/${ID}`, { body: at("overview") }, { body: at("overview") });
   await link.leave();
   expect(link.state.value.step).toBe("later");
+});
+
+test("an answer that comes after the idle time isn't shown unasked", async () => {
+  vi.useFakeTimers();
+  const slow = held();
+  const { api, calls, run, state } = await begin(
+    `/signing/s/${ID}`,
+    { body: at("overview") },
+    slow.answer,
+    refused(401, "session_over"),
+  );
+  const asked = run(api.goOn);
+  // The device slept.
+  vi.setSystemTime(Date.now() + 20 * 60_000);
+  await slow.give({ body: at("fields") });
+  await asked;
+  expect(calls).toHaveLength(3);
+  expect(state.value.step).toBe("over");
+});
+
+test("a late answer that ends the signing needs no other", async () => {
+  vi.useFakeTimers();
+  const slow = held();
+  const { api, calls, run, state } = await begin(`/signing/s/${ID}`, { body: at("overview") }, slow.answer);
+  const asked = run(() => api.decline("No"));
+  vi.setSystemTime(Date.now() + 20 * 60_000);
+  await slow.give({ body: at("declined") });
+  await asked;
+  expect(calls).toHaveLength(2);
+  expect(state.value.step).toBe("declined");
 });

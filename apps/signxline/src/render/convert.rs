@@ -276,7 +276,30 @@ pub fn run_call(doc: &mut Document, call: &Call) -> Result<Reply, PdfFailure> {
             let mut pages = Vec::new();
             for page in doc.text().map_err(failed)? {
                 let mut text = String::new();
+                // Compare advances along the reading axis and centres across it.
+                let vertical = matches!(doc.pages()[page.page as usize - 1].rotation, 90 | 270);
+                let mut previous: Option<(f64, f64, f64, f64)> = None;
                 for glyph in page.glyphs {
+                    let b = glyph.bounds;
+                    let (x, y, w, h) = if vertical {
+                        (b.y, b.x, b.height, b.width)
+                    } else {
+                        (b.x, b.y, b.width, b.height)
+                    };
+                    if let Some((px, py, pw, ph)) = previous {
+                        let scale = ph.max(h).max(1.);
+                        let gap = (x - px - pw).max(px - x - w);
+                        let newline = (y + h / 2. - py - ph / 2.).abs() > scale * 0.65;
+                        if newline
+                            || (gap > scale * 0.2
+                                && !text.ends_with(char::is_whitespace)
+                                && !glyph.text.starts_with(char::is_whitespace))
+                        {
+                            remaining = remaining.checked_sub(1).ok_or(PdfFailure::TooComplex)?;
+                            text.push(if newline { '\n' } else { ' ' });
+                        }
+                    }
+                    previous = Some((x, y, w, h));
                     remaining = remaining
                         .checked_sub(glyph.text.len())
                         .ok_or(PdfFailure::TooComplex)?;

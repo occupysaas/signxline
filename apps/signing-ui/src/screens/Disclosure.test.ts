@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { SESSION, at, openApp, opened, press, refused } from "../test/server.ts";
+import { SESSION, at, fill, held, openApp, opened, press, refused } from "../test/server.ts";
 
 const text = { language: "de-AT", company: "Example Homes", text: "Erstens.\n\nZweitens.", hash: "h1" };
 const shown = (place: HTMLElement) => place.querySelector("[lang]");
@@ -57,4 +57,34 @@ test("accepting that fails keeps the text", async () => {
   await press(place, t("disclosure.accept"));
   expect(alert(place)).toBe(t("error.fault"));
   expect(shown(place)?.textContent).toBe(text.text);
+});
+
+test("a changed text is told also when it comes at the second try", async () => {
+  const { place } = await openApp(
+    "/s/t",
+    opened(at("disclosure")),
+    ...[{ body: text }, refused(409, "conflict"), "offline" as const, { body: { ...text, hash: "h2" } }],
+  );
+  await press(place, t("disclosure.accept"));
+  await press(place, t("retry"));
+  expect(alert(place)).toBe(t("disclosure.changed"));
+});
+
+test("one can decline or leave while the text is loading", async () => {
+  const slow = held();
+  const { place, calls } = await openApp("/s/t", opened(at("disclosure")), slow.answer, "offline", { body: at("declined") });
+  await press(place, t("later"));
+  expect(calls[2].path).toBe(`${SESSION}/later`);
+  await press(place, t("decline"));
+  await fill(place.querySelector("textarea")!, "No");
+  await press(place, t("decline.send"));
+  expect(place.querySelector("h1")?.textContent).toBe(t("declined.title"));
+  // The text's own answer comes too late to matter.
+  await slow.give(refused(401, "session_over"));
+  expect(place.querySelector("h1")?.textContent).toBe(t("declined.title"));
+});
+
+test("a text that was accepted elsewhere leads to the next step", async () => {
+  const { place } = await openApp("/s/t", opened(at("disclosure")), refused(409, "wrong_step"), { body: at("overview") });
+  expect(place.querySelector("h1")?.textContent).toBe(t("overview.title"));
 });

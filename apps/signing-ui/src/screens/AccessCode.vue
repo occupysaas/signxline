@@ -20,14 +20,18 @@ const untilTime = computed(() => {
 });
 
 async function send() {
+  if (busy.value) {
+    return;
+  }
   wrong.value = error.value = "";
-  if (code.value.trim() === "") {
+  const sent = code.value;
+  if (sent.trim() === "") {
     wrong.value = t("code.empty");
   } else {
     // As it was typed: a space can be a part of it.
-    await run(() => sendCode(code.value)).catch((e) => {
+    await run(() => sendCode(sent)).catch((e) => {
       if (e instanceof ApiError && e.code === "wrong_code") {
-        wrong.value = t(code.value === code.value.trim() ? "code.wrong" : "code.wrong_space");
+        wrong.value = t(sent === sent.trim() ? "code.wrong" : "code.wrong_space");
       } else {
         error.value = problemText(e);
       }
@@ -39,6 +43,9 @@ async function send() {
 }
 
 async function look() {
+  if (busy.value) {
+    return;
+  }
   error.value = "";
   await run(getState).then(
     () => {
@@ -75,6 +82,7 @@ async function look() {
       autocapitalize="none"
       autocorrect="off"
       spellcheck="false"
+      :readonly="busy"
       :aria-invalid="wrong ? true : undefined"
       :aria-describedby="wrong ? 'code-wrong code-hint' : 'code-hint'"
     />

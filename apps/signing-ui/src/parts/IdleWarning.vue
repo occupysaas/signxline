@@ -16,7 +16,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 const idle = computed(() => (state.value.idleSeconds ?? 0) * 1000);
 /** A very short session has no two minutes to spare. */
-const notice = computed(() => Math.min(2 * MINUTE, idle.value / 2));
+const notice = computed(() => (idle.value > 2 * MINUTE ? 2 * MINUTE : idle.value / 2));
 const warns = computed(() => left.value <= notice.value);
 const timeLeft = computed(() => t(left.value > MINUTE ? "idle.two" : "idle.one"));
 
@@ -26,7 +26,7 @@ async function look() {
   if (!idle.value) {
     return;
   }
-  const now = answered.value + idle.value - Date.now();
+  const now = answered.value.sent + idle.value - Date.now();
   if (now <= 0) {
     if (busy.value) {
       // That call's answer decides.

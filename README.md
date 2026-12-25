@@ -11,10 +11,26 @@ only the OAuth base path, the REST base path and its credentials. No code
 changes and no SDK forks are needed. signxline is not affiliated with,
 endorsed by, or derived from DocuSign, Inc.
 
+## A look at signing
+
+**Signing works on `main`.** These pictures show the real server with a
+made-up contract.
+
+![A contract on the signing page, on a computer and on a phone. A box is ticked, a phone number and the date are filled in, and it is signed "Jordan Rivera".](docs/images/signing.png)
+
+Signers fill in and sign on a computer or a phone. What they have entered is
+saved, so they can go on somewhere else.
+
+<img src="docs/images/adopt-signature.png" width="600" alt="The dialog for a signature, with the choices Draw, Type and Upload. The name Jordan Rivera is typed and shown in a script font.">
+
+A signature can be drawn, typed or uploaded.
+
 ## Status
 
-Early development. Sub-project 1 (the core API server) is being built plan
-by plan:
+Early development. The first preview,
+[v0.1.0-rc.1](https://github.com/occupysaas/signxline/releases/tag/v0.1.0-rc.1),
+can create and send envelopes through the API. To sign one, build from
+`main`. The preview has no signing page.
 
 - Plan 1.0 (spikes) is complete; see `spikes/` and the
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
@@ -37,7 +53,7 @@ by plan:
   it and its contents, and move it to the recycle bin and back
   ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). In that check the C#
   envelope calls use a token from the authorization code grant, not the SDK's
-  own. Nobody can sign yet: there is no signing page and no email.
+  own.
   [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
   account or for one envelope; their JSON messages are signed, kept in order
@@ -48,6 +64,12 @@ by plan:
   take the 18 tab types, anchors and `transformPdfFields`; pages, page
   images and form data can be read. Every PDF is opened in a separate worker
   process with its own limits (see "Operations notes").
+- Plan 1.5 (signing) is built. Recipients open the
+  [signing page](apps/signing-ui/README.md) from an email or inside an app.
+  After the last recipient finishes, the envelope stays `delivered`.
+- Plan 1.6 (the sealed PDF) is being built. Its parts are in: drawing the
+  values, merging documents, the seal with its keys, and the certificate of
+  completion. Nothing uses them yet, so no envelope is sealed or completed.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -182,7 +204,10 @@ it.
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
   OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
   `https://` and the first REST host. One name may be in both lists.
-- **Signing.** Every role of `serve` needs `signing.url`, the scheme, host and
+- **Signing.** Give signing a host of its own, such as
+  `https://sign.example.org`, separate from the API. Route that host to
+  the server and keep signing links out of proxy logs. Every role of
+  `serve` needs `signing.url`, the scheme, host and
   port that recipients reach the signing pages at. It must be `https`, except on
   a loopback address in `dev` mode. The signing pages answer only on its host.
   `link_days` (120) says how long the link in a mail works and
@@ -295,11 +320,11 @@ it.
   `tls` is `starttls` (the default, port 587) or `implicit` (port 465), and the
   server's certificate must be valid for `host` and trusted by the system. A
   server that doesn't offer TLS gets no mail. `tls: none` is for a server on
-  `127.0.0.1` or `::1` only. `driver: log` sends nothing and writes each mail to
+  a loopback IP address only. `driver: log` sends nothing and writes each mail to
   an `.eml` file in `dir` (`./data/mail`), a folder that nobody else may be able
   to open. It is the default in `dev` mode; in `prod` mode `serve` refuses to
-  start until a driver is chosen. **A link in a mail is a key to its envelope:**
-  treat those files and the mail server's archive accordingly.
+  start until a driver is chosen. **A link in a mail is a key to its envelope.**
+  Keep the files and mail archives private. Do not forward invitations.
 - **Fonts.** What signers enter will be drawn with bundled fonts for Latin,
   Greek, Cyrillic and Hebrew. `completion.font_dir` names a folder with fonts
   for other scripts (`.ttf`, `.otf`, `.ttc` or `.otc`, not in folders below it),
@@ -326,7 +351,8 @@ it.
 - **Signing keys.** `signxline keys rotate token` makes a new
   access-token signing key and retires the old one, which still verifies
   tokens for 8 hours.
-- **Seal keys.** A finished file is sealed with a key of its account. At
+- **Seal keys.** For Plan 1.6; no file is sealed yet. A finished file is
+  sealed with a key of its account. At
   first use signxline makes an authority of its own for this, and a
   certificate per account. It replaces both in good time: a certificate a
   year before its end, the authority when it has less than 5 years left.

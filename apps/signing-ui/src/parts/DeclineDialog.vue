@@ -17,7 +17,17 @@ const wrong = ref("");
 const error = ref("");
 const field = ref<HTMLTextAreaElement>();
 
+// While the call runs, its answer has to be seen.
+function close() {
+  if (!busy.value) {
+    emit("close");
+  }
+}
+
 async function send() {
+  if (busy.value) {
+    return;
+  }
   wrong.value = error.value = "";
   const given = reason.value.trim();
   // Characters as the server counts them, not UTF-16 units.
@@ -27,12 +37,15 @@ async function send() {
     field.value?.focus();
     return;
   }
-  await run(() => decline(given)).catch((e) => (error.value = problemText(e)));
+  await run(async () => {
+    const result = await decline(given);
+    return result.redirect && !result.step ? { ...result, step: "declined" as const } : result;
+  }).catch((e) => (error.value = problemText(e)));
 }
 </script>
 
 <template>
-  <Modal :title="t('decline.title')" @close="emit('close')">
+  <Modal :title="t('decline.title')" @close="close">
     <form novalidate @submit.prevent="send">
       <p>{{ t("decline.text") }}</p>
       <label for="reason">{{ t("decline.label") }}</label>
@@ -43,6 +56,7 @@ async function send() {
         v-model="reason"
         rows="4"
         dir="auto"
+        :readonly="busy"
         :aria-invalid="wrong ? true : undefined"
         :aria-describedby="wrong ? 'reason-wrong reason-hint' : 'reason-hint'"
       ></textarea>
@@ -50,7 +64,7 @@ async function send() {
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <div class="buttons">
         <button type="submit" class="main danger" :aria-disabled="busy">{{ t("decline.send") }}</button>
-        <button type="button" class="second" @click="emit('close')">{{ t("back") }}</button>
+        <button type="button" class="second" :aria-disabled="busy" @click="close">{{ t("back") }}</button>
       </div>
     </form>
   </Modal>

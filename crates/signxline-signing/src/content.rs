@@ -44,7 +44,15 @@ fn shown(s: &Signer) -> Result<Value, Error> {
         .as_ref()
         .filter(|_| s.step == Step::Disclosure)
         .ok_or(Error::WrongStep)?;
-    let text = d.esign_agreement.as_deref().unwrap_or_default();
+    let text = d
+        .esign_agreement
+        .as_deref()
+        .or(d.esign_text.as_deref())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            tracing::error!("required signing disclosure is blank");
+            Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
+        })?;
     Ok(
         json!({"language":d.language_code,"company":d.company_name.as_ref().unwrap_or(&s.writer.account().name),"text":text,"hash":hex(random::hash(text))}),
     )
@@ -122,7 +130,7 @@ pub(crate) async fn go(
     if s.step == Step::Overview {
         let ip = peer.map(|p| p.ip().to_string());
         let target = Target::new(&state.api, &s.writer, s.fresh.envelope.id, ip.clone());
-        write_envelope(
+        let result = write_envelope(
             &target,
             Retry::Never {
                 version: s.fresh.envelope.version,
@@ -141,7 +149,6 @@ pub(crate) async fn go(
                     .map_err(|_| ApiError::EnvelopeInvalidStatus)?;
                 let mut change = Change::new(next, ());
                 let session = if recipient.kind == RecipientKind::CertifiedDelivery {
-                    change.finalize_if_ready(target.now)?;
                     SessionChange::ReadOnly
                 } else {
                     SessionChange::Keep
@@ -154,7 +161,10 @@ pub(crate) async fn go(
                 Ok(change)
             },
         )
-        .await?;
+        .await;
+        if !matches!(result, Err(signxline_api::write::WriteError::Lost)) {
+            result?;
+        }
     } else if s.step != Step::Fields
         && !(s.step == Step::ReadOnly && s.recipient.kind == RecipientKind::CertifiedDelivery)
     {
@@ -196,7 +206,10 @@ pub(crate) async fn pages(
         .map_err(failed)?;
     let text = pages::document_text(&state.api, writer.account(), f.envelope.id, id, pages.len())
         .await
-        .map_err(failed)?;
+        .unwrap_or_else(|_| {
+            tracing::warn!(document = id, "no text for the pages of a document");
+            vec![String::new(); pages.len()]
+        });
     Ok((pages, text))
 }
 fn readable(s: &Signer) -> Result<(), Error> {
@@ -262,19 +275,38 @@ pub(crate) async fn content(
         let list = sizes
             .iter()
             .zip(texts)
-            .map(|(p, t)| json!({"width":p.width,"height":p.height,"hasText":!t.trim().is_empty()}))
+            .map(|(p, t)| json!({"width":p.width,"height":p.height,"hasText":t.chars().any(|c| !c.is_whitespace() && c != char::REPLACEMENT_CHARACTER)}))
             .collect::<Vec<_>>();
         documents.push(json!({"id":d.document_id,"name":d.name,"pages":list}));
-        hashes.push((d.document_id, d.sha256));
+        hashes.push((
+            d.document_id,
+            *s.fresh
+                .working_hashes
+                .get(&d.document_id)
+                .unwrap_or(&d.sha256),
+        ));
     }
+    let signed = s.recipient.signed_hash.is_some();
+    let date = (!signed).then(|| state.api.oauth.clock.now().date());
+    let placed = project(&s.fresh, &s.recipient, date, &hashes);
     let mut adopted = json!({});
-    for a in s.fresh.adopted.iter().rev() {
-        adopted[if a.initials { "initials" } else { "signature" }] = json!(a.id);
+    if signed {
+        for p in &placed {
+            if let Some(Answer::Adopted(id)) = &p.field.initial {
+                adopted[if p.field.kind == Kind::InitialHere {
+                    "initials"
+                } else {
+                    "signature"
+                }] = json!(id);
+            }
+        }
+    } else {
+        for a in s.fresh.adopted.iter().rev() {
+            adopted[if a.initials { "initials" } else { "signature" }] = json!(a.id);
+        }
     }
-    let now = state.api.oauth.clock.now();
-    let placed = project(&s.fresh, &s.recipient, now.date(), &hashes);
     let revision = hex(signxline_core::fields::content_revision(&hashes, &placed));
-    let (fields, values) = wire(&s.fresh, &placed)?;
+    let (fields, values) = wire(&s.fresh, &placed, signed)?;
     Ok(Json(
         json!({"documents":documents,"fields":fields,"values":values,"adopted":adopted,"revision":revision}),
     ))
@@ -289,7 +321,7 @@ fn place(tab: &TabRow) -> Option<Place> {
         y: p.y as f64,
         width: p.width.into(),
         height: p.height.into(),
-        option: (tab.tab_type == TabKind::Radio).then(|| tab.value.clone()),
+        option: (tab.tab_type == TabKind::Radio).then(|| tab.tab_id.to_string()),
     })
 }
 
@@ -298,7 +330,7 @@ fn place(tab: &TabRow) -> Option<Place> {
 pub(crate) fn project(
     f: &Fresh,
     recipient: &signxline_store::RecipientRow,
-    date: time::Date,
+    date: Option<time::Date>,
     docs: &[(u32, [u8; 32])],
 ) -> Vec<PlacedField> {
     let mut result = vec![];
@@ -340,12 +372,19 @@ pub(crate) fn project(
         };
         let items = &t.props.list_items;
         let options = if kind == Kind::RadioGroup {
-            radios.iter().map(|r| r.value.clone()).collect()
+            radios.iter().map(|r| r.tab_id.to_string()).collect()
         } else {
-            items.iter().map(|i| i.value.clone()).collect()
+            (0..items.len()).map(|index| index.to_string()).collect()
         };
-        let option_texts = items.iter().map(|i| i.text.clone()).collect();
-        let locked = t.locked.unwrap_or(false)
+        // Keep both labels and sender values in the revision, even when IDs stay fixed.
+        let option_texts = items
+            .iter()
+            .map(|i| i.text.clone())
+            .chain(items.iter().map(|i| i.value.clone()))
+            .chain(radios.iter().map(|r| r.value.clone()))
+            .collect();
+        let locked = radios.iter().any(|r| r.locked == Some(true))
+            || t.locked.unwrap_or(false)
             || matches!(
                 kind,
                 Kind::FullName
@@ -355,33 +394,64 @@ pub(crate) fn project(
                     | Kind::Note
                     | Kind::DateSigned
             );
-        let required = t
-            .required
-            .or_else(|| t.props.optional.map(|o| !o))
-            .unwrap_or(matches!(kind, Kind::SignHere | Kind::InitialHere));
+        let required = radios.iter().any(|r| r.required == Some(true))
+            || t.required
+                .or_else(|| t.props.optional.map(|o| !o))
+                .unwrap_or(matches!(kind, Kind::SignHere | Kind::InitialHere));
         let text = |v: &str| Some(Answer::Text(v.to_owned()));
         let initial = match kind {
+            Kind::FullName
+            | Kind::FirstName
+            | Kind::LastName
+            | Kind::EmailAddress
+            | Kind::DateSigned
+                if recipient.signed_hash.is_some() =>
+            {
+                text(&t.value)
+            }
+            Kind::SignHere | Kind::InitialHere if recipient.signed_hash.is_some() => {
+                t.value.parse().ok().map(Answer::Adopted)
+            }
             Kind::FullName => text(&recipient.name),
             Kind::FirstName => text(recipient.name.split_whitespace().next().unwrap_or_default()),
-            Kind::LastName => text(recipient.name.split_whitespace().last().unwrap_or_default()),
+            Kind::LastName => text(
+                {
+                    let mut words = recipient.name.split_whitespace();
+                    words.next();
+                    words.next_back()
+                }
+                .unwrap_or_default(),
+            ),
             Kind::EmailAddress => text(&recipient.email),
-            Kind::DateSigned => text(&format!(
-                "{:02}/{:02}/{:04}",
-                date.month() as u8,
-                date.day(),
-                date.year()
-            )),
+            Kind::DateSigned => date.and_then(|date| {
+                text(&format!(
+                    "{:02}/{:02}/{:04}",
+                    date.month() as u8,
+                    date.day(),
+                    date.year()
+                ))
+            }),
+            Kind::Numerical => t
+                .props
+                .numerical
+                .as_ref()
+                .and_then(|n| n.value)
+                .map(|a| Answer::Text(stored_text(a).replace(',', ""))),
             Kind::Checkbox => Some(Answer::Checked(t.props.selected.unwrap_or(false))),
             Kind::SignHere | Kind::InitialHere => None,
             Kind::RadioGroup => radios
                 .iter()
                 .find(|r| r.props.selected == Some(true))
-                .and_then(|r| text(&r.value)),
+                .map(|r| Answer::Text(r.tab_id.to_string())),
             Kind::List => items
                 .iter()
-                .find(|i| i.selected)
-                .map(|i| Answer::Text(i.value.clone()))
-                .or_else(|| (!t.value.is_empty()).then(|| Answer::Text(t.value.clone()))),
+                .position(|i| i.selected)
+                .or_else(|| {
+                    items
+                        .iter()
+                        .position(|i| !t.value.is_empty() && i.value == t.value)
+                })
+                .map(|index| Answer::Text(index.to_string())),
             _ => text(&t.value),
         };
         let label = if t.label.is_empty() {
@@ -415,7 +485,7 @@ pub(crate) fn project(
     result
 }
 
-fn wire(f: &Fresh, placed: &[PlacedField]) -> Result<(Vec<Value>, Value), Error> {
+fn wire(f: &Fresh, placed: &[PlacedField], signed: bool) -> Result<(Vec<Value>, Value), Error> {
     let mut values = json!({});
     let mut fields = Vec::new();
     let answers = f
@@ -425,7 +495,7 @@ fn wire(f: &Fresh, placed: &[PlacedField]) -> Result<(Vec<Value>, Value), Error>
         .collect::<BTreeMap<_, _>>();
     for p in placed {
         let field = &p.field;
-        let (seq, saved) = match answers.get(&field.id).copied() {
+        let (seq, saved) = match answers.get(&field.id).copied().filter(|_| !signed) {
             Some((_, seq, v)) => (
                 *seq,
                 Some(
@@ -448,6 +518,10 @@ fn wire(f: &Fresh, placed: &[PlacedField]) -> Result<(Vec<Value>, Value), Error>
                 });
                 if let Some(option) = &x.option {
                     item["option"] = json!(option);
+                    // What the button is called; its ID means nothing to a signer.
+                    let named = field.options.iter().zip(&p.option_texts);
+                    let text = named.into_iter().find(|(id, _)| *id == option);
+                    item["text"] = json!(text.map(|(_, text)| text));
                 }
                 item
             })

@@ -348,6 +348,8 @@ pub struct Fresh {
     /// By order, then ID. Like every list a signer's content revision is made
     /// of, always in the same order.
     pub documents: Vec<DocumentRow>,
+    /// Digests of working copies shown in place of originals, for signing.
+    pub working_hashes: BTreeMap<u32, [u8; 32]>,
     pub custom_fields: Vec<CustomFieldRow>,
     /// The envelope's preparation state (`envelopeIdStamping`, Plan 1.4b spec
     /// §4).
@@ -496,7 +498,25 @@ impl Fresh {
             ),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
+        let mut working_hashes = BTreeMap::new();
+        if target.writer.signer.is_some() {
+            for doc in tx
+                .document_preps(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?
+            {
+                if let Some(id) = doc.working_blob_id {
+                    let meta = tx
+                        .get_blob_meta(account, id)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| ApiError::internal("signing", &"missing working copy"))?;
+                    working_hashes.insert(doc.document_id, meta.sha256);
+                }
+            }
+        }
         Ok(Fresh {
+            working_hashes,
             envelope,
             recipients,
             documents,
@@ -1077,7 +1097,10 @@ impl<T> Change<T> {
                 );
                 return row.disclosure.is_none()
                     && r.disclosure.is_some()
-                    && row.status == RecipientStatus::Sent
+                    && matches!(
+                        row.status,
+                        RecipientStatus::Sent | RecipientStatus::Delivered
+                    )
                     && signing.values.is_none()
                     && signing.session == SessionChange::Keep
                     && *r
@@ -1113,13 +1136,7 @@ impl<T> Change<T> {
                 return false;
             }
             apply(&old, action, target.now).is_ok_and(|next| {
-                let mut expected = Change::new(next, ());
-                if expected.state.all_acted()
-                    && matches!(action, Action::Delivered { .. })
-                    && expected.finalize_if_ready(target.now).is_err()
-                {
-                    return false;
-                }
+                let expected = Change::new(next, ());
                 self.state == expected.state && self.events == expected.events
             })
         })
@@ -1491,7 +1508,7 @@ where
     // Derive audit entries from the unique images actually signed, under
     // the same lock as the fill. Never audit an abandoned adoption.
     if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
-        for adoption in &fresh.adopted {
+        for adoption in fresh.adopted.iter().rev() {
             if values
                 .values()
                 .any(|v| matches!(v,fields::Value::Adopted(id) if *id==adoption.id))
@@ -1499,7 +1516,18 @@ where
                 events.push((
                     audit_effect(
                         "signature_adopted",
-                        BTreeMap::from([("method".into(), adoption.method.clone())]),
+                        BTreeMap::from([
+                            ("method".into(), adoption.method.clone()),
+                            (
+                                "kind".into(),
+                                if adoption.initials {
+                                    "initials"
+                                } else {
+                                    "signature"
+                                }
+                                .into(),
+                            ),
+                        ]),
                     ),
                     fresh.envelope.status,
                 ));

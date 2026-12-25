@@ -2342,8 +2342,21 @@ async fn form_data_keeps_the_senders_values() {
             (of("t"), text("Mine")),
             (of("cleared"), text("")),
             (of("agree"), fields::Value::Checked(false)),
-            (of("plan"), text("a")),
-            (of("colour"), text("r")),
+            (
+                of("plan"),
+                text(
+                    &fresh
+                        .tabs
+                        .iter()
+                        .find(|r| {
+                            r.parent_tab_id.map(|p| p.0) == Some(of("plan")) && r.value == "a"
+                        })
+                        .unwrap()
+                        .tab_id
+                        .to_string(),
+                ),
+            ),
+            (of("colour"), text("0")),
             (of("amount"), text("1234.5")),
             (of("none"), text("-1")),
         ]);

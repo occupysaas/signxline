@@ -1,0 +1,59 @@
+name: Signing UI
+
+on:
+  push:
+    branches: [main, "plan-*"]
+    paths: &paths
+      - apps/signing-ui/**
+      - apps/signxline/**
+      - crates/**
+      - examples/seed-oauth.yaml
+      - Cargo.toml
+      - Cargo.lock
+      - Makefile
+      - rust-toolchain.toml
+      - .github/workflows/signing-ui.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lint, test, deny, size]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: make signing-ui-${{ matrix.check }}
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit, firefox]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: make signing-ui
+      - run: node_modules/.bin/playwright install --with-deps ${{ matrix.browser }}
+        working-directory: apps/signing-ui
+      - run: make signing-ui-e2e BROWSER=${{ matrix.browser }}

@@ -8,7 +8,8 @@ defineProps<{ busy?: boolean }>();
 <template>
   <header class="top">
     <span>{{ t("app.name") }}</span>
-    <span v-if="busy" class="wait">{{ t("wait") }}</span>
+    <!-- Always there: a screen reader reads what changes in it. -->
+    <span class="wait" role="status">{{ busy ? t("wait") : "" }}</span>
   </header>
   <main>
     <slot />

@@ -50,7 +50,7 @@ this page too.
 |---|---|---|---|
 | State machine and routing rules (§6.1) | 1.3 | brief | |
 | Reaching `delivered` and `declined`, and the `completed` of signers and certified deliveries (§6.1) | 1.5 | spec | |
-| Reaching the envelope's `completed`, and with it that of carbon copies (§6.1, §10) | 1.6 | spec | |
+| Reaching the envelope's `completed`, and with it that of carbon copies (§6.1, §10) | 1.6 | spec | When `all_acted()` is true, seal the PDF and call `Finalize`. Decide whether to allow a void between the last signature and `Finalize`. Plan 1.5 blocks it (D-0156). |
 | Correction after the send: recipients, void, resend (§6.1) | 1.3 | spec | |
 | Correction after the send: tabs of recipients who haven't acted (§6.1) | 1.4b | spec | Only recipients still `created` (D-0145) |
 | Recycle bin, for drafts and for sent and completed envelopes (§6.1) | 1.3 | brief | |

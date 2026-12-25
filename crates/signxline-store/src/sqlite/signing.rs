@@ -965,6 +965,31 @@ impl SigningTx for SqliteTx {
         }
     }
 
+    async fn remove_adoption(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        row: &AdoptedSignatureRow,
+    ) -> Result<Checked, StoreError> {
+        if !self.may_fill_in(grant, idle, now).await? {
+            return Ok(Checked::Refused);
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM adopted_signature WHERE id = ?1 AND recipient_guid = ?2 AND blob_id = ?3",
+        )
+        .bind(row.id.to_string())
+        .bind(grant.at.guid.to_string())
+        .bind(row.blob.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        if deleted.rows_affected() != 1 {
+            return Ok(Checked::Refused);
+        }
+        delete_unused_blobs(&mut self.tx, grant.at.account, &[row.blob.to_string()]).await?;
+        Ok(Checked::Done)
+    }
+
     async fn adopted_signatures(
         &mut self,
         at: &RecipientAt,

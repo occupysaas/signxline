@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-00000000000a",
+  "kind": "text",
+  "label": "text",
+  "locked": false,
+  "places": [
+    {
+      "document": 1,
+      "height": 17.0,
+      "page": 1,
+      "width": 120.0,
+      "x": 100.0,
+      "y": 275.0
+    }
+  ],
+  "required": false
+}

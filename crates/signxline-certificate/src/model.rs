@@ -1,0 +1,49 @@
+//! A snapshot supplied by the completion job. Times are labelled audit events
+//! in display order, including the zone. Only include hashes already known.
+pub struct Facts {
+    pub envelope_id: String,
+    pub subject: String,
+    pub sender: String,
+    pub account: String,
+    pub status: String,
+    /// False for a provisional download.
+    pub completed: bool,
+    pub issued_at: time::OffsetDateTime,
+    pub times: Vec<String>,
+    pub audit_hash: [u8; 32],
+    pub documents: Vec<DocumentFacts>,
+    pub recipients: Vec<Recipient>,
+}
+#[derive(Clone)]
+pub struct DocumentFacts {
+    pub name: String,
+    pub pages: u32,
+    pub original: [u8; 32],
+    pub sealed: Option<[u8; 32]>,
+    pub omitted: u32,
+}
+#[derive(Clone)]
+pub struct Recipient {
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub identification: Vec<Identification>,
+    pub addresses: Vec<String>,
+    pub browser: String,
+    pub disclosure: String,
+    pub times: Vec<String>,
+    pub signature: Option<Signature>,
+}
+#[derive(Clone)]
+pub enum Identification {
+    EmailLink,
+    AccessCode,
+    Application(String),
+}
+#[derive(Clone)]
+pub struct Signature {
+    pub width: u32,
+    pub height: u32,
+    /// Rows from the top, four bytes per pixel, straight alpha.
+    pub rgba: Vec<u8>,
+}
