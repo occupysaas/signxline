@@ -90,9 +90,9 @@ use signxline_core::tabs::numerical::{
     LocalePolicy, MAX_AMOUNT, MIN_AMOUNT, Numerical, NumericalInput, stored_text,
 };
 use signxline_core::tabs::{
-    Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_TABS_PER_ENVELOPE, MAX_TABS_PER_REQUEST,
-    Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule, Tab, TabContext,
-    TabError, TabInput, TabProps, TabType, Units, check_tab,
+    Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_ITEMS_IN_TAB, MAX_TABS_PER_ENVELOPE,
+    MAX_TABS_PER_REQUEST, Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule,
+    Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
@@ -858,10 +858,11 @@ fn tab_error(e: TabError) -> ApiError {
     }
 }
 
-/// Whether `sent` is the `tabId` of a row or source as the API answers it,
-/// in any ASCII case (a client may send a GUID back upper-cased).
-fn is_id(id: TabId, sent: &str) -> bool {
-    id.to_string().eq_ignore_ascii_case(sent)
+/// The `tabId` `sent` names, in the hyphenated form the API answers and in
+/// any ASCII case (a client may send a GUID back upper-cased).
+fn parse_id(sent: &str) -> Option<TabId> {
+    // The other forms a UUID may be written in have other lengths.
+    (sent.len() == 36).then(|| sent.parse().ok()).flatten()
 }
 
 /// Whether the recipient `holder` already holds this item (plan reading 6):
@@ -875,18 +876,18 @@ fn is_id(id: TabId, sent: &str) -> bool {
 fn is_held(item: &TabItem, env: &EnvelopeTabs<'_>, holder: u32) -> bool {
     let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
     if item.tab_type != TabType::RadioGroup {
-        let Some(sent) = item.input.tab_id.as_deref() else {
+        let Some(sent) = item.input.tab_id.as_deref().and_then(parse_id) else {
             return false;
         };
         let own_tab = env
             .tabs
             .iter()
-            .any(|t| t.recipient_id == holder && is_id(t.tab_id, sent));
+            .any(|t| t.recipient_id == holder && t.tab_id == sent);
         let own_source = env
             .sources
             .iter()
             .filter(pending)
-            .any(|s| s.recipient_id == holder && is_id(s.source_id, sent));
+            .any(|s| s.recipient_id == holder && s.source_id == sent);
         return own_tab || own_source;
     }
     let Some(document) = item
@@ -907,22 +908,22 @@ fn is_held(item: &TabItem, env: &EnvelopeTabs<'_>, holder: u32) -> bool {
     let Some(group) = group else {
         return false;
     };
-    let of_group = |sent: &str| {
+    let of_group = |sent: TabId| {
         env.tabs
             .iter()
-            .any(|t| t.parent_tab_id == Some(group.tab_id) && is_id(t.tab_id, sent))
+            .any(|t| t.parent_tab_id == Some(group.tab_id) && t.tab_id == sent)
             || env
                 .sources
                 .iter()
                 .filter(pending)
-                .any(|s| s.group_tab_id == Some(group.tab_id) && is_id(s.source_id, sent))
+                .any(|s| s.group_tab_id == Some(group.tab_id) && s.source_id == sent)
     };
     !item.input.radios.is_empty()
         && item
             .input
             .radios
             .iter()
-            .all(|r| r.tab_id.as_deref().is_some_and(of_group))
+            .all(|r| r.tab_id.as_deref().and_then(parse_id).is_some_and(of_group))
 }
 
 /// The radio groups of `holder` among these rows, as (`groupName`,
@@ -2793,41 +2794,72 @@ impl<'a> Found<'a> {
     }
 }
 
-/// A `tabId` as sent, when it is not empty.
-fn sent_id(raw: Option<&str>) -> Option<&str> {
-    raw.filter(|s| !s.is_empty())
+/// The stored tabs and the `pending` sources by ID, for the items of a
+/// `PUT` or `DELETE`.
+struct ById<'a> {
+    tabs: BTreeMap<TabId, &'a TabRow>,
+    sources: BTreeMap<TabId, &'a AnchorSourceRow>,
 }
 
-/// The tab of `holder` that a non-group item names by `tabId` in its own
-/// list (a tab of another type is not found): a row, else a `pending`
-/// source. A radio is only ever named through its group.
-fn find_tab<'a>(
-    tabs: &'a [TabRow],
-    sources: &'a [AnchorSourceRow],
-    holder: u32,
-    item: &TabItem,
-) -> Option<Found<'a>> {
-    let sent = sent_id(item.input.tab_id.as_deref())?;
-    let kind = TabKind::Tab(item.tab_type);
-    let row = tabs.iter().find(|t| {
-        t.recipient_id == holder
-            && t.tab_type == kind
-            && t.parent_tab_id.is_none()
-            && is_id(t.tab_id, sent)
-    });
-    if let Some(row) = row {
-        return Some(Found::Row(row));
+impl<'a> ById<'a> {
+    fn of(held: &'a Held) -> ById<'a> {
+        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+        ById {
+            tabs: held.tabs.iter().map(|t| (t.tab_id, t)).collect(),
+            sources: held
+                .sources
+                .iter()
+                .filter(pending)
+                .map(|s| (s.source_id, s))
+                .collect(),
+        }
     }
-    sources
-        .iter()
-        .find(|s| {
-            s.state == SourceState::Pending
-                && s.recipient_id == holder
-                && s.tab_type == kind
-                && s.group_tab_id.is_none()
-                && is_id(s.source_id, sent)
-        })
-        .map(Found::Source)
+
+    /// The tab of `holder` that a non-group item names by `tabId` in its
+    /// own list (a tab of another type is not found): a row, else a
+    /// `pending` source. A radio is only ever named through its group.
+    fn tab(&self, holder: u32, item: &TabItem) -> Option<Found<'a>> {
+        let id = parse_id(item.input.tab_id.as_deref()?)?;
+        let kind = TabKind::Tab(item.tab_type);
+        let row = self.tabs.get(&id).filter(|t| {
+            t.recipient_id == holder && t.tab_type == kind && t.parent_tab_id.is_none()
+        });
+        let source = || {
+            self.sources.get(&id).filter(|s| {
+                s.recipient_id == holder && s.tab_type == kind && s.group_tab_id.is_none()
+            })
+        };
+        row.map(|t| Found::Row(t))
+            .or_else(|| source().map(|s| Found::Source(s)))
+    }
+
+    /// The radio of `group` a radio of a group item names by `tabId`: a
+    /// row, else a `pending` anchored radio.
+    fn radio(&self, group: &TabRow, sent: Option<&str>) -> Option<Found<'a>> {
+        let id = parse_id(sent?)?;
+        let row = self
+            .tabs
+            .get(&id)
+            .filter(|t| t.tab_type == TabKind::Radio && t.parent_tab_id == Some(group.tab_id));
+        let source = || {
+            self.sources
+                .get(&id)
+                .filter(|s| s.group_tab_id == Some(group.tab_id))
+        };
+        row.map(|t| Found::Row(t))
+            .or_else(|| source().map(|s| Found::Source(s)))
+    }
+}
+
+/// Fails a group item of a `PUT` or `DELETE` that names more radios than a
+/// tab may have, as `check_tab` fails one of a `POST`.
+fn check_radio_count(item: &TabItem) -> Result<(), ApiError> {
+    if item.input.radios.len() > MAX_ITEMS_IN_TAB {
+        return Err(ApiError::InvalidParameterAt {
+            path: format!("{}.radios", item.path()),
+        });
+    }
+    Ok(())
 }
 
 /// The radio group of `holder` a group item names by its `groupName` (byte
@@ -2846,33 +2878,6 @@ fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a
             && t.document_id == Some(document)
             && t.props.group_name == name
     })
-}
-
-/// The radio of `group` a radio of a group item names by `tabId`: a row,
-/// else a `pending` anchored radio.
-fn find_radio<'a>(
-    tabs: &'a [TabRow],
-    sources: &'a [AnchorSourceRow],
-    group: &TabRow,
-    sent: Option<&str>,
-) -> Option<Found<'a>> {
-    let sent = sent_id(sent)?;
-    let row = tabs.iter().find(|t| {
-        t.tab_type == TabKind::Radio
-            && t.parent_tab_id == Some(group.tab_id)
-            && is_id(t.tab_id, sent)
-    });
-    if let Some(row) = row {
-        return Some(Found::Row(row));
-    }
-    sources
-        .iter()
-        .find(|s| {
-            s.state == SourceState::Pending
-                && s.group_tab_id == Some(group.tab_id)
-                && is_id(s.source_id, sent)
-        })
-        .map(Found::Source)
 }
 
 /// The details of the one audit event of a `PUT` or `DELETE`: the recipient
@@ -2950,13 +2955,17 @@ struct Opened {
 /// `yPosition`): those whose pages the check of the move needs.
 fn moved_onto(held: &Held, holder: u32, parsed: &ParsedTabs) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
+    let by_id = ById::of(held);
     for item in &parsed.items {
         if item.tab_type == TabType::RadioGroup {
+            if check_radio_count(item).is_err() {
+                continue;
+            }
             let Some(group) = find_group(&held.tabs, holder, item) else {
                 continue;
             };
             for radio in &item.input.radios {
-                let found = find_radio(&held.tabs, &held.sources, group, radio.tab_id.as_deref());
+                let found = by_id.radio(group, radio.tab_id.as_deref());
                 let moves = [&radio.page_number, &radio.x_position, &radio.y_position]
                     .into_iter()
                     .any(present_text);
@@ -2966,7 +2975,7 @@ fn moved_onto(held: &Held, holder: u32, parsed: &ParsedTabs) -> BTreeSet<u32> {
             }
             continue;
         }
-        let Some(Found::Row(row)) = find_tab(&held.tabs, &held.sources, holder, item) else {
+        let Some(Found::Row(row)) = by_id.tab(holder, item) else {
             continue;
         };
         let i = &item.input;
@@ -3304,6 +3313,7 @@ struct Put<'a> {
     open_errors: Option<&'a BTreeMap<u32, ApiError>>,
     draft: bool,
     held: &'a Held,
+    by_id: ById<'a>,
     /// The tabs and sources the items before named and changed (not those
     /// only deselected by another radio's choice): named again, they are
     /// `TAB_DOES_NOT_EXIST`.
@@ -3409,7 +3419,9 @@ impl Put<'_> {
 
     /// A non-group item: the tab it names, changed and checked again.
     fn tab(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
-        let found = find_tab(&self.held.tabs, &self.held.sources, self.holder, item)
+        let found = self
+            .by_id
+            .tab(self.holder, item)
             .filter(|f| !self.seen.contains(&f.id()))
             .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
         if item.bad_long_currency {
@@ -3675,6 +3687,7 @@ impl Put<'_> {
     // a `PUT`, and its `groupName` and `documentId` cannot change, as they
     // name it.
     fn group(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
+        check_radio_count(item)?;
         let group = find_group(&self.held.tabs, self.holder, item)
             .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
         let mut staged = Staged::default();
@@ -3682,14 +3695,11 @@ impl Put<'_> {
         let mut listed: BTreeSet<TabId> = BTreeSet::new();
         let mut chosen: Vec<TabId> = Vec::new();
         for (j, sent) in item.input.radios.iter().enumerate() {
-            let found = find_radio(
-                &self.held.tabs,
-                &self.held.sources,
-                group,
-                sent.tab_id.as_deref(),
-            )
-            .filter(|f| !self.seen.contains(&f.id()) && !listed.contains(&f.id()))
-            .map(|f| self.latest(f));
+            let found = self
+                .by_id
+                .radio(group, sent.tab_id.as_deref())
+                .filter(|f| !self.seen.contains(&f.id()) && !listed.contains(&f.id()))
+                .map(|f| self.latest(f));
             let Some(found) = found else {
                 let path = format!("{}.radios[{j}]", item.path());
                 let error = ApiError::TabDoesNotExist { path };
@@ -3846,6 +3856,7 @@ fn put_change(
         open_errors: opened.map(|o| &o.errors),
         draft: fresh.envelope.status == EnvelopeStatus::Created,
         held,
+        by_id: ById::of(held),
         seen: BTreeSet::new(),
         edits: TabEdits::default(),
         written: Vec::new(),
@@ -3949,6 +3960,7 @@ fn delete_change(
     let holder = row.recipient_id;
     let guid = row.recipient_id_guid.to_string();
     let takes = takes_tabs(&fresh.state(), holder);
+    let by_id = ById::of(held);
     let mut deletes = Deletes::default();
     let mut answers = Vec::with_capacity(call.parsed.items.len());
     for item in &call.parsed.items {
@@ -3959,7 +3971,8 @@ fn delete_change(
         }
         let missing = ApiError::TabDoesNotExist { path: item.path() };
         if item.tab_type != TabType::RadioGroup {
-            let found = find_tab(&held.tabs, &held.sources, holder, item)
+            let found = by_id
+                .tab(holder, item)
                 .filter(|f| !deletes.seen.contains(&f.id()));
             match found {
                 Some(found) => {
@@ -3970,13 +3983,18 @@ fn delete_change(
             }
             continue;
         }
+        if let Err(e) = check_radio_count(item) {
+            answers.push(item_error(item, &e)?);
+            continue;
+        }
         let Some(group) = find_group(&held.tabs, holder, item) else {
             answers.push(item_error(item, &missing)?);
             continue;
         };
         let mut radios = Vec::with_capacity(item.input.radios.len());
         for (j, sent) in item.input.radios.iter().enumerate() {
-            let found = find_radio(&held.tabs, &held.sources, group, sent.tab_id.as_deref())
+            let found = by_id
+                .radio(group, sent.tab_id.as_deref())
                 .filter(|f| !deletes.seen.contains(&f.id()));
             match found {
                 Some(found) => {

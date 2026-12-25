@@ -1200,7 +1200,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     envelope counting every anchor match, radio and transformed field (one
     more is `INVALID_REQUEST_PARAMETER`, on the call or, in preparation, on
     the document that would add it), 4000 bytes a `value`, 500 characters a
-    `tabLabel`, and 1000 list items or radios a tab.
+    `tabLabel`, and 1000 list items or radios a tab. A radio
+    group item names at most 1000 radios, in a `PUT` or `DELETE` too.
   - **Request bodies.** No existing operation's body limit changes: tabs
     sent in a create or a recipients call fit in its limit, or the call is
     `413` `REQUEST_TOO_LARGE`. The three tab writes take up to 8 MiB

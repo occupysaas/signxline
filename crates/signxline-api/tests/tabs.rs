@@ -2668,3 +2668,31 @@ async fn group_of_absent_radios_goes() {
     let (_, got) = post_tabs(&e, &token, id, "1", &body).await;
     assert_eq!(codes(&got, "radioGroupTabs"), vec![""]);
 }
+
+/// More radios in one item than a tab may have fail the item, in `PUT` and
+/// `DELETE` as in `POST`.
+#[tokio::test]
+async fn too_many_radios_named() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let radios = json!([radio("1", "10", "10", "a")]);
+    let tabs = json!({"radioGroupTabs": [group("G", "1", radios)]});
+    let documents = vec![inline_doc(1, &letter_hello())];
+    let id = e
+        .create_envelope(&token, &definition("created", documents, tabs))
+        .await;
+    let before = tabs_of(&e, id).await;
+    for (count, code) in [(1000, NOT_HELD), (1001, BAD)] {
+        let radios: Vec<Value> = (0..count).map(|_| by_id(UNKNOWN_ID, json!({}))).collect();
+        let body = json!({"radioGroupTabs": [group("G", "1", json!(radios))]});
+        for got in [
+            put_tabs(&e, &token, id, "1", &body).await,
+            remove_tabs(&e, &token, id, "1", &body).await,
+        ] {
+            assert_eq!(got.0, StatusCode::OK);
+            // Answered on the radios, as every error of a group item.
+            assert_eq!(radio_codes(&got.1, 0), vec![code; count]);
+        }
+    }
+    assert_eq!(tabs_of(&e, id).await, before);
+}
