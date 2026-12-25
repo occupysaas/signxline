@@ -459,7 +459,7 @@ pub(crate) fn is_active_stream(dict: &impl Look) -> bool {
 
 /// The scheme of an address, in lower case. `None` if the address is relative. Viewers
 /// ignore white space and control characters in it.
-fn scheme(address: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn scheme(address: &[u8]) -> Option<Vec<u8>> {
     let visible = address.iter().filter(|byte| **byte > b' ');
     let mut start: Vec<u8> = visible
         .take_while(|byte| !matches!(byte, b'/' | b'?' | b'#'))

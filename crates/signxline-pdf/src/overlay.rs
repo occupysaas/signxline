@@ -155,7 +155,8 @@ pub(crate) fn draw(
 }
 
 /// Only bare links may be left, since a viewer draws all others over the values.
-fn check_annotations(pdf: &Pdf) -> Result<(), PdfError> {
+pub(crate) fn check_annotations(pdf: &Pdf) -> Result<(), PdfError> {
+    let mut checked = HashSet::new();
     let mut seen = HashSet::new();
     for page in pdf.pages().iter() {
         let list = form::annotations(pdf.xref(), page.raw());
@@ -164,6 +165,9 @@ fn check_annotations(pdf: &Pdf) -> Result<(), PdfError> {
             continue;
         };
         for item in list.raw_iter() {
+            if item.as_obj_ref().is_some_and(|id| !checked.insert(id)) {
+                continue;
+            }
             let annotation = dictionary_of(pdf.xref(), &item);
             require(annotation.is_none_or(|annotation| is_bare(&annotation)))?;
         }

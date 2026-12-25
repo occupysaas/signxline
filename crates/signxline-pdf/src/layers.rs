@@ -73,7 +73,7 @@ fn check_layers(source: Source<'_>) -> Result<HashSet<ObjectId>, PdfError> {
                 return refused;
             }
             let mut all = views.into_iter().chain([default]);
-            if all.any(|view| has_automatic_states(source, view, &off)) {
+            if all.any(|view| has_automatic_states(source, properties, view, &off)) {
                 return refused;
             }
             // A layer for another purpose, such as design, is shown even if it is off.
@@ -175,12 +175,19 @@ fn switched_off(
 
 /// Whether the usage of a layer changes its state. That needs both the usage in the layer
 /// and a rule of the view that applies it.
-fn has_automatic_states(source: Source<'_>, view: &Dictionary, off: &HashSet<ObjectId>) -> bool {
+fn has_automatic_states(
+    source: Source<'_>,
+    properties: &Dictionary,
+    view: &Dictionary,
+    off: &HashSet<ObjectId>,
+) -> bool {
     let (file, work) = source;
     let rules = list(source, view, b"AS").iter();
     rules.filter_map(|rule| as_dict(file, rule)).any(|rule| {
         let categories = names(source, rule, b"Category");
-        ids(source, rule, b"OCGs").any(|id| {
+        // Without an explicit list, the rule applies to every group.
+        let groups = if rule.has(b"OCGs") { rule } else { properties };
+        ids(source, groups, b"OCGs").any(|id| {
             if !work.spend(categories.len().saturating_mul(ENTRY)) {
                 return false;
             }

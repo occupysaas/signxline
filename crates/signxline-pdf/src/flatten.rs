@@ -201,7 +201,7 @@ pub(crate) fn flatten(data: &PdfData) -> Result<Flattened, PdfError> {
 }
 
 /// Whether an object of a written file has something in it that acts.
-fn acts(rules: &Rules, object: syntax::Object<'_>) -> bool {
+pub(crate) fn acts(rules: &Rules, object: syntax::Object<'_>) -> bool {
     let mut pending = vec![(object, true)];
     while let Some((object, is_own)) = pending.pop() {
         let dict = match object {
