@@ -10,6 +10,7 @@ mod adoption;
 pub mod assets;
 mod content;
 pub mod deliver;
+mod download;
 pub mod error;
 mod finish;
 pub mod open;

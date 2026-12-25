@@ -346,6 +346,13 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
   border: none;
   outline: 1px solid var(--border);
 }
+/* A field can reach over printed text, which must stay readable. The page is
+   white with either colour scheme. */
+.target :deep(:is(input:not([type=checkbox], [type=radio]), textarea, output, select):not(:focus)) {
+  color-scheme: light;
+  color: #000;
+  background-color: transparent;
+}
 .target :deep([aria-invalid=true]:not([type=radio])) {
   outline: 2px solid var(--danger);
 }

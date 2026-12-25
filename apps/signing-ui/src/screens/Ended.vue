@@ -39,6 +39,7 @@ async function look() {
 <template>
   <h1 tabindex="-1">{{ t(shown[0]) }}</h1>
   <p>{{ t(shown[1]) }}</p>
+  <a v-if="step === 'done' && 'ownCopy' in state && state.ownCopy" href="/signing/api/download/files/own-copy" download>{{ t("download.own") }}</a>
   <template v-if="lost.length">
     <p role="alert">{{ t("pages.lost") }}</p>
     <ul><li v-for="(name, index) in lost" :key="index">{{ name }}</li></ul>

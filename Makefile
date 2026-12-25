@@ -112,6 +112,7 @@ test-convert:
 test-corpus:
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
+	cargo test --release -p signxline-api --test complete fetched_corpus_completes -- --ignored
 
 # Seal test files and judge them with pyHanko, EU DSS and veraPDF, in containers
 # without a network. Building the images needs the network once.
@@ -342,3 +343,7 @@ signing-ui-speed: $(SIGNING_UI_SAMPLE)
 # The same check as for the desktop app. It has no packages of its own.
 signing-ui-deny:
 	node $(DESKTOP)/release/npm-licences.mjs $(SIGNING_UI)/package-lock.json
+
+.PHONY: test-completion-limits
+test-completion-limits:
+	cargo test --release --offline --locked -p signxline --test render_pool completion_at_every_limit -- --ignored --exact --nocapture

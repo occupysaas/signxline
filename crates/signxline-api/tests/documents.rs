@@ -154,7 +154,10 @@ async fn documents_list_and_get_bytes() {
     assert_eq!(bytes, pdf(100));
     for (name, value) in [
         (header::CONTENT_TYPE, PDF),
-        (header::CONTENT_DISPOSITION, "attachment"),
+        (
+            header::CONTENT_DISPOSITION,
+            r#"attachment; filename="doc1.pdf"; documentid=1"#,
+        ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (
             header::CONTENT_SECURITY_POLICY,
@@ -172,25 +175,6 @@ async fn documents_list_and_get_bytes() {
     ] {
         let got = e.on_envelope(op_get(), id, rest, &token, None).await;
         assert_code(&got, code);
-    }
-}
-
-#[tokio::test]
-async fn document_downloads_of_1_6_not_implemented() {
-    let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
-    let id = create(&e, &token, "sent").await;
-    for (rest, word) in [
-        ("/documents/combined", "combined"),
-        ("/documents/Combined", "combined"),
-        ("/documents/archive", "archive"),
-        ("/documents/certificate", "certificate"),
-        ("/documents/1?certificate=true", "certificate"),
-        ("/documents/1?certificate=True", "certificate"),
-    ] {
-        let got = e.on_envelope(op_get(), id, rest, &token, None).await;
-        assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
-        assert!(got.1["message"].as_str().unwrap().contains(word), "{rest}");
     }
 }
 

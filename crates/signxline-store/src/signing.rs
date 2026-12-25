@@ -364,6 +364,13 @@ impl fmt::Debug for AdoptedSignatureRow {
 /// is only ever a fault.
 #[async_trait]
 pub trait SigningTx: Send {
+    /// Back a download code challenge with the shared attempt ledger.
+    /// The hash has no corresponding wire credential.
+    async fn download_challenge(
+        &mut self,
+        grant: &SessionGrant,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
     /// Locks the envelope's row until the end of the transaction. For one that
     /// takes a recipient's lock and then writes the envelope, which would
     /// otherwise take the two in the wrong order. False if it is not visible.
@@ -737,6 +744,7 @@ pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
+        MailKind::Completed => "completed",
     }
 }
 
@@ -745,6 +753,7 @@ fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
         "invitation" => Ok(MailKind::Invitation),
         "declined" => Ok(MailKind::Declined),
         "voided" => Ok(MailKind::Voided),
+        "completed" => Ok(MailKind::Completed),
         _ => Err(StoreError::Db(format!("unknown mail kind {s:?}"))),
     }
 }

@@ -78,6 +78,13 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .route("/signing/api/sessions/{id}/access-code", post(access_code))
         .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));
     let api = Router::new()
+        .route("/signing/api/download/open", post(crate::download::open))
+        .route("/signing/api/download/code", post(crate::download::code))
+        .route("/signing/api/download", get(crate::download::look))
+        .route(
+            "/signing/api/download/files/{file}",
+            get(crate::download::file),
+        )
         .route("/signing/api/sessions", post(open))
         .merge(session)
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -85,6 +92,7 @@ pub fn router(state: Arc<SigningState>) -> Router {
     let inner = Router::new()
         .merge(api)
         .route("/s/{token}", get(link_page))
+        .route("/signing/d/{token}", get(link_page))
         .route("/signing/view/{token}", get(view_page))
         .route("/signing/s/{id}", get(session_page))
         .with_state(state.clone())

@@ -215,7 +215,7 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn user(account: Account, viewer: Viewer, name: String) -> Self {
+    pub fn user(account: Account, viewer: Viewer, name: String) -> Self {
         Self {
             account,
             viewer,
@@ -343,6 +343,9 @@ impl<'a> Target<'a> {
 
 /// An envelope as it is now, read in one transaction.
 pub struct Fresh {
+    pub signing_date: String,
+    pub areas: crate::complete::Areas,
+    pub laid: Vec<signxline_store::LaidValue>,
     pub envelope: EnvelopeRow,
     pub recipients: Vec<RecipientRow>,
     /// By order, then ID. Like every list a signer's content revision is made
@@ -515,7 +518,41 @@ impl Fresh {
                 }
             }
         }
+        let (signing_date, laid) = if target.writer.signer.is_some() {
+            let dates = tx.account_dates(account).await.map_err(store_error)?;
+            let printed = crate::complete::date(&dates, target.now)
+                .map_err(|e| ApiError::internal("date", &e))?;
+            let mut laid = tx
+                .laid_values(target.envelope_id)
+                .await
+                .map_err(store_error)?;
+            laid.retain(|v| tabs.iter().any(|t| t.tab_id == v.tab));
+            (printed, laid)
+        } else {
+            Default::default()
+        };
+        let mut areas = crate::complete::Areas::new();
+        if target.writer.signer.is_some() && !tabs.is_empty() {
+            let all = tx
+                .tabs(account, &viewer, target.envelope_id, &Default::default())
+                .await
+                .map_err(store_error)?;
+            for doc in &documents {
+                let pages = tx
+                    .pages(account, &viewer, target.envelope_id, doc.document_id)
+                    .await
+                    .map_err(store_error)?;
+                areas.extend(crate::complete::areas(&all, &pages));
+            }
+            areas.retain(|id, _| tabs.iter().any(|t| t.tab_id.0 == *id));
+            for saved in &laid {
+                areas.insert(saved.tab.0, saved.area);
+            }
+        }
         Ok(Fresh {
+            areas,
+            signing_date,
+            laid,
             working_hashes,
             envelope,
             recipients,
@@ -711,6 +748,8 @@ pub struct SigningChange {
 /// What becomes of the signer's session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionChange {
+    /// Exchange the signing grant for a download cookie in the same commit.
+    OwnCopy([u8; 32]),
     Keep,
     /// It may only read from now on.
     ReadOnly,
@@ -750,6 +789,8 @@ pub struct Change<T> {
     /// The tabs and anchor sources added, in order (a radio group before
     /// its radios), written after the custom fields.
     pub(crate) tabs: TabWrites,
+    /// The send deadline, shared with conversion and preparation.
+    pub(crate) deadline: Option<tokio::time::Instant>,
     /// The rows of a preparation, written after the tabs
     /// ([`write_preparation`]).
     pub(crate) preparation: Option<PreparationWrite>,
@@ -855,6 +896,7 @@ impl<T> Change<T> {
             documents: Vec::new(),
             custom_fields: Vec::new(),
             tabs: TabWrites::default(),
+            deadline: None,
             preparation: None,
             pages: Vec::new(),
             tab_edits: TabEdits::default(),
@@ -881,6 +923,7 @@ impl<T> Change<T> {
             documents: self.documents,
             custom_fields: self.custom_fields,
             tabs: self.tabs,
+            deadline: self.deadline,
             preparation: self.preparation,
             pages: self.pages,
             tab_edits: self.tab_edits,
@@ -1022,18 +1065,6 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
-    /// Finish routing after the last certified delivery.
-    pub fn finalize_if_ready(&mut self, now: OffsetDateTime) -> Result<(), ApiError> {
-        use signxline_core::envelope::{Action, apply};
-        if self.state.all_acted() {
-            self.take(
-                apply(&self.state, &Action::Finalize, now)
-                    .map_err(|_| ApiError::EnvelopeInvalidStatus)?,
-            );
-        }
-        Ok(())
-    }
-
     /// Replay the permitted actions against this snapshot. A closure can
     /// supply both a state and arbitrary events, so check both before CAS.
     fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
@@ -1155,7 +1186,7 @@ impl<T> Change<T> {
 
     /// The envelope's row after the change. `last_status_at` moves only with
     /// the status; `version` is the store's.
-    fn envelope(&self, old: &EnvelopeRow, now: OffsetDateTime) -> EnvelopeRow {
+    pub(crate) fn envelope(&self, old: &EnvelopeRow, now: OffsetDateTime) -> EnvelopeRow {
         let state = &self.state;
         let mut row = old.clone();
         if state.status != old.status {
@@ -1324,14 +1355,43 @@ where
     }
 }
 
-/// One transaction. Every return before the commit drops it, which rolls it
-/// back.
+enum Pass<T> {
+    Done(T),
+    Replay(u64, EnvelopePrepRow),
+}
+
+/// A trial rolls back its write. Replay exactly once at the same version.
+/// A conflict goes back to the caller's retry policy.
 async fn attempt<T, F>(
     target: &Target<'_>,
     version: Option<u64>,
     read_held: bool,
     f: &F,
 ) -> Result<T, WriteError>
+where
+    T: Send,
+    F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
+{
+    let mut version = version;
+    let mut budget = None;
+    loop {
+        match write_once(target, version, read_held, f, budget).await? {
+            Pass::Done(value) => return Ok(value),
+            Pass::Replay(base, prep) => {
+                version = Some(base);
+                budget = Some(prep);
+            }
+        }
+    }
+}
+
+async fn write_once<T, F>(
+    target: &Target<'_>,
+    version: Option<u64>,
+    read_held: bool,
+    f: &F,
+    budget: Option<EnvelopePrepRow>,
+) -> Result<Pass<T>, WriteError>
 where
     T: Send,
     F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
@@ -1378,6 +1438,17 @@ where
         )
         .into());
     }
+    let trial = target.is_caller()
+        && matches!(
+            envelope.status,
+            EnvelopeStatus::Sent | EnvelopeStatus::Delivered
+        )
+        && (fresh.envelope.status == EnvelopeStatus::Created
+            || change.writes_items()
+            || !change.recipients_changed.is_empty()
+            || !change.recipients_added.is_empty()
+            || !change.recipients_removed.is_empty()
+            || change.email_subject.is_some());
     let prep = change.prep(&fresh.prep, clearing, clearing && documents_change);
     if change.events.is_empty() {
         if envelope != fresh.envelope
@@ -1390,7 +1461,7 @@ where
             return Err(ApiError::internal("write", &"a change without an audit event").into());
         }
         tx.rollback().await.map_err(store_error)?;
-        return Ok(change.value);
+        return Ok(Pass::Done(change.value));
     }
 
     let won = tx
@@ -1552,13 +1623,26 @@ where
         connect_events = net_events(&fresh.state(), &change.state);
     }
     append_audit(&mut *tx, target, events).await?;
+    if trial && target.state.preparer.trial() {
+        if let Some(prep) = budget {
+            crate::complete::save_budget(&mut *tx, target, &prep).await?;
+        } else {
+            let prep = crate::complete::trial(tx, target, change.deadline).await?;
+            return Ok(Pass::Replay(fresh.envelope.version, prep));
+        }
+    }
+    if change.state.all_acted() {
+        crate::jobs::schedule_completion(&mut *tx, envelope_id, fresh.envelope.version + 1)
+            .await
+            .map_err(store_error)?;
+    }
     queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
     connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     tx.commit()
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
-    Ok(change.value)
+    Ok(Pass::Done(change.value))
 }
 
 /// The session of `grant`, if it still holds and is one of this envelope. The
@@ -1645,11 +1729,29 @@ async fn write_signing(
         if !values.is_empty() {
             let own = own_tabs(&mut *tx, target, row.recipient_id).await?;
             let filled = signed_tabs::filled(&own, values)?;
+            crate::complete::keep_values(tx, target, &filled).await?;
             done.push(tx.fill_tabs(&grant, idle, now, &filled).await);
         }
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
     match signing.session {
+        SessionChange::OwnCopy(hash) => {
+            use signxline_store::{DownloadKind, DownloadSession, DownloadTarget};
+            done.push(tx.end_signing_session(&grant, idle, now).await);
+            tx.insert_download_session(&DownloadSession {
+                hash,
+                kind: DownloadKind::OwnCopy,
+                envelope: grant.at.envelope,
+                target: DownloadTarget::Recipient {
+                    guid: grant.at.guid,
+                    version: grant.at.auth_version,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::minutes(20),
+            })
+            .await
+            .map_err(store_error)?;
+        }
         SessionChange::Keep => {}
         SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),
         SessionChange::End => done.push(tx.end_signing_session(&grant, idle, now).await),
@@ -1791,6 +1893,7 @@ async fn clear_transforms(
             .map_err(store_error)?;
             // `take_derived_blobs` cleared it in the row.
             next.working_blob_id = None;
+            next.omitted_files = None;
         }
         next.prepared_build = None;
         if next != *stored {

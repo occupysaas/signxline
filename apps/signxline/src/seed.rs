@@ -124,6 +124,10 @@ pub struct SeedConsent {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedAccount {
+    #[serde(alias = "dateFormat")]
+    pub date_format: Option<String>,
+    #[serde(alias = "timeZone")]
+    pub time_zone: Option<String>,
     pub id: AccountId,
     pub name: String,
 }
@@ -400,7 +404,25 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                 Outcome::Updated
             }
         };
-        report.add(outcome);
+        let before = tx.account_dates(a.id).await?;
+        let mut dates = before.clone();
+        if let Some(value) = &a.date_format {
+            dates.date_format.clone_from(value);
+        }
+        if let Some(value) = &a.time_zone {
+            dates.time_zone.clone_from(value);
+        }
+        signxline_api::complete::date(&dates, now).map_err(|e| SeedError::Parse(e.to_string()))?;
+        if dates != before {
+            tx.set_account_dates(a.id, &dates).await?;
+            report.add(if matches!(outcome, Outcome::Created) {
+                Outcome::Created
+            } else {
+                Outcome::Updated
+            });
+        } else {
+            report.add(outcome);
+        }
     }
 
     for u in &seed.users {

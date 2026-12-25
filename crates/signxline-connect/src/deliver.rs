@@ -320,16 +320,49 @@ impl Deliverer {
             }
         }
         let mut documents = None;
-        if settings.wants_documents() && snapshot.is_some() {
-            let rows = tx.documents(account_id, &viewer, envelope_id).await?;
-            if documents_fit(rows.iter().map(|d| d.size), self.max_payload_bytes) {
-                let mut metas = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let meta = tx.get_blob_meta(account_id, row.blob_id).await?;
-                    let meta = meta.ok_or_else(|| unreadable("a document"))?;
-                    metas.push((row.document_id, meta));
+        if let Some(snapshot) = &snapshot {
+            // The snapshot belongs to the event. The live envelope may have
+            // completed between this attempt and the previous one.
+            let completed = snapshot["status"] == "completed";
+            let certificate = completed && settings.include_certificate;
+            if settings.wants_documents() || certificate {
+                let sealed = if completed {
+                    tx.sealed_files(envelope_id).await?
+                } else {
+                    vec![]
+                };
+                let mut files = vec![];
+                if settings.wants_documents() {
+                    for row in tx.documents(account_id, &viewer, envelope_id).await? {
+                        let (blob, size) = attachment(
+                            snapshot,
+                            &sealed,
+                            row.document_id,
+                            (row.blob_id, row.size),
+                        )?;
+                        files.push((row.document_id, blob, size));
+                    }
                 }
-                documents = Some(metas);
+                // Before Plan 1.6 an envelope could complete without sealed files.
+                if certificate && !sealed.is_empty() {
+                    let cert = sealed
+                        .iter()
+                        .find(|f| f.kind == signxline_store::SealedKind::Certificate)
+                        .ok_or_else(|| unreadable("the certificate"))?;
+                    // Caller document IDs are positive. Zero is internal only.
+                    files.push((0, cert.blob, cert.size));
+                }
+                if documents_fit(files.iter().map(|f| f.2), self.max_payload_bytes) {
+                    let mut metas = Vec::with_capacity(files.len());
+                    for (id, blob, _) in files {
+                        let meta = tx
+                            .get_blob_meta(account_id, blob)
+                            .await?
+                            .ok_or_else(|| unreadable("a document"))?;
+                        metas.push((id, meta));
+                    }
+                    documents = Some(metas);
+                }
             }
         }
         Ok(Parts {
@@ -522,4 +555,54 @@ async fn try_end(
         .await?;
     tx.commit().await?;
     Ok(ended)
+}
+
+fn attachment(
+    snapshot: &Value,
+    sealed: &[signxline_store::SealedFile],
+    id: u32,
+    original: (signxline_core::BlobId, u64),
+) -> Result<(signxline_core::BlobId, u64), String> {
+    if snapshot["status"] != "completed" || sealed.is_empty() {
+        return Ok(original);
+    }
+    sealed
+        .iter()
+        .find(|f| f.kind == signxline_store::SealedKind::Document && f.document == id)
+        .map(|f| (f.blob, f.size))
+        .ok_or_else(|| unreadable("a sealed document"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use signxline_core::{BlobId, EnvelopeId};
+    use signxline_store::{SealedFile, SealedKind};
+    #[test]
+    fn download_late_event_uses_original() {
+        let original = (BlobId::new(), 10);
+        let file = SealedFile {
+            envelope: EnvelopeId::new(),
+            kind: SealedKind::Document,
+            document: 1,
+            blob: BlobId::new(),
+            size: 50,
+            sha256: [0; 32],
+        };
+        let get = |status: &str| {
+            attachment(
+                &serde_json::json!({"status":status}),
+                std::slice::from_ref(&file),
+                1,
+                original,
+            )
+            .unwrap()
+        };
+        assert_eq!(get("sent"), original);
+        assert_eq!(get("completed"), (file.blob, file.size));
+        let completed = serde_json::json!({"status":"completed"});
+        // Completed by a version that sealed nothing.
+        assert_eq!(attachment(&completed, &[], 1, original), Ok(original));
+        // One sealed file of several is missing: an error, not the original.
+        assert!(attachment(&completed, &[file], 2, original).is_err());
+    }
 }

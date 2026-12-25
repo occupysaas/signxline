@@ -65,6 +65,7 @@ pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 /// two, one per message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
+    Unprintable(uuid::Uuid),
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
     /// not see (spec §7.3, D-0130).
     EnvelopeDoesNotExist,
@@ -76,18 +77,26 @@ pub enum ApiError {
     /// `INVALID_REQUEST_PARAMETER`.
     InvalidRequestParameter,
     /// `INVALID_RECIPIENT_ID`, with the ID the caller sent.
-    InvalidRecipientId { recipient_id: String },
+    InvalidRecipientId {
+        recipient_id: String,
+    },
     /// `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, with the recipient's ID (never
     /// the address).
-    InvalidEmailAddressForRecipient { recipient_id: String },
+    InvalidEmailAddressForRecipient {
+        recipient_id: String,
+    },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
     EnvelopeHasDuplicateRecipients,
     /// `DOCUMENT_DOES_NOT_EXIST`, with the caller's `documentId`.
-    DocumentDoesNotExist { document_id: u32 },
+    DocumentDoesNotExist {
+        document_id: u32,
+    },
     /// `DOCUMENT_UPLOAD_NOT_ALLOWED`.
     DocumentUploadNotAllowed,
     /// `UNKNOWN_ENVELOPE_RECIPIENT`, with the caller's `recipientId`.
-    UnknownEnvelopeRecipient { recipient_id: String },
+    UnknownEnvelopeRecipient {
+        recipient_id: String,
+    },
     /// `UNKNOWN_ENVELOPE_RECIPIENT`: no recipient is the person a view is asked
     /// for (D-0151).
     NoSuchPerson,
@@ -102,11 +111,17 @@ pub enum ApiError {
     RecipientUpdateFailed,
     /// `NO_DOCUMENT_RECEIVED`, with the `documentId` that has no content
     /// (D-0006).
-    NoDocumentReceived { document_id: u32 },
+    NoDocumentReceived {
+        document_id: u32,
+    },
     /// `UNABLE_TO_LOAD_DOCUMENT`, with the `documentId` (D-0006).
-    UnableToLoadDocument { document_id: u32 },
+    UnableToLoadDocument {
+        document_id: u32,
+    },
     /// `PDF_VALIDATION_FAILED`, with the `documentId` (spec §8.4).
-    PdfValidationFailed { document_id: u32 },
+    PdfValidationFailed {
+        document_id: u32,
+    },
     /// `USER_AUTHENTICATION_FAILED`, `401` with this body: the account
     /// guard's refusal (Plan 1.2 §9), a token without `signature` (D-0131).
     UserAuthenticationFailed,
@@ -118,43 +133,59 @@ pub enum ApiError {
     /// `INVALID_REQUEST_BODY`, `400`: the body is not valid JSON or
     /// multipart, or a field has the wrong type. `path` is the field's path
     /// (`recipients.signers[0].routingOrder`) when one is known.
-    InvalidRequestBody { path: Option<String> },
+    InvalidRequestBody {
+        path: Option<String>,
+    },
     /// `INVALID_REQUEST_BODY`, `415`: a `Content-Type` this operation does
     /// not take, or none.
     UnsupportedMediaType,
     /// `VOIDED_REASON_REQUIRED`.
     VoidedReasonRequired,
     /// `DUPLICATE_DOCUMENT_ID`, with the repeated `documentId`.
-    DuplicateDocumentId { document_id: u32 },
+    DuplicateDocumentId {
+        document_id: u32,
+    },
     /// `ENVELOPE_IS_INCOMPLETE`.
     EnvelopeIsIncomplete,
     /// `FOLDER_DOES_NOT_EXIST`.
     FolderDoesNotExist,
     /// `CUSTOM_FIELD_DOES_NOT_EXIST`, with the caller's `fieldId`.
-    CustomFieldDoesNotExist { field_id: String },
+    CustomFieldDoesNotExist {
+        field_id: String,
+    },
     /// `UNSUPPORTED_FILE_TYPE` (design §7).
     UnsupportedFileType,
     /// `REQUEST_TOO_LARGE`, `413` (spec §9.3).
     RequestTooLarge,
     /// `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field or the option
     /// (D-0005).
-    NotImplementedInThisRelease { field: &'static str },
+    NotImplementedInThisRelease {
+        field: &'static str,
+    },
     /// `ANCHOR_TAG_PROCESSING_FAILURE`: the anchor search of the document
     /// failed or passed a limit (Plan 1.4b spec §6.4).
-    AnchorTagProcessingFailure { document_id: u32 },
+    AnchorTagProcessingFailure {
+        document_id: u32,
+    },
     /// `PAGE_IMAGE_NOT_FOUND`: no such page, or its render failed (Plan 1.4b
     /// spec §8.1).
     PageImageNotFound,
     /// `ANCHOR_TAB_STRING_NOT_FOUND`: an anchor with no match, naming the
     /// first document only, never the anchor string (Plan 1.4b spec §6.4).
-    AnchorTabStringNotFound { document_id: u32 },
+    AnchorTabStringNotFound {
+        document_id: u32,
+    },
     /// `TAB_DOES_NOT_EXIST`: `path` is the item's path in the request
     /// (`textTabs[2]`), never a `tabId` or `groupName` it sent (Plan 1.4b
     /// spec §11.2).
-    TabDoesNotExist { path: String },
+    TabDoesNotExist {
+        path: String,
+    },
     /// `INVALID_REQUEST_PARAMETER`, naming the field's path in the request
     /// (`radioGroupTabs[0].value`), never its value (Plan 1.4b spec §5.3).
-    InvalidParameterAt { path: String },
+    InvalidParameterAt {
+        path: String,
+    },
     /// No render worker slot was free in time: `503` with `Retry-After` and
     /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
     Busy,
@@ -217,7 +248,7 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
-            ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
+            ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
 
@@ -230,6 +261,7 @@ impl ApiError {
             ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
@@ -371,7 +403,7 @@ impl ApiError {
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
             }
-            ApiError::Busy | ApiError::Internal => {
+            ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => {
                 "The server could not complete the request.".to_owned()
             }
         }

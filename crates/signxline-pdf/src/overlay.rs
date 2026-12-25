@@ -46,12 +46,17 @@ const SLACK: f32 = 0.01;
 const TOLERANCE: f64 = 0.05;
 
 /// A value to draw. Page numbers start at 1. Positions are those of the displayed page.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Drawn {
     /// Lines that were laid out in this area, with the fonts they are drawn with.
     Text { page: u32, area: Area, laid: Laid },
     /// A PNG, whole and undistorted, at the bottom left of the area.
-    Image { page: u32, area: Area, png: Vec<u8> },
+    Image {
+        page: u32,
+        area: Area,
+        #[serde(skip)]
+        png: Vec<u8>,
+    },
     /// A box, with a mark in it if it is chosen.
     Check { page: u32, area: Area, on: bool },
     /// A circle, with a dot in it if it is chosen.
@@ -85,7 +90,7 @@ impl fmt::Debug for Drawn {
 }
 
 /// What the file says about the envelope that it belongs to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub envelope_id: String,
     /// The hash of the audit trail, once that is complete.
@@ -103,12 +108,28 @@ pub(crate) fn draw(
     fonts: &Fonts,
     meta: &Meta,
 ) -> Result<Vec<u8>, PdfError> {
+    draw_copy(data, items, fonts, meta, false)
+}
+
+pub(crate) fn draw_copy(
+    data: &PdfData,
+    items: &[Drawn],
+    fonts: &Fonts,
+    meta: &Meta,
+    in_progress: bool,
+) -> Result<Vec<u8>, PdfError> {
     let id = &meta.envelope_id;
     let printable = id.bytes().all(|byte| matches!(byte, 0x20..=0x7E));
     if !printable || id.trim().is_empty() {
         return Err(PdfError::UnsupportedText);
     }
-    let stamp = meta.stamp.then(|| format!("Envelope ID: {id}"));
+    // The marker and optional ID share a line so neither covers the other.
+    let stamp = match (in_progress, meta.stamp) {
+        (true, true) => Some(format!("In progress   Envelope ID: {id}")),
+        (true, false) => Some("In progress".into()),
+        (false, true) => Some(format!("Envelope ID: {id}")),
+        (false, false) => None,
+    };
 
     let source = Pdf::new(data.clone()).map_err(|_| PdfError::CannotRewrite)?;
     if form::has_signatures(&source) {
@@ -425,7 +446,7 @@ fn circle((x, y): (f32, f32), radius: f32) -> Result<Path, PdfError> {
 }
 
 /// The size of a PNG and its pixels, four bytes for each.
-fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     use png::{ColorType, Decoder, Limits, Transformations};
 
     let bytes = MAX_PIXELS as usize * 4;

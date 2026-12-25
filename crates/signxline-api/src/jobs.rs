@@ -570,6 +570,30 @@ pub async fn sweep(
     }
 }
 
+pub const COMPLETE_KIND: &str = "complete_envelope";
+pub const RESCUE_KIND: &str = "complete_envelope.rescue";
+
+pub fn completion_stuck(id: EnvelopeId) {
+    metrics::counter!("signxline_completions_stuck").increment(1);
+    tracing::warn!(envelope=%id,"envelope completion exhausted its retries");
+}
+
+pub(crate) async fn schedule_completion(
+    tx: &mut dyn Tx,
+    id: EnvelopeId,
+    version: u64,
+) -> Result<(), StoreError> {
+    tx.enqueue_job(NewJob {
+        kind: COMPLETE_KIND.into(),
+        payload: json!({"envelopeId":id}),
+        dedupe_key: Some(format!("complete:{id}:{version}")),
+        max_attempts: 10,
+        ..NewJob::default()
+    })
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

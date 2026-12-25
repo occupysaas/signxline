@@ -295,6 +295,7 @@ pub type PlacedTab = PlacedAnchor;
 #[derive(Clone, Default)]
 pub struct Preparation {
     pub documents: Vec<Prepared>,
+    pub flattened: BTreeMap<u32, (u32, bool)>,
     pub working_copies: Vec<(u32, Option<Bytes>)>,
     pub placed: Vec<PlacedTab>,
     pub absent_sources: Vec<TabId>,
@@ -352,6 +353,9 @@ impl fmt::Debug for Preparation {
 /// returns the error to answer with and the `documentId` it is about.
 #[async_trait]
 pub trait Preparer: Send + Sync {
+    fn trial(&self) -> bool {
+        false
+    }
     async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)>;
 }
 
@@ -433,6 +437,9 @@ struct DocRun {
 
 #[async_trait]
 impl Preparer for WorkerPreparer {
+    fn trial(&self) -> bool {
+        self.renderer.completion_enabled()
+    }
     async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
         let first = work.first_document();
         if let Some(blocked) = &work.blocked {
@@ -451,6 +458,7 @@ impl Preparer for WorkerPreparer {
         // stored pages, and `FindAnchors` run: no signature check, no
         // transform, no stamp check.
         let after_send = work.mode == PrepareMode::AfterSend;
+        let mut flattened = BTreeMap::new();
         let mut runs = Vec::with_capacity(work.documents.len());
         for doc in &work.documents {
             let document_id = doc.input.document_id;
@@ -476,6 +484,46 @@ impl Preparer for WorkerPreparer {
                     calls.push(Call::RemoveFormFields);
                 }
             }
+            let mut source = doc.input.bytes.clone();
+            let mut before = None;
+            if !doc.prepared && !after_send && self.renderer.completion_enabled() {
+                let result = self
+                    .renderer
+                    .run(RenderRequest {
+                        kind: RenderKind::Prepare,
+                        slot,
+                        document: source.clone(),
+                        page_sizes: None,
+                        calls: calls.clone(),
+                        window_budget: None,
+                    })
+                    .await;
+                let run = read_run(doc, &calls, result).map_err(|e| (e, document_id))?;
+                let bytes = run
+                    .rewritten
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .unwrap_or(&source);
+                let flat = self.renderer.flatten(bytes).await.map_err(|e| {
+                    (
+                        match e.failure {
+                            RenderFailure::Pdf(PdfFailure::Signed) => {
+                                ApiError::UnableToLoadDocument { document_id }
+                            }
+                            RenderFailure::Pdf(_) => ApiError::PdfValidationFailed { document_id },
+                            _ => ApiError::Busy,
+                        },
+                        document_id,
+                    )
+                })?;
+                source = flat.bytes.into();
+                flattened.insert(
+                    document_id,
+                    (flat.attachments_removed, flat.claim_removed, source.clone()),
+                );
+                before = Some(run);
+                calls = vec![Call::Open];
+            }
             if search {
                 calls.push(Call::FindAnchors {
                     queries: keys.clone(),
@@ -491,7 +539,7 @@ impl Preparer for WorkerPreparer {
             let request = RenderRequest {
                 kind: RenderKind::Prepare,
                 slot,
-                document: doc.input.bytes.clone(),
+                document: source,
                 page_sizes: if doc.prepared {
                     doc.pages.clone()
                 } else {
@@ -501,10 +549,20 @@ impl Preparer for WorkerPreparer {
                 window_budget: None,
             };
             let result = self.renderer.run(request).await;
-            let run = read_run(doc, &calls, result).map_err(|e| (e, document_id))?;
+            let mut run = read_run(doc, &calls, result).map_err(|e| (e, document_id))?;
+            if let Some(before) = before {
+                run.fields = before.fields;
+                run.rewritten = before.rewritten;
+            }
             runs.push(run);
         }
-        compute(work, runs)
+        let mut prep = compute(work, runs)?;
+        for (id, (n, claim, bytes)) in flattened {
+            prep.flattened.insert(id, (n, claim));
+            prep.working_copies.retain(|(d, _)| *d != id);
+            prep.working_copies.push((id, Some(bytes)));
+        }
+        Ok(prep)
     }
 }
 
@@ -522,14 +580,14 @@ fn read_run(
         Ok(output) => output,
         Err(RenderError { at, failure }) => {
             return Err(match failure {
-                RenderFailure::Protocol | RenderFailure::Unavailable => {
+                RenderFailure::Pdf(_) | RenderFailure::Protocol | RenderFailure::Unavailable => {
                     ApiError::internal("prepare", &"the render worker failed")
                 }
                 RenderFailure::Busy => ApiError::Busy,
                 RenderFailure::Cpu
                 | RenderFailure::Wall
-                | RenderFailure::Aborted
                 | RenderFailure::TooLarge
+                | RenderFailure::Aborted
                 | RenderFailure::Crashed { .. } => {
                     // READING: a limit or a crash carries no replies, so once
                     // `HasSignatures` has answered on a document with the
@@ -567,7 +625,7 @@ fn read_run(
             (Call::Open, Reply::Pages(pages)) if pages.is_empty() => return Err(protocol()),
             (Call::Open, Reply::Pages(pages)) => run.pages = Some(pages.clone()),
             (Call::HasSignatures, Reply::Signed(signed)) => {
-                if *signed && doc.transform {
+                if *signed {
                     // Wins over anything later (spec §7.1).
                     return Err(unable);
                 }
@@ -1052,10 +1110,11 @@ pub(crate) fn check_complete(work: &PrepareWork, prep: &Preparation) -> Result<(
     // each, so that none is put without its row (review of WO-162, S2).
     let mut copied = BTreeSet::new();
     for (id, _) in &prep.working_copies {
-        let transformed = work
-            .documents
-            .iter()
-            .any(|d| d.input.document_id == *id && d.transform && !d.prepared);
+        let transformed = work.documents.iter().any(|d| {
+            d.input.document_id == *id
+                && (d.transform || prep.flattened.contains_key(id))
+                && !d.prepared
+        });
         if !transformed || !copied.insert(*id) {
             return fault("a working copy of no document the work transforms");
         }
@@ -1363,6 +1422,7 @@ pub(crate) fn plan_write(
                 transform_pdf_fields: false,
                 assign_tabs_to_recipient_id: None,
                 working_blob_id: None,
+                omitted_files: None,
                 prepared_build: None,
                 page_count: None,
             });
@@ -1394,7 +1454,11 @@ pub(crate) fn plan_write(
             } else {
                 None
             };
-            write.transformed = true;
+            write.transformed = doc.transform;
+            next.omitted_files = prep.flattened.get(&id).map(|(n, _)| *n);
+            if prep.flattened.get(&id).is_some_and(|(_, claim)| *claim) {
+                tracing::info!(envelope=%envelope_id,document=id,"removed PDF conformance claim");
+            }
             next.working_blob_id = match bytes {
                 Some(_) => {
                     let meta = input
@@ -1741,6 +1805,7 @@ mod tests {
                     rotation: 0,
                 }],
             }],
+            flattened: Default::default(),
             working_copies: vec![(2, Some(Bytes::from_static(b"%PDF-1.7 MARKER-9c-31")))],
             placed: vec![PlacedAnchor {
                 source,

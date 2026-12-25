@@ -366,10 +366,11 @@ pub struct DocumentRef {
     pub document_id: Option<String>,
 }
 
-/// The query of `GET …/documents/{documentId}`: `certificate` only; the
+/// The query of `GET …/documents/{documentId}`: `certificate` and `encrypt`; the
 /// other parameters the contract lists are ignored.
 #[derive(Debug, Default, Deserialize)]
 pub struct DocumentQuery {
+    pub encrypt: Option<String>,
     #[serde(default)]
     pub certificate: Option<String>,
 }

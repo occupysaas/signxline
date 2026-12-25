@@ -279,6 +279,11 @@ pub fn render(a: &Facts, fonts: &Fonts) -> Result<Vec<u8>, Error> {
     doc.set_metadata(
         Metadata::new()
             .title(wording::TITLE.into())
+            .description(format!(
+                "Envelope {} audit SHA-256 {}",
+                a.envelope_id,
+                wording::hash(&a.audit_hash)
+            ))
             .language("en".into())
             .creation_date(date),
     );

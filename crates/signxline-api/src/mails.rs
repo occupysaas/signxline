@@ -77,6 +77,7 @@ pub async fn record_mail(
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
+        MailKind::Completed => "completed",
     };
     let mut details = BTreeMap::from([("mail".to_owned(), kind.to_owned())]);
     if let Some(to) = mail.to {

@@ -287,8 +287,8 @@ pub(crate) async fn content(
         ));
     }
     let signed = s.recipient.signed_hash.is_some();
-    let date = (!signed).then(|| state.api.oauth.clock.now().date());
-    let placed = project(&s.fresh, &s.recipient, date, &hashes);
+
+    let placed = project(&s.fresh, &s.recipient, &hashes);
     let mut adopted = json!({});
     if signed {
         for p in &placed {
@@ -312,15 +312,24 @@ pub(crate) async fn content(
     ))
 }
 
-fn place(tab: &TabRow) -> Option<Place> {
+fn place(f: &Fresh, tab: &TabRow) -> Option<Place> {
     let p = tab.position?;
+    let area = f.areas.get(&tab.tab_id.0);
     Some(Place {
         document: tab.document_id?,
         page: p.page,
-        x: p.x as f64,
-        y: p.y as f64,
-        width: p.width.into(),
-        height: p.height.into(),
+        x: area.map_or(p.x as f64, |a| a.x.into()),
+        y: area.map_or(p.y as f64, |a| a.y.into()),
+        width: area.map_or(p.width.into(), |a| a.width.into()),
+        // The area of one line goes down to the page's edge.
+        height: area.map_or(p.height.into(), |a| {
+            let height = f64::from(a.height);
+            if a.one_line {
+                height.min(p.height.into())
+            } else {
+                height
+            }
+        }),
         option: (tab.tab_type == TabKind::Radio).then(|| tab.tab_id.to_string()),
     })
 }
@@ -330,7 +339,7 @@ fn place(tab: &TabRow) -> Option<Place> {
 pub(crate) fn project(
     f: &Fresh,
     recipient: &signxline_store::RecipientRow,
-    date: Option<time::Date>,
+
     docs: &[(u32, [u8; 32])],
 ) -> Vec<PlacedField> {
     let mut result = vec![];
@@ -361,9 +370,12 @@ pub(crate) fn project(
         };
         let radios = children.remove(&t.tab_id.0).unwrap_or_default();
         let mut places = if kind == Kind::RadioGroup {
-            radios.iter().filter_map(|r| place(r)).collect::<Vec<_>>()
+            radios
+                .iter()
+                .filter_map(|r| place(f, r))
+                .collect::<Vec<_>>()
         } else {
-            place(t).into_iter().collect()
+            place(f, t).into_iter().collect()
         };
         places.retain(|p| docs.iter().any(|d| d.0 == p.document));
         places.sort_by_key(order);
@@ -423,14 +435,7 @@ pub(crate) fn project(
                 .unwrap_or_default(),
             ),
             Kind::EmailAddress => text(&recipient.email),
-            Kind::DateSigned => date.and_then(|date| {
-                text(&format!(
-                    "{:02}/{:02}/{:04}",
-                    date.month() as u8,
-                    date.day(),
-                    date.year()
-                ))
-            }),
+            Kind::DateSigned => text(&f.signing_date),
             Kind::Numerical => t
                 .props
                 .numerical
@@ -530,6 +535,17 @@ fn wire(f: &Fresh, placed: &[PlacedField], signed: bool) -> Result<(Vec<Value>, 
             "id": field.id, "kind": field.kind.type_name(), "places": places,
             "label": p.label, "required": field.required, "locked": field.locked
         });
+        if let Some(saved) = f.laid.iter().find(|v| v.tab.0 == field.id) {
+            item["lines"] = json!(
+                saved
+                    .laid
+                    .lines
+                    .iter()
+                    .map(|l| l.text())
+                    .collect::<Vec<_>>()
+            );
+            item["size"] = json!(saved.laid.size);
+        }
         if field.kind == Kind::List {
             item["options"] = Value::Array(
                 field

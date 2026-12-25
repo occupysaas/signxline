@@ -12,6 +12,7 @@ pub enum MailKind {
     Invitation,
     Declined,
     Voided,
+    Completed,
 }
 
 /// Whom a mail goes to.

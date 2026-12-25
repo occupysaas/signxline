@@ -1,0 +1,307 @@
+//! A fixed lifetime cookie, separate from the signing session.
+use crate::{
+    access::{self, Code},
+    state::Document,
+};
+use crate::{error::SigningError as Error, routes::Peer, session::fault, state::SigningState};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use signxline_api::{
+    entry::CodeEntry,
+    write::{Target, Writer},
+};
+use signxline_core::{Secret, UserId, envelope::EnvelopeStatus};
+use signxline_oauth::random;
+use signxline_store::{
+    DownloadKind, DownloadSession, DownloadTarget, RecipientAt, SessionGrant, Viewer,
+};
+use std::sync::Arc;
+use time::Duration;
+use uuid::Uuid;
+
+fn name(s: &SigningState) -> &'static str {
+    if s.config.plain_http() {
+        "signxline_download"
+    } else {
+        "__Secure-signxline_download"
+    }
+}
+pub(crate) fn cookie(s: &SigningState, secret: &Secret) -> String {
+    format!(
+        "{}={}; Path=/signing/api/download; HttpOnly; SameSite=Lax; Max-Age=1200{}",
+        name(s),
+        secret.expose(),
+        if s.config.plain_http() {
+            ""
+        } else {
+            "; Secure"
+        }
+    )
+}
+fn key(s: &SigningState, h: &HeaderMap) -> Result<[u8; 32], Error> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| v.trim().split_once('='))
+        .find(|(k, _)| *k == name(s))
+        .map(|(_, v)| random::hash(v))
+        .ok_or(Error::NoCookie)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub(crate) enum Page {
+    AccessCode,
+    Locked,
+    OwnCopy,
+    Ready {
+        subject: String,
+        documents: Vec<Document>,
+    },
+}
+
+struct Visit {
+    session: DownloadSession,
+    writer: Writer,
+    page: Page,
+}
+
+async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Result<Visit, Error> {
+    let now = s.api.oauth.clock.now();
+    let mut tx = s.api.store.begin().await.map_err(fault)?;
+    let mut session = if let Some(token) = link {
+        let l = tx
+            .download_link(&token)
+            .await
+            .map_err(fault)?
+            .filter(|l| l.expires_at > now)
+            .ok_or(Error::UnknownLink)?;
+        DownloadSession {
+            hash,
+            envelope: l.envelope,
+            target: l.target,
+            kind: DownloadKind::Sealed,
+            created_at: now,
+            expires_at: now + Duration::minutes(20),
+        }
+    } else {
+        tx.download_session(&hash)
+            .await
+            .map_err(fault)?
+            .filter(|d| d.expires_at > now)
+            .ok_or(Error::SessionOver)?
+    };
+    let id = session.envelope;
+    let gone = if link.is_some() {
+        Error::UnknownLink
+    } else {
+        Error::SessionOver
+    };
+    let a = tx
+        .envelope_account(id)
+        .await
+        .map_err(fault)?
+        .ok_or(gone.clone())?;
+    let account = tx
+        .get_account(a)
+        .await
+        .map_err(fault)?
+        .ok_or(gone.clone())?;
+    let viewer = Viewer {
+        user: UserId::new(),
+        admin: true,
+    };
+    if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
+        return Err(gone);
+    }
+    let e = tx
+        .get_envelope(a, id, &viewer)
+        .await
+        .map_err(fault)?
+        .ok_or(gone.clone())?;
+    let own = session.kind == DownloadKind::OwnCopy;
+    if !(e.status == EnvelopeStatus::Completed
+        || own && matches!(e.status, EnvelopeStatus::Sent | EnvelopeStatus::Delivered))
+    {
+        return Err(gone);
+    }
+    let mut challenge = None;
+    let writer = match &mut session.target {
+        DownloadTarget::Sender { user, address } => {
+            let u = tx
+                .get_user(*user)
+                .await
+                .map_err(fault)?
+                .filter(|u| *user == e.sender_user_id && u.email == *address && !own)
+                .ok_or(gone.clone())?;
+            Writer::user(
+                account,
+                Viewer {
+                    user: *user,
+                    admin: false,
+                },
+                u.name,
+            )
+        }
+        DownloadTarget::Recipient { guid, version } => {
+            let r = tx
+                .recipients(a, &viewer, id)
+                .await
+                .map_err(fault)?
+                .into_iter()
+                .find(|r| r.recipient_id_guid == *guid && r.client_user_id.is_none())
+                .ok_or(gone.clone())?;
+            if *version
+                != if link.is_some() {
+                    r.link_version
+                } else {
+                    r.auth_version
+                }
+            {
+                return Err(gone);
+            }
+            *version = r.auth_version;
+            // The code ledger requires a grant. Its digest is disjoint from the
+            // cookie digest and no signing secret is minted or returned.
+            let session_id = Uuid::from_bytes(std::array::from_fn(|i| hash[i]));
+            let grant = SessionGrant {
+                session: session_id,
+                // A NUL cannot appear in an HTTP Cookie header.
+                secret_hash: random::hash(&format!("download\0{session_id}")),
+                at: RecipientAt {
+                    account: a,
+                    envelope: id,
+                    recipient: r.recipient_id,
+                    guid: *guid,
+                    auth_version: *version,
+                },
+            };
+            if !own && r.access_code_hash.is_some() {
+                if link.is_some() {
+                    tx.download_challenge(&grant, now).await.map_err(fault)?;
+                }
+                let row = tx
+                    .granted_session(&grant, std::time::Duration::from_secs(1200), now)
+                    .await
+                    .map_err(fault)?
+                    .ok_or(Error::SessionOver)?;
+                if !row.access_ok {
+                    challenge = Some(
+                        if tx
+                            .code_locked_until(&grant.at, now)
+                            .await
+                            .map_err(fault)?
+                            .is_some()
+                        {
+                            Page::Locked
+                        } else {
+                            Page::AccessCode
+                        },
+                    );
+                }
+            }
+            Writer::recipient(account, e.sender_user_id, grant, &r.name)
+        }
+    };
+    let page = if let Some(c) = challenge {
+        c
+    } else if own {
+        Page::OwnCopy
+    } else {
+        let mut docs = tx.documents(a, &viewer, id).await.map_err(fault)?;
+        docs.sort_by_key(|d| (d.order, d.document_id));
+        let docs = docs
+            .into_iter()
+            .map(|d| Document {
+                id: d.document_id,
+                name: d.name,
+                pages: None,
+                without_text: None,
+            })
+            .collect();
+        Page::Ready {
+            subject: e.email_subject,
+            documents: docs,
+        }
+    };
+    if link.is_some() {
+        tx.insert_download_session(&session).await.map_err(fault)?;
+    }
+    tx.commit().await.map_err(fault)?;
+    Ok(Visit {
+        session,
+        writer,
+        page,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Open {
+    token: Secret,
+}
+pub(crate) async fn open(
+    State(s): State<Arc<SigningState>>,
+    Json(body): Json<Open>,
+) -> Result<Response, Error> {
+    let secret = random::token();
+    let v = visit(
+        &s,
+        random::hash(secret.expose()),
+        Some(random::hash(body.token.expose())),
+    )
+    .await?;
+    Ok(([(header::SET_COOKIE, cookie(&s, &secret))], Json(v.page)).into_response())
+}
+pub(crate) async fn look(
+    State(s): State<Arc<SigningState>>,
+    h: HeaderMap,
+) -> Result<Json<Page>, Error> {
+    Ok(Json(visit(&s, key(&s, &h)?, None).await?.page))
+}
+pub(crate) async fn code(
+    State(s): State<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: HeaderMap,
+    Json(body): Json<Code>,
+) -> Result<Json<Page>, Error> {
+    let hash = key(&s, &h)?;
+    let v = visit(&s, hash, None).await?;
+    if !matches!(v.page, Page::AccessCode) {
+        return Ok(Json(v.page));
+    }
+    let result = access::check(&s, peer, v.writer, body).await?;
+    let page = visit(&s, hash, None).await?.page;
+    if result == CodeEntry::Wrong && matches!(page, Page::AccessCode) {
+        return Err(Error::WrongCode);
+    }
+    Ok(Json(page))
+}
+#[derive(Deserialize)]
+pub(crate) struct FilePath {
+    file: String,
+}
+pub(crate) async fn file(
+    State(s): State<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: HeaderMap,
+    Path(FilePath { file }): Path<FilePath>,
+) -> Result<Response, Error> {
+    let v = visit(&s, key(&s, &h)?, None).await?;
+    let own = v.session.kind == DownloadKind::OwnCopy;
+    if !matches!(v.page, Page::Ready { .. } | Page::OwnCopy) || own != (file == "own-copy") {
+        return Err(Error::WrongStep);
+    }
+    let target = Target::new(
+        &s.api,
+        &v.writer,
+        v.session.envelope,
+        peer.map(|p| p.ip().to_string()),
+    );
+    Ok(signxline_api::download::session_file(target, &v.session, &file).await?)
+}

@@ -361,6 +361,7 @@ fn listed(e: &ApiError) {
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
         | ApiError::Busy
+        | ApiError::Unprintable(_)
         | ApiError::Internal => {}
     }
 }

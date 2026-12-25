@@ -471,7 +471,7 @@ fn handler_for(
         Operation::DocumentsDeleteDocuments => delete(documents::delete_documents).layer(small),
         Operation::DocumentsGetDocuments => get(documents::get_documents),
         Operation::DocumentsPutDocuments => put(documents::put_documents),
-        Operation::DocumentsGetDocument => get(documents::get_document),
+        Operation::DocumentsGetDocument => get(crate::download::get_document),
         Operation::DocumentsPutDocument => put(documents::put_document).layer(one_document),
         Operation::RecipientsDeleteRecipients => delete(recipients::remove_recipients).layer(small),
         Operation::RecipientsGetRecipients => get(recipients::get_recipients),

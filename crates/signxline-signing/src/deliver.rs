@@ -224,6 +224,7 @@ impl Held {
             // To someone who was never told of the envelope this says nothing.
             MailKind::Declined => status == Declined && told,
             MailKind::Voided => status == Voided && told,
+            MailKind::Completed => status == EnvelopeStatus::Completed && self.same_address,
         }
     }
 
@@ -307,6 +308,37 @@ async fn send(
             (to, link)
         }
     };
+    let link = if held.mail.kind == MailKind::Completed {
+        use signxline_store::DownloadTarget;
+        let token =
+            signxline_api::complete::download_token(&state.api.oauth.keyring, &held.account, id)
+                .map_err(|_| JobFailure::Retry("cannot open download key".into()))?;
+        let expected = match to {
+            Some(r) => DownloadTarget::Recipient {
+                guid: r.recipient_id_guid,
+                version: r.link_version,
+            },
+            None => DownloadTarget::Sender {
+                user: sender.id,
+                address: sender.email.clone(),
+            },
+        };
+        let row = tx
+            .download_link(&random::hash(&token))
+            .await
+            .map_err(retry)?;
+        if !row.is_some_and(|l| {
+            l.envelope == held.envelope.id && l.target == expected && l.expires_at > now
+        }) {
+            tx.finish_mail(id, MailStatus::Dropped)
+                .await
+                .map_err(retry)?;
+            return Ok(tx.commit().await.map_err(retry)?);
+        }
+        Some(format!("{}/signing/d/{token}", state.config.origin()))
+    } else {
+        link
+    };
     // Before the mail goes out: a link that arrives must open, and if nobody
     // learns the result, the mail may have arrived.
     tx.begin_mail(id).await.map_err(retry)?;
@@ -318,7 +350,7 @@ async fn send(
         .find(|r| r.status == RecipientStatus::Declined);
     let about = match held.mail.kind {
         MailKind::Declined => decliner,
-        MailKind::Invitation | MailKind::Voided => to,
+        MailKind::Invitation | MailKind::Voided | MailKind::Completed => to,
     };
     let subject = to.map_or_else(
         || held.envelope.email_subject.clone(),

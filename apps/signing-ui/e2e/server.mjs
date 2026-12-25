@@ -17,7 +17,7 @@ const key = "7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05";
 const account = "/restapi/v2.1/accounts/0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01";
 
 /** @param {string} mail @param {string} address */
-export function link(mail, address) {
+export function link(mail, address, completed = false) {
   const to = mail.match(/^To: (.+)$/im)?.[1];
   if (to !== address && !to?.includes("<" + address + ">")) return;
   const boundary = mail.match(/boundary="([^"]+)"/i)?.[1];
@@ -30,7 +30,7 @@ export function link(mail, address) {
     if (/encoding: quoted-printable/i.test(headers)) {
       body = body.replace(/=\r\n/g, "").replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
     }
-    return body.split(/\s+/).find(word => word.startsWith(origin + "/s/"));
+    return body.split(/\s+/).find(word => word.startsWith(origin + (completed ? "/signing/d/" : "/s/")));
   }
 }
 
@@ -195,12 +195,12 @@ email:
             returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
           })).url;
         },
-        async mail(number = 1) {
+        async mail(number = 1, completed = false) {
           const directory = join(cwd, "data/mail");
           let url = "";
           await waitFor(() => {
             for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
-              url = link(readFileSync(join(directory, file), "utf8"), signers[number - 1].email) ?? "";
+              url = link(readFileSync(join(directory, file), "utf8"), signers[number - 1].email, completed) ?? "";
               if (url) return true;
             }
             return false;

@@ -367,6 +367,17 @@ async fn settle_codes(
 
 #[async_trait]
 impl SigningTx for SqliteTx {
+    async fn download_challenge(
+        &mut self,
+        grant: &SessionGrant,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.insert_session(&SigningSessionRow {
+            read_only: true,
+            ..new_session(grant.session, grant.secret_hash, &grant.at, now)
+        })
+        .await
+    }
     async fn lock_envelope(
         &mut self,
         account: AccountId,

@@ -35,14 +35,16 @@ const LINE_HEIGHT: f32 = 1.2;
 const LETTERS_BEYOND: usize = 3;
 
 /// A font: the SHA-256 of its file's bytes, and its place in a collection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct FontId {
     pub sha256: [u8; 32],
     pub index: u32,
 }
 
 /// The way a run is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Direction {
     LeftToRight,
     RightToLeft,
@@ -99,7 +101,7 @@ pub struct TabBox {
 }
 
 /// The place on the page that a value may use.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Area {
     pub x: f32,
     pub y: f32,
@@ -112,7 +114,7 @@ pub struct Area {
 }
 
 /// A value's text, ready to be drawn.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Laid {
     /// The fonts used, each once, in the order of their first use.
     pub fonts: Vec<FontId>,
@@ -122,7 +124,7 @@ pub struct Laid {
 
 /// One line: where the pen starts on the page, and the runs from there on, from
 /// left to right. That isn't always the order of the text, which `text` gives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Line {
     pub x: f32,
     pub baseline: f32,
@@ -140,7 +142,7 @@ impl Line {
 
 /// Text in one font, one direction and one script. Signs and accents, which
 /// have no script of their own, belong to that of the letters beside them.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Run {
     pub font: FontId,
     pub direction: Direction,

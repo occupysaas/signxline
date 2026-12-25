@@ -4,10 +4,7 @@
 //! **Read.** The list gives metadata, and on a draft the preparation error
 //! the prepare job stored, as `errorDetails` of the document it names (Plan
 //! 1.4b Task 10; `GET /envelopes/{envelopeId}?include=documents` answers it
-//! the same). One document is its stored bytes,
-//! which are the caller's and had a header check at most, so they are served as
-//! an attachment that a browser neither sniffs nor runs. The downloads of
-//! Plan 1.6 (`combined`, `archive`, `certificate`) are refused by name.
+//! the same). Downloads are served by the download module.
 //!
 //! **Write.** Only on a draft (`DOCUMENT_UPLOAD_NOT_ALLOWED`), and not in the
 //! recycle bin (`ENVELOPE_INVALID_STATUS`). `PUT …/documents` adds a document
@@ -40,19 +37,14 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::rejection::{
-    BytesRejection, FailedToBufferBody, QueryRejection, RawPathParamsRejection,
-};
-use axum::extract::{FromRequest, Query, RawPathParams, Request, State};
-use axum::http::header;
-use axum::response::{IntoResponse, Response};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, RawPathParamsRejection};
+use axum::extract::{FromRequest, RawPathParams, Request, State};
+
 use serde::Serialize;
 use signxline_convert::Converter;
 use signxline_core::envelope::{CALLER_ID_MAX, EnvelopeStatus, caller_id};
 use signxline_core::{AccountId, EnvelopeId};
-use signxline_store::{
-    BlobError, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer,
-};
+use signxline_store::{BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer};
 
 use crate::envelopes::{
     assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
@@ -63,7 +55,7 @@ use crate::guard::Caller;
 use crate::intake::{self, OTHER_CONTENT_TYPE, PDF_CONTENT_TYPE};
 use crate::json::{Body, content_type_is, parse_json};
 use crate::model::{
-    DocumentInput, DocumentQuery, DocumentRefs, DocumentsDefinition, EnvelopeDocumentResponse,
+    DocumentInput, DocumentRefs, DocumentsDefinition, EnvelopeDocumentResponse,
     EnvelopeDocumentsResult, FailedDocument, Item, MAX_ITEMS, PageResponse, check_count,
     envelope_uri, failed_id,
 };
@@ -79,12 +71,6 @@ const DOCUMENT_ID_PARAM: &str = "documentId";
 /// The detail of an audit event that names a document.
 const DOCUMENT_ID_DETAIL: &str = "document_id";
 
-/// The words the contract takes in place of a `documentId`, built by 1.6.
-const DOWNLOADS: [&str; 3] = ["combined", "archive", CERTIFICATE];
-
-/// The word, and the query parameter, for the certificate.
-const CERTIFICATE: &str = "certificate";
-
 /// What `PUT …/documents/{documentId}` takes as a body.
 const BINARY_CONTENT_TYPES: [&str; 2] = [PDF_CONTENT_TYPE, OTHER_CONTENT_TYPE];
 
@@ -92,6 +78,34 @@ const BINARY_CONTENT_TYPES: [&str; 2] = [PDF_CONTENT_TYPE, OTHER_CONTENT_TYPE];
 pub type DocumentItem = Item<EnvelopeDocumentResponse, FailedDocument>;
 
 // ------------------------------------------------------------ responses
+
+pub(crate) async fn add_certificate(
+    tx: &mut dyn Tx,
+    row: &EnvelopeRow,
+    documents: &mut Vec<EnvelopeDocumentResponse>,
+) -> Result<(), ApiError> {
+    if row.status == EnvelopeStatus::Completed {
+        let files = tx.sealed_files(row.id).await.map_err(store_error)?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let cert = files
+            .iter()
+            .find(|f| f.kind == signxline_store::SealedKind::Certificate)
+            .ok_or(ApiError::Internal)?;
+        documents.push(EnvelopeDocumentResponse {
+            document_id: "certificate".into(),
+            name: "certificate.pdf".into(),
+            order: (documents.len() + 1).to_string(),
+            kind: "summary".into(),
+            size_bytes: cert.size.to_string(),
+            uri: format!("{}/documents/certificate", envelope_uri(row.id)),
+            pages: None,
+            error_details: None,
+        });
+    }
+    Ok(())
+}
 
 /// The stored documents as `envelopeDocuments`, in the store's order.
 pub fn response(rows: &[DocumentRow]) -> Vec<EnvelopeDocumentResponse> {
@@ -251,119 +265,14 @@ pub async fn get_documents(
         &fresh.documents,
     )
     .await?;
-    tx.rollback().await.map_err(store_error)?;
     let error = shown_error(&fresh.envelope, &fresh.prep);
+    let mut documents = response_with_error(&fresh.documents, &pages, error);
+    add_certificate(&mut *tx, &fresh.envelope, &mut documents).await?;
+    tx.rollback().await.map_err(store_error)?;
     Ok(Json(EnvelopeDocumentsResult {
         envelope_id: envelope_id.to_string(),
-        envelope_documents: response_with_error(&fresh.documents, &pages, error),
+        envelope_documents: documents,
     }))
-}
-
-/// `Documents_GetDocument`: the stored bytes of one document (module
-/// documentation). The blob is read with no transaction open, so a request
-/// that replaces the document meanwhile may have deleted it: then the rows
-/// are read once more.
-pub async fn get_document(
-    State(state): State<Arc<ApiState>>,
-    caller: Caller,
-    params: Result<RawPathParams, RawPathParamsRejection>,
-    query: Result<Query<DocumentQuery>, QueryRejection>,
-) -> Result<Response, ApiError> {
-    let envelope_id = path_envelope_id(&params)?;
-    let asked = asked_document(path_param(&params, DOCUMENT_ID_PARAM)?, query);
-
-    let first = read_stored(&state, &caller, envelope_id, &asked).await?;
-    let (stored, bytes) = match first.bytes(&state, &caller).await {
-        Ok(bytes) => (first, bytes),
-        Err(cause) => {
-            let now = read_stored(&state, &caller, envelope_id, &asked).await?;
-            if now.row.blob_id == first.row.blob_id {
-                return Err(ApiError::internal("blob get", &cause));
-            }
-            let bytes = now
-                .bytes(&state, &caller)
-                .await
-                .map_err(|e| ApiError::internal("blob get", &e))?;
-            (now, bytes)
-        }
-    };
-    let content_type = intake::content_type(&stored.row.file_extension);
-    let headers = [
-        (header::CONTENT_TYPE, content_type),
-        (header::CONTENT_DISPOSITION, "attachment"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "sandbox; default-src 'none'",
-        ),
-    ];
-    Ok((headers, bytes).into_response())
-}
-
-/// The `documentId` a download asks for. One of [`DOWNLOADS`], or
-/// `certificate=true`, is `NOT_IMPLEMENTED_IN_THIS_RELEASE`; any other that
-/// is no caller ID is `INVALID_REQUEST_PARAMETER`.
-fn asked_document(
-    raw: &str,
-    query: Result<Query<DocumentQuery>, QueryRejection>,
-) -> Result<u32, ApiError> {
-    if let Some(field) = DOWNLOADS.into_iter().find(|w| raw.eq_ignore_ascii_case(w)) {
-        return Err(ApiError::NotImplementedInThisRelease { field });
-    }
-    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
-    if query
-        .certificate
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
-        return Err(ApiError::NotImplementedInThisRelease { field: CERTIFICATE });
-    }
-    caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)
-}
-
-/// A document's row and its blob's.
-struct Stored {
-    row: DocumentRow,
-    meta: Option<BlobMeta>,
-}
-
-impl Stored {
-    async fn bytes(&self, state: &ApiState, caller: &Caller) -> Result<Vec<u8>, BlobError> {
-        match &self.meta {
-            Some(meta) => state.blobs.get(&caller.account, meta).await,
-            None => Err(BlobError::NotFound),
-        }
-    }
-}
-
-/// Reads the rows of the document `asked` in one transaction, which ends
-/// before this returns. The envelope's visibility comes before any error of
-/// `asked`.
-async fn read_stored(
-    state: &ApiState,
-    caller: &Caller,
-    envelope_id: EnvelopeId,
-    asked: &Result<u32, ApiError>,
-) -> Result<Stored, ApiError> {
-    let account = caller.account.id;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    tx.get_envelope(account, envelope_id, &caller.viewer)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    let document_id = asked.clone()?;
-    let row = tx
-        .documents(account, &caller.viewer, envelope_id)
-        .await
-        .map_err(store_error)?
-        .into_iter()
-        .find(|row| row.document_id == document_id)
-        .ok_or(ApiError::DocumentDoesNotExist { document_id })?;
-    let meta = tx
-        .get_blob_meta(account, row.blob_id)
-        .await
-        .map_err(store_error)?;
-    tx.rollback().await.map_err(store_error)?;
-    Ok(Stored { row, meta })
 }
 
 // ---------------------------------------------------------------- write
@@ -867,30 +776,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    fn asked(raw: &str, certificate: Option<&str>) -> Result<u32, ApiError> {
-        let certificate = certificate.map(str::to_owned);
-        asked_document(raw, Ok(Query(DocumentQuery { certificate })))
-    }
-
-    #[test]
-    fn downloads_are_named() {
-        for (raw, certificate, field) in [
-            ("combined", None, "combined"),
-            ("Archive", None, "archive"),
-            ("CERTIFICATE", None, "certificate"),
-            ("1", Some("True"), "certificate"),
-        ] {
-            assert_eq!(
-                asked(raw, certificate),
-                Err(ApiError::NotImplementedInThisRelease { field })
-            );
-        }
-        assert_eq!(asked("12", Some("false")), Ok(12));
-        for raw in ["0", "01", "x", "portfolio"] {
-            assert_eq!(asked(raw, None), Err(ApiError::InvalidRequestParameter));
-        }
-    }
 
     #[test]
     fn a_document_is_checked_before_its_content() {

@@ -30,20 +30,11 @@ pub(crate) async fn access_code(
     visit: Visit,
     body: Result<Json<Code>, JsonRejection>,
 ) -> Result<Json<State>, SigningError> {
-    let Ok(Json(Code { code })) = body else {
+    let Ok(Json(body)) = body else {
         return Err(SigningError::InvalidValue);
     };
-    let oauth = &state.api.oauth;
-    // Without an address, everyone shares a bucket.
-    let key = peer.map(peer_key).unwrap_or_default();
-    let limit = oauth.limits.access_code_per_minute;
-    oauth
-        .limiter
-        .check(Kind::AccessCodeIp, &key, limit, oauth.clock.now())
-        .map_err(SigningError::TooManyRequests)?;
-    let client_ip = peer.map(|peer| peer.ip().to_string());
     let writer = visit.writer;
-    let entry = enter_code(state.api.clone(), writer.clone(), client_ip, code).await?;
+    let entry = check(&state, peer, writer.clone(), body).await?;
     let now = Visit::of(&state, writer, &headers)
         .await?
         .state(&state)
@@ -53,4 +44,23 @@ pub(crate) async fn access_code(
         return Err(SigningError::WrongCode);
     }
     Ok(Json(now))
+}
+
+/// Signing and downloads consume the same IP allowance and recipient attempts.
+pub(crate) async fn check(
+    state: &SigningState,
+    peer: Option<std::net::SocketAddr>,
+    writer: signxline_api::write::Writer,
+    Code { code }: Code,
+) -> Result<CodeEntry, SigningError> {
+    let oauth = &state.api.oauth;
+    // Without an address, everyone shares a bucket.
+    let key = peer.map(peer_key).unwrap_or_default();
+    let limit = oauth.limits.access_code_per_minute;
+    oauth
+        .limiter
+        .check(Kind::AccessCodeIp, &key, limit, oauth.clock.now())
+        .map_err(SigningError::TooManyRequests)?;
+    let client_ip = peer.map(|peer| peer.ip().to_string());
+    Ok(enter_code(state.api.clone(), writer, client_ip, code).await?)
 }

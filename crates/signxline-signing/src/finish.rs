@@ -74,13 +74,8 @@ impl From<Error> for Problem {
     }
 }
 type Answers = BTreeMap<Uuid, Value>;
-fn answers(
-    body: &Final,
-    f: &Fresh,
-    r: &mut RecipientRow,
-    date: time::Date,
-) -> Result<Answers, Problem> {
-    let (revision, fields) = fields_of(f, r, date);
+fn answers(body: &Final, f: &Fresh, r: &mut RecipientRow) -> Result<Answers, Problem> {
+    let (revision, fields) = fields_of(f, r);
     if body.revision != hex(revision) {
         return Err(Error::Conflict.into());
     }
@@ -194,14 +189,16 @@ async fn decide(
 ) -> Result<Response, Error> {
     let ip = peer.map(|p| p.ip().to_string());
     let target = Target::new(&state.api, &s.writer, s.fresh.envelope.id, ip.clone());
-    let problem = write_envelope(&target, Retry::Fresh, |f| {
+    use signxline_oauth::random;
+    let secret = random::token();
+    let (problem, own) = write_envelope(&target, Retry::Fresh, |f| {
         let unchanged = |value| {
             Ok(Change::new(
                 Transition {
                     state: f.state(),
                     effects: vec![],
                 },
-                value,
+                (value, false),
             ))
         };
         let mut recipient = f
@@ -214,7 +211,7 @@ async fn decide(
         let step = screen(f, &recipient, s.disclosure.as_ref());
         let (action, values) = match &decision {
             Ok(body) if step == Step::Fields => {
-                let values = match answers(body, f, &mut recipient, target.now.date()) {
+                let values = match answers(body, f, &mut recipient) {
                     Ok(v) => v,
                     Err(p) => return unchanged(Some(p)),
                 };
@@ -236,10 +233,16 @@ async fn decide(
             .map(str::to_owned);
         let next =
             apply(&f.state(), &action, target.now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
-        let mut change = Change::new(next, None);
+        let own =
+            values.is_some() && s.session.view.is_none() && recipient.client_user_id.is_none();
+        let mut change = Change::new(next, (None, own));
         change.signing = Some(SigningChange {
             recipient,
-            session: SessionChange::Keep,
+            session: if own {
+                SessionChange::OwnCopy(random::hash(secret.expose()))
+            } else {
+                SessionChange::Keep
+            },
             values,
         });
         Ok(change)
@@ -250,6 +253,11 @@ async fn decide(
         Some(Problem::Missing(fields)) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error":"missing_values","fields":fields})),
+        )
+            .into_response()),
+        None if own => Ok((
+            [(header::SET_COOKIE, crate::download::cookie(&state, &secret))],
+            Json(json!({"step":"done","ownCopy":true,"idleSeconds":1200})),
         )
             .into_response()),
         None => Ok(Json(

@@ -5,6 +5,7 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+pub mod completion;
 mod connect;
 mod seal;
 mod signing;
@@ -37,6 +38,7 @@ use crate::{
     TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
 };
 
+use completion::*;
 use connect::*;
 use seal::*;
 use signing::*;
@@ -236,6 +238,8 @@ const CASES: &[(&str, Case)] = cases![
     a_value_needs_the_signers_tab,
     filled_tabs_keep_the_original,
     cleanup_waits_for_nobody,
+    completion_rows,
+    completion_candidates,
     seal_keys_roundtrip,
     one_seal_key_in_use,
     seal_serials_are_unique,
@@ -4467,6 +4471,7 @@ fn bare_prep(document_id: u32) -> DocumentPrepRow {
         transform_pdf_fields: false,
         assign_tabs_to_recipient_id: None,
         working_blob_id: None,
+        omitted_files: None,
         prepared_build: None,
         page_count: None,
     }
@@ -4853,6 +4858,7 @@ async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
         envelope_id_stamping: true,
         preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 1)),
         preparation_blocked: true,
+        completion_budget: Some(100),
     };
     assert!(tx.set_envelope_prep(a, &v, e, &env).await.unwrap());
     assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env.clone()));
@@ -4861,6 +4867,7 @@ async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
         transform_pdf_fields: true,
         assign_tabs_to_recipient_id: Some(1),
         working_blob_id: Some(w.id),
+        omitted_files: None,
         prepared_build: Some("build-1".to_owned()),
         page_count: Some(3),
     };
@@ -5967,6 +5974,7 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
     let gate = overlap_gate(&store);
     let tab = fixed_tab(e, TabType::SignHere, 1, 1);
     let prepared = DocumentPrepRow {
+        omitted_files: None,
         prepared_build: Some("build-1".to_owned()),
         page_count: Some(1),
         ..bare_prep(1)
@@ -6508,6 +6516,7 @@ async fn pages_insert_races_preparation(store: Arc<dyn Store>) {
             async move {
                 let mut tx = store.begin().await.unwrap();
                 let prep = DocumentPrepRow {
+                    omitted_files: None,
                     prepared_build: Some("build-1".to_owned()),
                     page_count: Some(2),
                     ..bare_prep(1)

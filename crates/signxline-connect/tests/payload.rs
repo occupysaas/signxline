@@ -323,3 +323,24 @@ fn sizes_count_as_base64() {
     assert!(!documents_fit([3, 4], 11));
     assert!(!documents_fit([u64::MAX, u64::MAX], u64::MAX - 1));
 }
+
+#[test]
+fn completed_certificate_counts_toward_the_limit() {
+    let mut s = settings(&[]);
+    s.include_certificate = true;
+    let mut snap = snapshot();
+    snap["status"] = json!("completed");
+    let m = message(ConnectEvent::EnvelopeCompleted, &s, Some(&snap));
+    let files = BTreeMap::from([(0, b"cert".to_vec())]);
+    let body = m.body(Some(&files), MAX).unwrap();
+    let max = body.len() as u64 - 1;
+    let data = &parse(body)["data"];
+    let docs = &data["envelopeSummary"]["envelopeDocuments"];
+    assert_eq!(docs[0]["documentId"], "certificate");
+    assert_eq!(docs[0]["PDFBytes"], "Y2VydA==");
+    assert_eq!(docs.as_array().unwrap().len(), 1);
+    assert_eq!(
+        parse(m.body(Some(&files), max).unwrap())["data"]["documentsOmitted"],
+        true
+    );
+}

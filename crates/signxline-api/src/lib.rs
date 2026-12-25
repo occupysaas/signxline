@@ -17,6 +17,7 @@
 
 pub mod account;
 pub mod audit;
+pub mod complete;
 pub mod config;
 pub mod connect;
 #[rustfmt::skip] // generated
@@ -24,6 +25,7 @@ pub mod contract_names;
 pub mod custom_fields;
 pub mod disclosure;
 pub mod documents;
+pub mod download;
 pub mod entry;
 pub mod envelopes;
 pub mod error;

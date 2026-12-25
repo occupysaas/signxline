@@ -47,3 +47,21 @@ fn shown(text: &str, fonts: &Fonts) -> String {
     }
     out
 }
+
+/// Whole UTC seconds for the human-readable evidence.
+pub fn timestamp(at: time::OffsetDateTime) -> String {
+    let t = at.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+#[test]
+fn utc_seconds() {
+    let at = time::OffsetDateTime::from_unix_timestamp(1800000000).unwrap();
+    assert_eq!(timestamp(at), "2027-01-15 08:00:00 UTC");
+}

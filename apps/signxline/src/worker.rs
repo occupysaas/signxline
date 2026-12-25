@@ -147,6 +147,7 @@ impl WorkerPool {
             (REPAIR_KIND, REPAIR_PERIOD),
             (CONNECT_CLEANUP_KIND, CONNECT_CLEANUP_PERIOD),
             (SEAL_LISTS_KIND, SEAL_LISTS_PERIOD),
+            (jobs::RESCUE_KIND, Duration::from_secs(3600)),
         ] {
             if self.handlers.contains_key(kind) {
                 let store = self.app.store.clone();
@@ -474,6 +475,7 @@ pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
     handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
     handlers.insert(REPAIR_KIND, Arc::new(RepairHandler));
     handlers.insert(CONNECT_CLEANUP_KIND, Arc::new(ConnectCleanupHandler));
+    handlers.insert(jobs::RESCUE_KIND, Arc::new(RescueHandler));
     handlers.insert(SEAL_LISTS_KIND, Arc::new(SealListsHandler));
     if api.sweep_orphans {
         handlers.insert(SWEEP_KIND, Arc::new(SweepHandler));
@@ -737,5 +739,50 @@ async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job) {
             );
         }
         Err(e) => tracing::error!(error = %e, "could not record the job's outcome"),
+    }
+}
+
+struct RescueHandler;
+
+#[async_trait]
+impl JobHandler for RescueHandler {
+    async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
+        signxline_api::complete::rescue(&*app.store)
+            .await
+            .map_err(|e| JobError::Retry(e.to_string()))
+    }
+}
+
+pub struct CompleteHandler {
+    pub state: Arc<ApiState>,
+}
+
+#[async_trait]
+impl signxline_api::complete::Sign for crate::seal::Seal {
+    async fn sign(
+        &self,
+        key: &signxline_seal::SealIdentity,
+        bytes: &mut [u8],
+        space: &signxline_seal::Space,
+    ) -> Result<(), signxline_seal::SealError> {
+        self.sealer(key)?.seal(bytes, space).await
+    }
+}
+
+#[async_trait]
+impl JobHandler for CompleteHandler {
+    async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        let id = serde_json::from_value(job.payload["envelopeId"].clone())
+            .map_err(|_| JobError::Permanent("invalid envelope ID".into()))?;
+        let seal = app.seal().map_err(|e| JobError::Retry(e.to_string()))?;
+        let fonts = app.fonts().map_err(|e| JobError::Retry(e.to_string()))?;
+        signxline_api::complete::complete(&self.state, id, &seal.keys, fonts, seal)
+            .await
+            .map_err(|e| JobError::Retry(format!("envelope {id}: {e:#}")))
+    }
+    async fn failed(&self, _app: &App, job: &Job) {
+        if let Ok(id) = serde_json::from_value(job.payload["envelopeId"].clone()) {
+            jobs::completion_stuck(id);
+        }
     }
 }

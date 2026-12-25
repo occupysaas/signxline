@@ -3,6 +3,12 @@
 import { ApiError } from "./api.ts";
 
 const texts = {
+  "download.title": "Download documents",
+  "download.open": "Open documents",
+  "download.all": "All documents with the certificate",
+  "download.own": "Download my copy",
+  "download.ended": "This download link has ended",
+  "download.failed": "Couldn’t open the documents. Please try again.",
   "app.name": "signxline",
   "app.title": "{screen} – signxline",
   wait: "One moment…",

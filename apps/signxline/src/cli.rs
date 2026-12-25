@@ -38,6 +38,11 @@ pub enum Command {
     Migrate,
     /// Creates or updates accounts, users and memberships from a YAML file.
     Seed { file: PathBuf },
+    /// Checks the stored evidence for an envelope.
+    Envelope {
+        #[command(subcommand)]
+        command: EnvelopeCommand,
+    },
     /// Manages accounts.
     Account {
         #[command(subcommand)]
@@ -106,7 +111,23 @@ pub enum DevCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum EnvelopeCommand {
+    Verify {
+        #[arg(long)]
+        id: signxline_core::EnvelopeId,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    Set {
+        #[arg(long, alias = "id")]
+        account: AccountId,
+        #[arg(long)]
+        date_format: Option<String>,
+        #[arg(long)]
+        time_zone: Option<String>,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -435,6 +456,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)
             }
+            Command::Envelope {
+                command: EnvelopeCommand::Verify { id },
+            } => {
+                signxline_api::complete::verify(&*app.store, &app.blobs, id)
+                    .await
+                    .map_err(Failure::other)?;
+                println!("Verified envelope {id}");
+                Ok(())
+            }
             Command::Seed { file } => {
                 let text = std::fs::read_to_string(&file)
                     .map_err(|e| Failure::other(format!("cannot read {}: {e}", file.display())))?;
@@ -443,6 +473,30 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .await
                     .map_err(Failure::other)?;
                 println!("{report}");
+                Ok(())
+            }
+            Command::Account {
+                command:
+                    AccountCommand::Set {
+                        account,
+                        date_format,
+                        time_zone,
+                    },
+            } => {
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let mut dates = tx.account_dates(account).await.map_err(Failure::other)?;
+                if let Some(value) = date_format {
+                    dates.date_format = value;
+                }
+                if let Some(value) = time_zone {
+                    dates.time_zone = value;
+                }
+                signxline_api::complete::date(&dates, time::OffsetDateTime::now_utc())
+                    .map_err(Failure::other)?;
+                tx.set_account_dates(account, &dates)
+                    .await
+                    .map_err(Failure::other)?;
+                tx.commit().await.map_err(Failure::other)?;
                 Ok(())
             }
             Command::Account {

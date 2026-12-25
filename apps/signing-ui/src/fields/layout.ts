@@ -60,6 +60,8 @@ export function layout(sheet: Sheet, width: number) {
       "--mark": `${Math.min(w, h)}px`,
       "--cx": `${w / 2}px`,
       "--cy": `${h / 2}px`,
+      // A point of the PDF, as large as the page is shown.
+      "--point": `${scale}px`,
       "--column": `${width}px`,
       "--room": `${width - left}px`,
     };

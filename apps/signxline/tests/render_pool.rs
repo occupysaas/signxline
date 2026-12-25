@@ -138,12 +138,12 @@ fn zeros(count: u64, spaces: bool) -> String {
 const STAY: &str = "exec /bin/sleep 600\n";
 
 /// The first lines of a script: `--probe` exits 0; with `fake`, any CPU
-/// limit but [`FAKE_CPU`] starts the real binary in its place. The pool's
+/// limit but a multiple of [`FAKE_CPU`] starts the real binary in its place. The pool's
 /// arguments are `render-worker --parent P --memory-mib M --cpu-secs C`.
 fn prelude(fake: bool) -> String {
     let mut text = String::from("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n");
     if fake {
-        let _ = writeln!(text, "[ \"$7\" = {FAKE_CPU} ] || exec '{EXE}' \"$@\"");
+        let _ = writeln!(text, "[ $(($7 % {FAKE_CPU})) = 0 ] || exec '{EXE}' \"$@\"");
     }
     text
 }
@@ -198,6 +198,9 @@ fn script_texts() -> Vec<(&'static str, String)> {
         ),
         ("open_then_9", fake(printf(&pages_reply()) + "exit 9\n")),
         ("sigkill", fake("kill -9 $$\n".to_owned())),
+        ("sigxcpu", fake("kill -XCPU $$\n".to_owned())),
+        ("sigabrt", fake("kill -ABRT $$\n".to_owned())),
+        ("exit_9", fake("exit 9\n".to_owned())),
         // The real child, told of a parent that is not its own.
         (
             "orphaned",
@@ -1584,5 +1587,495 @@ async fn out_of_time_tells_a_wait_for_a_slot() {
     assert_eq!(
         run_until(soon(), run()).await.err(),
         Some(OutOfTime::Working)
+    );
+}
+
+#[tokio::test]
+async fn finished_files() {
+    use signxline_api::render::{FileJob, Part};
+    let pool = real_pool(RenderConfig::default());
+    let part = |x| Part::Document {
+        source: pdf::pdf(&[pdf::Page::with_text("same").append(&format!("{x} 10 20 20 re f"))]),
+        items: vec![],
+    };
+    let mut job = FileJob {
+        in_progress: false,
+        parts: vec![part(5), part(50)],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: Some([1; 32]),
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    job.in_progress = true;
+    job.space = 0;
+    job.meta.audit_hash = None;
+    job.meta.stamp = true;
+    let preview = pool.make_file(&job).await.unwrap().0;
+    let pages = signxline_pdf::Document::open(preview)
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(pages.len(), 2);
+    for page in pages {
+        let text: String = page.glyphs.into_iter().map(|g| g.text).collect();
+        assert!(
+            text.contains("In progress") && text.contains("Envelope ID: test"),
+            "{text}"
+        );
+    }
+    job.in_progress = false;
+    job.space = 16384;
+    job.meta.audit_hash = Some([1; 32]);
+    job.meta.stamp = false;
+    // A refusal of the first document can arrive while the parent is
+    // still writing the rest of the request.
+    let valid = std::mem::replace(
+        &mut job.parts,
+        vec![
+            Part::Document {
+                source: b"invalid".to_vec(),
+                items: vec![],
+            },
+            Part::Certificate(vec![0; 1024 * 1024]),
+        ],
+    );
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+    job.parts = valid;
+    let (bytes, s) = pool.make_file(&job).await.unwrap();
+    assert_eq!(
+        pool.make_file(&job).await.unwrap(),
+        (bytes.clone(), s.clone())
+    );
+    assert_eq!(pool.verify_file(&job, &bytes).await.unwrap(), s);
+    for name in ["sigkill", "stamped"] {
+        assert!(fake_pool(name).verify_file(&job, &bytes).await.is_err());
+    }
+    assert!(
+        bytes
+            .windows(b"<signxline:auditHash>".len())
+            .any(|w| w == b"<signxline:auditHash>")
+    );
+    for suffix in [b"/JavaScript".as_slice(), b"<000000>"] {
+        let mut changed = bytes.clone();
+        changed.extend_from_slice(suffix);
+        assert!(pool.verify_file(&job, &changed).await.is_err());
+    }
+    // Point a well-sized range at different zeros.
+    let mut decoy = bytes.clone();
+    decoy.extend_from_slice(&bytes[s.contents.clone()]);
+    let range = format!("[0 {:10} {:10} {:10}]", bytes.len(), decoy.len(), 0);
+    decoy[s.byte_range.clone()].copy_from_slice(range.as_bytes());
+    assert!(pool.verify_file(&job, &decoy).await.is_err());
+    job.parts.reverse();
+    let swapped = pool.make_file(&job).await.unwrap().0;
+    job.parts.reverse();
+    assert!(pool.verify_file(&job, &swapped).await.is_err());
+    let last = job.parts.pop().unwrap();
+    let short = pool.make_file(&job).await.unwrap().0;
+    job.parts.push(last);
+    assert!(pool.verify_file(&job, &short).await.is_err());
+    let tiny = real_pool(RenderConfig {
+        memory_mib: 1,
+        ..Default::default()
+    });
+    assert!(tiny.verify_file(&job, &bytes).await.is_err());
+    let mut png = vec![];
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[0; 3])
+        .unwrap();
+    let image = signxline_pdf::Drawn::Image {
+        page: 1,
+        area: signxline_core::layout::Area {
+            x: 40.,
+            y: 40.,
+            width: 30.,
+            height: 30.,
+            one_line: false,
+        },
+        png,
+    };
+    job.parts = vec![Part::Document {
+        source: pdf::letter(),
+        items: vec![image],
+    }];
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    job.fonts
+        .push(fonts.bytes(&fonts.chain("Arial", false)[0]).to_vec());
+    let (pictured, space) = pool.make_file(&job).await.unwrap();
+    assert_eq!(pool.verify_file(&job, &pictured).await.unwrap(), space);
+    job.parts = vec![Part::Certificate(pdf::letter())];
+    let (certificate, space) = pool.make_file(&job).await.unwrap();
+    assert_eq!(pool.verify_file(&job, &certificate).await.unwrap(), space);
+    job.space = 131073;
+    assert!(pool.make_file(&job).await.is_err());
+    assert_normal(&pool).await;
+}
+
+#[tokio::test]
+async fn completion_flattens_in_the_worker() {
+    let pool = real_pool(RenderConfig::default());
+    let source = pdf::letter_hello();
+    let flat = pool.flatten(&source).await.unwrap();
+    let expected = signxline_pdf::Document::open(source)
+        .unwrap()
+        .flatten()
+        .unwrap();
+    assert_eq!(flat.bytes, expected.bytes);
+    assert_eq!(flat.attachments_removed, expected.attachments_removed);
+    assert_eq!(flat.claim_removed, expected.claim_removed);
+    assert!(matches!(
+        pool.flatten(b"not a PDF").await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+    assert_eq!(
+        pool.flatten(&pdf::signed_form()).await.unwrap_err().failure,
+        RenderFailure::Pdf(PdfFailure::Signed)
+    );
+    assert!(!matches!(
+        fake_pool("sigkill")
+            .flatten(&pdf::letter())
+            .await
+            .unwrap_err()
+            .failure,
+        RenderFailure::Pdf(_)
+    ));
+}
+
+#[tokio::test]
+async fn large_layout_reaches_worker() {
+    use signxline_api::render::{FileJob, Part};
+    use signxline_core::layout::{Area, Laid, Line};
+    let pool = real_pool(RenderConfig::default());
+    // Reject the first source before reading the second. A header containing
+    // the layouts would fail in the parent before the worker could answer.
+    let item = signxline_pdf::Drawn::Text {
+        page: 1,
+        area: Area {
+            x: 1.,
+            y: 1.,
+            width: 400.,
+            height: 600.,
+            one_line: false,
+        },
+        laid: Laid {
+            fonts: vec![],
+            size: 10.,
+            lines: vec![
+                Line {
+                    x: 1.,
+                    baseline: 10.,
+                    runs: vec![]
+                };
+                60
+            ],
+        },
+    };
+    let items = vec![item; 10000];
+    assert!(serde_json::to_vec(&items).unwrap().len() > 16 << 20);
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![
+            Part::Document {
+                source: b"invalid".to_vec(),
+                items: vec![],
+            },
+            Part::Document {
+                source: pdf::letter(),
+                items,
+            },
+        ],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Pdf(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "large completion through the real worker, run make test-completion-limits"]
+async fn completion_at_every_limit() {
+    use signxline_api::render::{Drawn, FileJob, Part};
+    use signxline_core::layout::{Area, lay_out};
+    let pool = real_pool(RenderConfig::default());
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let chain = fonts.chain("Arial", false);
+    // A document may show 2,000,000 glyphs, so 2,500 fields can't all have the
+    // longest value. The send refuses more, as the end of this test checks.
+    let value = "W".repeat(790);
+    let mut png = vec![];
+    let mut encoder = png::Encoder::new(&mut png, 1600, 600);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&vec![42; 1600 * 600 * 4])
+        .unwrap();
+    let at = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let key = signxline_seal::SealIdentity::trial(at).unwrap();
+    let mut job = FileJob {
+        in_progress: false,
+        parts: vec![],
+        fonts: vec![fonts.bytes(&chain[0]).to_vec()],
+        meta: signxline_pdf::Meta {
+            envelope_id: "00000000-0000-4000-8000-000000000001".into(),
+            audit_hash: Some([7; 32]),
+            stamp: true,
+        },
+        at,
+        space: 32768,
+    };
+    // Five non-overlapping fields per page. Lay out the same value once
+    // for each position, then reuse it on every page.
+    let mut fields = vec![];
+    for row in 0..5 {
+        let area = Area {
+            x: 40.,
+            y: 40. + row as f32 * 300.,
+            width: 1800.,
+            height: 280.,
+            one_line: false,
+        };
+        let laid = lay_out(&value, &chain, 6., area, &fonts).unwrap();
+        assert_eq!(
+            laid.lines.iter().map(|l| l.text().len()).sum::<usize>(),
+            value.len()
+        );
+        fields.push((area, laid));
+    }
+    use sha2::{Digest, Sha256};
+    use signxline_certificate as cert;
+    let finish = async |job: &FileJob| {
+        let (mut bytes, space) = pool.make_file(job).await.unwrap();
+        eprintln!("{} parts, {} bytes output", job.parts.len(), bytes.len());
+        assert_eq!(pool.verify_file(job, &bytes).await.unwrap(), space);
+        key.sealer(None)
+            .unwrap()
+            .seal(
+                &mut bytes,
+                &signxline_seal::Space {
+                    contents: space.contents,
+                    byte_range: space.byte_range,
+                },
+            )
+            .await
+            .unwrap();
+        <[u8; 32]>::from(Sha256::digest(bytes))
+    };
+    let mut facts = cert::Facts {
+        envelope_id: job.meta.envelope_id.clone(),
+        subject: "Maximum envelope".into(),
+        sender: "Sender".into(),
+        account: "Test".into(),
+        status: "completed".into(),
+        completed: true,
+        issued_at: at,
+        times: vec![format!("Completed {at}")],
+        audit_hash: [7; 32],
+        documents: vec![],
+        recipients: vec![],
+    };
+    let mut documents = vec![];
+    let mut tabs = 0;
+    for i in 0..4 {
+        // Fill page streams with PDF comments. Keep the last few bytes of
+        // padding in the trailer so xref offsets remain valid.
+        let page = pdf::Page::empty([0., 0., 1900., 1600.])
+            .append(&format!("%{i}{}\n", "x".repeat(51_800)));
+        let mut bytes = pdf::pdf(&vec![page; 500]);
+        let offset = bytes.windows(9).rposition(|b| b == b"startxref").unwrap();
+        let padding = (25 << 20) - bytes.len();
+        bytes.splice(offset..offset, std::iter::repeat_n(b' ', padding));
+        assert_eq!(bytes.len(), 25 << 20);
+        let source = pool.flatten(&bytes).await.unwrap().bytes;
+        let mut items = vec![];
+        for page in 1..=500 {
+            for (row, (area, laid)) in fields.iter().enumerate() {
+                items.push(if page == 1 && row < 2 {
+                    Drawn::Image {
+                        page,
+                        area: *area,
+                        png: png.clone(),
+                    }
+                } else {
+                    Drawn::Text {
+                        page,
+                        area: *area,
+                        laid: laid.clone(),
+                    }
+                });
+            }
+        }
+        tabs += items.len();
+        job.parts.push(Part::Document { source, items });
+        let sealed = finish(&job).await;
+        documents.append(&mut job.parts);
+        facts.documents.push(cert::DocumentFacts {
+            name: format!("file-{i}.pdf"),
+            pages: 500,
+            original: Sha256::digest(&bytes).into(),
+            sealed: Some(sealed),
+            omitted: 0,
+        });
+        facts.recipients.push(cert::Recipient {
+            name: format!("Signer {i}"),
+            email: format!("signer{i}@example.test"),
+            role: "signer".into(),
+            identification: vec![cert::Identification::Application("W".repeat(256))],
+            addresses: vec!["192.0.2.1".into()],
+            browser: "W".repeat(256),
+            disclosure: String::new(),
+            times: vec![format!("Completed {at}")],
+            signature: Some(cert::Signature {
+                width: 1600,
+                height: 600,
+                rgba: vec![42; 1600 * 600 * 4],
+            }),
+        });
+    }
+    assert_eq!(tabs, 10000);
+    let fonts_for_text = std::mem::take(&mut job.fonts);
+    job.parts
+        .push(Part::Certificate(cert::render(&facts, &fonts).unwrap()));
+    finish(&job).await;
+    std::mem::swap(&mut documents, &mut job.parts);
+    job.fonts = fonts_for_text;
+    finish(&job).await;
+    job.parts.append(&mut documents);
+    finish(&job).await;
+}
+
+/// A limit is the file's fault, and trying again would not help. A crash is not.
+#[tokio::test]
+async fn file_worker_ends() {
+    use signxline_api::render::{FileJob, Part};
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![Part::Certificate(pdf::letter())],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    for (name, wanted) in [
+        ("sigxcpu", RenderFailure::Cpu),
+        ("sigabrt", RenderFailure::Aborted),
+    ] {
+        let pool = fake_pool(name);
+        assert_eq!(pool.make_file(&job).await.unwrap_err().failure, wanted);
+        assert_eq!(
+            pool.verify_file(&job, b"%PDF-").await.unwrap_err().failure,
+            wanted
+        );
+        assert_eq!(
+            pool.flatten(&pdf::letter()).await.unwrap_err().failure,
+            wanted
+        );
+    }
+    let pool = fake_pool("exit_9");
+    assert!(matches!(
+        pool.make_file(&job).await.unwrap_err().failure,
+        RenderFailure::Crashed { .. }
+    ));
+}
+
+/// However many downloads there are, one slot is left for the pages.
+#[tokio::test]
+async fn downloads_leave_a_slot() {
+    use signxline_api::render::{FileJob, Part};
+    let config = RenderConfig {
+        image_wall_secs: 1,
+        // The first one must still run when the others give up.
+        prepare_wall_secs: 3600,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("sleeper")));
+    let pids = spawns(&pool);
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![Part::Certificate(pdf::letter())],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 0,
+    };
+    let first = pool.make_file(&job);
+    tokio::pin!(first);
+    let others = async {
+        while pids.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            let error = pool.make_file(&job).await.unwrap_err();
+            assert_eq!(error.failure, RenderFailure::Busy);
+            assert_eq!(pool.free_slots(Slot::Image), 1);
+        }
+    };
+    tokio::select! {
+        ended = &mut first => panic!("the first download ended: {ended:?}"),
+        () = others => {}
+    }
+    assert_eq!(pids.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn download_uses_image_slots() {
+    use signxline_api::render::{FileJob, Part};
+    let pool = real_pool(RenderConfig::default());
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![Part::Document {
+            source: pdf::letter(),
+            items: vec![],
+        }],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 0,
+    };
+    {
+        let _one = pool.hold_slot(Slot::Image);
+        let _two = pool.hold_slot(Slot::Image);
+        assert_eq!(
+            pool.make_file(&job).await.err().unwrap().failure,
+            RenderFailure::Busy
+        );
+    }
+    let (bytes, _) = pool.make_file(&job).await.unwrap();
+    assert!(
+        signxline_pdf::Document::open(bytes)
+            .unwrap()
+            .find_space()
+            .is_err()
     );
 }

@@ -1,5 +1,6 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod completion;
 mod connect;
 mod seal;
 mod signing;
@@ -96,6 +97,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "seal_keys",
         sql: include_str!("../../migrations/sqlite/0009_seal_keys.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "completion",
+        sql: include_str!("../../migrations/sqlite/0010_completion.sql"),
     },
 ];
 
@@ -1004,7 +1010,7 @@ fn push_in(
 // ------------------------------------------------- preparation, pages, tabs
 
 const DOCUMENT_PREP_COLUMNS: &str = "d.document_id, d.transform_pdf_fields,
-     d.assign_tabs_to_recipient_id, d.working_blob_id, d.prepared_build, d.page_count";
+     d.assign_tabs_to_recipient_id, d.working_blob_id, d.prepared_build, d.omitted_files, d.page_count";
 
 const PAGE_COLUMNS: &str = "p.document_id, p.page, p.page_id, p.width, p.height, p.rotation";
 
@@ -1086,6 +1092,7 @@ fn envelope_prep_row(r: &SqliteRow) -> Result<EnvelopePrepRow, StoreError> {
             r.try_get("preparation_error_code")?,
             opt_u32(r, "preparation_error_document_id")?,
         )?,
+        completion_budget: r.try_get("completion_budget")?,
         preparation_blocked: r.try_get("preparation_blocked")?,
     })
 }
@@ -1096,6 +1103,9 @@ fn document_prep_row(r: &SqliteRow) -> Result<DocumentPrepRow, StoreError> {
         transform_pdf_fields: r.try_get("transform_pdf_fields")?,
         assign_tabs_to_recipient_id: opt_u32(r, "assign_tabs_to_recipient_id")?,
         working_blob_id: opt_id(r, "working_blob_id")?,
+        omitted_files: r
+            .try_get::<Option<i32>, _>("omitted_files")?
+            .map(|v| v as u32),
         prepared_build: r.try_get("prepared_build")?,
         page_count: opt_u32(r, "page_count")?,
     })
@@ -2727,7 +2737,7 @@ impl Tx for SqliteTx {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT e.envelope_id_stamping, e.preparation_error_code,
-                        e.preparation_error_document_id, e.preparation_blocked
+                        e.preparation_error_document_id, e.preparation_blocked, e.completion_budget
                  FROM envelope e WHERE {VISIBLE}"
             ))),
             account,
@@ -2755,7 +2765,7 @@ impl Tx for SqliteTx {
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE envelope SET
                 envelope_id_stamping = ?, preparation_error_code = ?,
-                preparation_error_document_id = ?, preparation_blocked = ?
+                preparation_error_document_id = ?, preparation_blocked = ?, completion_budget = ?
              WHERE id = ?
                AND EXISTS (SELECT 1 FROM envelope e WHERE e.id = envelope.id AND {VISIBLE})"
         )))
@@ -2763,6 +2773,7 @@ impl Tx for SqliteTx {
         .bind(code)
         .bind(document)
         .bind(prep.preparation_blocked)
+        .bind(prep.completion_budget)
         .bind(envelope.to_string());
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
@@ -2805,7 +2816,7 @@ impl Tx for SqliteTx {
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE document SET
                 transform_pdf_fields = ?, assign_tabs_to_recipient_id = ?, working_blob_id = ?,
-                prepared_build = ?, page_count = ?
+                prepared_build = ?, page_count = ?, omitted_files = ?
              WHERE envelope_id = ? AND document_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = document.envelope_id AND {VISIBLE})
@@ -2818,6 +2829,7 @@ impl Tx for SqliteTx {
         .bind(working.clone())
         .bind(&prep.prepared_build)
         .bind(prep.page_count.map(i64::from))
+        .bind(prep.omitted_files.map(i64::from))
         .bind(envelope.to_string())
         .bind(i64::from(prep.document_id));
         // A working copy is never the document's own original.

@@ -200,6 +200,19 @@ impl Document {
     pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError> {
         guarded(|| overlay::draw(&self.data, items, fonts, meta))
     }
+
+    /// Draw an unsigned own copy with the progress marker on every page.
+    pub fn draw_in_progress(
+        &self,
+        items: &[Drawn],
+        fonts: &Fonts,
+        meta: &Meta,
+    ) -> Result<Vec<u8>, PdfError> {
+        if meta.audit_hash.is_some() {
+            return Err(PdfError::Signed);
+        }
+        guarded(|| overlay::draw_copy(&self.data, items, fonts, meta, true))
+    }
 }
 
 /// Shows the page count only, so that a document can't end up in a log.

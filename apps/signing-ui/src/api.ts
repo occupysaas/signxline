@@ -87,6 +87,9 @@ export interface Place {
 }
 
 export interface Field {
+  /** A signed text as it is in the PDF: its lines and its size in points. */
+  lines?: string[];
+  size?: number;
   id: string;
   kind: string;
   places: Place[];

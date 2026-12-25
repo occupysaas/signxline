@@ -12,7 +12,7 @@ pub enum Block<'a> {
     Image(&'a Signature, String),
     Note(&'static str),
 }
-fn hash(bytes: &[u8; 32]) -> String {
+pub(crate) fn hash(bytes: &[u8; 32]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
     for b in bytes {
