@@ -197,11 +197,22 @@ enum SpawnFailure {
     TooSlow,
 }
 
+/// How many times the limits of one document a combined download may take. It
+/// is made while a caller waits, and holds up other downloads.
+const DOWNLOAD_SHARES: usize = 4;
+
+/// The slot of a child, and with a download its turn among the downloads. Both
+/// are free only once the child is gone.
+struct Held {
+    _slot: OwnedSemaphorePermit,
+    _turn: Option<OwnedSemaphorePermit>,
+}
+
 /// One child to start, with the CPU-time limit and the slot of its request.
 struct SpawnOrder {
     signature: bool,
     cpu_secs: u64,
-    slot: OwnedSemaphorePermit,
+    slot: Held,
     reply: oneshot::Sender<Result<Running, SpawnFailure>>,
 }
 
@@ -210,11 +221,11 @@ struct SpawnOrder {
 /// slots bound the children there are at any time (spec §10.4).
 struct Running {
     /// `None` only while it drops.
-    held: Option<(Child, OwnedSemaphorePermit)>,
+    held: Option<(Child, Held)>,
 }
 
 impl Running {
-    fn new(child: Child, slot: OwnedSemaphorePermit) -> Running {
+    fn new(child: Child, slot: Held) -> Running {
         Running {
             held: Some((child, slot)),
         }
@@ -370,6 +381,9 @@ pub struct RenderPool {
     send: Option<Arc<Semaphore>>,
     job: Option<Arc<Semaphore>>,
     image: Option<Arc<Semaphore>>,
+    /// Files made for a download use `image` slots, but leave one for the pages
+    /// that signers wait for, if there are several.
+    downloads: Arc<Semaphore>,
     spawner: Option<mpsc::Sender<SpawnOrder>>,
     hook: SharedHook,
 }
@@ -412,7 +426,8 @@ impl RenderPool {
         failed.into_error()
     }
 
-    /// `shares` is how many times the limits of one document it may take.
+    /// `shares` is how many times the limits of one document it may take, for
+    /// a download at most [`DOWNLOAD_SHARES`].
     async fn file_worker(
         &self,
         download: bool,
@@ -423,15 +438,35 @@ impl RenderPool {
         if !cfg!(unix) {
             return Err(error(RenderFailure::Unavailable));
         }
+        let turn = if download {
+            let limit = Duration::from_secs(self.config.image_wall_secs);
+            let turn = tokio::time::timeout(limit, self.downloads.clone().acquire_owned()).await;
+            let turn = turn.map_err(|_| {
+                tracing::warn!("too many downloads make files at the same time");
+                error(RenderFailure::Busy)
+            })?;
+            Some(turn.map_err(|_| error(RenderFailure::Unavailable))?)
+        } else {
+            None
+        };
+        let shares = if download {
+            shares.min(DOWNLOAD_SHARES)
+        } else {
+            shares
+        };
         let permit = self
             .acquire(self.file_slot(download))
             .await
             .map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
+        let held = Held {
+            _slot: permit,
+            _turn: turn,
+        };
         let times = |secs: u64| secs.saturating_mul(shares as u64);
         let deadline = Instant::now() + Duration::from_secs(times(wall));
         let running = self
-            .start_child(times(cpu), false, permit, deadline)
+            .start_child(times(cpu), false, held, deadline)
             .await
             .map_err(|_| error(RenderFailure::Unavailable))?;
         Ok((running, deadline))
@@ -486,6 +521,9 @@ impl RenderPool {
             send: slots(config.send_workers, api),
             job: slots(config.job_workers, jobs),
             image: slots(config.image_workers, api),
+            downloads: Arc::new(Semaphore::new(
+                config.image_workers.saturating_sub(1).max(1) as usize,
+            )),
             spawner,
             hook,
         })
@@ -575,7 +613,7 @@ impl RenderPool {
         &self,
         cpu_secs: u64,
         signature: bool,
-        slot: OwnedSemaphorePermit,
+        slot: Held,
         deadline: Instant,
     ) -> Result<Running, SpawnFailure> {
         let Some(spawner) = &self.spawner else {
@@ -612,6 +650,10 @@ impl RenderPool {
         };
         let wall = Duration::from_secs(wall_secs);
         let deadline = Instant::now() + wall;
+        let slot = Held {
+            _slot: slot,
+            _turn: None,
+        };
         let mut running = match self.start_child(cpu_secs, signature, slot, deadline).await {
             Ok(running) => running,
             Err(failure) => {

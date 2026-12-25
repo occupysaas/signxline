@@ -321,9 +321,15 @@ fn place(f: &Fresh, tab: &TabRow) -> Option<Place> {
         x: area.map_or(p.x as f64, |a| a.x.into()),
         y: area.map_or(p.y as f64, |a| a.y.into()),
         width: area.map_or(p.width.into(), |a| a.width.into()),
-        height: area
-            .filter(|a| !a.one_line)
-            .map_or(p.height.into(), |a| a.height.into()),
+        // The area of one line goes down to the page's edge.
+        height: area.map_or(p.height.into(), |a| {
+            let height = f64::from(a.height);
+            if a.one_line {
+                height.min(p.height.into())
+            } else {
+                height
+            }
+        }),
         option: (tab.tab_type == TabKind::Radio).then(|| tab.tab_id.to_string()),
     })
 }

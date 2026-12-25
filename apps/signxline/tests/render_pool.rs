@@ -2001,6 +2001,49 @@ async fn file_worker_ends() {
     ));
 }
 
+/// However many downloads there are, one slot is left for the pages.
+#[tokio::test]
+async fn downloads_leave_a_slot() {
+    use signxline_api::render::{FileJob, Part};
+    let config = RenderConfig {
+        image_wall_secs: 1,
+        // The first one must still run when the others give up.
+        prepare_wall_secs: 3600,
+        ..fake_config()
+    };
+    let pool = pool_over(config, WorkerExe::given(script("sleeper")));
+    let pids = spawns(&pool);
+    let job = FileJob {
+        in_progress: false,
+        parts: vec![Part::Certificate(pdf::letter())],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 0,
+    };
+    let first = pool.make_file(&job);
+    tokio::pin!(first);
+    let others = async {
+        while pids.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            let error = pool.make_file(&job).await.unwrap_err();
+            assert_eq!(error.failure, RenderFailure::Busy);
+            assert_eq!(pool.free_slots(Slot::Image), 1);
+        }
+    };
+    tokio::select! {
+        ended = &mut first => panic!("the first download ended: {ended:?}"),
+        () = others => {}
+    }
+    assert_eq!(pids.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn download_uses_image_slots() {
     use signxline_api::render::{FileJob, Part};
