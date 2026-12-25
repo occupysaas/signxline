@@ -59,6 +59,11 @@ log:
 hosts:
   oauth: [$OAUTH_HOST]
   rest: [$REST_HOST]
+signing:
+  url: https://$REST_HOST
+email:
+  driver: log
+  dir: $S/mail
 YAML
 
 step "migrate"

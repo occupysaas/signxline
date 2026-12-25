@@ -1,0 +1,58 @@
+// Asks signxline's API in plain HTTP, without an SDK: to make what a scenario
+// needs, and to look at what an example did a second time.
+//
+// signxline has no port on this machine. So the requests start in a container
+// of the run that is there for nothing else.
+
+import { sign } from "node:crypto";
+import { run } from "./command.mjs";
+import { HOSTS } from "./network.mjs";
+import { keep } from "./secrets.mjs";
+
+const [OAUTH, REST] = HOSTS;
+export const BASE_PATH = `https://${REST}/restapi`;
+
+// Takes one request on its input, so that no token stands in a command.
+const SEND = `
+let text = "";
+for await (const part of process.stdin) text += part;
+const { url, ...options } = JSON.parse(text);
+const answer = await fetch(url, { redirect: "error", ...options });
+console.log(JSON.stringify({ status: answer.status, body: await answer.text() }));`;
+
+async function send(container, request) {
+  const args = ["exec", "-i", container, "node", "--input-type=module", "-e", SEND];
+  const { stdout } = await run("docker", args, { input: JSON.stringify(request) });
+  const { status, body } = JSON.parse(stdout.toString());
+  if (status < 200 || status > 299) {
+    throw new Error(`${request.method} ${request.url}: ${status} ${body}`);
+  }
+  return JSON.parse(body);
+}
+
+// Signs in with the JWT grant, as the run's own user. `app` is app.json and
+// `key` the private key beside it.
+export async function connect(container, app, key) {
+  const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: app.integrationKey, sub: app.user, aud: OAUTH, iat: now, exp: now + 3600 };
+  const text = `${part({ alg: "RS256", typ: "JWT" })}.${part({ ...claims, scope: "signature impersonation" })}`;
+  const assertion = `${text}.${sign("sha256", Buffer.from(text), key).toString("base64url")}`;
+  keep(assertion);
+  const { access_token: token } = await send(container, {
+    method: "POST",
+    url: `https://${OAUTH}/oauth/token`,
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
+  });
+  keep(token);
+
+  const call = (method, path, body) =>
+    send(container, {
+      method,
+      url: `${BASE_PATH}/v2.1/accounts/${app.account}${path}`,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+  return { token, get: (path) => call("GET", path), post: (path, body) => call("POST", path, body) };
+}

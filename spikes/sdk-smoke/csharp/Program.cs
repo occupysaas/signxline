@@ -1,13 +1,13 @@
-// signxline SDK smoke kit, C# client: the JWT grant, userinfo and the
-// envelope calls of Plan 1.3 through DocuSign's C# SDK (DocuSign.eSign.dll,
-// MIT), run as a test client against signxline. While D-0007 accepts only
-// RS256, the grant is expected to be refused with invalid_grant, so the
-// envelope calls use an access token that the kit's plain-HTTP code flow got
-// (codeflow.py, `handoff`). Two result lines. The grant, one of:
-//   SMOKE csharp EXPECTED-REFUSAL invalid_grant  (what D-0007 expects; never a pass)
-//   SMOKE csharp UNEXPECTED-PASS                 (the grant succeeded)
-//   SMOKE csharp FAIL <reason>                   (anything else)
-// The envelope calls: `SMOKE csharp-envelopes PASS` or `... FAIL <reason>`.
+// signxline SDK smoke kit, C# client: the JWT grant, userinfo, the envelope
+// calls of Plan 1.3 and the tab and page calls of Plan 1.4b through
+// DocuSign's C# SDK (DocuSign.eSign.dll, MIT), run as a test client against
+// signxline. The SDK names the grant's algorithm with a URI, which signxline
+// takes as RS256 (D-0007). The envelope calls use an access token that the
+// kit's plain-HTTP code flow got (codeflow.py, `handoff`), so their result
+// doesn't depend on the grant's.
+// Two result lines: `SMOKE csharp PASS` or `SMOKE csharp FAIL <reason>` for
+// the grant and userinfo, and the same with `csharp-envelopes` for the
+// envelope, tab and page calls.
 // It never prints a token or a key.
 
 using System;
@@ -32,8 +32,7 @@ namespace SdkSmoke
         private const string KeyFile = "/state/jwt/jwt.key";
         private const string TokenFile = "/handoff/access_token";
 
-        // The error code of an OAuth answer and of a REST answer. The grant's
-        // expected refusal counts only in the OAuth form.
+        // The error code of an OAuth answer and of a REST answer.
         private const string OAuthCode = "\"error\"\\s*:\\s*\"([a-z_]+)\"";
         private const string RestCode = "\"errorCode\"\\s*:\\s*\"([A-Za-z_]+)\"";
 
@@ -59,7 +58,7 @@ namespace SdkSmoke
             return grant != 0 ? grant : envelopes;
         }
 
-        /// The JWT grant (and userinfo, should it succeed), with its line.
+        /// The JWT grant and userinfo, with their line.
         private static int Grant(string clientId, string userId, string accountId)
         {
             try
@@ -78,37 +77,34 @@ namespace SdkSmoke
                 catch (Exception e)
                 {
                     var (status, error) = Describe(e);
-                    if (error == "invalid_grant")
-                    {
-                        Console.WriteLine($"jwt grant: refused, HTTP {status} invalid_grant (expected while D-0007 accepts RS256 only)");
-                        return Finish("EXPECTED-REFUSAL invalid_grant", 0);
-                    }
                     return Finish($"FAIL jwt grant: HTTP {status} {error}", 1);
                 }
 
-                // The grant succeeded, which D-0007 does not expect. Report what
-                // userinfo says, then UNEXPECTED-PASS.
-                Console.WriteLine("jwt grant: succeeded (an access token came back; not printed)");
                 if (string.IsNullOrEmpty(access))
                 {
-                    Console.WriteLine("jwt grant: no access_token could be read from the answer");
+                    return Finish("FAIL jwt grant: no access token in the answer", 1);
                 }
-                else
+                Console.WriteLine("jwt grant: ok (an access token came back; not printed)");
+
+                try
                 {
-                    try
+                    var info = api.GetUserInfo(access);
+                    if (FindString(info, "sub") != userId)
                     {
-                        var info = api.GetUserInfo(access);
-                        string sub = FindString(info, "sub");
-                        bool listed = JsonSerializer.Serialize(info, Fields).Contains(accountId);
-                        Console.WriteLine($"userinfo: sub is user A: {sub == userId}; seeded account listed: {listed}");
+                        return Finish("FAIL userinfo: sub is not user A", 1);
                     }
-                    catch (Exception e)
+                    if (!JsonSerializer.Serialize(info, Fields).Contains(accountId))
                     {
-                        var (status, error) = Describe(e);
-                        Console.WriteLine($"userinfo: failed, HTTP {status} {error}");
+                        return Finish("FAIL userinfo: the seeded account is not listed", 1);
                     }
                 }
-                return Finish("UNEXPECTED-PASS", 1);
+                catch (Exception e)
+                {
+                    var (status, error) = Describe(e);
+                    return Finish($"FAIL userinfo: HTTP {status} {error}", 1);
+                }
+                Console.WriteLine("userinfo: sub is user A, and the seeded account is listed");
+                return Finish("PASS", 0);
             }
             catch (Exception e)
             {
@@ -137,16 +133,45 @@ namespace SdkSmoke
             return code;
         }
 
+        /// The value of the text tab, which the form data must answer (Plan 1.4b).
+        private const string TextValue = "smoke text value";
+
+        /// The signature every PNG file starts with.
+        private static readonly byte[] PngMagic = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
+
         /// A one-page PDF with an empty page, with a correct cross-reference
         /// table.
         private static byte[] SmokePdf()
         {
-            string[] objects =
+            return PdfOf(new[]
             {
                 "<< /Type /Catalog /Pages 2 0 R >>",
                 "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
-            };
+            });
+        }
+
+        /// A one-page PDF whose page shows the text `Sign /sn1/ here` in
+        /// Helvetica (a standard Type1 font), so that the server's text search
+        /// finds the anchor `/sn1/` (Plan 1.4b).
+        private static byte[] AnchorPdf()
+        {
+            string content = "BT /F1 12 Tf 72 720 Td (Sign /sn1/ here) Tj ET";
+            return PdfOf(new[]
+            {
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]"
+                    + " /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                $"<< /Length {content.Length} >>\nstream\n{content}\nendstream",
+            });
+        }
+
+        /// A PDF of these objects, numbered from 1 (the first is the catalog),
+        /// with a correct cross-reference table. The objects are ASCII.
+        private static byte[] PdfOf(string[] objects)
+        {
             int size = objects.Length + 1;
             var pdf = new StringBuilder("%PDF-1.4\n");
             var xref = new StringBuilder($"xref\n0 {size}\n0000000000 65535 f \n");
@@ -282,6 +307,112 @@ namespace SdkSmoke
                 // The bin voids an envelope in process, and a restore leaves it voided (D-0004).
                 Check(envelopes.GetEnvelope(accountId, id).Status == "voided", "status is not voided");
                 Console.WriteLine("move back: ok, voided by the recycle bin (D-0004)");
+
+                // The calls of the Plan 1.4b spec, section 14: an envelope sent
+                // at create with a PDF that shows `/sn1/`, one signer with a
+                // fixed and an anchor signHere tab and a text tab; its
+                // recipients with their tabs, the signer's tabs, the form data
+                // and page 1's image.
+                step = "create with tabs";
+                var created = envelopes.CreateEnvelope(accountId, new EnvelopeDefinition
+                {
+                    EmailSubject = "SDK smoke tabs",
+                    Status = "sent",
+                    Documents = new List<Document>
+                    {
+                        new Document
+                        {
+                            DocumentId = "1",
+                            Name = "anchor.pdf",
+                            FileExtension = "pdf",
+                            DocumentBase64 = Convert.ToBase64String(AnchorPdf()),
+                        },
+                    },
+                    Recipients = new Recipients
+                    {
+                        Signers = new List<Signer>
+                        {
+                            new Signer
+                            {
+                                RecipientId = "1",
+                                RoutingOrder = "1",
+                                Name = "Smoke Signer",
+                                Email = "signer@example.test",
+                                Tabs = new Tabs
+                                {
+                                    SignHereTabs = new List<SignHere>
+                                    {
+                                        new SignHere
+                                        {
+                                            DocumentId = "1",
+                                            PageNumber = "1",
+                                            XPosition = "100",
+                                            YPosition = "600",
+                                        },
+                                        new SignHere { AnchorString = "/sn1/" },
+                                    },
+                                    TextTabs = new List<DocuSign.eSign.Model.Text>
+                                    {
+                                        new DocuSign.eSign.Model.Text
+                                        {
+                                            DocumentId = "1",
+                                            PageNumber = "1",
+                                            XPosition = "100",
+                                            YPosition = "500",
+                                            TabLabel = "smokeText",
+                                            Value = TextValue,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                });
+                string tabbed = created.EnvelopeId;
+                Check(!string.IsNullOrEmpty(tabbed), "no envelopeId");
+                Check(created.Status == "sent", "status is not sent");
+                Console.WriteLine("create with tabs: ok, sent");
+
+                step = "list recipients with tabs";
+                var withTabs = new EnvelopesApi.ListRecipientsOptions { includeTabs = "true" };
+                var tabSigners = envelopes.ListRecipients(accountId, tabbed, withTabs).Signers;
+                Check(tabSigners != null && tabSigners.Count == 1 && tabSigners[0].RecipientId == "1",
+                    "not the one signer");
+                var held = tabSigners[0].Tabs;
+                Check(held != null, "no tabs");
+                Check((held.SignHereTabs?.Count ?? 0) == 2, "not two signHere tabs");
+                Check((held.TextTabs?.Count ?? 0) == 1, "not one text tab");
+                Console.WriteLine("list recipients with tabs: ok, 2 signHere and 1 text tab");
+
+                step = "list tabs";
+                var listed = envelopes.ListTabs(accountId, tabbed, "1");
+                var anchored = (listed.SignHereTabs ?? new List<SignHere>())
+                    .Where(t => t.AnchorString == "/sn1/")
+                    .ToList();
+                Check(anchored.Count == 1, "not one anchor tab");
+                Check(!string.IsNullOrEmpty(anchored[0].PageNumber)
+                    && !string.IsNullOrEmpty(anchored[0].XPosition)
+                    && !string.IsNullOrEmpty(anchored[0].YPosition),
+                    "the anchor tab has no page or position");
+                Console.WriteLine("list tabs: ok, the anchor tab is placed");
+
+                step = "get form data";
+                var form = envelopes.GetFormData(accountId, tabbed);
+                Check(form.FormData != null && form.FormData.Any(item => item.Value == TextValue),
+                    "the text tab value is not in it");
+                Console.WriteLine("get form data: ok");
+
+                step = "get page image";
+                byte[] image;
+                using (var stream = envelopes.GetDocumentPageImage(accountId, tabbed, "1", "1"))
+                using (var buffer = new MemoryStream())
+                {
+                    stream.CopyTo(buffer);
+                    image = buffer.ToArray();
+                }
+                Check(image.Length > PngMagic.Length && image.Take(PngMagic.Length).SequenceEqual(PngMagic),
+                    "not a PNG");
+                Console.WriteLine("get page image: ok, a PNG");
                 return FinishEnvelopes("PASS", 0);
             }
             catch (CheckFailed e)

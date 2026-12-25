@@ -32,18 +32,22 @@ by plan:
 - Plan 1.3 (contract and envelopes) is built. The REST API
   (`/restapi/v2.1`) creates, sends, voids and lists envelopes, with their
   recipients, documents, custom fields, folders and audit events, and keeps
-  the account's consumer disclosure. The DocuSign SDKs for Node, Python and
-  Java sign in, create a draft, send it, read it and its contents, and move
-  it to the recycle bin and back ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md));
-  the C# SDK does so with a token from another client (D-0007). Nobody can sign yet: there is no signing page
-  and no email. [The matrix](docs/compat/matrix.md) lists what differs.
+  the account's consumer disclosure. The DocuSign SDKs for Node, Python,
+  Java and C# get a token with the JWT grant, create a draft, send it, read
+  it and its contents, and move it to the recycle bin and back
+  ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md)). In that check the C#
+  envelope calls use a token from the authorization code grant, not the SDK's
+  own. Nobody can sign yet: there is no signing page and no email.
+  [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
   account or for one envelope; their JSON messages are signed, kept in order
   and tried again. With a Gotenberg sidecar, HTML, Office and image files are
   converted to PDF when they are sent.
-- Plan 1.4a (the PDF engine library) is in progress, in
-  [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
-  yet.
+- Plan 1.4b (the PDF engine in the server) is built on the library of Plan
+  1.4a, [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Envelopes
+  take the 18 tab types, anchors and `transformPdfFields`; pages, page
+  images and form data can be read. Every PDF is opened in a separate worker
+  process with its own limits (see "Operations notes").
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -52,6 +56,11 @@ can't open or sign documents yet, and there is no release of it.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
+
+**Releases** of the server are made from the branch `release`
+([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in
+each and what doesn't yet. A version with a hyphen, such as `0.1.0-rc.1`, is a
+preview.
 
 Nothing here is ready for production use.
 
@@ -89,6 +98,83 @@ To try OAuth locally, seed an integration key and a consent with
 `examples/seed-oauth.yaml`; its comments show how to add a throwaway RSA
 key for the JWT grant.
 
+## Run with Docker
+
+[`examples/compose.yaml`](examples/compose.yaml) runs the server with
+PostgreSQL and Gotenberg on one machine. You need Docker 28 or later with
+Compose, and nothing else. Each
+[release](https://github.com/occupysaas/signxline/releases) has an image: to use
+it, `export SIGNXLINE_IMAGE=ghcr.io/occupysaas/signxline:<version>`, with the
+examples of the same version. Or build it, which compiles the server and takes a
+while:
+
+```bash
+docker build -t signxline .
+```
+
+Then make the secrets, each a file of its own, and start everything:
+
+<!-- scripts/test-image.sh runs the blocks between these two comments as they are. -->
+```bash
+cd examples
+mkdir -m 700 secrets && (
+  docker compose run --rm -T setup keys generate-master > secrets/master_key
+  head -c 24 /dev/urandom | base64 > secrets/db_password
+  head -c 24 /dev/urandom | base64 > secrets/admin_password
+  docker compose run --rm -T certificate | tar -xf - -C secrets
+  chmod 444 secrets/*
+)
+chmod a+r compose.config.yaml
+docker compose up -d
+curl --cacert secrets/ca.crt --fail --retry 150 --retry-delay 2 --retry-all-errors \
+  --retry-max-time 300 --max-time 10 https://localhost:8443/readyz
+```
+
+If one of these commands failed the first time, and only while there is no data
+yet, run `docker compose down -v`, delete `secrets` and start again: on a real
+installation the same steps destroy the documents, the database and the key.
+
+The `curl` command waits up to five minutes and then answers
+`{"blobs":"ok","store":"ok"}`. Add an account and a
+user, whose password is the one in `secrets/admin_password`:
+
+```bash
+account=$(docker compose run --rm -T server account create --name "Example Co")
+docker compose run --rm -T server user create --email admin@example.test --name "Example Admin" \
+  --account "$account" --role admin --password-stdin < secrets/admin_password
+```
+<!-- end of what scripts/test-image.sh runs -->
+
+- **Keep `secrets/master_key` safe, and apart from the backups.** Without it
+  nobody can read the stored documents, so the commands make secrets only when
+  there is no `secrets` folder yet. The folder is closed to other users;
+  the files in it are readable, as the programs in the containers run as users
+  of their own.
+- The certificate is for `localhost` and for trying things out. For a real
+  name put your certificate and key in `secrets/tls.crt` and `secrets/tls.key`,
+  the name in `hosts` in `examples/compose.config.yaml`, and change `ports` in
+  `examples/compose.yaml`: SDKs are told `https://` and the name, without a
+  port, so clients must reach the server on port 443.
+- `docker compose down` stops everything and keeps the data. With `-v` it
+  deletes the database and the documents too.
+- With Podman: `export BUILDAH_FORMAT=docker
+  COMPOSE_FILE=compose.yaml:compose.podman.yaml` before the commands. Its own
+  image format has no health check, and it has no isolated gateway. Compose
+  needs its socket: `systemctl --user start podman.socket`.
+- With SELinux, containers can't read the files in `secrets/` until they are
+  labelled for them: `chcon -t container_file_t secrets/*` after the `chmod`.
+  The configuration file is labelled by its mount. This example was not yet run
+  on a machine with SELinux, nor with Docker's user namespaces
+  (`userns-remap`).
+
+The image runs as user 10001, also with a read-only root and without any
+capability; it writes to `/data` only. A folder of the host that you mount there
+must belong to that user. The configuration is `/etc/signxline/config.yaml`:
+mount your own over it. `docker run --rm signxline <command>` runs any other
+command. The health check is `signxline healthcheck`, which asks for `/readyz`;
+a server with the role `worker` listens on nothing, so switch the check off for
+it.
+
 ## Operations notes
 
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
@@ -96,6 +182,11 @@ key for the JWT grant.
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
   OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
   `https://` and the first REST host. One name may be in both lists.
+- **Signing.** Every role of `serve` needs `signing.url`, the scheme, host and
+  port that recipients reach the signing pages at. It must be `https`, except on
+  a loopback address in `dev` mode. The signing pages answer only on its host.
+  `link_days` (120) says how long the link in a mail works and
+  `session_idle_minutes` (20) when a session without a request ends.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
@@ -121,15 +212,47 @@ key for the JWT grant.
   still hold connections for up to `server.request_timeout_secs`, so put
   a proxy with per-client limits in front of a listener exposed to the
   internet.
+- **Database password.** `store.password_file` names a file with the password
+  for a PostgreSQL `store.url` that has none. So it is in no configuration file
+  and no environment variable.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
   documents (`send_budget_secs`, 30; more when it converts, see below). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
-  needs, plus 1 MiB, so plan the memory for several at once. The worker
+  needs, plus 1 MiB, so plan the memory for several at once. Reading its
+  JSON can take up to about 800 MB on top with these defaults. A JSON body
+  may hold 2,000,000 names and values, objects and lists counted twice, and
+  be nested 1000 levels deep; these two are fixed. The worker
   purges deleted drafts, so a deployment without a process of role `worker`
   or `all` keeps them.
+- **PDF worker.** Every PDF is opened, searched and rendered in a child
+  process of the `signxline` binary, one per request, with its own limits.
+  The `render` section sets how many children may run at once, in three
+  kinds of slot, each 1 to 64: `send_workers` (2) for sends and for tabs
+  added after a send, `job_workers` (1) for preparing drafts in the
+  background, and `image_workers` (2) for page images. It also sets each
+  child's limits: `memory_mib` (2048, 256 to 65,536) of address space,
+  `prepare_cpu_secs` and `prepare_wall_secs` (20 and 30) to prepare one
+  document, and `image_cpu_secs` and `image_wall_secs` (10 and 15) for one
+  page request, each 1 to 600 seconds. A page request that finds no free
+  slot within `image_wall_secs` gets `503`. `api.send_budget_secs` still
+  bounds a whole send, waiting for a slot included; a send that is still
+  waiting for one then gets `503`. A process of role
+  `api` has the send and image slots, one of role `worker` the job slots,
+  and one of role `all` all three, so the children of one process use at
+  most the sum of its slots times `memory_mib`: with the defaults 10 GiB
+  for `all` (5 × 2 GiB), 8 GiB for `api` and 2 GiB for `worker`. Plan the
+  memory for that, beside the request bodies above. **Linux** is the
+  platform, where every limit applies. Elsewhere the memory limit is not
+  enforced (on Windows only the wall clock is), and `serve` refuses to
+  start unless `render.allow_unenforced_memory_limit` is `true` (or
+  `SIGNXLINE_RENDER__ALLOW_UNENFORCED_MEMORY_LIMIT=true`), then logs a
+  warning. `examples/dev.yaml` does not set it, so `make dev` on another
+  system needs it set on purpose. Outside Linux, replacing the binary
+  while the server runs stops it from starting children: renders and sends
+  fail with `500` until a restart.
 - **Orphaned documents.** A crash, or a client that disconnects while its
   documents are stored, can leave a stored object that no envelope uses. With `api.sweep_orphans: true` the worker deletes such objects once a
   day, when they are older than a day and their account is in this database.
@@ -166,6 +289,17 @@ key for the JWT grant.
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
   to convert, 120 s at most. A shutdown gives running requests 30 s; a send it
   cuts off has sent nothing.
+- **Mail.** The `email` section says how invitations and notices are sent.
+  `driver: smtp` needs `from` and `host`, and usually `user` and `password`
+  (`SIGNXLINE_EMAIL__PASSWORD`; put a password of digits alone in quotes).
+  `tls` is `starttls` (the default, port 587) or `implicit` (port 465), and the
+  server's certificate must be valid for `host` and trusted by the system. A
+  server that doesn't offer TLS gets no mail. `tls: none` is for a server on
+  `127.0.0.1` or `::1` only. `driver: log` sends nothing and writes each mail to
+  an `.eml` file in `dir` (`./data/mail`), a folder that nobody else may be able
+  to open. It is the default in `dev` mode; in `prod` mode `serve` refuses to
+  start until a driver is chosen. **A link in a mail is a key to its envelope:**
+  treat those files and the mail server's archive accordingly.
 - **Fonts.** What signers enter will be drawn with bundled fonts for Latin,
   Greek, Cyrillic and Hebrew. `completion.font_dir` names a folder with fonts
   for other scripts (`.ttf`, `.otf`, `.ttc` or `.otc`, not in folders below it),
@@ -182,7 +316,9 @@ key for the JWT grant.
 - **Rate limits.** `limits.login_per_minute` (default 10) limits sign-in
   per email address and per client address, and the TOTP step per user;
   `limits.token_per_minute` (default 60) limits the token address per
-  integration key, per account and per client address. The buckets live in
+  integration key, per account and per client address;
+  `limits.access_code_per_minute` (default 10) limits the access codes of
+  signers per client address. The buckets live in
   each process, so a deployment with several API processes allows that
   many times the limit (D-0128). The client address is the connection's
   peer: behind a reverse proxy every client shares the proxy's address,
@@ -250,6 +386,9 @@ key for the JWT grant.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
 - [apps/desktop/README.md](apps/desktop/README.md): building and changing the
   desktop app.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release.
+- [docs/server-release.md](docs/server-release.md): how the maintainer
+  releases the server.
 - [docs/desktop-release.md](docs/desktop-release.md): how the maintainer
   releases the desktop app.
 

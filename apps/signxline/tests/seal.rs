@@ -35,7 +35,7 @@ async fn app(dir: &Path) -> Arc<App> {
 
 async fn get(app: &Arc<App>, path: &str) -> (StatusCode, String, Vec<u8>) {
     let request = Request::get(path).body(Body::empty()).unwrap();
-    let router = signxline::server::router(app.clone());
+    let router = signxline::server::router(app.clone(), &common::render_setup());
     let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     assert_eq!(

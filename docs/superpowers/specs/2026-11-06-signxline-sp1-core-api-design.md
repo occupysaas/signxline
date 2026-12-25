@@ -644,7 +644,7 @@ alerts through the log and metrics. Completion is idempotent.
 | Store | `storetest` on SQLite and PostgreSQL |
 | Contract | every handler response validated against `api/esignature.yaml` in tests |
 | PDF | golden renders (perceptual diff); round-trip flatten and seal; pyHanko and EU DSS validation in CI (as external tools in containers); corpus of 200+ files; `cargo-fuzz` targets for the parser and the anchor search |
-| Browser | Playwright: signing flows on mobile and desktop viewports; axe accessibility; Lighthouse performance budget |
+| Browser | Playwright: signing flows on mobile and desktop viewports; axe accessibility; the size budget. Lighthouse is optional and judges nothing |
 | Isolation | every operation repeated with a foreign-account token |
 | Conformance | §15.2 |
 

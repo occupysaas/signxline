@@ -47,7 +47,7 @@ plan where the code differs.
 - `not run` is never shown as a pass. The matrix is written from a full run only.
 - No links, codes or tokens in kept logs.
 - Jobs that run foreign code have a read-only token and no secrets.
-- Nothing is published before the trademark search (spec §7.2).
+- Nothing is published before the maintainer approves the run (spec §7.2).
 - Decision IDs D-0180 to D-0185; the others stay free.
 - Every commit is signed off. Rust tasks end with `make lint`, `make deny`,
   `make test`. Long runs follow `AGENTS.md`.
@@ -76,7 +76,7 @@ plan where the code differs.
 | `tests/conformance/{node,python,java,csharp}/` | image and driver per language |
 | `tests/conformance/signer/sign.mjs` | the browser |
 | `Dockerfile`, `examples/compose.yaml` | the image |
-| `.github/workflows/{conformance,conformance-weekly,server-release}.yml` | CI and release |
+| `.github/workflows/{conformance,conformance-weekly,release,release-publish,release-check}.yml` | CI and release |
 
 ---
 
@@ -115,11 +115,11 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
 |---|---|
 | `node_access_code_body` | the JSON that the pinned Node example sends, as a fixture, creates a sent envelope with its signer, access code and document |
 | `refused_fields_in_any_case` | every entry of `REFUSED_FIELDS`, `REFUSED_ON_UPDATE` and the `ASKED_*` lists, in capitals: the same answer as in the usual spelling |
-| `doubles` | `{"status":"sent","Status":"created"}` and an exact double: `INVALID_REQUEST_BODY`, at any depth, also with an escaped letter (`"\u0053tatus"`) |
+| `doubles` | `{"status":"sent","Status":"created"}` and an exact double with two values: `INVALID_REQUEST_BODY`, at any depth, also with an escaped letter (`"\u0053tatus"`). With one value it is accepted and kept once (D-0180, amended 2026-12-24) |
 | `values_are_untouched` | values, unknown names, and a key `Status` inside a free-form map are byte-equal |
 | `status_in_any_case` | `Sent`, `CREATED` on create; `Sent`, `Voided` on update; `CREATED` on an update of a sent envelope is refused like `created`; `sent ` with a space is refused |
 | `error_paths` | the path names the contract's spelling |
-| `limits_hold` | depth and size limits as before; a 25 MB body takes under 1.5 times the time of before |
+| `limits_hold` | depth and size limits as before; a 25 MB body takes under 1.5 times the time of before (measured by hand; no required test judges speed) |
 
 - [ ] **Step 2:** `cargo test -p signxline-api --test names` — FAIL.
 - [ ] **Step 3:** Implement as a `serde` visitor that writes while it reads, so a
@@ -152,7 +152,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
     `file; filename="a;documentid=9"` → none; `file; filename="a;documentid=x` →
     none; `file; filename="a;documentid=1;documentid=2` → 2; a stored file name
     never contains `;documentid=3`
-  - folders: names `Draft`, `Inbox`, `Sent Items`, `Recycle Bin`; IDs and types
+  - folders: names `Draft`, `Inbox`, `Sent Items`, `Deleted Items`; IDs and types
     unchanged; a move by ID works, one by name is still refused
 - [ ] **Step 2:** FAIL (and `folders_are_their_names` changes with it).
 - [ ] **Step 3:** Implement. **Step 4:** `make test` PASS. In the smoke kit a
@@ -387,25 +387,24 @@ authority, test authority); reuse `tests/validators`.
 
 ### Task 15: The release workflow
 
-**Files:** Create: `.github/workflows/server-release.yml`,
-`docs/server-release.md`.
+Changed on 2026-12-25, as the maintainer wants a release branch, modelled after
+zeroauthy and salescompel (spec §7.2).
 
-- [ ] **Step 1:** On a tag `server-v*`: check that it is on `main` and equals the
-  version in `Cargo.toml`; build both images; run the full harness on that
-  `amd64` digest, and a short signing on an `arm64` runner with the built
-  `arm64` digest; collect archives, checksums, SBOM and licence texts, those of
-  the Debian packages included.
-- [ ] **Step 2:** The draft release (`contents: write`) and the registry push
-  (`packages: write`) are separate jobs, both only if the repository variable
-  `SERVER_PUBLISH` is `true`. Both need both tests, and compare the digests with
-  those tested.
-- [ ] **Step 3:** `workflow_dispatch` is a rehearsal: it skips the tag check, builds
-  and tests everything, and keeps it as files of the run. The publishing jobs also
-  require a tag event, so a rehearsal can't publish even with the variable set.
-  The tag check is `scripts/check-release-tag.sh`, with tests of its own: a wrong
-  version and a commit not on `main` are refused.
-- [ ] **Step 4:** `docs/server-release.md`: spec §7.3, the Adobe Reader check and
-  how to switch publishing on. Commit: `ci: server release`.
+**Files:** Create: `.github/workflows/{release,release-publish,release-check}.yml`,
+`.github/release-docker.md`, `CHANGELOG.md`, `docs/server-release.md`,
+`scripts/{check-release,check-release_test,release-tags,release-tags_test,dist}.sh`, `scripts/notices.mjs`,
+`apps/signxline/about.toml`.
+
+- [x] **Step 1:** `scripts/check-release.sh` with its tests: the topmost version of
+  the changelog equals that of `Cargo.toml` and the lock files; no release if the
+  tag exists or only "Unreleased" is there.
+- [x] **Step 2:** `release.yml` on pushes to `release` and `release-*`: the full
+  suites through `ci.yml`, archives and images of both platforms, a test of both
+  images, the approval in `production`, then the image, the tag and the release.
+- [x] **Step 3:** The changelog, the notes on Docker, and the maintainer's steps.
+- [ ] **Step 4:** Watch a dry run on GitHub, then the first pre-release.
+- [ ] **Step 5:** When signing is in: the full harness on the `amd64` image and a
+  short signing on `arm64`, both before the approval.
 
 ### Task 16: Review of the decisions, and the end
 

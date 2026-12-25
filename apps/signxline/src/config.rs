@@ -12,11 +12,14 @@ use signxline_core::Secret;
 use signxline_fonts::Fonts;
 use signxline_store::BlobConfig;
 
+pub use crate::render::config::RenderConfig;
 pub use crate::seal::SealConfig;
 pub use signxline_api::ApiConfig;
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
+pub use signxline_mail::EmailConfig;
 pub use signxline_oauth::{HostsConfig, LimitsConfig};
+pub use signxline_signing::SigningConfig;
 
 /// The whole configuration. Its `Debug` output never shows a secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +43,12 @@ pub struct Config {
     /// role `api` or `all` runs as well, calls it too.
     #[serde(default)]
     pub api: ApiConfig,
+    /// The render worker's slots and limits (Plan 1.4b spec §10.4).
+    /// [`check_render`] checks their ranges; `serve` runs it for every
+    /// role, as the worker role starts children too: once at the CLI's
+    /// start-up and again in `server::run`.
+    #[serde(default)]
+    pub render: RenderConfig,
     /// How webhook messages are delivered (Plan 1.7 spec §9).
     /// [`check_connect`] checks its ranges wherever [`check_api`] runs.
     #[serde(default)]
@@ -47,6 +56,14 @@ pub struct Config {
     /// The sidecar that converts documents to PDF (Plan 1.7 spec §8).
     #[serde(default)]
     pub convert: ConvertConfig,
+    /// How mails are sent (Plan 1.5 spec §7.4); read it with
+    /// [`email_config`], which knows what holds without the section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailConfig>,
+    /// Where the signing pages are, and how long a way in lasts (Plan 1.5 spec
+    /// §5). `serve` needs it ([`signing_config`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningConfig>,
     /// The files made of a signed envelope (Plan 1.6 spec §5).
     /// [`App::fonts`](crate::App::fonts) reads it.
     #[serde(default)]
@@ -133,12 +150,17 @@ pub struct StoreConfig {
     /// Can hold a password (`postgres://user:password@host/db`), which
     /// `Debug` hides.
     pub url: String,
+    /// A file with the password for a PostgreSQL `url` that has none, so
+    /// that the password is in no configuration file or environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreConfig")
             .field("url", &without_password(&self.url))
+            .field("password_file", &self.password_file)
             .finish()
     }
 }
@@ -203,6 +225,7 @@ impl Default for Config {
             },
             store: StoreConfig {
                 url: "sqlite://signxline.db?mode=rwc".to_owned(),
+                password_file: None,
             },
             blobs: BlobConfig::Disk {
                 path: PathBuf::from("signxline-blobs"),
@@ -215,8 +238,11 @@ impl Default for Config {
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
             api: ApiConfig::default(),
+            render: RenderConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
+            email: None,
+            signing: None,
             completion: CompletionConfig::default(),
             seal: SealConfig::default(),
         }
@@ -273,8 +299,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 /// `server.request_body_timeout_secs` and `server.request_timeout_secs`
 /// above 0 (checked with or without TLS, though only the TLS listener uses
 /// them);
-/// the ranges of `api` (`check_api`); and `server.tls`, which only `dev`
-/// mode on a loopback address may leave out. One name may be in both lists.
+/// the ranges of `api` (`check_api`); `server.tls`, which only `dev`
+/// mode on a loopback address may leave out; and what the worker needs too
+/// ([`check_mail_config`]). One name may be in both host lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
@@ -307,24 +334,68 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
                 .into(),
         ));
     }
-    if config.server.tls.is_some() {
-        return Ok(());
-    }
     match config.server.mode {
-        Mode::Prod => Err(ConfigError::Invalid(
-            "server.mode is prod and server.tls is not set; set server.tls.cert_file and \
-             server.tls.key_file: plain HTTP is only for server.mode dev on a loopback address"
-                .into(),
-        )),
+        _ if config.server.tls.is_some() => {}
+        Mode::Prod => {
+            return Err(ConfigError::Invalid(
+                "server.mode is prod and server.tls is not set; set server.tls.cert_file and \
+                 server.tls.key_file: plain HTTP is only for server.mode dev on a loopback address"
+                    .into(),
+            ));
+        }
         Mode::Dev if !config.server.listen.ip().is_loopback() => {
-            Err(ConfigError::Invalid(format!(
+            return Err(ConfigError::Invalid(format!(
                 "server.listen is {}, but plain HTTP in dev mode needs a loopback address \
                  (such as 127.0.0.1 or [::1]); set server.tls to serve elsewhere",
                 config.server.listen
-            )))
+            )));
         }
-        Mode::Dev => Ok(()),
+        Mode::Dev => {}
     }
+    check_mail_config(config)
+}
+
+/// `email` and `signing`, which every role of `serve` needs: the API opens the
+/// links, and the worker writes them into the mails it sends.
+pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
+    email_config(config)?;
+    signing_config(config)?;
+    Ok(())
+}
+
+/// `signing`, checked. It has no default: the links in the mails hold its
+/// `url`.
+pub fn signing_config(config: &Config) -> Result<&SigningConfig, ConfigError> {
+    let Some(signing) = &config.signing else {
+        return Err(ConfigError::Invalid(
+            "signing.url is not set; it is the address recipients sign at, as \
+             https://sign.example.com"
+                .into(),
+        ));
+    };
+    let checked = signing.check(config.server.mode == Mode::Dev);
+    checked.map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    Ok(signing)
+}
+
+/// How mails are sent: `email`, checked, or without it files in
+/// `./data/mail` in `dev` mode. In `prod` mode a driver must be chosen, so
+/// that no invitation ends in a file nobody reads.
+pub fn email_config(config: &Config) -> Result<EmailConfig, ConfigError> {
+    let email = match (&config.email, config.server.mode) {
+        (Some(email), _) => email.clone(),
+        (None, Mode::Dev) => EmailConfig::dev(),
+        (None, Mode::Prod) => {
+            return Err(ConfigError::Invalid(
+                "email is not set; outside server.mode dev, choose email.driver: smtp, or log \
+                 to write mails to files and send none"
+                    .into(),
+            ));
+        }
+    };
+    let invalid = |e: signxline_mail::EmailConfigError| ConfigError::Invalid(e.to_string());
+    email.check().map_err(invalid)?;
+    Ok(email)
 }
 
 /// Whether the API serves plain HTTP: `dev` mode without `server.tls`
@@ -421,6 +492,59 @@ pub(crate) fn load_fonts(completion: &CompletionConfig) -> Result<Fonts, ConfigE
 
 /// The largest `api.envelope_max_bytes`: 1 GiB.
 pub const MAX_ENVELOPE_BYTES: u64 = 1 << 30;
+
+/// The ranges of `render` (Plan 1.4b spec §10.4): each kind of slot 1 to
+/// 64, `render.memory_mib` 256 to 65,536, each CPU-time and wall-clock
+/// limit 1 to 600 seconds. A refusal names the key. Every role of `serve`
+/// checks them: the worker role starts children too.
+pub fn check_render(render: &RenderConfig) -> Result<(), ConfigError> {
+    use crate::render::config::{MEMORY_MIB_RANGE, SECS_RANGE, WORKERS_RANGE};
+
+    let ranges = [
+        (
+            "render.send_workers",
+            u64::from(render.send_workers),
+            &WORKERS_RANGE,
+        ),
+        (
+            "render.job_workers",
+            u64::from(render.job_workers),
+            &WORKERS_RANGE,
+        ),
+        (
+            "render.image_workers",
+            u64::from(render.image_workers),
+            &WORKERS_RANGE,
+        ),
+        ("render.memory_mib", render.memory_mib, &MEMORY_MIB_RANGE),
+        (
+            "render.prepare_cpu_secs",
+            render.prepare_cpu_secs,
+            &SECS_RANGE,
+        ),
+        (
+            "render.prepare_wall_secs",
+            render.prepare_wall_secs,
+            &SECS_RANGE,
+        ),
+        ("render.image_cpu_secs", render.image_cpu_secs, &SECS_RANGE),
+        (
+            "render.image_wall_secs",
+            render.image_wall_secs,
+            &SECS_RANGE,
+        ),
+    ];
+    for (key, value, range) in ranges {
+        if !range.contains(&value) {
+            return Err(ConfigError::Invalid(format!(
+                "{key} is {value}; it needs {} to {}",
+                range.start(),
+                range.end()
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// `hosts` is not empty and holds each name once (without case), each a
 /// bare host name.

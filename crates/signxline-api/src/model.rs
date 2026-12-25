@@ -25,6 +25,7 @@ use crate::connect::NotificationInput;
 use crate::custom_fields::{CustomFieldsInput, CustomFieldsResponse};
 use crate::error::{ApiError, ErrorDetails};
 use crate::json::{de_str_or_bool, de_str_or_num};
+use crate::names::{ContractType, RequestBody};
 use crate::recipients::{RecipientsInput, RecipientsResponse};
 
 /// The longest caller ID an error message repeats.
@@ -127,7 +128,7 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
-    /// `created` (the default) or `sent`.
+    /// `created` (the default) or `sent`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -143,8 +144,15 @@ pub struct EnvelopeDefinition {
     /// Only `false` is allowed (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+    /// Stored with the envelope; absent is `false` (spec §4, D-0149).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub envelope_id_stamping: Option<bool>,
     #[serde(default)]
     pub event_notification: Option<NotificationInput>,
+}
+
+impl RequestBody for EnvelopeDefinition {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 /// One document of an envelope definition. `Debug` shows the length of
@@ -164,6 +172,10 @@ pub struct DocumentInput {
     pub document_base64: Option<String>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub transform_pdf_fields: Option<bool>,
+    /// The signer the document's transformed tabs go to (Plan 1.4b spec
+    /// §7.3), stored per document on create.
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    pub assign_tabs_to_recipient_id: Option<String>,
 }
 
 impl fmt::Debug for DocumentInput {
@@ -178,6 +190,10 @@ impl fmt::Debug for DocumentInput {
                 &self.document_base64.as_ref().map(String::len),
             )
             .field("transform_pdf_fields", &self.transform_pdf_fields)
+            .field(
+                "assign_tabs_to_recipient_id",
+                &self.assign_tabs_to_recipient_id.as_ref().map(String::len),
+            )
             .finish()
     }
 }
@@ -217,13 +233,23 @@ impl Includes {
     }
 }
 
+/// Whether the comma list `raw` of `include` names `tabs` (in any case, as
+/// [`Includes::parse`] reads its items). It embeds tabs only together with
+/// `recipients` (Plan 1.4b Task 11): the caller checks both.
+pub fn includes_tabs(raw: Option<&str>) -> bool {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .any(|item| item.eq_ignore_ascii_case("tabs"))
+}
+
 /// The body of `PUT /envelopes/{envelopeId}` (the contract's `envelope`): the
 /// fields an update reads. [`crate::fields`] refuses or logs others before
 /// this type is parsed.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
-    /// `created`, `sent` or `voided`.
+    /// `created`, `sent` or `voided`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -235,6 +261,13 @@ pub struct EnvelopeUpdate {
     /// Only `false` is allowed, as on create (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+    /// Changes on a draft as `emailSubject` does (spec §4, D-0149).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub envelope_id_stamping: Option<bool>,
+}
+
+impl RequestBody for EnvelopeUpdate {
+    const CONTRACT: ContractType = ContractType::Envelope;
 }
 
 /// The query of `PUT /envelopes/{envelopeId}`: `resend_envelope` only; the
@@ -296,6 +329,10 @@ pub struct EnvelopeIdsRequest {
     pub envelope_ids: Option<Vec<String>>,
 }
 
+impl RequestBody for EnvelopeIdsRequest {
+    const CONTRACT: ContractType = ContractType::EnvelopeIdsRequest;
+}
+
 /// The body of `PUT …/documents` (the contract's `envelopeDefinition`): its
 /// documents only. [`crate::fields`] refuses or logs other fields before this
 /// type is parsed.
@@ -305,12 +342,20 @@ pub struct DocumentsDefinition {
     pub documents: Option<Vec<DocumentInput>>,
 }
 
+impl RequestBody for DocumentsDefinition {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
+}
+
 /// The body of `DELETE …/documents` (the contract's `envelopeDefinition`):
 /// which documents go.
 #[derive(Debug, Default, Deserialize)]
 pub struct DocumentRefs {
     #[serde(default)]
     pub documents: Option<Vec<DocumentRef>>,
+}
+
+impl RequestBody for DocumentRefs {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 /// One document to delete: only its ID is read.
@@ -398,6 +443,8 @@ pub struct EnvelopeResponse {
     pub deleted_date_time: Option<String>,
     pub email_subject: String,
     pub email_blurb: String,
+    /// `"true"` or `"false"`, on every envelope (spec §4).
+    pub envelope_id_stamping: String,
     pub purge_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voided_reason: Option<String>,
@@ -426,6 +473,26 @@ pub struct EnvelopeDocumentResponse {
     pub kind: String,
     pub size_bytes: String,
     pub uri: String,
+    /// The stored page list (Plan 1.4b Task 9c), on a document that has
+    /// one; none on another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<PageResponse>>,
+    /// The stored preparation error of a draft, on the document it names
+    /// only (Plan 1.4b spec §9.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<crate::documents::StoredErrorDetails>,
+}
+
+/// The contract's `page`, as `envelopeDocument.pages` answers it: its ID,
+/// number and displayed size in whole points at 72 dpi, never an image.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageResponse {
+    pub page_id: String,
+    pub sequence: String,
+    pub width: String,
+    pub height: String,
+    pub dpi: String,
 }
 
 /// The contract's `envelopeDocumentsResult`: every document of the envelope,
@@ -486,6 +553,16 @@ mod tests {
         assert_eq!(Includes::parse(Some("tabs,folders")), Includes::default());
     }
 
+    #[test]
+    fn includes_tabs_reads_its_own_item() {
+        assert!(!includes_tabs(None));
+        assert!(!includes_tabs(Some("")));
+        assert!(!includes_tabs(Some("recipients,documents")));
+        assert!(!includes_tabs(Some("tabsx,xtabs")));
+        assert!(includes_tabs(Some("recipients, Tabs ")));
+        assert!(includes_tabs(Some("tabs")));
+    }
+
     /// Lead 2 of the Task 6 review: each request type accepts an unknown
     /// field.
     #[test]
@@ -514,6 +591,25 @@ mod tests {
         assert_eq!(d.order.as_deref(), Some("2"));
         assert_eq!(d.transform_pdf_fields, Some(true));
         assert!(d.document_base64.is_none());
+    }
+
+    /// Plan 1.4b Task 9b: `assignTabsToRecipientId` is read as a string or
+    /// an integer; the other document fields of 1.4b stay unknown here.
+    #[test]
+    fn document_input_reads_assign_tabs_to_recipient_id() {
+        let d: DocumentInput = serde_json::from_value(json!({
+            "documentId": "1",
+            "assignTabsToRecipientId": 2,
+            "applyAnchorTabs": "true",
+            "tabs": {"textTabs": []},
+        }))
+        .unwrap();
+        assert_eq!(d.assign_tabs_to_recipient_id.as_deref(), Some("2"));
+        let d: DocumentInput =
+            serde_json::from_value(json!({"assignTabsToRecipientId": "3"})).unwrap();
+        assert_eq!(d.assign_tabs_to_recipient_id.as_deref(), Some("3"));
+        let d: DocumentInput = serde_json::from_value(json!({})).unwrap();
+        assert!(d.assign_tabs_to_recipient_id.is_none());
     }
 
     #[test]

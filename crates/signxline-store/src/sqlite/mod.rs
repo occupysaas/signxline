@@ -2,6 +2,7 @@
 
 mod connect;
 mod seal;
+mod signing;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -10,8 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use signxline_core::audit::AuditRecord;
 use signxline_core::envelope::{EnvelopeStatus, Folder};
+use signxline_core::tabs::TabType;
 use signxline_core::{
-    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, Secret, UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, Secret, TabId, UserId,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
@@ -31,13 +33,20 @@ use crate::oauth::{
     check_new_signing_key, code_miss, failures_from_db, hash32, refresh_miss, step_from_db,
     step_to_db, used_code_cutoff,
 };
+use crate::tabs::{
+    anchor_from_json, anchor_to_json, check_pages, check_tab_row, fields_from_json, fields_to_json,
+    pages_inserted, prep_error_from_db, props_from_json, props_to_json, rotation_from_db,
+    same_pages,
+};
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, CustomFieldRow,
-    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo, IntegrationKey,
-    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge, RecipientRow,
-    RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, Tx,
-    User, UserStatus, Viewer,
+    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
+    CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
+    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo, IntegrationKey, Job,
+    JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow, PageRow,
+    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
+    SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
+    Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -70,8 +79,23 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 6,
+        name: "pdf_server",
+        sql: include_str!("../../migrations/sqlite/0006_pdf_server.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "tab_seq",
+        sql: include_str!("../../migrations/sqlite/0007_tab_seq.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "signing",
+        sql: include_str!("../../migrations/sqlite/0008_signing.sql"),
+    },
+    Migration {
+        version: 9,
         name: "seal_keys",
-        sql: include_str!("../../migrations/sqlite/0006_seal_keys.sql"),
+        sql: include_str!("../../migrations/sqlite/0009_seal_keys.sql"),
     },
 ];
 
@@ -103,7 +127,10 @@ impl SqliteStore {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let file = options.get_filename().display();
+                    return Err(StoreError::Db(format!("cannot open {file}: {e}")));
+                }
             }
         };
         Ok(SqliteStore { pool })
@@ -374,6 +401,27 @@ impl Store for SqliteStore {
         .as_ref()
         .map(job_row)
         .transpose()
+    }
+
+    async fn view_frame_ancestors(&self, token_hash: [u8; 32]) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT frame_ancestors FROM recipient_view WHERE token_hash = ?1")
+                .bind(token_hash.to_vec())
+                .fetch_optional(&self.pool)
+                .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
+
+    async fn session_frame_ancestors(&self, session: Uuid) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT v.frame_ancestors
+             FROM signing_session s JOIN recipient_view v ON v.token_hash = s.view_hash
+             WHERE s.id = ?1",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
     }
 }
 
@@ -656,13 +704,25 @@ const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.nam
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
-     r.declined_at";
+     r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
+     r.disclosure, r.decline_reason, r.signed_hash";
+
+/// In [`Tx::update_recipient`]: the stored recipient has the new address and
+/// client user ID, so a link stays good.
+const SAME_WAY_IN: &str =
+    "recipient.email = new.email AND recipient.client_user_id IS new.client_user_id";
+
+/// There too: a session or a view stays good.
+const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
+     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.access_code_hash IS new.access_code_hash";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
 
-const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_user_id,
-     a.actor_name, a.action, a.details, a.client_ip, a.envelope_status, a.prev_hash, a.hash";
+const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_kind,
+     a.actor_user_id, a.actor_name, a.action, a.details, a.client_ip, a.envelope_status,
+     a.prev_hash, a.hash";
 
 const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type,
      b.wrapped_dek, b.storage_key, b.created_at";
@@ -759,6 +819,20 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
         delivered_at: opt_time(r, "delivered_at")?,
         completed_at: opt_time(r, "completed_at")?,
         declined_at: opt_time(r, "declined_at")?,
+        auth_version: u32_from_db(r.try_get("auth_version")?)?,
+        link_version: u32_from_db(r.try_get("link_version")?)?,
+        delivery_ip: r.try_get("delivery_ip")?,
+        signing_ip: r.try_get("signing_ip")?,
+        user_agent: r.try_get("user_agent")?,
+        disclosure: r
+            .try_get::<Option<String>, _>("disclosure")?
+            .map(|d| json(&d))
+            .transpose()?,
+        decline_reason: r.try_get("decline_reason")?,
+        signed_hash: r
+            .try_get::<Option<Vec<u8>>, _>("signed_hash")?
+            .map(hash32)
+            .transpose()?,
     })
 }
 
@@ -782,7 +856,11 @@ fn audit_row(r: &SqliteRow) -> Result<AuditEventRow, StoreError> {
             envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
             seq: u64_from_db(r.try_get("seq")?)?,
             at: from_millis(r.try_get("at")?)?,
-            actor: actor_from_db(r.try_get("actor_user_id")?, r.try_get("actor_name")?)?,
+            actor: actor_from_db(
+                r.try_get("actor_kind")?,
+                r.try_get("actor_user_id")?,
+                r.try_get("actor_name")?,
+            )?,
             action: r.try_get("action")?,
             details: json(&r.try_get::<String, _>("details")?)?,
             client_ip: r.try_get("client_ip")?,
@@ -921,6 +999,242 @@ fn push_in(
         list.push_bind(v);
     }
     list.push_unseparated(")");
+}
+
+// ------------------------------------------------- preparation, pages, tabs
+
+const DOCUMENT_PREP_COLUMNS: &str = "d.document_id, d.transform_pdf_fields,
+     d.assign_tabs_to_recipient_id, d.working_blob_id, d.prepared_build, d.page_count";
+
+const PAGE_COLUMNS: &str = "p.document_id, p.page, p.page_id, p.width, p.height, p.rotation";
+
+const TAB_COLUMNS: &str = "t.envelope_id, t.tab_id, t.recipient_id, t.tab_type, t.parent_tab_id,
+     t.origin, t.anchor_source_id, t.transform_document_id, t.document_id, t.page, t.x, t.y,
+     t.width, t.height, t.label, t.value, t.original_value, t.locked, t.required, t.tab_order,
+     t.props, t.seq";
+
+const SOURCE_COLUMNS: &str = "s.envelope_id, s.source_id, s.recipient_id, s.group_tab_id,
+     s.tab_type, s.anchor, s.fields, s.state";
+
+const IMAGE_COLUMNS: &str = "i.envelope_id, i.document_id, i.rendered_blob_id, i.page, i.width,
+     i.height, i.blob_id";
+
+/// Sets the source `source` of the envelope `deleted` once no tab placed
+/// from it is left (spec §6.6). A detached tab is `fixed` and does not
+/// count.
+async fn delete_unplaced_source(
+    conn: &mut SqliteConnection,
+    envelope: EnvelopeId,
+    source: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE tab_anchor SET state = 'deleted'
+         WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
+           AND NOT EXISTS (SELECT 1 FROM tab t
+                           WHERE t.envelope_id = tab_anchor.envelope_id
+                             AND t.origin = 'anchor'
+                             AND t.anchor_source_id = tab_anchor.source_id)",
+    )
+    .bind(envelope.to_string())
+    .bind(source)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes the radio group `group` of the envelope once it has no radio
+/// and no source of it is `pending` or `placed` (spec §5.7). Only a row of
+/// the radio group type: never a tab of another type.
+async fn delete_empty_group(
+    conn: &mut SqliteConnection,
+    envelope: EnvelopeId,
+    group: String,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM tab
+         WHERE envelope_id = ? AND tab_id = ? AND tab_type = ?
+           AND NOT EXISTS (SELECT 1 FROM tab r WHERE r.parent_tab_id = tab.tab_id)
+           AND NOT EXISTS (SELECT 1 FROM tab_anchor s
+                           WHERE s.group_tab_id = tab.tab_id
+                             AND s.state IN ('pending', 'placed'))",
+    )
+    .bind(envelope.to_string())
+    .bind(group)
+    .bind(TabType::RadioGroup.type_name())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+fn opt_u32(r: &SqliteRow, column: &str) -> Result<Option<u32>, StoreError> {
+    r.try_get::<Option<i64>, _>(column)?
+        .map(u32_from_db)
+        .transpose()
+}
+
+fn opt_id<T: FromStr>(r: &SqliteRow, column: &str) -> Result<Option<T>, StoreError> {
+    r.try_get::<Option<String>, _>(column)?
+        .as_deref()
+        .map(id)
+        .transpose()
+}
+
+fn envelope_prep_row(r: &SqliteRow) -> Result<EnvelopePrepRow, StoreError> {
+    Ok(EnvelopePrepRow {
+        envelope_id_stamping: r.try_get("envelope_id_stamping")?,
+        preparation_error: prep_error_from_db(
+            r.try_get("preparation_error_code")?,
+            opt_u32(r, "preparation_error_document_id")?,
+        )?,
+        preparation_blocked: r.try_get("preparation_blocked")?,
+    })
+}
+
+fn document_prep_row(r: &SqliteRow) -> Result<DocumentPrepRow, StoreError> {
+    Ok(DocumentPrepRow {
+        document_id: u32_from_db(r.try_get("document_id")?)?,
+        transform_pdf_fields: r.try_get("transform_pdf_fields")?,
+        assign_tabs_to_recipient_id: opt_u32(r, "assign_tabs_to_recipient_id")?,
+        working_blob_id: opt_id(r, "working_blob_id")?,
+        prepared_build: r.try_get("prepared_build")?,
+        page_count: opt_u32(r, "page_count")?,
+    })
+}
+
+fn page_row(r: &SqliteRow) -> Result<PageRow, StoreError> {
+    Ok(PageRow {
+        document_id: u32_from_db(r.try_get("document_id")?)?,
+        page: u32_from_db(r.try_get("page")?)?,
+        page_id: id(&r.try_get::<String, _>("page_id")?)?,
+        width: r.try_get("width")?,
+        height: r.try_get("height")?,
+        rotation: rotation_from_db(r.try_get("rotation")?)?,
+    })
+}
+
+fn tab_row(r: &SqliteRow) -> Result<TabRow, StoreError> {
+    Ok(TabRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        tab_id: id(&r.try_get::<String, _>("tab_id")?)?,
+        recipient_id: u32_from_db(r.try_get("recipient_id")?)?,
+        tab_type: TabKind::parse(&r.try_get::<String, _>("tab_type")?)?,
+        parent_tab_id: opt_id(r, "parent_tab_id")?,
+        origin: TabOrigin::from_db(
+            &r.try_get::<String, _>("origin")?,
+            opt_id(r, "anchor_source_id")?,
+            opt_u32(r, "transform_document_id")?,
+        )?,
+        document_id: opt_u32(r, "document_id")?,
+        position: TabPosition::from_db(
+            opt_u32(r, "page")?,
+            r.try_get("x")?,
+            r.try_get("y")?,
+            opt_u32(r, "width")?,
+            opt_u32(r, "height")?,
+        )?,
+        label: r.try_get("label")?,
+        value: r.try_get("value")?,
+        original_value: r.try_get("original_value")?,
+        locked: r.try_get("locked")?,
+        required: r.try_get("required")?,
+        tab_order: opt_u32(r, "tab_order")?,
+        props: props_from_json(&json(&r.try_get::<String, _>("props")?)?)?,
+        seq: u64_from_db(r.try_get("seq")?)?,
+    })
+}
+
+fn source_row(r: &SqliteRow) -> Result<AnchorSourceRow, StoreError> {
+    Ok(AnchorSourceRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        source_id: id(&r.try_get::<String, _>("source_id")?)?,
+        recipient_id: u32_from_db(r.try_get("recipient_id")?)?,
+        group_tab_id: opt_id(r, "group_tab_id")?,
+        tab_type: TabKind::parse(&r.try_get::<String, _>("tab_type")?)?,
+        anchor: anchor_from_json(&json(&r.try_get::<String, _>("anchor")?)?)?,
+        fields: fields_from_json(&json(&r.try_get::<String, _>("fields")?)?)?,
+        state: SourceState::parse(&r.try_get::<String, _>("state")?)?,
+    })
+}
+
+fn image_row(r: &SqliteRow) -> Result<PageImageRow, StoreError> {
+    Ok(PageImageRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        document_id: u32_from_db(r.try_get("document_id")?)?,
+        rendered_blob_id: id(&r.try_get::<String, _>("rendered_blob_id")?)?,
+        page: u32_from_db(r.try_get("page")?)?,
+        width: u32_from_db(r.try_get("width")?)?,
+        height: u32_from_db(r.try_get("height")?)?,
+        blob_id: id(&r.try_get::<String, _>("blob_id")?)?,
+    })
+}
+
+/// Whether the document exists in the visible envelope.
+async fn document_visible(
+    conn: &mut SqliteConnection,
+    account: AccountId,
+    viewer: &Viewer,
+    envelope: EnvelopeId,
+    document_id: u32,
+) -> Result<bool, StoreError> {
+    Ok(bind_visible(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM document d JOIN envelope e ON e.id = d.envelope_id
+             WHERE {VISIBLE} AND d.document_id = ?"
+        ))),
+        account,
+        envelope,
+        viewer,
+    )
+    .bind(i64::from(document_id))
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some())
+}
+
+/// Inserts the page rows of the document. A row that clashes with a stored
+/// one is an error, never skipped: no list is stored in part.
+async fn insert_page_rows(
+    conn: &mut SqliteConnection,
+    envelope: EnvelopeId,
+    pages: &[PageRow],
+) -> Result<u64, StoreError> {
+    let mut inserted = 0;
+    for p in pages {
+        inserted += sqlx::query(
+            "INSERT INTO document_page (envelope_id, document_id, page, page_id, width, height,
+                                        rotation)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(envelope.to_string())
+        .bind(i64::from(p.document_id))
+        .bind(i64::from(p.page))
+        .bind(p.page_id.to_string())
+        .bind(p.width)
+        .bind(p.height)
+        .bind(i64::from(p.rotation))
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    }
+    Ok(inserted)
+}
+
+/// The meta of each `blob` row the query `sql` selects (its two
+/// parameters: the account and the envelope).
+async fn blob_metas(
+    conn: &mut SqliteConnection,
+    sql: String,
+    account: AccountId,
+    envelope: EnvelopeId,
+) -> Result<Vec<BlobMeta>, StoreError> {
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(blob_row)
+        .collect()
 }
 
 /// Inserts `k` as a live key with `sql`, which names the columns in
@@ -1858,8 +2172,10 @@ impl Tx for SqliteTx {
             "INSERT INTO recipient (envelope_id, recipient_id, recipient_id_guid, kind,
                                     routing_order, name, email, client_user_id,
                                     access_code_hash, note, email_subject, email_body, status,
-                                    sent_at, delivered_at, completed_at, declined_at)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    sent_at, delivered_at, completed_at, declined_at,
+                                    delivery_ip, signing_ip, user_agent, decline_reason,
+                                    signed_hash, disclosure)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -1877,7 +2193,13 @@ impl Tx for SqliteTx {
         .bind(opt_millis(r.sent_at))
         .bind(opt_millis(r.delivered_at))
         .bind(opt_millis(r.completed_at))
-        .bind(opt_millis(r.declined_at));
+        .bind(opt_millis(r.declined_at))
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(r.disclosure.as_ref().map(to_json));
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
@@ -1892,21 +2214,28 @@ impl Tx for SqliteTx {
         r: &RecipientRow,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE recipient SET
-                kind = ?, routing_order = ?, name = ?, email = ?, client_user_id = ?,
-                access_code_hash = ?, note = ?, email_subject = ?, email_body = ?, status = ?,
-                sent_at = ?, delivered_at = ?, completed_at = ?, declined_at = ?
+                kind = ?, routing_order = ?, note = ?, email_subject = ?, email_body = ?,
+                status = ?, sent_at = ?, delivered_at = ?, completed_at = ?, declined_at = ?,
+                delivery_ip = ?, signing_ip = ?, user_agent = ?, decline_reason = ?,
+                signed_hash = ?, name = new.name, email = new.email,
+                client_user_id = new.client_user_id, access_code_hash = new.access_code_hash,
+                disclosure = CASE WHEN recipient.name = new.name AND {SAME_WAY_IN}
+                                  THEN new.disclosure END,
+                auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
+                link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
+                code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
+                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
+             FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
+                          ? AS disclosure) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
         )))
         .bind(r.kind.as_str())
         .bind(i64::from(r.routing_order))
-        .bind(&r.name)
-        .bind(&r.email)
-        .bind(&r.client_user_id)
-        .bind(r.access_code_hash.as_ref().map(Secret::expose))
         .bind(&r.note)
         .bind(&r.email_subject)
         .bind(&r.email_body)
@@ -1915,12 +2244,28 @@ impl Tx for SqliteTx {
         .bind(opt_millis(r.delivered_at))
         .bind(opt_millis(r.completed_at))
         .bind(opt_millis(r.declined_at))
+        .bind(&r.delivery_ip)
+        .bind(&r.signing_ip)
+        .bind(&r.user_agent)
+        .bind(&r.decline_reason)
+        .bind(r.signed_hash.map(|h| h.to_vec()))
+        .bind(&r.name)
+        .bind(&r.email)
+        .bind(&r.client_user_id)
+        .bind(r.access_code_hash.as_ref().map(Secret::expose))
+        .bind(r.disclosure.as_ref().map(to_json))
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {
+            signing::delete_entered(&mut self.tx, account, &person.guid).await?;
+        }
+        Ok(true)
     }
 
     async fn delete_recipient(
@@ -1930,6 +2275,10 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         recipient_id: u32,
     ) -> Result<bool, StoreError> {
+        let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
+            Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
+            None => Vec::new(),
+        };
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM recipient
              WHERE envelope_id = ? AND recipient_id = ?
@@ -1941,7 +2290,11 @@ impl Tx for SqliteTx {
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        signing::delete_unused_blobs(&mut self.tx, account, &blobs).await?;
+        Ok(true)
     }
 
     async fn documents(
@@ -2220,24 +2573,25 @@ impl Tx for SqliteTx {
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
-        let (actor_user_id, actor_name) = actor_to_db(&r.actor)?;
+        let actor = actor_to_db(&r.actor);
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                       actor_name, action, details, client_ip, envelope_status,
-                                      prev_hash, hash)
-             SELECT e.account_id, e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                      prev_hash, hash, actor_kind)
+             SELECT e.account_id, e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(u64_to_db(r.seq)?)
         .bind(millis(r.at))
-        .bind(actor_user_id)
-        .bind(actor_name)
+        .bind(actor.id)
+        .bind(actor.name)
         .bind(&r.action)
         .bind(to_json(&r.details))
         .bind(&r.client_ip)
         .bind(r.envelope_status.as_str())
         .bind(r.prev_hash.to_vec())
-        .bind(event.hash.to_vec());
+        .bind(event.hash.to_vec())
+        .bind(actor.kind);
         let done = bind_visible(q, account, r.envelope_id, viewer)
             .execute(&mut *self.tx)
             .await
@@ -2364,6 +2718,891 @@ impl Tx for SqliteTx {
         Ok(())
     }
 
+    async fn envelope_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Option<EnvelopePrepRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT e.envelope_id_stamping, e.preparation_error_code,
+                        e.preparation_error_document_id, e.preparation_blocked
+                 FROM envelope e WHERE {VISIBLE}"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(envelope_prep_row)
+        .transpose()
+    }
+
+    async fn set_envelope_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &EnvelopePrepRow,
+    ) -> Result<bool, StoreError> {
+        let (code, document) = match &prep.preparation_error {
+            Some((code, document)) => (Some(code.as_str()), Some(i64::from(*document))),
+            None => (None, None),
+        };
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE envelope SET
+                envelope_id_stamping = ?, preparation_error_code = ?,
+                preparation_error_document_id = ?, preparation_blocked = ?
+             WHERE id = ?
+               AND EXISTS (SELECT 1 FROM envelope e WHERE e.id = envelope.id AND {VISIBLE})"
+        )))
+        .bind(prep.envelope_id_stamping)
+        .bind(code)
+        .bind(document)
+        .bind(prep.preparation_blocked)
+        .bind(envelope.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn document_preps(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<DocumentPrepRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {DOCUMENT_PREP_COLUMNS}
+                 FROM document d JOIN envelope e ON e.id = d.envelope_id
+                 WHERE {VISIBLE}
+                 ORDER BY d.doc_order, d.document_id"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(document_prep_row)
+        .collect()
+    }
+
+    async fn set_document_prep(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &DocumentPrepRow,
+    ) -> Result<bool, StoreError> {
+        let working = prep.working_blob_id.map(|b| b.to_string());
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE document SET
+                transform_pdf_fields = ?, assign_tabs_to_recipient_id = ?, working_blob_id = ?,
+                prepared_build = ?, page_count = ?
+             WHERE envelope_id = ? AND document_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = document.envelope_id AND {VISIBLE})
+               AND (? IS NULL OR (? <> document.blob_id
+                                  AND EXISTS (SELECT 1 FROM blob b
+                                              WHERE b.id = ? AND b.account_id = ?)))"
+        )))
+        .bind(prep.transform_pdf_fields)
+        .bind(prep.assign_tabs_to_recipient_id.map(i64::from))
+        .bind(working.clone())
+        .bind(&prep.prepared_build)
+        .bind(prep.page_count.map(i64::from))
+        .bind(envelope.to_string())
+        .bind(i64::from(prep.document_id));
+        // A working copy is never the document's own original.
+        let done = bind_visible(q, account, envelope, viewer)
+            .bind(working.clone())
+            .bind(working.clone())
+            .bind(working)
+            .bind(account.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<Vec<PageRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {PAGE_COLUMNS}
+                 FROM document_page p JOIN envelope e ON e.id = p.envelope_id
+                 WHERE {VISIBLE} AND p.document_id = ?
+                 ORDER BY p.page"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(i64::from(document_id))
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(page_row)
+        .collect()
+    }
+
+    async fn keep_or_replace_pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        pages: &[PageRow],
+    ) -> Result<bool, StoreError> {
+        check_pages(document_id, pages)?;
+        if !document_visible(&mut self.tx, account, viewer, envelope, document_id).await? {
+            return Ok(false);
+        }
+        let stored = self.pages(account, viewer, envelope, document_id).await?;
+        if same_pages(&stored, pages) {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM document_page WHERE envelope_id = ? AND document_id = ?")
+            .bind(envelope.to_string())
+            .bind(i64::from(document_id))
+            .execute(&mut *self.tx)
+            .await?;
+        insert_page_rows(&mut self.tx, envelope, pages).await?;
+        Ok(true)
+    }
+
+    async fn insert_pages_if_none(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        opened_blob: BlobId,
+        pages: &[PageRow],
+    ) -> Result<InsertPages, StoreError> {
+        check_pages(document_id, pages)?;
+        // `BEGIN IMMEDIATE` holds the write lock, so nothing changes the
+        // document or its pages between this check and the inserts.
+        let insert = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM document d JOIN envelope e ON e.id = d.envelope_id
+                 WHERE {VISIBLE} AND d.document_id = ?
+                   AND coalesce(d.working_blob_id, d.blob_id) = ?
+                   AND NOT EXISTS (SELECT 1 FROM document_page p
+                                   WHERE p.envelope_id = d.envelope_id
+                                     AND p.document_id = d.document_id)"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(i64::from(document_id))
+        .bind(opened_blob.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .is_some();
+        if insert {
+            let inserted = insert_page_rows(&mut self.tx, envelope, pages).await?;
+            if let Some(done) = pages_inserted(inserted, pages.len())? {
+                return Ok(done);
+            }
+        }
+        let current: Option<String> = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT coalesce(d.working_blob_id, d.blob_id) AS current
+                 FROM document d JOIN envelope e ON e.id = d.envelope_id
+                 WHERE {VISIBLE} AND d.document_id = ?"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(i64::from(document_id))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| r.try_get("current"))
+        .transpose()?;
+        Ok(if current == Some(opened_blob.to_string()) {
+            InsertPages::ListExists
+        } else {
+            InsertPages::BlobNotCurrent
+        })
+    }
+
+    async fn delete_pages(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<u64, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM document_page
+             WHERE envelope_id = ? AND document_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = document_page.envelope_id AND {VISIBLE})"
+        )))
+        .bind(envelope.to_string())
+        .bind(i64::from(document_id));
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn tabs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        filter: &TabFilter,
+    ) -> Result<Vec<TabRow>, StoreError> {
+        let mut q = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT {TAB_COLUMNS} FROM tab t JOIN envelope e ON e.id = t.envelope_id
+             WHERE e.account_id = "
+        ));
+        q.push_bind(account.to_string())
+            .push(" AND e.id = ")
+            .push_bind(envelope.to_string())
+            .push(" AND (")
+            .push_bind(viewer.admin)
+            .push(" OR e.sender_user_id = ")
+            .push_bind(viewer.user.to_string())
+            .push(")");
+        if let Some(r) = filter.recipient {
+            q.push(" AND t.recipient_id = ").push_bind(i64::from(r));
+        }
+        if let Some(d) = filter.document {
+            q.push(" AND t.document_id = ").push_bind(i64::from(d));
+        }
+        if let Some(pages) = &filter.pages {
+            if pages.is_empty() {
+                q.push(" AND 1 = 0");
+            } else {
+                // A tab on one of the pages, or a radio group with a radio
+                // on one.
+                q.push(" AND (t.page IN (");
+                {
+                    let mut list = q.separated(", ");
+                    for p in pages {
+                        list.push_bind(i64::from(*p));
+                    }
+                }
+                q.push(
+                    ") OR (t.page IS NULL AND EXISTS (SELECT 1 FROM tab c
+                     WHERE c.parent_tab_id = t.tab_id AND c.page IN (",
+                );
+                {
+                    let mut list = q.separated(", ");
+                    for p in pages {
+                        list.push_bind(i64::from(*p));
+                    }
+                }
+                q.push("))))");
+            }
+        }
+        q.push(" ORDER BY t.seq, t.tab_id");
+        q.build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(tab_row)
+            .collect()
+    }
+
+    async fn find_radio_group(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+        group_name: &str,
+        document_id: u32,
+    ) -> Result<Option<TabRow>, StoreError> {
+        // `json_extract` gives the stored text; `=` compares it with the
+        // bound text under the BINARY collation, byte for byte.
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {TAB_COLUMNS} FROM tab t JOIN envelope e ON e.id = t.envelope_id
+                 WHERE {VISIBLE} AND t.recipient_id = ? AND t.tab_type = ?
+                   AND t.document_id = ? AND json_extract(t.props, '$.groupName') = ?
+                 ORDER BY t.seq, t.tab_id LIMIT 1"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(i64::from(recipient_id))
+        .bind(TabType::RadioGroup.type_name())
+        .bind(i64::from(document_id))
+        .bind(group_name)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(tab_row)
+        .transpose()
+    }
+
+    async fn insert_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        t: &TabRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(t.envelope_id, envelope)?;
+        check_tab_row(t)?;
+        let (origin, source, transform) = t.origin.to_db();
+        let parent = t.parent_tab_id.map(|p| p.to_string());
+        let pos = t.position;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO tab (envelope_id, tab_id, recipient_id, tab_type, parent_tab_id, origin,
+                              anchor_source_id, transform_document_id, document_id, page, x, y,
+                              width, height, label, value, locked, required, tab_order, props,
+                              seq)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    (SELECT coalesce(max(s.seq), 0) + 1 FROM tab s WHERE s.envelope_id = e.id)
+             FROM envelope e
+             WHERE {VISIBLE}
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM tab g
+                                         WHERE g.tab_id = ? AND g.envelope_id = e.id
+                                           AND g.tab_type = ? AND g.recipient_id = ?
+                                           AND g.document_id = ?))"
+        )))
+        .bind(t.tab_id.to_string())
+        .bind(i64::from(t.recipient_id))
+        .bind(t.tab_type.as_str())
+        .bind(parent.clone())
+        .bind(origin)
+        .bind(source)
+        .bind(transform.map(i64::from))
+        .bind(t.document_id.map(i64::from))
+        .bind(pos.map(|p| i64::from(p.page)))
+        .bind(pos.map(|p| p.x))
+        .bind(pos.map(|p| p.y))
+        .bind(pos.map(|p| i64::from(p.width)))
+        .bind(pos.map(|p| i64::from(p.height)))
+        .bind(&t.label)
+        .bind(&t.value)
+        .bind(t.locked)
+        .bind(t.required)
+        .bind(t.tab_order.map(i64::from))
+        .bind(to_json(&props_to_json(&t.props)?));
+        // A radio's group is a radio group of the same recipient, on the
+        // same document.
+        let done = bind_visible(q, account, envelope, viewer)
+            .bind(parent.clone())
+            .bind(parent)
+            .bind(TabType::RadioGroup.type_name())
+            .bind(i64::from(t.recipient_id))
+            .bind(t.document_id.map(i64::from))
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        t: &TabRow,
+        detach: Detach,
+    ) -> Result<bool, StoreError> {
+        check_envelope(t.envelope_id, envelope)?;
+        check_tab_row(t)?;
+        let detaching = matches!(detach, Detach::Yes { .. });
+        // The source this tab was placed from, read before the statement
+        // that detaches it.
+        let source: Option<String> = if detaching {
+            bind_visible(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT t.anchor_source_id FROM tab t JOIN envelope e ON e.id = t.envelope_id
+                     WHERE {VISIBLE} AND t.tab_id = ? AND t.origin = 'anchor'"
+                ))),
+                account,
+                envelope,
+                viewer,
+            )
+            .bind(t.tab_id.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| r.try_get("anchor_source_id"))
+            .transpose()?
+        } else {
+            None
+        };
+        let pos = t.position;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tab SET
+                document_id = ?, page = ?, x = ?, y = ?, width = ?, height = ?, label = ?,
+                value = ?, locked = ?, required = ?, tab_order = ?, props = ?,
+                origin = CASE WHEN ? AND origin = 'anchor' THEN 'fixed' ELSE origin END,
+                anchor_source_id = CASE WHEN ? AND origin = 'anchor' THEN NULL
+                                        ELSE anchor_source_id END
+             WHERE envelope_id = ? AND tab_id = ?
+               AND tab_type = ? AND parent_tab_id IS ? AND recipient_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab.envelope_id AND {VISIBLE})"
+        )))
+        .bind(t.document_id.map(i64::from))
+        .bind(pos.map(|p| i64::from(p.page)))
+        .bind(pos.map(|p| p.x))
+        .bind(pos.map(|p| p.y))
+        .bind(pos.map(|p| i64::from(p.width)))
+        .bind(pos.map(|p| i64::from(p.height)))
+        .bind(&t.label)
+        .bind(&t.value)
+        .bind(t.locked)
+        .bind(t.required)
+        .bind(t.tab_order.map(i64::from))
+        .bind(to_json(&props_to_json(&t.props)?))
+        .bind(detaching)
+        .bind(detaching)
+        .bind(envelope.to_string())
+        .bind(t.tab_id.to_string())
+        // Only a stored row of the caller's shape: a row of another type,
+        // group or recipient changes nothing.
+        .bind(t.tab_type.as_str())
+        .bind(t.parent_tab_id.map(|p| p.to_string()))
+        .bind(i64::from(t.recipient_id));
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected()
+            == 1;
+        if let (true, Detach::Yes { new_source_id }, Some(old)) = (done, detach, source) {
+            // The detached tab held its source's ID: the source and its
+            // other placed tabs take the new one, so no detached tab shares
+            // an ID with a source.
+            let mut now = old.clone();
+            if old == t.tab_id.to_string() {
+                now = new_source_id.to_string();
+                sqlx::query(
+                    "UPDATE tab_anchor SET source_id = ? WHERE envelope_id = ? AND source_id = ?",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE tab SET anchor_source_id = ?
+                     WHERE envelope_id = ? AND anchor_source_id = ?",
+                )
+                .bind(&now)
+                .bind(envelope.to_string())
+                .bind(&old)
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            delete_unplaced_source(&mut self.tx, envelope, &now).await?;
+        }
+        Ok(done)
+    }
+
+    async fn delete_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+    ) -> Result<bool, StoreError> {
+        let Some(found) = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT t.parent_tab_id, t.anchor_source_id
+                 FROM tab t JOIN envelope e ON e.id = t.envelope_id
+                 WHERE {VISIBLE} AND t.tab_id = ?"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(tab_id.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let parent: Option<String> = found.try_get("parent_tab_id")?;
+        let source: Option<String> = found.try_get("anchor_source_id")?;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM tab
+             WHERE envelope_id = ? AND tab_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab.envelope_id AND {VISIBLE})"
+        )))
+        .bind(envelope.to_string())
+        .bind(tab_id.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(source) = source {
+            delete_unplaced_source(&mut self.tx, envelope, &source).await?;
+        }
+        if let Some(group) = parent {
+            delete_empty_group(&mut self.tx, envelope, group).await?;
+        }
+        Ok(true)
+    }
+
+    async fn delete_placed_tabs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        placed: Placed,
+    ) -> Result<u64, StoreError> {
+        // A radio group is never anchor-placed (`check_tab_row`); the type
+        // test is a second guard, so that `Anchors` never takes a group.
+        let (which, document) = match placed {
+            Placed::Anchors => ("origin = 'anchor' AND tab_type <> ?", None),
+            Placed::Transform(d) => (
+                "origin = 'transform' AND transform_document_id = ?",
+                Some(i64::from(d)),
+            ),
+            Placed::AllTransform => ("origin = 'transform'", None),
+        };
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM tab
+             WHERE envelope_id = ? AND {which}
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab.envelope_id AND {VISIBLE})"
+        )))
+        .bind(envelope.to_string());
+        if placed == Placed::Anchors {
+            q = q.bind(TabType::RadioGroup.type_name());
+        }
+        if let Some(d) = document {
+            q = q.bind(d);
+        }
+        let deleted = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        if placed == Placed::Anchors {
+            let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE tab_anchor SET state = 'pending'
+                 WHERE envelope_id = ? AND state <> 'deleted'
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
+            )))
+            .bind(envelope.to_string());
+            bind_visible(q, account, envelope, viewer)
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn anchor_sources(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<AnchorSourceRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {SOURCE_COLUMNS}
+                 FROM tab_anchor s JOIN envelope e ON e.id = s.envelope_id
+                 WHERE {VISIBLE}
+                 ORDER BY s.source_id"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(source_row)
+        .collect()
+    }
+
+    async fn insert_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        s: &AnchorSourceRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(s.envelope_id, envelope)?;
+        let group = s.group_tab_id.map(|g| g.to_string());
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO tab_anchor (envelope_id, source_id, recipient_id, group_tab_id,
+                                     tab_type, anchor, fields, state)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?
+             FROM envelope e
+             WHERE {VISIBLE}
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM tab g
+                                         WHERE g.tab_id = ? AND g.envelope_id = e.id
+                                           AND g.tab_type = ?))"
+        )))
+        .bind(s.source_id.to_string())
+        .bind(i64::from(s.recipient_id))
+        .bind(group.clone())
+        .bind(s.tab_type.as_str())
+        .bind(to_json(&anchor_to_json(&s.anchor)))
+        .bind(to_json(&fields_to_json(&s.fields)?))
+        .bind(s.state.as_str());
+        // A source's group is a radio group.
+        let done = bind_visible(q, account, envelope, viewer)
+            .bind(group.clone())
+            .bind(group)
+            .bind(TabType::RadioGroup.type_name())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        s: &AnchorSourceRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(s.envelope_id, envelope)?;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tab_anchor SET fields = ?
+             WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
+        )))
+        .bind(to_json(&fields_to_json(&s.fields)?))
+        .bind(envelope.to_string())
+        .bind(source_id.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_anchor_source(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+    ) -> Result<bool, StoreError> {
+        let Some(found) = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT s.group_tab_id FROM tab_anchor s JOIN envelope e ON e.id = s.envelope_id
+                 WHERE {VISIBLE} AND s.source_id = ? AND s.state = 'pending'"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(source_id.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let group: Option<String> = found.try_get("group_tab_id")?;
+        let done = sqlx::query(
+            "UPDATE tab_anchor SET state = 'deleted'
+             WHERE envelope_id = ? AND source_id = ? AND state = 'pending'",
+        )
+        .bind(envelope.to_string())
+        .bind(source_id.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if let Some(group) = group {
+            delete_empty_group(&mut self.tx, envelope, group).await?;
+        }
+        Ok(true)
+    }
+
+    async fn set_anchor_source_state(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        state: SourceState,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tab_anchor SET state = ?
+             WHERE envelope_id = ? AND source_id = ? AND state <> 'deleted'
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
+        )))
+        .bind(state.as_str())
+        .bind(envelope.to_string())
+        .bind(source_id.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        let done = done.rows_affected() == 1;
+        if done && state == SourceState::Absent {
+            let group: Option<String> = sqlx::query_scalar(
+                "SELECT group_tab_id FROM tab_anchor WHERE envelope_id = ? AND source_id = ?",
+            )
+            .bind(envelope.to_string())
+            .bind(source_id.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+            if let Some(group) = group {
+                delete_empty_group(&mut self.tx, envelope, group).await?;
+            }
+        }
+        Ok(done)
+    }
+
+    async fn take_derived_blobs(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        derived: Derived,
+    ) -> Result<Vec<BlobMeta>, StoreError> {
+        // `BEGIN IMMEDIATE` holds the write lock: no image is inserted
+        // between this check and the deletes below.
+        if !document_visible(&mut self.tx, account, viewer, envelope, document_id).await? {
+            return Ok(Vec::new());
+        }
+        let mut taken = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {BLOB_COLUMNS}
+             FROM page_image i JOIN blob b ON b.id = i.blob_id AND b.account_id = ?
+             WHERE i.envelope_id = ? AND i.document_id = ?
+             ORDER BY i.rendered_blob_id, i.page, i.width"
+        )))
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .bind(i64::from(document_id))
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(blob_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        sqlx::query("DELETE FROM page_image WHERE envelope_id = ? AND document_id = ?")
+            .bind(envelope.to_string())
+            .bind(i64::from(document_id))
+            .execute(&mut *self.tx)
+            .await?;
+        for m in &taken {
+            delete_blob_row(&mut self.tx, account, m.id).await?;
+        }
+        if derived == Derived::All {
+            let working = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {BLOB_COLUMNS}
+                 FROM document d JOIN blob b ON b.id = d.working_blob_id AND b.account_id = ?
+                 WHERE d.envelope_id = ? AND d.document_id = ?"
+            )))
+            .bind(account.to_string())
+            .bind(envelope.to_string())
+            .bind(i64::from(document_id))
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(blob_row)
+            .transpose()?;
+            if let Some(w) = working {
+                sqlx::query(
+                    "UPDATE document SET working_blob_id = NULL
+                     WHERE envelope_id = ? AND document_id = ?",
+                )
+                .bind(envelope.to_string())
+                .bind(i64::from(document_id))
+                .execute(&mut *self.tx)
+                .await?;
+                delete_blob_row(&mut self.tx, account, w.id).await?;
+                taken.push(w);
+            }
+        }
+        Ok(taken)
+    }
+
+    async fn page_image(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        rendered_blob: BlobId,
+        page: u32,
+        width: u32,
+    ) -> Result<Option<PageImageRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {IMAGE_COLUMNS}
+                 FROM page_image i JOIN envelope e ON e.id = i.envelope_id
+                 WHERE {VISIBLE} AND i.rendered_blob_id = ? AND i.page = ? AND i.width = ?"
+            ))),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(rendered_blob.to_string())
+        .bind(i64::from(page))
+        .bind(i64::from(width))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(image_row)
+        .transpose()
+    }
+
+    async fn insert_page_image_if_current(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        image: &PageImageRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(image.envelope_id, envelope)?;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO page_image (envelope_id, document_id, rendered_blob_id, page, width,
+                                     height, blob_id)
+             SELECT e.id, ?, ?, ?, ?, ?, ?
+             FROM envelope e
+             WHERE {VISIBLE}
+               AND EXISTS (SELECT 1 FROM document d
+                           WHERE d.envelope_id = e.id AND d.document_id = ?
+                             AND coalesce(d.working_blob_id, d.blob_id) = ?
+                             AND d.blob_id <> ?
+                             AND (d.working_blob_id IS NULL OR d.working_blob_id <> ?))
+               AND EXISTS (SELECT 1 FROM blob b WHERE b.id = ? AND b.account_id = e.account_id)
+             ON CONFLICT DO NOTHING"
+        )))
+        .bind(i64::from(image.document_id))
+        .bind(image.rendered_blob_id.to_string())
+        .bind(i64::from(image.page))
+        .bind(i64::from(image.width))
+        .bind(i64::from(image.height))
+        .bind(image.blob_id.to_string());
+        // The image's blob is never the document's original or working copy.
+        let done = bind_visible(q, account, envelope, viewer)
+            .bind(i64::from(image.document_id))
+            .bind(image.rendered_blob_id.to_string())
+            .bind(image.blob_id.to_string())
+            .bind(image.blob_id.to_string())
+            .bind(image.blob_id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn purge_draft(
         &mut self,
         account: AccountId,
@@ -2375,21 +3614,53 @@ impl Tx for SqliteTx {
         let cutoff = purge_cutoff(now, retention)?;
         // `BEGIN IMMEDIATE` holds the write lock, so no other writer changes
         // the documents between this read and the delete below.
-        let metas = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {BLOB_COLUMNS}
-             FROM document d
-             JOIN envelope e ON e.id = d.envelope_id
-             JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
-             WHERE e.account_id = ? AND e.id = ?
-             ORDER BY d.document_id"
-        )))
-        .bind(account.to_string())
-        .bind(envelope.to_string())
-        .fetch_all(&mut *self.tx)
-        .await?
-        .iter()
-        .map(blob_row)
-        .collect::<Result<Vec<_>, _>>()?;
+        let mut metas = blob_metas(
+            &mut self.tx,
+            format!(
+                "SELECT {BLOB_COLUMNS}
+                 FROM document d
+                 JOIN envelope e ON e.id = d.envelope_id
+                 JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
+                 WHERE e.account_id = ? AND e.id = ?
+                 ORDER BY d.document_id"
+            ),
+            account,
+            envelope,
+        )
+        .await?;
+        // The documents' working copies and cached page images.
+        metas.extend(
+            blob_metas(
+                &mut self.tx,
+                format!(
+                    "SELECT {BLOB_COLUMNS}
+                     FROM document d
+                     JOIN envelope e ON e.id = d.envelope_id
+                     JOIN blob b ON b.id = d.working_blob_id AND b.account_id = e.account_id
+                     WHERE e.account_id = ? AND e.id = ?
+                     ORDER BY d.document_id"
+                ),
+                account,
+                envelope,
+            )
+            .await?,
+        );
+        metas.extend(
+            blob_metas(
+                &mut self.tx,
+                format!(
+                    "SELECT {BLOB_COLUMNS}
+                     FROM page_image i
+                     JOIN envelope e ON e.id = i.envelope_id
+                     JOIN blob b ON b.id = i.blob_id AND b.account_id = e.account_id
+                     WHERE e.account_id = ? AND e.id = ?
+                     ORDER BY i.document_id, i.rendered_blob_id, i.page, i.width"
+                ),
+                account,
+                envelope,
+            )
+            .await?,
+        );
         // The one statement that decides. Its children go by cascade; audit
         // events have no foreign key and stay.
         let done = sqlx::query(

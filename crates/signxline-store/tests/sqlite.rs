@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record};
+use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record, verify_chain};
 use signxline_core::envelope::{EnvelopeStatus, Folder};
-use signxline_core::{AccountId, EnvelopeId, KeyRing, MasterKey, UserId};
+use signxline_core::{AccountId, BlobId, EnvelopeId, KeyRing, MasterKey, UserId};
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, EnvelopeRow, Store, User, UserStatus, Viewer, storetest,
+    Account, AuditEventRow, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, Migration, Store,
+    User, UserStatus, Viewer, storetest,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -30,6 +31,23 @@ async fn storetest_on_sqlite() {
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
 async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
+    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.append_audit_event(account, &viewer, &event)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    (account, viewer, event)
+}
+
+/// Stores an account, its sender and an envelope. Returns the envelope's
+/// first audit event too, by the `actor` made from the sender, not stored.
+async fn stored_envelope(
+    store: &dyn Store,
+    actor: impl FnOnce(&User) -> Actor,
+) -> (AccountId, Viewer, AuditEventRow) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -74,7 +92,7 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
         AuditEvent {
             envelope_id: envelope.id,
             at,
-            actor: Actor::System,
+            actor: actor(&user),
             action: "Created".to_owned(),
             details: BTreeMap::new(),
             client_ip: None,
@@ -94,11 +112,6 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.insert_envelope(account.id, &envelope).await.unwrap();
-    assert!(
-        tx.append_audit_event(account.id, &viewer, &event)
-            .await
-            .unwrap()
-    );
     tx.commit().await.unwrap();
     (account.id, viewer, event)
 }
@@ -179,4 +192,282 @@ async fn audit_replace_refused() {
         "rowid",
     )
     .await;
+}
+
+/// The migrations before the one with this name.
+fn migrations_before(store: &dyn Store, name: &str) -> &'static [Migration] {
+    let all = store.migrations();
+    &all[..all.iter().position(|m| m.name == name).unwrap()]
+}
+
+/// An event written before `actor_kind` existed reads back as it was, and its
+/// hash still verifies.
+#[tokio::test]
+async fn an_older_audit_event_still_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store
+        .migrate_with(migrations_before(&store, "signing"))
+        .await
+        .unwrap();
+    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+        id: user.id,
+        name: user.name.clone(),
+    })
+    .await;
+    let r = &event.record;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id, actor_name,
+                                  action, details, client_ip, envelope_status, prev_hash, hash)
+         VALUES (?, ?, 1, ?, ?, 'A User', ?, '{}', NULL, 'created', ?, ?)",
+    )
+    .bind(account.to_string())
+    .bind(r.envelope_id.to_string())
+    .bind(r.at.unix_timestamp() * 1000)
+    .bind(viewer.user.to_string())
+    .bind(&r.action)
+    .bind(r.prev_hash.to_vec())
+    .bind(event.hash.to_vec())
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    raw.close().await.unwrap();
+
+    store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let read = tx.audit_events(account, &viewer, r.envelope_id).await;
+    let read = read.unwrap();
+    assert_eq!(read, [event]);
+    assert_eq!(
+        verify_chain(&[(read[0].record.clone(), read[0].hash)]),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn audit_actor_kind_checked() {
+    for actor in ["'user', 'x', 'X'", "'recipient', NULL, NULL"] {
+        let sql = format!(
+            "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_kind, actor_user_id,
+                                      actor_name, action, details, client_ip, envelope_status,
+                                      prev_hash, hash)
+             SELECT account_id, envelope_id, seq + 1, at, {actor}, action, details, client_ip,
+                    envelope_status, prev_hash, hash
+             FROM audit_event"
+        );
+        refused_with(sql.leak(), "CHECK constraint failed").await;
+    }
+}
+
+/// The two preparation error columns are set together or not at all.
+#[tokio::test]
+async fn preparation_error_pair_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("p.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let (_, _, event) = stored_audit_event(&store).await;
+    let e = event.record.envelope_id.to_string();
+
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE envelope SET preparation_error_code = 'INVALID_REQUEST_PARAMETER' WHERE id = ?",
+        "UPDATE envelope SET preparation_error_document_id = 1 WHERE id = ?",
+    ] {
+        let err = sqlx::query(sql)
+            .bind(&e)
+            .execute(&mut raw)
+            .await
+            .expect_err("the CHECK refuses it");
+        assert!(err.to_string().contains("CHECK constraint"), "{sql}: {err}");
+    }
+    for sql in [
+        "UPDATE envelope SET preparation_error_code = 'INVALID_REQUEST_PARAMETER',
+                             preparation_error_document_id = 1 WHERE id = ?",
+        "UPDATE envelope SET preparation_error_code = NULL,
+                             preparation_error_document_id = NULL WHERE id = ?",
+    ] {
+        let done = sqlx::query(sql).bind(&e).execute(&mut raw).await.unwrap();
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+    }
+    raw.close().await.unwrap();
+}
+
+/// An account, its sender, and what `migration_blocks_transform_drafts`
+/// writes: a draft with the envelope flag and documents 2 (order 1) and 1
+/// (order 2), a draft with the flag and no document, a draft without the
+/// flag and a sent envelope with it, each but the second with a document.
+/// Only store methods that the schema before Plan 1.4b has are used.
+async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId; 4]) {
+    let at =
+        OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+    let account = Account {
+        id: AccountId::new(),
+        name: "A".to_owned(),
+        wrapped_key: KeyRing::new(MasterKey::generate()).new_account_key().1,
+        settings: serde_json::json!({}),
+        created_at: at,
+    };
+    let user = User {
+        id: UserId::new(),
+        email: format!("{}@example.test", uuid::Uuid::new_v4()),
+        name: "A User".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: at,
+    };
+    let draft = |transform: bool| EnvelopeRow {
+        id: EnvelopeId::new(),
+        account_id: account.id,
+        sender_user_id: user.id,
+        status: EnvelopeStatus::Created,
+        version: 1,
+        folder: Folder::Draft,
+        deleted_at: None,
+        created_at: at,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+        voided_at: None,
+        last_status_at: at,
+        email_subject: "Please sign".to_owned(),
+        email_blurb: String::new(),
+        current_routing_order: None,
+        voided_reason: None,
+        purge_state: "unpurged".to_owned(),
+        transform_pdf_fields: transform,
+    };
+    let sent = EnvelopeRow {
+        status: EnvelopeStatus::Sent,
+        folder: Folder::SentItems,
+        sent_at: Some(at),
+        ..draft(true)
+    };
+    let envelopes = [draft(true), draft(true), draft(false), sent];
+    let viewer = Viewer {
+        user: user.id,
+        admin: false,
+    };
+    let blob = || {
+        let id = BlobId::new();
+        BlobMeta {
+            id,
+            account_id: account.id,
+            sha256: [7; 32],
+            size: 10,
+            content_type: "application/pdf".to_owned(),
+            wrapped_dek: account.wrapped_key.clone(),
+            storage_key: format!("{}/{id}", account.id),
+            created_at: at,
+        }
+    };
+    let document =
+        |envelope: EnvelopeId, document_id: u32, order: u32, blob: &BlobMeta| DocumentRow {
+            envelope_id: envelope,
+            document_id,
+            order,
+            name: format!("Document {document_id}"),
+            file_extension: "pdf".to_owned(),
+            blob_id: blob.id,
+            size: blob.size,
+            sha256: blob.sha256,
+            source: None,
+        };
+    let (a, v) = (account.id, viewer);
+    let mut tx = store.begin().await.unwrap();
+    tx.upsert_account(&account).await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    for e in &envelopes {
+        tx.insert_envelope(a, e).await.unwrap();
+    }
+    let docs = [
+        (envelopes[0].id, 2, 1),
+        (envelopes[0].id, 1, 2),
+        (envelopes[2].id, 1, 1),
+        (envelopes[3].id, 1, 1),
+    ];
+    for (e, document_id, order) in docs {
+        let b = blob();
+        tx.insert_blob_meta(&b).await.unwrap();
+        assert!(
+            tx.insert_document(a, &v, e, &document(e, document_id, order, &b))
+                .await
+                .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    (a, v, envelopes.map(|e| e.id))
+}
+
+/// The migration of Plan 1.4b blocks a draft whose envelope flag is set and
+/// that has documents, with an error on its first document, and enqueues no
+/// job. It runs on a database migrated with the migrations before
+/// it, by its name, whatever its number.
+#[tokio::test]
+async fn migration_blocks_transform_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    let before = migrations_before(&store, "pdf_server");
+    store.migrate_with(before).await.unwrap();
+    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
+    store.migrate().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.envelope_prep(a, &v, blocked).await.unwrap(),
+        Some(EnvelopePrepRow {
+            envelope_id_stamping: false,
+            preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 2)),
+            preparation_blocked: true,
+        })
+    );
+    for e in [empty, plain, sent] {
+        assert_eq!(
+            tx.envelope_prep(a, &v, e).await.unwrap(),
+            Some(EnvelopePrepRow::default()),
+            "{e}"
+        );
+    }
+    for e in [blocked, empty, plain, sent] {
+        for d in tx.document_preps(a, &v, e).await.unwrap() {
+            assert!(!d.transform_pdf_fields, "{e}: {d:?}");
+        }
+    }
+    tx.commit().await.unwrap();
+
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    let (documents, flagged, jobs): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM document),
+                (SELECT count(*) FROM document WHERE transform_pdf_fields <> 0),
+                (SELECT count(*) FROM job)",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!((documents, flagged, jobs), (4, 0, 0));
+    raw.close().await.unwrap();
+}
+
+/// The next `seq` of an envelope's tabs is read from an index: without it
+/// every insert reads all of the envelope's tabs, and a preparation of
+/// thousands of them holds the write lock for too long.
+#[tokio::test]
+async fn next_tab_seq_uses_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("i.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT coalesce(max(seq), 0) + 1 FROM tab WHERE envelope_id = 'e'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let steps: Vec<String> = plan.iter().map(|r| sqlx::Row::get(r, "detail")).collect();
+    assert!(steps.iter().any(|s| s.contains("tab_seq")), "{steps:?}");
 }

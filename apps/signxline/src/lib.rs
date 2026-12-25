@@ -3,9 +3,12 @@
 
 pub mod admin;
 pub mod bootstrap;
+pub mod build_id;
 pub mod cli;
 pub mod config;
 pub mod devcerts;
+pub mod healthcheck;
+pub mod render;
 pub mod seal;
 pub mod seed;
 pub mod server;

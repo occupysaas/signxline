@@ -1,0 +1,48 @@
+# What a run uses, each at one fixed version. `added` lists the configuration
+# files that the harness puts beside an example's source. Any other file that
+# isn't in the commit stops the run (Plan 1.8 spec, section 3.2).
+#
+# `tests` names the tests of DocuSign's suite that must run and pass, each as
+# "<scenario> <name>". A suite without them can't pass.
+#
+# lib/pins.mjs reads tables, strings and lists of strings on one line, and
+# refuses everything else.
+
+[node]
+repository = "https://github.com/docusign/code-examples-node"
+commit = "079c5eb22f931932bc4480d14843071d3a3f2d01"
+sdk = "docusign-esign 8.5.0"
+added = []
+tests = ["1 sendEnvelopeForEmbeddedSigning method should create an envelope and a recipients view for the envelope if correct data is provided", "2 signViaEmail method creates the envelope and sends it via email when correct data is provided", "10 setTabValues method should correctly set the tab values of template if correct data is provided"]
+
+[python]
+repository = "https://github.com/docusign/code-examples-python"
+commit = "1795aa630c9159c6138f67cdf9a4405a5547aea1"
+sdk = "docusign-esign 5.4.0"
+# The tests read the key from this place only, and the app imports ds_config,
+# of which the repository has just the sample.
+added = ["app/private.key", "app/ds_config.py"]
+# In app/tests/esign_tests.py.
+tests = ["1 test_embedded_signing_worker", "2 test_sign_via_email", "10 test_set_tab_values"]
+
+[java]
+repository = "https://github.com/docusign/code-examples-java"
+commit = "e9aa39ed167cc743486cf0138a1270b884a0cbc5"
+sdk = "docusign-esign-java 6.4.0"
+added = []
+# In src/test/java/tests/eSignature: EmbeddedSigningTest, SigningViaEmailTest and
+# SetTabValuesTest.
+tests = ["1 CreateEnvelope_CorrectInputValues_EnvelopeId", "1 EmbeddedSigning_CorrectInputValues_ViewUrl", "2 SigningViaEmail_CorrectInputValues_EnvelopeSummary", "10 CreateEnvelope_CorrectInputValues_EnvelopeSummary", "10 CreateRecipientView_CorrectInputValues_ViewUrl"]
+
+[csharp]
+repository = "https://github.com/docusign/code-examples-csharp"
+commit = "523695c846123b74ba4deefbef1715c5022414ff"
+# The test project's; the launcher itself names 8.4.0.
+sdk = "DocuSign.eSign.dll 8.5.0"
+added = []
+
+[images]
+# As in examples/compose.yaml and the Makefile (`make test-convert`).
+gotenberg = "docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d"
+# Sends the harness's own requests. No example runs in it.
+node = "docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"

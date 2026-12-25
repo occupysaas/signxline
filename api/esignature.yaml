@@ -120,6 +120,163 @@ definitions:
           $ref: '#/definitions/textCustomField'
         type: array
     type: object
+  EnvelopeDocumentTabs:
+    properties:
+      approveTabs:
+        items:
+          $ref: '#/definitions/approve'
+        type: array
+      checkboxTabs:
+        items:
+          $ref: '#/definitions/checkbox'
+        type: array
+      commentThreadTabs:
+        items:
+          $ref: '#/definitions/commentThread'
+        type: array
+      commissionCountyTabs:
+        items:
+          $ref: '#/definitions/commissionCounty'
+        type: array
+      commissionExpirationTabs:
+        items:
+          $ref: '#/definitions/commissionExpiration'
+        type: array
+      commissionNumberTabs:
+        items:
+          $ref: '#/definitions/commissionNumber'
+        type: array
+      commissionStateTabs:
+        items:
+          $ref: '#/definitions/commissionState'
+        type: array
+      companyTabs:
+        items:
+          $ref: '#/definitions/company'
+        type: array
+      dateSignedTabs:
+        items:
+          $ref: '#/definitions/dateSigned'
+        type: array
+      dateTabs:
+        items:
+          $ref: '#/definitions/date'
+        type: array
+      declineTabs:
+        items:
+          $ref: '#/definitions/decline'
+        type: array
+      drawTabs:
+        items:
+          $ref: '#/definitions/draw'
+        type: array
+      emailAddressTabs:
+        items:
+          $ref: '#/definitions/emailAddress'
+        type: array
+      emailTabs:
+        items:
+          $ref: '#/definitions/email'
+        type: array
+      envelopeIdTabs:
+        items:
+          $ref: '#/definitions/envelopeId'
+        type: array
+      firstNameTabs:
+        items:
+          $ref: '#/definitions/firstName'
+        type: array
+      formulaTabs:
+        items:
+          $ref: '#/definitions/formulaTab'
+        type: array
+      fullNameTabs:
+        items:
+          $ref: '#/definitions/fullName'
+        type: array
+      initialHereTabs:
+        items:
+          $ref: '#/definitions/initialHere'
+        type: array
+      lastNameTabs:
+        items:
+          $ref: '#/definitions/lastName'
+        type: array
+      listTabs:
+        items:
+          $ref: '#/definitions/list'
+        type: array
+      notarizeTabs:
+        items:
+          $ref: '#/definitions/notarize'
+        type: array
+      notarySealTabs:
+        items:
+          $ref: '#/definitions/notarySeal'
+        type: array
+      noteTabs:
+        items:
+          $ref: '#/definitions/note'
+        type: array
+      numberTabs:
+        items:
+          $ref: '#/definitions/number'
+        type: array
+      numericalTabs:
+        items:
+          $ref: '#/definitions/numerical'
+        type: array
+      phoneNumberTabs:
+        items:
+          $ref: '#/definitions/phoneNumber'
+        type: array
+      polyLineOverlayTabs:
+        items:
+          $ref: '#/definitions/polyLineOverlay'
+        type: array
+      prefillTabs:
+        $ref: '#/definitions/prefillTabs'
+      radioGroupTabs:
+        items:
+          $ref: '#/definitions/radioGroup'
+        type: array
+      signHereTabs:
+        items:
+          $ref: '#/definitions/signHere'
+        type: array
+      signerAttachmentTabs:
+        items:
+          $ref: '#/definitions/signerAttachment'
+        type: array
+      smartSectionTabs:
+        items:
+          $ref: '#/definitions/smartSection'
+        type: array
+      ssnTabs:
+        items:
+          $ref: '#/definitions/ssn'
+        type: array
+      tabGroups:
+        items:
+          $ref: '#/definitions/tabGroup'
+        type: array
+      textTabs:
+        items:
+          $ref: '#/definitions/text'
+        type: array
+      titleTabs:
+        items:
+          $ref: '#/definitions/title'
+        type: array
+      viewTabs:
+        items:
+          $ref: '#/definitions/view'
+        type: array
+      zipTabs:
+        items:
+          $ref: '#/definitions/zip'
+        type: array
+    type: object
   EnvelopeLocks:
     properties:
       errorDetails:
@@ -356,6 +513,11 @@ definitions:
         items:
           $ref: '#/definitions/witness'
         type: array
+    type: object
+  EnvelopeViews:
+    properties:
+      url:
+        type: string
     type: object
   accessCodeFormat:
     properties:
@@ -7812,6 +7974,27 @@ definitions:
       includeDocuments:
         type: string
     type: object
+  envelopeFormData:
+    properties:
+      emailSubject:
+        type: string
+      envelopeId:
+        type: string
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      prefillFormData:
+        $ref: '#/definitions/prefillFormData'
+      recipientFormData:
+        items:
+          $ref: '#/definitions/recipientFormData'
+        type: array
+      sentDateTime:
+        type: string
+      status:
+        type: string
+    type: object
   envelopeId:
     properties:
       agreementAttribute:
@@ -8630,6 +8813,23 @@ definitions:
       startPosition:
         type: string
       totalSetSize:
+        type: string
+    type: object
+  formDataItem:
+    properties:
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      listSelectedValue:
+        type: string
+      name:
+        type: string
+      numericalValue:
+        type: string
+      originalNumericalValue:
+        type: string
+      originalValue:
+        type: string
+      value:
         type: string
     type: object
   formulaTab:
@@ -12031,6 +12231,25 @@ definitions:
       width:
         type: string
     type: object
+  pageImages:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      pages:
+        items:
+          $ref: '#/definitions/page'
+        type: array
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
   participant:
     properties:
       accessCode:
@@ -12777,6 +12996,19 @@ definitions:
       userNameLocked:
         type: string
     type: object
+  prefillFormData:
+    properties:
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      senderEmail:
+        type: string
+      senderName:
+        type: string
+      senderUserId:
+        type: string
+    type: object
   prefillTabs:
     properties:
       checkboxTabs:
@@ -13086,6 +13318,27 @@ definitions:
       includeDocuments:
         type: string
       recipientEventStatusCode:
+        type: string
+    type: object
+  recipientFormData:
+    properties:
+      DeclinedTime:
+        type: string
+      DeliveredTime:
+        type: string
+      SentTime:
+        type: string
+      SignedTime:
+        type: string
+      email:
+        type: string
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      name:
+        type: string
+      recipientId:
         type: string
     type: object
   recipientGroup:
@@ -17673,6 +17926,174 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/pages:
+    get:
+      operationId: Pages_GetPageImages
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: dpi
+        required: false
+        type: string
+      - in: query
+        name: max_height
+        required: false
+        type: string
+      - in: query
+        name: max_width
+        required: false
+        type: string
+      - in: query
+        name: nocache
+        required: false
+        type: string
+      - in: query
+        name: show_changes
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/pageImages'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/getpageimages/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image:
+    get:
+      operationId: Pages_GetPageImage
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: pageNumber
+        required: true
+        type: string
+      - in: query
+        name: dpi
+        required: false
+        type: string
+      - in: query
+        name: max_height
+        required: false
+        type: string
+      - in: query
+        name: max_width
+        required: false
+        type: string
+      - in: query
+        name: show_changes
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            type: file
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/getpageimage/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/tabs:
+    get:
+      operationId: Tabs_GetDocumentTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: query
+        name: include_metadata
+        required: false
+        type: string
+      - in: query
+        name: page_numbers
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/EnvelopeDocumentTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocumenttabs/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/form_data:
+    get:
+      operationId: FormData_GetFormData
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopeFormData'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeformdata/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients:
     delete:
       operationId: Recipients_DeleteRecipients
@@ -17912,6 +18333,172 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeconsumerdisclosures/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients/{recipientId}/tabs:
+    delete:
+      operationId: Recipients_DeleteRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: body
+        name: EnvelopeRecipientTabs
+        required: false
+        schema:
+          $ref: '#/definitions/EnvelopeRecipientTabs'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/EnvelopeRecipientTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Recipients_GetRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: query
+        name: include_anchor_tab_locations
+        required: false
+        type: string
+      - in: query
+        name: include_metadata
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/EnvelopeRecipientTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Recipients_PostRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: body
+        name: EnvelopeRecipientTabs
+        required: false
+        schema:
+          $ref: '#/definitions/EnvelopeRecipientTabs'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeRecipientTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Recipients_PutRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: body
+        name: EnvelopeRecipientTabs
+        required: false
+        schema:
+          $ref: '#/definitions/EnvelopeRecipientTabs'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/EnvelopeRecipientTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/recipient:
+    post:
+      operationId: Views_PostEnvelopeRecipientView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: recipientViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/recipientViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

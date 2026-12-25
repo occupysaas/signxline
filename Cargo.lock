@@ -972,6 +972,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "email-encoding"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
+dependencies = [
+ "base64 0.23.1",
+ "memchr",
+]
+
+[[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1856,9 +1872,9 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -2047,6 +2063,33 @@ dependencies = [
  "crossbeam-utils",
  "loom",
  "slab",
+]
+
+[[package]]
+name = "lettre"
+version = "0.11.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "email-encoding",
+ "email_address",
+ "fastrand",
+ "futures-io",
+ "futures-util",
+ "httpdate",
+ "idna",
+ "mime",
+ "nom 8.0.0",
+ "percent-encoding",
+ "quoted_printable",
+ "rustls",
+ "rustls-native-certs",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -2996,6 +3039,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "quoted_printable"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478e0585659a122aa407eb7e3c0e1fa51b1d8a870038bd29f0cf4a8551eea972"
+
+[[package]]
 name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3286,6 +3335,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3620,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "signxline"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3632,21 +3682,29 @@ dependencies = [
  "figment",
  "hyper",
  "hyper-util",
+ "log",
  "metrics",
  "metrics-exporter-prometheus",
+ "nix",
+ "png",
  "rcgen",
+ "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "signxline-api",
  "signxline-connect",
  "signxline-convert",
  "signxline-core",
  "signxline-fonts",
+ "signxline-mail",
  "signxline-oauth",
  "signxline-pdf",
  "signxline-seal",
+ "signxline-signing",
  "signxline-store",
  "sqlx",
  "tempfile",
@@ -3667,11 +3725,13 @@ dependencies = [
 
 [[package]]
 name = "signxline-api"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "memchr",
+ "png",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -3680,19 +3740,22 @@ dependencies = [
  "signxline-convert",
  "signxline-core",
  "signxline-oauth",
+ "signxline-pdf",
  "signxline-store",
+ "sqlx",
  "tempfile",
  "time",
  "tokio",
  "tower",
  "tracing",
  "tracing-test",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "signxline-apitool"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "clap",
  "serde",
@@ -3704,7 +3767,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-connect"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3732,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-convert"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3749,12 +3812,14 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aes-gcm",
+ "argon2",
  "aws-lc-rs",
  "base64 0.23.1",
  "icu_properties",
+ "idna",
  "rand 0.10.4",
  "serde",
  "serde_json",
@@ -3768,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-fonts"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "harfrust",
  "icu_properties",
@@ -3784,8 +3849,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "signxline-mail"
+version = "0.1.0-rc.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "idna",
+ "lettre",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "signxline-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "signxline-oauth"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3808,7 +3893,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "flate2",
  "hayro",
@@ -3829,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-seal"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -3865,9 +3950,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "signxline-store"
-version = "0.1.0"
+name = "signxline-signing"
+version = "0.1.0-rc.1"
 dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "png",
+ "serde",
+ "serde_json",
+ "signxline-api",
+ "signxline-apitool",
+ "signxline-connect",
+ "signxline-convert",
+ "signxline-core",
+ "signxline-mail",
+ "signxline-oauth",
+ "signxline-pdf",
+ "signxline-store",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "signxline-store"
+version = "0.1.0-rc.1"
+dependencies = [
+ "argon2",
  "async-trait",
  "object_store",
  "serde",
@@ -4703,6 +4819,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

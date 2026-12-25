@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "flate2",
  "hayro",

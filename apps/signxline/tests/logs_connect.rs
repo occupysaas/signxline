@@ -65,7 +65,10 @@ async fn failures_log_no_secret() {
             }]},
         })
     };
-    let pdf = envelope("a.pdf", format!("%PDF-1.7 {content}"));
+    let pdf = envelope(
+        "a.pdf",
+        String::from_utf8(common::pdf_noting(&content)).unwrap(),
+    );
     e.call(Method::POST, "/envelopes", pdf).await;
     let word = envelope("a.doc", content.clone());
     let (status, _) = e.send(Method::POST, "/envelopes", word).await;

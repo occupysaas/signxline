@@ -1,0 +1,39 @@
+// Runs a language's driver, which calls one of DocuSign's examples.
+
+import { BASE_PATH } from "./api.mjs";
+import { run } from "./command.mjs";
+import { answerOf, linksOf, PEOPLE } from "./scenarios.mjs";
+import { keep, keepLink } from "./secrets.mjs";
+
+// Gives the function that runs the driver of `container` for one scenario. `log`
+// gets all that was said, and `writeLog` removes the secrets from it. Those that
+// only turn up here are kept for that.
+export function driverOf(container, scenario, { account, token, log, timeout = 120_000 }) {
+  return async (input) => {
+    const page = { account, basePath: BASE_PATH, returnUrl: "http://localhost:3000/ds-return" };
+    const all = { ...page, ...PEOPLE, ...input };
+    log(`driver ${scenario} ${JSON.stringify(all)}`);
+    if (input.accessCode) {
+      keep(input.accessCode);
+    }
+    // The token stands in the list of this machine's programs for a moment. It is
+    // only good for the server of this run, which nobody outside can reach.
+    const command = ["driver", String(scenario), JSON.stringify({ ...all, token })];
+    const hear = ({ stdout, stderr }) => {
+      // First, so that no log and no error can be without them.
+      linksOf(stdout.toString()).forEach(keepLink);
+      log(`${stdout}${stderr}`);
+    };
+    let ended;
+    try {
+      ended = await run("docker", ["exec", container, ...command], { check: false, timeout });
+    } catch (error) {
+      if (error.stdout) {
+        hear(error);
+      }
+      throw error;
+    }
+    hear(ended);
+    return answerOf(ended.stdout.toString(), ended.status);
+  };
+}

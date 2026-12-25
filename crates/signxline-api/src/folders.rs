@@ -3,9 +3,10 @@
 //! envelopes of one of them, and moves between them.
 //!
 //! **Folders.** Every account has the folders `draft`, `inbox`, `sentitems`
-//! and `recyclebin`, and no others. A folder's `folderId` is its name, and
-//! its `name` and `type` are that name too. The list reads nothing of the
-//! store: the account guard has checked the account (spec §7.3).
+//! and `recyclebin`, and no others. That word is a folder's `folderId` and
+//! `type`; its `name` is only shown and names no folder in a request (D-0183).
+//! The list reads nothing of the store: the account guard has checked the
+//! account (spec §7.3).
 //!
 //! **Items.** The envelopes of one folder that the caller may see, as the
 //! store lists them: the account, the caller and the folder are in its SQL,
@@ -41,7 +42,7 @@ use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{Action, Folder, apply};
-use signxline_store::{EnvelopeFilter, EnvelopeRow};
+use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
 use crate::envelopes::{
@@ -52,6 +53,7 @@ use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::list::{DEFAULT_COUNT, MAX_COUNT, MAX_IDS, end_position, parse_number};
 use crate::model::{EnvelopeSummary, date_time, envelope_uri, opt_date_time};
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 use crate::write::{Change, Fresh, Retry, Target, WriteError, write_envelope};
 
@@ -86,6 +88,10 @@ pub struct FolderItemsQuery {
 pub struct FoldersRequest {
     #[serde(default)]
     pub envelope_ids: Option<Vec<String>>,
+}
+
+impl RequestBody for FoldersRequest {
+    const CONTRACT: ContractType = ContractType::FoldersRequest;
 }
 
 // ------------------------------------------------------------ responses
@@ -155,12 +161,22 @@ fn folder_uri(folder: Folder) -> String {
     format!("/folders/{}", folder.as_str())
 }
 
+/// A folder's `name`, as the published examples of the API have it (D-0183).
+fn folder_name(folder: Folder) -> &'static str {
+    match folder {
+        Folder::Draft => "Draft",
+        Folder::Inbox => "Inbox",
+        Folder::SentItems => "Sent Items",
+        Folder::RecycleBin => "Deleted Items",
+    }
+}
+
 /// The contract's `folder` of `folder`, with `items` when given.
 fn folder_response(folder: Folder, items: Option<Vec<FolderItem>>) -> FolderResponse {
     let id = folder.as_str();
     FolderResponse {
         folder_id: id.to_owned(),
-        name: id.to_owned(),
+        name: folder_name(folder).to_owned(),
         kind: id.to_owned(),
         uri: folder_uri(folder),
         folder_items: items,
@@ -256,8 +272,9 @@ pub async fn move_envelopes(
     check_moves(&state, &caller, &ids, to).await?;
 
     let mut moved = Vec::with_capacity(ids.len());
+    let writer = caller.writer();
     for id in ids {
-        let target = Target::new(&state, &caller, id, client_ip.clone());
+        let target = Target::new(&state, &writer, id, client_ip.clone());
         let now = target.now;
         let written = write_envelope(&target, Retry::Fresh, move |fresh: &Fresh| {
             move_change(fresh, to, now)
@@ -330,7 +347,6 @@ async fn check_moves(
         .list_envelopes(caller.account.id, &caller.viewer, &filter)
         .await
         .map_err(store_error)?;
-    tx.rollback().await.map_err(store_error)?;
 
     let by_id: HashMap<EnvelopeId, &EnvelopeRow> = rows.iter().map(|row| (row.id, row)).collect();
     let mut found = Vec::with_capacity(ids.len());
@@ -339,16 +355,29 @@ async fn check_moves(
     }
     let now = now_millis(&*state.oauth.clock);
     for row in found {
-        // The core decides a move on the envelope's status and folder alone,
-        // so the row is enough: its recipients and documents are not read.
+        // The core decides a move on the envelope's status and folder, and an
+        // open one goes to the bin only while someone can still act.
+        let recipients = if to == Folder::RecycleBin && row.status.is_open() {
+            tx.recipients(caller.account.id, &caller.viewer, row.id)
+                .await
+                .map_err(store_error)?
+        } else {
+            Vec::new()
+        };
         let fresh = Fresh {
             envelope: row.clone(),
-            recipients: Vec::new(),
+            recipients,
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            prep: EnvelopePrepRow::default(),
+            session: None,
+            tabs: Vec::new(),
+            signing_values: Vec::new(),
+            adopted: Vec::new(),
         };
         apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
     }
+    tx.rollback().await.map_err(store_error)?;
     Ok(())
 }
 
@@ -411,15 +440,20 @@ mod tests {
     }
 
     #[test]
-    fn folders_are_their_names() {
-        let f = folder_response(Folder::RecycleBin, None);
-        assert_eq!(
-            (f.folder_id.as_str(), f.name.as_str(), f.kind.as_str()),
-            ("recyclebin", "recyclebin", "recyclebin")
-        );
-        assert_eq!(f.uri, "/folders/recyclebin");
-        for folder in FOLDERS {
-            assert_eq!(Folder::parse(folder.as_str()), Some(folder));
+    fn folders_have_their_published_names() {
+        for (folder, id, name) in [
+            (Folder::Draft, "draft", "Draft"),
+            (Folder::Inbox, "inbox", "Inbox"),
+            (Folder::SentItems, "sentitems", "Sent Items"),
+            (Folder::RecycleBin, "recyclebin", "Deleted Items"),
+        ] {
+            let f = folder_response(folder, None);
+            assert_eq!(
+                (f.folder_id.as_str(), f.name.as_str(), f.kind.as_str()),
+                (id, name, id)
+            );
+            assert_eq!(f.uri, format!("/folders/{id}"));
+            assert_eq!(Folder::parse(id), Some(folder));
         }
     }
 }

@@ -31,6 +31,9 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ServeRole::All)]
         role: ServeRole,
     },
+    /// Exits with 0 if the server of this configuration, on this machine, is
+    /// ready to serve. Needs no database or master key.
+    Healthcheck,
     /// Applies pending database migrations.
     Migrate,
     /// Creates or updates accounts, users and memberships from a YAML file.
@@ -67,6 +70,20 @@ pub enum Command {
     },
     /// Prints the version.
     Version,
+    /// Runs one render request from standard input under resource limits.
+    /// Started by the server only; reads no configuration.
+    #[command(hide = true)]
+    RenderWorker {
+        /// The process ID of the parent.
+        #[arg(long)]
+        parent: u32,
+        /// The address-space limit, in MiB.
+        #[arg(long)]
+        memory_mib: u64,
+        /// The soft CPU-time limit, in seconds.
+        #[arg(long)]
+        cpu_secs: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -297,6 +314,20 @@ impl Failure {
 
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The render worker's child returns its own exit code and reads no
+    // configuration, so `run` never sees it.
+    if let Command::RenderWorker {
+        parent,
+        memory_mib,
+        cpu_secs,
+    } = cli.command
+    {
+        return crate::render::child::run(crate::render::child::ChildArgs {
+            parent,
+            memory_mib,
+            cpu_secs,
+        });
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
@@ -337,6 +368,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
     let config = load_config(cli.config.as_deref()).map_err(Failure::startup)?;
     let runtime = tokio::runtime::Runtime::new().map_err(Failure::other)?;
     runtime.block_on(async move {
+        if let Command::Healthcheck = cli.command {
+            return crate::healthcheck::check(&config.server)
+                .await
+                .map_err(|e| Failure::other(format!("{e:#}")));
+        }
         let boot = match cli.command {
             Command::Migrate => Boot::Migrate,
             _ => Boot::Use,
@@ -356,12 +392,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             Command::Serve { role } => {
                 // A start-up refusal (exit 2); `serve` checks it again. The
-                // `api` ranges for every role: the worker's jobs read them.
+                // `api` ranges, `email` and `signing` for every role: the worker's
+                // jobs read them. The `render` ranges for every role: the
+                // worker role starts render children too.
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
+                crate::config::check_render(&app.config.render).map_err(Failure::startup)?;
                 crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
                 app.fonts().map_err(Failure::startup)?;
                 app.seal().map_err(Failure::startup)?;
-                if role != ServeRole::Worker {
+                if role == ServeRole::Worker {
+                    crate::config::check_mail_config(&app.config).map_err(Failure::startup)?;
+                } else {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {
                         crate::tls::server_config(tls).map_err(Failure::startup)?;
@@ -504,7 +545,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             Command::Version
+            | Command::Healthcheck
             | Command::Dev { .. }
+            | Command::RenderWorker { .. }
             | Command::Keys {
                 command: KeysCommand::GenerateMaster,
             } => Ok(()),

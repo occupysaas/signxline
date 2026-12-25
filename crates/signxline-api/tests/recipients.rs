@@ -157,6 +157,8 @@ async fn recipients_crud_on_draft() {
     let expected = RecipientRow {
         name: "New".to_owned(),
         note: Some("N".to_owned()),
+        // The new name ends their sessions, not their links.
+        auth_version: 2,
         ..third
     };
     assert_eq!(recipient(&e, id, 3).await, expected);
@@ -475,7 +477,7 @@ async fn update_hashes_the_code_of_an_added_recipient() {
     assert_eq!(result_codes(&got), vec!["", BAD]);
     assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 2]);
     let hash = recipient(&e, id, 3).await.access_code_hash.unwrap();
-    assert!(verify_password(&hash, MARKER));
+    assert!(verify_password(&hash, &MARKER.to_lowercase()));
     let (_, listed) = e.on_envelope(op_get(), id, REST, &token, None).await;
     assert_eq!(listed["signers"][1]["accessCode"], "[omitted]");
     for body in [&got, &listed] {
@@ -606,7 +608,8 @@ async fn raced_add_makes_an_update_a_change() {
     assert_eq!(result_codes(&got), vec![""]);
     let third = recipient(&e, id, 3).await;
     assert_eq!(third.name, "New");
-    assert!(verify_password(&third.access_code_hash.unwrap(), MARKER));
+    let hash = third.access_code_hash.unwrap();
+    assert!(verify_password(&hash, &MARKER.to_lowercase()));
     assert_eq!(
         got["recipientUpdateResults"][0]["recipientIdGuid"],
         third.recipient_id_guid.to_string()
@@ -723,7 +726,8 @@ async fn access_code_never_returned() {
     assert_eq!(removed["signers"][0]["accessCode"], "[omitted]");
     for row in &rows {
         let hash = row.access_code_hash.as_ref().unwrap();
-        assert!(verify_password(hash, MARKER));
+        // Codes are not case-sensitive (D-0152).
+        assert!(verify_password(hash, &MARKER.to_lowercase()));
         for body in [&added, &changed, &listed, &envelope, &removed] {
             let text = body.to_string();
             assert!(!text.contains(MARKER) && !text.contains(hash.expose()));
@@ -774,6 +778,8 @@ async fn empty_access_code_clears_it() {
     let expected = RecipientRow {
         access_code_hash: None,
         client_user_id: None,
+        auth_version: 2,
+        link_version: 2,
         ..row
     };
     assert_eq!(recipient(&e, id, 1).await, expected);
@@ -1163,7 +1169,7 @@ async fn omitted_access_code_refused_on_a_new_recipient() {
     assert_eq!(status, StatusCode::CREATED, "{got}");
     assert_eq!(signer_codes(&got), vec!["", BAD, ""]);
     assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 5, 2]);
-    for (recipient_id, code) in [(3, "before"), (5, "[Omitted]")] {
+    for (recipient_id, code) in [(3, "before"), (5, "[omitted]")] {
         let hash = recipient(&e, id, recipient_id).await.access_code_hash;
         assert!(verify_password(&hash.unwrap(), code));
     }

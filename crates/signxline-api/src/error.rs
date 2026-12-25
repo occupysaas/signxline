@@ -8,12 +8,14 @@
 use std::fmt;
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use tokio::task::JoinError;
 
-/// Every code an [`ApiError`] answers with (spec §7.2): the seventeen the
-/// public pages list, then signxline's own nine (D-0006).
+/// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
+/// §11.2): the twenty-one the public pages list, the one a public DocuSign
+/// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
     "ENVELOPE_DOES_NOT_EXIST",
@@ -26,6 +28,8 @@ pub const ALL_CODES: &[&str] = &[
     "DOCUMENT_DOES_NOT_EXIST",
     "DOCUMENT_UPLOAD_NOT_ALLOWED",
     "UNKNOWN_ENVELOPE_RECIPIENT",
+    "RECIPIENT_NOT_IN_SEQUENCE",
+    "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
     "RECIPIENT_UPDATE_FAILED",
     "NO_DOCUMENT_RECEIVED",
     "UNABLE_TO_LOAD_DOCUMENT",
@@ -33,7 +37,12 @@ pub const ALL_CODES: &[&str] = &[
     "USER_AUTHENTICATION_FAILED",
     "USER_LACKS_PERMISSIONS",
     "RESOURCE_NOT_FOUND",
-    // signxline's own (D-0006).
+    "ANCHOR_TAG_PROCESSING_FAILURE",
+    "PAGE_IMAGE_NOT_FOUND",
+    // Shown by a public DocuSign repository (Plan 1.4b spec §6.4, §11.2).
+    "ANCHOR_TAB_STRING_NOT_FOUND",
+    // signxline's own (D-0006; Plan 1.4b spec §11.2).
+    "TAB_DOES_NOT_EXIST",
     "INVALID_REQUEST_BODY",
     "VOIDED_REASON_REQUIRED",
     "DUPLICATE_DOCUMENT_ID",
@@ -45,14 +54,15 @@ pub const ALL_CODES: &[&str] = &[
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
 ];
 
-/// The code [`ApiError::Internal`] reports through [`ApiError::code`]. It
-/// is never sent (a server fault answers `500` with an empty body) and is
-/// not in [`ALL_CODES`].
+/// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
+/// [`ApiError::code`]. It is never sent (they answer `500` and `503` with an
+/// empty body) and is not in [`ALL_CODES`].
 pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 
 /// An error of the REST API (spec §7.2): one variant per code, plus
-/// [`ApiError::Internal`]. `INVALID_REQUEST_BODY` has two variants, one per
-/// status (`400`, `415`).
+/// [`ApiError::Internal`] and [`ApiError::Busy`]. `INVALID_REQUEST_BODY` has two
+/// variants, one per status (`400`, `415`), and `UNKNOWN_ENVELOPE_RECIPIENT`
+/// two, one per message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
@@ -78,6 +88,15 @@ pub enum ApiError {
     DocumentUploadNotAllowed,
     /// `UNKNOWN_ENVELOPE_RECIPIENT`, with the caller's `recipientId`.
     UnknownEnvelopeRecipient { recipient_id: String },
+    /// `UNKNOWN_ENVELOPE_RECIPIENT`: no recipient is the person a view is asked
+    /// for (D-0151).
+    NoSuchPerson,
+    /// `RECIPIENT_NOT_IN_SEQUENCE`: a view for a recipient whose turn has not
+    /// come (D-0151).
+    RecipientNotInSequence,
+    /// `ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE`: a view for a recipient without a
+    /// `clientUserId`, who signs by email (D-0151).
+    AccountNotAuthorizedForEnvelope,
     /// `RECIPIENT_UPDATE_FAILED`: a change of a recipient who has opened,
     /// signed or declined (Plan 1.5 spec §4.3).
     RecipientUpdateFailed,
@@ -120,6 +139,25 @@ pub enum ApiError {
     /// `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field or the option
     /// (D-0005).
     NotImplementedInThisRelease { field: &'static str },
+    /// `ANCHOR_TAG_PROCESSING_FAILURE`: the anchor search of the document
+    /// failed or passed a limit (Plan 1.4b spec §6.4).
+    AnchorTagProcessingFailure { document_id: u32 },
+    /// `PAGE_IMAGE_NOT_FOUND`: no such page, or its render failed (Plan 1.4b
+    /// spec §8.1).
+    PageImageNotFound,
+    /// `ANCHOR_TAB_STRING_NOT_FOUND`: an anchor with no match, naming the
+    /// first document only, never the anchor string (Plan 1.4b spec §6.4).
+    AnchorTabStringNotFound { document_id: u32 },
+    /// `TAB_DOES_NOT_EXIST`: `path` is the item's path in the request
+    /// (`textTabs[2]`), never a `tabId` or `groupName` it sent (Plan 1.4b
+    /// spec §11.2).
+    TabDoesNotExist { path: String },
+    /// `INVALID_REQUEST_PARAMETER`, naming the field's path in the request
+    /// (`radioGroupTabs[0].value`), never its value (Plan 1.4b spec §5.3).
+    InvalidParameterAt { path: String },
+    /// No render worker slot was free in time: `503` with `Retry-After` and
+    /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
+    Busy,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -136,8 +174,8 @@ impl ApiError {
         ApiError::Internal
     }
 
-    /// The `errorCode` (spec §7.2). [`ApiError::Internal`] gives
-    /// [`INTERNAL_CODE`], which is never sent.
+    /// The `errorCode` (spec §7.2). [`ApiError::Internal`] and
+    /// [`ApiError::Busy`] give [`INTERNAL_CODE`], which is never sent.
     pub fn code(&self) -> &'static str {
         match self {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
@@ -151,7 +189,11 @@ impl ApiError {
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
-            ApiError::UnknownEnvelopeRecipient { .. } => "UNKNOWN_ENVELOPE_RECIPIENT",
+            ApiError::UnknownEnvelopeRecipient { .. } | ApiError::NoSuchPerson => {
+                "UNKNOWN_ENVELOPE_RECIPIENT"
+            }
+            ApiError::RecipientNotInSequence => "RECIPIENT_NOT_IN_SEQUENCE",
+            ApiError::AccountNotAuthorizedForEnvelope => "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
             ApiError::RecipientUpdateFailed => "RECIPIENT_UPDATE_FAILED",
             ApiError::NoDocumentReceived { .. } => "NO_DOCUMENT_RECEIVED",
             ApiError::UnableToLoadDocument { .. } => "UNABLE_TO_LOAD_DOCUMENT",
@@ -170,12 +212,17 @@ impl ApiError {
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
             ApiError::RequestTooLarge => "REQUEST_TOO_LARGE",
             ApiError::NotImplementedInThisRelease { .. } => "NOT_IMPLEMENTED_IN_THIS_RELEASE",
-            ApiError::Internal => INTERNAL_CODE,
+            ApiError::AnchorTagProcessingFailure { .. } => "ANCHOR_TAG_PROCESSING_FAILURE",
+            ApiError::PageImageNotFound => "PAGE_IMAGE_NOT_FOUND",
+            ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
+            ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
+            ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
 
-    /// The status (spec §7.1): `401`, `403`, `404`, `413`, `415` and `500`
-    /// where the spec names them, `400` for every other code.
+    /// The status (spec §7.1): `401`, `403`, `404`, `413`, `415`, `500`
+    /// and `503` where the specs name them, `400` for every other code.
     pub fn status(&self) -> StatusCode {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
@@ -183,6 +230,7 @@ impl ApiError {
             ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
             | ApiError::EnvelopeInvalidStatus
@@ -194,6 +242,9 @@ impl ApiError {
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
             | ApiError::UnknownEnvelopeRecipient { .. }
+            | ApiError::NoSuchPerson
+            | ApiError::RecipientNotInSequence
+            | ApiError::AccountNotAuthorizedForEnvelope
             | ApiError::RecipientUpdateFailed
             | ApiError::NoDocumentReceived { .. }
             | ApiError::UnableToLoadDocument { .. }
@@ -205,7 +256,12 @@ impl ApiError {
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
-            | ApiError::NotImplementedInThisRelease { .. } => StatusCode::BAD_REQUEST,
+            | ApiError::NotImplementedInThisRelease { .. }
+            | ApiError::AnchorTagProcessingFailure { .. }
+            | ApiError::PageImageNotFound
+            | ApiError::AnchorTabStringNotFound { .. }
+            | ApiError::TabDoesNotExist { .. }
+            | ApiError::InvalidParameterAt { .. } => StatusCode::BAD_REQUEST,
         }
     }
 
@@ -240,6 +296,15 @@ impl ApiError {
             }
             ApiError::UnknownEnvelopeRecipient { recipient_id } => {
                 format!("The recipient is not in the envelope: {recipient_id}")
+            }
+            ApiError::NoSuchPerson => {
+                "No recipient of the envelope matches the person given.".to_owned()
+            }
+            ApiError::RecipientNotInSequence => {
+                "The recipient cannot open the envelope yet.".to_owned()
+            }
+            ApiError::AccountNotAuthorizedForEnvelope => {
+                "The recipient has no clientUserId and signs by email.".to_owned()
             }
             ApiError::RecipientUpdateFailed => {
                 "The recipient has opened, signed or declined the envelope and cannot be changed."
@@ -293,9 +358,30 @@ impl ApiError {
             ApiError::NotImplementedInThisRelease { field } => {
                 format!("This release does not implement: {field}")
             }
-            ApiError::Internal => "The server could not complete the request.".to_owned(),
+            ApiError::AnchorTagProcessingFailure { document_id } => {
+                format!("The text of document {document_id} could not be searched for anchors.")
+            }
+            ApiError::PageImageNotFound => "The page image was not found.".to_owned(),
+            ApiError::AnchorTabStringNotFound { document_id } => {
+                format!("An anchor string was not found, from document {document_id} on.")
+            }
+            ApiError::TabDoesNotExist { path } => {
+                format!("The recipient does not hold this tab: {path}")
+            }
+            ApiError::InvalidParameterAt { path } => {
+                format!("A request parameter is missing or not valid: {path}")
+            }
+            ApiError::Busy | ApiError::Internal => {
+                "The server could not complete the request.".to_owned()
+            }
         }
     }
+}
+
+/// For a task that did not finish: [`ApiError::internal`] without the text of
+/// its panic, which could quote a request value.
+pub(crate) fn unfinished(what: &'static str) -> impl FnOnce(JoinError) -> ApiError {
+    move |_| ApiError::internal(what, &"the task did not finish")
 }
 
 impl fmt::Display for ApiError {
@@ -326,8 +412,8 @@ impl ErrorDetails {
     /// What an answer says of an item that failed with `error`. A server
     /// fault is never one item's error: it comes back as the call's.
     pub(crate) fn of_item(error: &ApiError) -> Result<ErrorDetails, ApiError> {
-        if *error == ApiError::Internal {
-            return Err(ApiError::Internal);
+        if matches!(error, ApiError::Busy | ApiError::Internal) {
+            return Err(error.clone());
         }
         Ok(ErrorDetails::new(error))
     }
@@ -335,8 +421,12 @@ impl ErrorDetails {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if self == ApiError::Internal {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        match self {
+            ApiError::Internal => return self.status().into_response(),
+            ApiError::Busy => {
+                return (self.status(), [(header::RETRY_AFTER, "5")]).into_response();
+            }
+            _ => {}
         }
         (self.status(), Json(ErrorDetails::new(&self))).into_response()
     }
@@ -344,7 +434,19 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, ErrorDetails};
+    use super::{ApiError, ErrorDetails, unfinished};
+
+    /// The text of a panic can quote what the task worked on.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_panic_is_not_quoted() {
+        let name = "Marigold Fenwick".to_owned();
+        let task = tokio::spawn(async move { assert!(name.is_empty(), "no code for {name}") });
+        let error = task.await.map_err(unfinished("a task")).unwrap_err();
+        assert_eq!(error, ApiError::Internal);
+        assert!(logs_contain("a task"));
+        assert!(!logs_contain("Marigold"));
+    }
 
     #[test]
     fn a_server_fault_is_no_items_error() {

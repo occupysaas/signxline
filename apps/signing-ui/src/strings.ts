@@ -1,0 +1,128 @@
+// Every word that the page says, in plain English of our own. Screens take them from here.
+
+import { ApiError } from "./api.ts";
+
+const texts = {
+  "app.name": "signxline",
+  "app.title": "{screen} – signxline",
+  wait: "One moment…",
+  continue: "Continue",
+  retry: "Try again",
+  back: "Go back",
+  close: "Close",
+  later: "Finish later",
+  decline: "Decline",
+  help: "Help",
+  actions: "Other choices",
+  from: "From",
+  email: "Email",
+  again:
+    "To go on, open the link in your email again. If another site or app sent you here, start again from there.",
+
+  "opening.title": "Sign documents",
+  "leaving.title": "One moment…",
+  "leaving.text": "We’re taking you back to where you came from.",
+
+  "code.title": "Enter your access code",
+  "code.text": "The sender has protected these documents with a code, and has given it to you or will do so.",
+  "code.label": "Access code",
+  "code.hint": "Capital and small letters are the same.",
+  "code.empty": "Enter the code first.",
+  "code.wrong": "This code isn’t right. Check it and try again. After 5 wrong codes you have to wait 15 minutes.",
+  "code.wrong_space":
+    "This code isn’t right. There is a space before or after it: remove it and try again. After 5 wrong codes you have to wait 15 minutes.",
+  "locked.title": "Too many wrong codes",
+  "locked.text": "To protect the documents, no code can be entered for a while. You can try again at:",
+  "locked.help": "If you don’t have the right code, ask whoever sent you the documents.",
+  "locked.still": "It’s still too early.",
+
+  "disclosure.title": "Before you sign electronically",
+  "disclosure.text": "Please read this text by {company}. If you don’t agree, you can decline or finish later.",
+  "disclosure.accept": "I agree",
+  "disclosure.changed": "This text has just been changed. Please read it again.",
+
+  "overview.title": "You’ve received documents",
+  "overview.subject": "Subject",
+  "overview.message": "Message",
+  "overview.documents": "Documents",
+  "overview.page": "1 page",
+  "overview.pages": "{count} pages",
+  "overview.no_text": "Pages without readable text: {pages}",
+  "overview.no_text_help":
+    "Some pages are only pictures, so a screen reader can’t read them to you. If you need their text, ask the sender: Help shows how. You can also decline.",
+  "overview.next": "Next you can read the documents. The sender will see that you’ve opened them.",
+
+  "waiting.title": "It isn’t your turn yet",
+  "waiting.text": "Someone else has to deal with these documents before you. Please come back later.",
+  "waiting.again": "Check again",
+  "waiting.still": "It still isn’t your turn.",
+  "done.title": "There’s nothing left to do",
+  "done.text": "These documents need nothing more from you. You can close this page.",
+  "declined.title": "These documents were declined",
+  "declined.text": "Nobody can sign them any more. You can close this page.",
+  "voided.title": "These documents were withdrawn",
+  "voided.text": "The sender doesn’t need them signed any more. You can close this page.",
+  "over.title": "Signing has ended",
+  "over.text": "This page wasn’t used for a while, or the sender has changed something.",
+  "later.title": "You can finish later",
+  "later.text": "You haven’t finished signing yet.",
+
+  "problem.link.title": "This link doesn’t work",
+  "problem.link.text":
+    "It may be too old, or a part of it may be missing. Open it from the email again. If that doesn’t help, ask the sender for a new one.",
+  "problem.view.title": "This page can’t be opened",
+  "problem.view.text": "Go back to the site or app that sent you here, and start again from there.",
+  "problem.cookies.title": "Your browser blocks cookies",
+  "problem.cookies.text":
+    "This page needs one cookie, so that only you can see your documents. Allow cookies for this site in the settings of your browser, or use another browser.",
+  "problem.no_session.title": "We can’t tell who you are",
+  "problem.no_session.text":
+    "This page only works in the browser where you started, and only for a while. If you see this each time, your browser may be blocking cookies.",
+  "problem.still": "That didn’t help yet.",
+  "problem.offline.title": "No connection",
+  "problem.offline.text": "Check your internet connection, then try again.",
+  "problem.too_many.title": "Too many tries",
+  "problem.too_many.text": "Please wait a minute, then try again.",
+  "problem.fault.title": "Something went wrong",
+  "problem.fault.text": "This is our fault, not yours. Please try again in a moment.",
+  "problem.no_pages.title": "The documents can’t be shown yet",
+  "problem.no_pages.text": "This version of signxline can’t show documents. Nothing has been signed.",
+
+  "error.offline": "There’s no connection. Nothing is lost: check it and try again.",
+  "error.too_many": "Too many tries. Please wait a minute, then try again.",
+  "error.fault": "Something went wrong on our side. Please try again in a moment.",
+
+  "idle.title": "Are you still there?",
+  "idle.text": "To protect your documents, this page closes when it isn’t used.",
+  "idle.two": "Time left: less than 2 minutes.",
+  "idle.one": "Time left: less than a minute.",
+  "idle.stay": "Stay",
+
+  "decline.title": "Decline these documents?",
+  "decline.text": "Then nobody can sign them any more. You can’t undo this.",
+  "decline.label": "Why do you decline?",
+  "decline.hint": "The sender will see your reason.",
+  "decline.empty": "Enter a reason first. A few words are enough.",
+  "decline.long": "This reason is too long. Please remove at least {count} characters.",
+  "decline.send": "Decline documents",
+
+  "help.title": "Help",
+  "help.text": "Do you have a question about the documents? Ask the person who sent them:",
+  "help.later": "You don’t have to finish now. “Finish later” closes this page, and you can come back.",
+} as const;
+
+export type Key = keyof typeof texts;
+
+/** The text of `key`, with each `{name}` replaced by its variable. */
+export function t(key: Key, vars: Record<string, string> = {}): string {
+  return texts[key].replace(/\{(\w+)\}/g, (whole, name) => vars[name] ?? whole);
+}
+
+/** What to say about an error where it happened. */
+export function problemText(error: unknown): string {
+  const code = error instanceof ApiError ? error.code : "";
+  if (code === "offline") {
+    return t("error.offline");
+  }
+  return t(code === "too_many_requests" ? "error.too_many" : "error.fault");
+}

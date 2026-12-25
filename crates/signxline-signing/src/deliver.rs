@@ -1,0 +1,465 @@
+//! The mail job (Plan 1.5 spec §7.4). An outbox row says whom a mail is for and
+//! of which kind; what it says is made here, from the data as it is now.
+//!
+//! **The token** of an invitation is made at each attempt. Its hash is
+//! committed before the mail goes out, so that a link that arrives always
+//! opens. An attempt that fails leaves its link valid too: the mail may have
+//! arrived all the same.
+//!
+//! **At least once.** A worker that stops after the server took the mail, and
+//! before that is recorded, sends it again, with the same `Message-ID`.
+//!
+//! **No false claim.** Before a mail is handed over, its row says so. If all
+//! attempts are over and the result of one was never recorded, the trail says
+//! `mail_unconfirmed`, not that it failed.
+//!
+//! **Heard is recorded.** What the mail server has answered is written down by a
+//! task of its own, which goes on when the worker stops the run because its
+//! lease is lost.
+//!
+//! No address, name, text or link is in an error or a log line.
+
+use std::collections::HashSet;
+use std::time::Duration as StdDuration;
+
+use serde_json::Value;
+use signxline_api::ApiError;
+use signxline_api::envelopes::now_millis;
+use signxline_api::jobs::JobFailure;
+use signxline_api::mails::{EndedMail, MailEnd, record_mail};
+use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
+use signxline_core::mail::MailKind;
+use signxline_core::{RecipientIdGuid, UserId};
+use signxline_mail::{MailError, Mailer, Vars, render};
+use signxline_oauth::random;
+use signxline_store::{
+    Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
+    SigningLinkRow, StoreError, Tx, Viewer,
+};
+use time::{Duration, OffsetDateTime};
+use tracing::Instrument;
+use uuid::Uuid;
+
+use crate::session::own_or;
+use crate::state::SigningState;
+
+/// How long it may take to record an answer of the mail server.
+const RECORD_MAX: StdDuration = StdDuration::from_secs(5 * 60);
+
+/// In place of a panic's own text.
+const PANICKED: &str = "the recording task panicked";
+
+/// Sends the mail of `job`. One that is gone or has ended is done; one that no
+/// longer applies is dropped. A mail that isn't sent stays queued: the caller
+/// may have lost the job to another worker, who sends it. So the caller records
+/// the failure first, which only the job's owner can, and once the job has
+/// failed for good calls [`settle`].
+pub async fn run(
+    state: &SigningState,
+    mailer: &dyn Mailer,
+    job: &Job,
+    now: OffsetDateTime,
+) -> Result<(), JobFailure> {
+    let Some(id) = mail_of(job) else {
+        let error = "the mail job's payload is not valid";
+        return Err(JobFailure::Permanent(error.to_owned()));
+    };
+    Err(match send(state, mailer, id, now).await {
+        Ok(()) => return Ok(()),
+        Err(Failure::NotSent(failure)) => failure,
+        Err(Failure::Refused(failure)) => {
+            // By itself: it is true whatever becomes of the mail. If that fails,
+            // it stays in doubt.
+            let own = state.clone();
+            let _ = record(id, async move { refused(&own, id).await }).await;
+            failure
+        }
+        // It hasn't failed. After the last attempt [`settle`] ends it.
+        Err(Failure::NotRecorded(e)) => retry(e),
+    })
+}
+
+/// Why a mail isn't recorded as sent.
+enum Failure {
+    /// It wasn't handed over, or nobody knows whether the mail server has it.
+    NotSent(JobFailure),
+    /// The mail server hasn't taken it from this attempt, for certain.
+    Refused(JobFailure),
+    /// It has.
+    NotRecorded(StoreError),
+}
+
+impl From<JobFailure> for Failure {
+    fn from(e: JobFailure) -> Failure {
+        Failure::NotSent(e)
+    }
+}
+
+/// Gives up the mail of `job` if that has failed for good, once. The envelope's
+/// trail says so, and whether the mail may have arrived, by whichever attempt.
+/// False if there was nothing to end.
+pub async fn settle(
+    state: &SigningState,
+    job: &Job,
+    now: OffsetDateTime,
+) -> Result<bool, JobFailure> {
+    let stored = state.api.store.get_job(job.id).await.map_err(retry)?;
+    if stored.is_none_or(|job| job.status != JobStatus::Failed) {
+        return Ok(false);
+    }
+    match mail_of(job) {
+        Some(id) => give_up(state, id, now).await.map_err(retry),
+        None => Ok(false),
+    }
+}
+
+fn mail_of(job: &Job) -> Option<Uuid> {
+    let id = job.payload.get("mail").and_then(Value::as_str);
+    id.and_then(|id| Uuid::parse_str(id).ok())
+}
+
+/// [`settle`] for every job that has failed and still has its mail: the worker
+/// died, or the result could not be recorded. Returns how many it ended. One
+/// that can't be ended is left for the next call.
+pub async fn settle_failed(state: &SigningState, now: OffsetDateTime) -> Result<u64, JobFailure> {
+    let mut tx = state.api.store.begin().await.map_err(retry)?;
+    let mails = tx.mails_of_failed_jobs().await.map_err(retry)?;
+    tx.rollback().await.map_err(retry)?;
+    let mut settled = 0;
+    for mail in mails {
+        match give_up(state, mail.id, now).await {
+            Ok(ended) => settled += u64::from(ended),
+            Err(e) => tracing::warn!(mail = %mail.id, error = %e, "a mail stays unsettled"),
+        }
+    }
+    Ok(settled)
+}
+
+/// An envelope as its mails need it, whose row the transaction holds.
+struct Held {
+    mail: MailRow,
+    account: Account,
+    envelope: EnvelopeRow,
+    recipients: Vec<RecipientRow>,
+    /// The mail is to the sender, or to an address that is still the
+    /// recipient's.
+    same_address: bool,
+    /// An earlier attempt may have been taken.
+    in_doubt: bool,
+    /// Whoever may have got an invitation at the address they have now.
+    invited: HashSet<RecipientIdGuid>,
+}
+
+/// Locks the mail's envelope and reads both. None if the mail is gone.
+async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreError> {
+    let Some(place) = tx.mail_place(id).await? else {
+        return Ok(None);
+    };
+    let Some(account) = tx.get_account(place.account).await? else {
+        return Ok(None);
+    };
+    // The server itself sees every envelope.
+    let viewer = Viewer {
+        user: UserId::new(),
+        admin: true,
+    };
+    if !tx
+        .lock_envelope(account.id, &viewer, place.envelope)
+        .await?
+    {
+        return Ok(None);
+    }
+    // Read again: the lock may have waited for a change.
+    let Some(place) = tx.mail_place(id).await? else {
+        return Ok(None);
+    };
+    let Some(envelope) = tx.get_envelope(account.id, place.envelope, &viewer).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Held {
+        recipients: tx.recipients(account.id, &viewer, place.envelope).await?,
+        mail: place.mail,
+        same_address: place.same_address,
+        invited: tx.invited_recipients(account.id, place.envelope).await?,
+        in_doubt: place.in_doubt,
+        account,
+        envelope,
+    }))
+}
+
+impl Held {
+    fn queued(&self) -> bool {
+        self.mail.status == MailStatus::Queued
+    }
+
+    fn recipient(&self, guid: RecipientIdGuid) -> Option<&RecipientRow> {
+        self.recipients.iter().find(|r| r.recipient_id_guid == guid)
+    }
+
+    /// Whether the mail still says something true, to someone it is for.
+    fn applies(&self) -> bool {
+        use EnvelopeStatus::{Declined, Delivered, Sent, Voided};
+        let to = match self.mail.to {
+            MailTarget::Sender(_) => None,
+            MailTarget::Recipient(guid) => match self.recipient(guid) {
+                // Someone who signs in the sender's app gets no mail.
+                Some(to) if to.client_user_id.is_none() => Some(to),
+                _ => return false,
+            },
+        };
+        let status = self.envelope.status;
+        let told = to.is_none_or(|to| self.invited.contains(&to.recipient_id_guid));
+        match self.mail.kind {
+            // At a new address another one is queued.
+            MailKind::Invitation => {
+                matches!(status, Sent | Delivered)
+                    && self.same_address
+                    && to.is_some_and(|to| {
+                        matches!(
+                            to.status,
+                            RecipientStatus::Sent | RecipientStatus::Delivered
+                        )
+                    })
+            }
+            // To someone who was never told of the envelope this says nothing.
+            MailKind::Declined => status == Declined && told,
+            MailKind::Voided => status == Voided && told,
+        }
+    }
+
+    /// How the mail ends if it isn't sent any more.
+    fn given_up(&self) -> MailEnd {
+        match self.in_doubt {
+            true => MailEnd::Unconfirmed,
+            false => MailEnd::Failed,
+        }
+    }
+
+    /// Ends the mail as `status` and records how. False if it had ended, or was
+    /// sent already.
+    async fn finish(
+        &self,
+        tx: &mut (dyn Tx + '_),
+        state: &SigningState,
+        status: MailStatus,
+        end: MailEnd,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        if !tx.finish_mail(self.mail.id, status).await? {
+            return Ok(false);
+        }
+        let to = match self.mail.to {
+            MailTarget::Recipient(guid) => self.recipient(guid).map(|to| to.recipient_id),
+            MailTarget::Sender(_) => None,
+        };
+        let ended = EndedMail {
+            account: &self.account,
+            envelope: &self.envelope,
+            kind: self.mail.kind,
+            to,
+            end,
+        };
+        record_mail(tx, &state.api, &ended, now)
+            .await
+            .map_err(|_: ApiError| StoreError::Db("the audit event was not written".into()))?;
+        Ok(true)
+    }
+}
+
+async fn send(
+    state: &SigningState,
+    mailer: &dyn Mailer,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> Result<(), Failure> {
+    let mut tx = state.api.store.begin().await.map_err(retry)?;
+    let Some(held) = hold(&mut *tx, id).await.map_err(retry)? else {
+        return Ok(());
+    };
+    if !held.queued() {
+        return Ok(());
+    }
+    if !held.applies() {
+        // One that nobody got needs no word.
+        let dropped = match held.in_doubt {
+            true => {
+                let end = MailEnd::Unconfirmed;
+                held.finish(&mut *tx, state, MailStatus::Dropped, end, now)
+                    .await
+            }
+            false => tx.finish_mail(id, MailStatus::Dropped).await,
+        };
+        dropped.map_err(retry)?;
+        return Ok(tx.commit().await.map_err(retry)?);
+    }
+    let sender = tx.get_user(held.envelope.sender_user_id).await;
+    let sender = sender
+        .map_err(retry)?
+        .ok_or_else(|| JobFailure::Permanent("the envelope has no sender".to_owned()))?;
+    let (to, link) = match held.mail.to {
+        MailTarget::Sender(_) => (None, None),
+        MailTarget::Recipient(guid) => {
+            let to = held.recipient(guid);
+            let link = match (held.mail.kind, to) {
+                (MailKind::Invitation, Some(to)) => Some(link(&mut *tx, state, to, now).await?),
+                _ => None,
+            };
+            (to, link)
+        }
+    };
+    // Before the mail goes out: a link that arrives must open, and if nobody
+    // learns the result, the mail may have arrived.
+    tx.begin_mail(id).await.map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+
+    let decliner = held
+        .recipients
+        .iter()
+        .find(|r| r.status == RecipientStatus::Declined);
+    let about = match held.mail.kind {
+        MailKind::Declined => decliner,
+        MailKind::Invitation | MailKind::Voided => to,
+    };
+    let subject = to.map_or_else(
+        || held.envelope.email_subject.clone(),
+        |to| own_or(&to.email_subject, &held.envelope.email_subject),
+    );
+    let body = to.map_or_else(String::new, |to| {
+        own_or(&to.email_body, &held.envelope.email_blurb)
+    });
+    let vars = Vars {
+        account: &held.account.name,
+        sender: &sender.name,
+        recipient: about.map_or("", |r| &r.name),
+        subject: &subject,
+        body: &body,
+        link: link.as_deref(),
+        // For the sender only.
+        reason: match to {
+            None => decliner.and_then(|r| r.decline_reason.as_deref()),
+            Some(_) => None,
+        },
+    };
+    let address = to.map_or((&*sender.email, &*sender.name), |to| {
+        (&*to.email, &*to.name)
+    });
+    let mail = render(held.mail.kind, address, &vars, mailer.message_id(id));
+    mailer.send(&mail).await.map_err(|e| match e {
+        MailError::Retry(e) => Failure::Refused(JobFailure::Retry(e)),
+        MailError::Permanent(e) => Failure::Refused(JobFailure::Permanent(e)),
+        MailError::Unknown(e) => Failure::NotSent(JobFailure::Retry(e)),
+    })?;
+
+    // Sending may have taken minutes.
+    let now = now_millis(&*state.api.oauth.clock);
+    let own = state.clone();
+    record(id, async move { end(&own, id, true, now).await })
+        .await
+        .map_err(Failure::NotRecorded)?;
+    Ok(())
+}
+
+/// Runs `work`, which records what the mail server has answered about the mail
+/// `id`, and goes on with it if the caller is dropped meanwhile. So there must be
+/// no wait between the answer and the call.
+///
+/// It ends after [`RECORD_MAX`] at the latest, and with the program: a pool that
+/// shuts down waits for its runs, but not for what a stopped one has left. What
+/// isn't recorded by then stays in doubt.
+async fn record<T: Send + 'static>(
+    id: Uuid,
+    work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
+) -> Result<T, StoreError> {
+    let work = async move {
+        let done = tokio::time::timeout(RECORD_MAX, work).await;
+        let done = done.unwrap_or_else(|_| Err(StoreError::Db("it took too long".to_owned())));
+        if let Err(e) = &done {
+            tracing::warn!(mail = %id, error = %e, "the mail server's answer could not be recorded");
+        }
+        done
+    };
+    let done = tokio::spawn(work.in_current_span()).await;
+    done.unwrap_or_else(|_| Err(StoreError::Db(PANICKED.to_owned())))
+}
+
+/// Makes a link of the recipient `to` and stores its hash.
+async fn link(
+    tx: &mut (dyn Tx + '_),
+    state: &SigningState,
+    to: &RecipientRow,
+    now: OffsetDateTime,
+) -> Result<String, JobFailure> {
+    let token = random::token();
+    let row = SigningLinkRow {
+        token_hash: random::hash(token.expose()),
+        guid: to.recipient_id_guid,
+        link_version: to.link_version,
+        created_at: now,
+        expires_at: now + Duration::days(state.config.link_days.into()),
+    };
+    tx.insert_signing_link(&row).await.map_err(retry)?;
+    Ok(state.config.link(token.expose()))
+}
+
+/// Takes back the attempt that the mail server has just refused.
+async fn refused(state: &SigningState, id: Uuid) -> Result<(), StoreError> {
+    let mut tx = state.api.store.begin().await?;
+    tx.refuse_mail(id).await?;
+    tx.commit().await
+}
+
+/// Gives the mail up if it is still queued.
+async fn give_up(state: &SigningState, id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError> {
+    end(state, id, false, now).await
+}
+
+/// Ends the mail: as sent, or given up if it is still queued. One that was
+/// dropped or given up meanwhile was sent all the same, if a mail server took
+/// it from a worker that had lost the job. False if there was nothing to end.
+async fn end(
+    state: &SigningState,
+    id: Uuid,
+    sent: bool,
+    now: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    let mut tx = state.api.store.begin().await?;
+    let Some(held) = hold(&mut *tx, id).await? else {
+        return Ok(false);
+    };
+    let (status, end) = match sent {
+        true => (MailStatus::Sent, MailEnd::Sent),
+        false if held.queued() => (MailStatus::Failed, held.given_up()),
+        false => return Ok(false),
+    };
+    let ended = held.finish(&mut *tx, state, status, end, now).await?;
+    tx.commit().await?;
+    if ended && !sent {
+        tracing::warn!(mail = %id, result = ?end, "a mail is given up");
+    }
+    Ok(ended)
+}
+
+fn retry(e: StoreError) -> JobFailure {
+    JobFailure::Retry(format!("store: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of a panic can quote what the task worked on.
+    #[tokio::test]
+    async fn a_panic_is_not_quoted() {
+        let name = "Marigold Fenwick".to_owned();
+        let work = async move {
+            assert!(name.is_empty(), "no mail for {name}");
+            Ok::<_, StoreError>(())
+        };
+        let error = record(Uuid::new_v4(), work).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            StoreError::Db(PANICKED.to_owned()).to_string()
+        );
+        assert!(!error.to_string().contains("Marigold"));
+    }
+}

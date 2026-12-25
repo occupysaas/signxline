@@ -31,7 +31,9 @@ pub async fn rest(change: impl FnOnce(&mut Config)) -> Rest {
     let dir = tempfile::tempdir().unwrap();
     let mut config = super::config(dir.path());
     change(&mut config);
-    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+    super::set_render_for_tests(&mut app);
+    let app = Arc::new(app);
     TokenKeys::ensure_first(&*app.store, &app.keys, &SystemClock)
         .await
         .unwrap();
@@ -78,7 +80,7 @@ pub async fn rest(change: impl FnOnce(&mut Config)) -> Rest {
     let token = token::issue(&keys.signer().await.unwrap(), &claims).unwrap();
     Rest {
         _dir: dir,
-        http: router(app.clone()),
+        http: router(app.clone(), &super::render_setup()),
         app,
         owner,
         account,

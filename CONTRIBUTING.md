@@ -22,10 +22,12 @@ changes and what every contribution must agree to.
 - **cargo-deny**, for the licence and advisory checks:
   `cargo install --locked cargo-deny`.
 - **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`), and Docker 28
-  or later for `make test-convert`.
+  or later for `make test-convert` and the `conformance` commands.
 - **make**.
 
-Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
+The `conformance` commands also need Node 22.12 or later, and Linux;
+Podman must run without root for them. Otherwise only the desktop app in
+`apps/desktop` needs more: Node 22.12 or later, on
 Linux the development packages of GTK and WebKitGTK, and `cargo-about` to make
 packages. [`apps/desktop/README.md`](apps/desktop/README.md) has the list for
 each platform. The server and its checks need none of it.
@@ -39,9 +41,14 @@ each platform. The server and its checks need none of it.
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
+| `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. |
+| `scripts/check-release.sh` | Checks that `CHANGELOG.md`, `Cargo.toml` and the lock files name the same version, and says what a push to `release` would publish ([how releases are made](docs/server-release.md)) |
+| `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
+| `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
+| `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python` and with `LANG=java` |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make test-validators` | Seals test files and judges them with pyHanko, EU DSS and veraPDF in containers |
-| `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
+| `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
 | `make deny` | `cargo deny check` (licences, advisories, sources) |
 | `make desktop-dev` | Runs the desktop app, with live reload of its page |
@@ -60,6 +67,40 @@ and `make desktop-deny`.
 
 Test suites that run for more than a few minutes follow the etiquette in
 [`AGENTS.md`](AGENTS.md).
+
+### Where the full suites run
+
+The full suites take a lot of memory and processor time, so they run on
+GitHub Actions. While you work, run the tests of what you change, for example
+`cargo test -p signxline-core`. Pushing a branch named `plan-*` runs all of
+the CI workflow on it, in your fork too, once Actions are enabled there.
+Other branches get the same checks with their pull request.
+
+Each job should take less than 15 minutes. When one comes close, split it
+into jobs that run side by side, or find out what makes it slow, before you
+add to it. A new kind of suite gets a job of its own. This is a rule for
+planning: the `timeout-minutes` of a job is higher, and only ends one that
+hangs.
+
+### Tests that depend on speed
+
+How long something takes depends on the processor, the memory and what else
+the machine is doing. So a test must never fail because something was slow:
+
+- **No required check has a time limit as its result.** That goes for
+  `make test` and the other suites, and for CI.
+- **Test a bound by what doesn't vary:** the bytes read, the rows, the number
+  of steps, the size of a file, or that input over a limit is refused.
+- **Measuring speed is optional.** Such a test is marked
+  `#[ignore = "speed: run by hand"]`, or has a command of its own that no
+  other command runs. It prints its figures and doesn't judge them. Locally
+  it helps to compare two versions while you make something faster.
+- **Real performance tests run on hardware like that of production,** with
+  nothing else running. Give the hardware with every figure you publish.
+
+Timeouts are something else. A test may check that a time limit of the server
+takes effect, that it isn't cut short, or that nothing hangs. Its own limit
+is then only there to end a test that hangs, so make it generous.
 
 ## How work is planned and built
 
@@ -129,14 +170,20 @@ Contributors work from a fork. Nobody pushes directly to this repository.
    stacked or partial pull requests, and don't plan for that in a spec or
    plan. Split the work into commits for review instead. Only the
    maintainer can ask for a split.
-3. Run `make lint`, `make deny` and `make test` (and `make test-pg` and
-   `make test-s3` when you touch storage), plus the relevant spike tests (see
-   `spikes/README.md`), and note the commands and results in the pull
-   request.
+3. Run `make lint`, `make deny` and the tests of what you changed, plus the
+   relevant spike tests (see `spikes/README.md`), and note the commands and
+   results in the pull request. The full suites run on GitHub, see
+   [Where the full suites run](#where-the-full-suites-run).
 4. Sign off every commit (see below).
 5. Open a pull request against `main` and complete the template, including
    the clean-room checklist. Write `Closes #<issue>` in it, so merging
    closes the item's issue.
+
+### The changelog
+
+If your change matters to people who run the server or write programs for it, add
+a line under "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md), in plain words. The
+maintainer makes [releases](docs/server-release.md) from the branch `release`.
 
 ### Migration numbers
 

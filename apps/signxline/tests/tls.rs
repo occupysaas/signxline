@@ -139,7 +139,9 @@ impl Running {
 async fn start_app(dir: &Path, tls: Option<TlsConfig>) -> Running {
     let mut config = common::config(dir);
     config.server.tls = tls;
-    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = Arc::new(app);
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = api.local_addr().unwrap();
@@ -232,7 +234,9 @@ async fn serve_refuses_unreadable_cert() {
         std::fs::create_dir(&case).unwrap();
         let mut config = common::config(&case);
         config.server.tls = Some(tls);
-        let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+        let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+        common::set_render_for_tests(&mut app);
+        let app = Arc::new(app);
         for role in [ServeRole::All, ServeRole::Api] {
             let err = signxline::server::serve(
                 app.clone(),
@@ -286,6 +290,36 @@ async fn tls_serves_with_dev_certs() {
     assert!(refused.is_err(), "a certificate from another CA is refused");
 
     server.stop().await;
+}
+
+/// `signxline healthcheck` follows `/readyz`, over TLS and over plain HTTP.
+#[tokio::test]
+async fn healthcheck_follows_readyz() {
+    for tls in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = common::config(dir.path()).server;
+        config.tls = tls.then(|| certs(dir.path()).1);
+        let server = start_app(dir.path(), config.tls.clone()).await;
+        config.listen = server.addr;
+        signxline::healthcheck::check(&config).await.unwrap();
+
+        // Without its folder no blob can be stored.
+        let signxline_store::BlobConfig::Disk { path } = common::config(dir.path()).blobs else {
+            panic!("the test configuration keeps its blobs on disk");
+        };
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let err = signxline::healthcheck::check(&config).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("503") && err.contains(r#""blobs":"error""#),
+            "{err}"
+        );
+
+        server.stop().await;
+        let err = signxline::healthcheck::check(&config).await.unwrap_err();
+        assert!(format!("{err:#}").contains("no answer"), "{err:#}");
+    }
 }
 
 /// TLS 1.2 and TLS 1.3 each work alone; the server offers `h2` and
@@ -763,11 +797,11 @@ async fn bad_handshake_keeps_serving() {
 #[tokio::test]
 async fn plain_listener_off_loopback_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let app = Arc::new(
-        bootstrap(common::config(dir.path()), Boot::Migrate)
-            .await
-            .unwrap(),
-    );
+    let mut app = bootstrap(common::config(dir.path()), Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = Arc::new(app);
     let api = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let err = signxline::server::serve_with_listeners(

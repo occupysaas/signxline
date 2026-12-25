@@ -1,0 +1,232 @@
+// The calls to the signing API (`crates/signxline-signing`). They belong to one session,
+// whose cookie the browser keeps.
+
+import { ref } from "vue";
+
+export type Step =
+  // The server's.
+  | "waiting"
+  | "access_code"
+  | "locked"
+  | "disclosure"
+  | "overview"
+  | "fields"
+  | "read_only"
+  | "done"
+  | "declined"
+  | "voided"
+  // The page's own.
+  | "opening"
+  | "leaving"
+  | "over"
+  | "later"
+  | "problem";
+
+/** Why nothing could be opened. */
+export type Problem =
+  | "link"
+  | "view"
+  | "cookies"
+  | "no_session"
+  | "offline"
+  | "too_many"
+  | "fault";
+
+export interface Sender {
+  name: string;
+  email: string;
+  company: string;
+}
+
+export interface Document {
+  id: number;
+  name: string;
+  pages?: number;
+  /** The numbers of the pages that are pictures only. */
+  withoutText?: number[];
+}
+
+export interface Envelope {
+  subject: string;
+  message: string;
+  documents: Document[];
+}
+
+export interface State {
+  step: Step;
+  problem?: Problem;
+  /** Where a page opened by a view goes: this step is its last. */
+  redirect?: string;
+  lockedUntil?: string;
+  idleSeconds?: number;
+  sender?: Sender;
+  envelope?: Envelope;
+}
+
+export interface Disclosure {
+  language: string;
+  company: string;
+  text: string;
+  hash: string;
+}
+
+export type Value = string | boolean | { adopted: string };
+
+export interface Place {
+  document: number;
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  option?: string;
+}
+
+export interface Field {
+  id: string;
+  kind: string;
+  places: Place[];
+  label: string;
+  required: boolean;
+  locked: boolean;
+  options?: string[];
+  maxLength?: number;
+  locale?: string;
+}
+
+export interface Content {
+  revision: string;
+  documents: {
+    id: number;
+    name: string;
+    pages: { width: number; height: number; hasText: boolean }[];
+  }[];
+  fields: Field[];
+  values: Record<string, { value: Value | null; seq: number }>;
+  adopted: { signature?: string; initials?: string };
+}
+
+/**
+ * A call that failed. `code` is the server's, or `offline` without an answer, or `fault`
+ * for an answer that says nothing more. It never quotes the request: that may hold the
+ * token, a code or a value.
+ */
+export class ApiError extends Error {
+  override name = "ApiError";
+  code: string;
+  redirect?: string;
+  /** With `missing_values`: which. */
+  fields?: string[];
+  /** With `behind`: the number of the save that was faster. */
+  seq?: number;
+
+  constructor(code: string, more: { redirect?: string; fields?: string[]; seq?: number } = {}) {
+    super(code);
+    this.code = code;
+    this.redirect = more.redirect;
+    this.fields = more.fields;
+    this.seq = more.seq;
+  }
+}
+
+/** When the server last answered for the session: its idle time starts anew then. */
+export const answered = ref(0);
+
+const SESSIONS = "/signing/api/sessions";
+/** Enough for a signature of 1 MiB on a slow phone. */
+const PATIENCE = 60_000;
+
+let session = SESSIONS;
+
+async function request(method: string, url: string, body?: unknown): Promise<any> {
+  // The server refuses a change without this header.
+  const headers: Record<string, string> = { "x-signxline-signing": "1" };
+  const image = body instanceof Blob;
+  if (body !== undefined) {
+    headers["content-type"] = image ? body.type : "application/json";
+  }
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), PATIENCE);
+  let status: number;
+  let text: string;
+  try {
+    const answer = await fetch(url, {
+      method,
+      headers,
+      body: image || body === undefined ? (body as Blob | undefined) : JSON.stringify(body),
+      signal: stop.signal,
+    });
+    status = answer.status;
+    text = await answer.text();
+  } catch {
+    throw new ApiError("offline");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (status < 500 && status !== 401 && status !== 404) {
+    answered.value = Date.now();
+  }
+  if (status === 204) {
+    return;
+  }
+  let given: any;
+  try {
+    given = JSON.parse(text);
+  } catch {
+    // Left empty.
+  }
+  if (status >= 200 && status < 300 && given) {
+    return given;
+  }
+  throw new ApiError(typeof given?.error === "string" ? given.error : "fault", given);
+}
+
+const get = (path: string) => request("GET", session + path);
+const post = (path: string, body?: unknown) => request("POST", session + path, body);
+
+/**
+ * Uses the token of a link or view. The answer has no `id` if there is no session: then
+ * either nothing is left to do, or the page goes to `redirect`.
+ */
+export async function open(
+  kind: "link" | "view",
+  token: string,
+): Promise<{ id?: string; state?: State; redirect?: string }> {
+  const answer = await request("POST", SESSIONS, { kind, token });
+  if (answer.id) {
+    session = `${SESSIONS}/${encodeURIComponent(answer.id)}`;
+  }
+  return answer;
+}
+
+/** Goes on with the session `id`, after a reload. */
+export function resume(id: string): Promise<State> {
+  session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  return getState();
+}
+
+export const getState = (): Promise<State> => get("");
+export const sendCode = (code: string): Promise<State> => post("/access-code", { code });
+export const disclosure = (): Promise<Disclosure> => get("/disclosure");
+export const accept = (hash: string): Promise<State> => post("/disclosure", { hash });
+export const goOn = (): Promise<State> => post("/continue");
+export const content = (): Promise<Content> => get("/content");
+
+export const saveValue = (id: string, seq: number, value: Value | null): Promise<void> =>
+  request("PUT", `${session}/values/${encodeURIComponent(id)}`, { seq, value });
+
+/** Returns the ID of the adoption. */
+export async function putSignature(
+  which: "signature" | "initials",
+  png: Blob,
+  method: "drawn" | "typed" | "uploaded",
+  font?: string,
+): Promise<string> {
+  const query = new URLSearchParams(font ? { method, font } : { method });
+  return (await post(`/signatures/${which}?${query}`, png)).id;
+}
+
+export const finish = (revision: string, values: Record<string, Value>): Promise<State> =>
+  post("/finish", { revision, values });
+export const later = (): Promise<State> => post("/later");
+export const decline = (reason: string): Promise<State> => post("/decline", { reason });

@@ -1,6 +1,7 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz conformance conformance-prepare conformance-test conformance-matrix \
+	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
-	desktop-update-test
+	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-e2e signing-ui-speed signing-ui-deny
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -117,14 +118,44 @@ test-corpus:
 test-validators:
 	tests/validators/run-table.sh
 
-# Fuzz each target of signxline-pdf for FUZZ_SECONDS. Needs this nightly toolchain
-# and `cargo install --locked cargo-fuzz --version 0.13.2`, and a C++ compiler.
+# Fuzz each target of signxline-pdf and signxline-api for FUZZ_SECONDS. Needs
+# this nightly toolchain, `cargo install --locked cargo-fuzz --version 0.13.2`
+# and a C++ compiler.
 fuzz:
 	cargo run -p signxline-pdf --example fuzz_seeds
 	cd crates/signxline-pdf && for target in read anchor rewrite finish; do \
 		cargo +$(FUZZ_TOOLCHAIN) fuzz run $$target -- \
 			-max_total_time=$(FUZZ_SECONDS) -timeout=60 || exit 1; \
 	done
+	mkdir -p crates/signxline-api/fuzz/corpus/json
+	cd crates/signxline-api && cargo +$(FUZZ_TOOLCHAIN) fuzz run json \
+		fuzz/corpus/json tests/fixtures -- \
+		-max_total_time=$(FUZZ_SECONDS) -timeout=60
+
+# Run DocuSign's example programs, unchanged, against the Docker image, cut off
+# from the internet: `make conformance LANG=node SCENARIO=1`, or all without
+# them. `conformance-prepare` comes first; it fetches the examples and builds
+# the images, and must be repeated after a change of the server. Both need Node,
+# and Docker 28 or Podman. `conformance-test` tests the harness itself.
+#
+# Every shell has a LANG of its own, so only one given to make counts.
+CONFORMANCE := node tests/conformance/run.mjs
+CONFORMANCE_ARGS = $(if $(filter command,$(firstword $(origin LANG))),--lang '$(LANG)') \
+	$(if $(SCENARIO),--scenario '$(SCENARIO)')
+
+conformance-prepare:
+	$(CONFORMANCE) prepare $(CONFORMANCE_ARGS)
+
+conformance:
+	$(CONFORMANCE) run $(CONFORMANCE_ARGS)
+
+# Writes the table of docs/compat/matrix.md from the report of a full run.
+REPORT = $(or $(CONFORMANCE_CACHE),tests/conformance/.cache)/report/report.json
+conformance-matrix:
+	node tests/conformance/lib/results.mjs matrix $(REPORT)
+
+conformance-test:
+	node --test tests/conformance/lib/*.test.mjs
 
 lint:
 	cargo fmt --check
@@ -135,11 +166,13 @@ deny:
 
 # The API contract (api/README.md). Fetches DocuSign's MIT-licensed spec at the
 # pinned commit into api/.cache/, checks its SHA-256 against api/README.md,
-# then writes api/esignature.yaml (`api`) or compares it (`api-check`).
+# then writes api/esignature.yaml and the table of its field names (`api`) or
+# compares them (`api-check`).
 # Needs the network; not part of `make test` or CI.
 API_SPEC_COMMIT := 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
 API_SPEC_FILE := esignature.rest.swagger-v2.1.json
 API_SPEC := api/.cache/$(API_SPEC_FILE)
+API_NAMES := crates/signxline-api/src/contract_names.rs
 
 $(API_SPEC):
 	@mkdir -p api/.cache
@@ -155,11 +188,11 @@ api-spec: $(API_SPEC)
 
 api: api-spec
 	cargo run -q -p signxline-apitool -- extract --spec $(API_SPEC) \
-		--operations api/operations.yaml --out api/esignature.yaml
+		--operations api/operations.yaml --out api/esignature.yaml --names $(API_NAMES)
 
 api-check: api-spec
 	cargo run -q -p signxline-apitool -- check --spec $(API_SPEC) \
-		--operations api/operations.yaml --contract api/esignature.yaml
+		--operations api/operations.yaml --contract api/esignature.yaml --names $(API_NAMES)
 
 # The desktop app is a workspace of its own. Only the targets below need Node
 # and, on Linux, the development packages of GTK and WebKitGTK.
@@ -258,3 +291,49 @@ desktop-start-test:
 # and removes it again, so it refuses to run if there is one.
 desktop-update-test: desktop-notices
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/update-test.mjs
+
+# The signing app, which `cargo build` puts into the server. Only these targets need
+# Node: without a build of it, a debug build has a page that says so, and a release
+# build fails.
+SIGNING_UI := apps/signing-ui
+SIGNING_UI_NPM := $(SIGNING_UI)/node_modules/.package-lock.json
+SIGNING_UI_PAGE := $(SIGNING_UI)/dist/index.html
+SIGNING_UI_SAMPLE := $(SIGNING_UI)/dist-sample/index.html
+# The folders are in the list too: their time changes when a file in them is deleted.
+SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') \
+	$(addprefix $(SIGNING_UI)/,index.html package.json tsconfig.json vite.config.ts)
+
+$(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json
+	cd $(SIGNING_UI) && npm ci --ignore-scripts --no-audit --no-fund
+	touch $@
+
+$(SIGNING_UI_PAGE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES)
+	cd $(SIGNING_UI) && npm run build
+
+$(SIGNING_UI_SAMPLE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES) \
+		$(shell find $(SIGNING_UI)/e2e/sample ! -name '*.test.ts')
+	cd $(SIGNING_UI) && npm run build:sample
+
+signing-ui: $(SIGNING_UI_PAGE)
+
+signing-ui-lint: $(SIGNING_UI_NPM)
+	cd $(SIGNING_UI) && npm run check
+
+signing-ui-test: $(SIGNING_UI_NPM)
+	cd $(SIGNING_UI) && npm run test
+
+# The app's budget: the size of its build.
+signing-ui-e2e: $(SIGNING_UI_PAGE)
+	cd $(SIGNING_UI) && npm run budget
+
+# How long a slow phone needs until a page with an image and 50 fields can be used. Only
+# for whoever wants to know: the times depend on the CPU, the RAM and the load of this
+# machine, so they are printed and never fail, and no other target runs this. Needs
+# Chromium: run `npx playwright-core install chromium` in the app's folder, or name one
+# in SIGNING_UI_CHROMIUM.
+signing-ui-speed: $(SIGNING_UI_SAMPLE)
+	cd $(SIGNING_UI) && npm run speed
+
+# The same check as for the desktop app. It has no packages of its own.
+signing-ui-deny:
+	node $(DESKTOP)/release/npm-licences.mjs $(SIGNING_UI)/package-lock.json

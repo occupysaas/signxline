@@ -1,5 +1,6 @@
 //! The worker pool: claims, runs, retries and graceful shutdown; the
-//! scheduled jobs and the jobs of the recycle bin and the blob store.
+//! scheduled jobs and the jobs of the recycle bin and the blob store; the
+//! prepare job of a draft under `serve`.
 
 mod common;
 
@@ -10,8 +11,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use signxline::App;
 use signxline::worker::{
-    CLEANUP_KIND, CONNECT_CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PURGE_KIND,
-    PurgeHandler, REPAIR_KIND, SWEEP_KIND, SweepHandler, WorkerPool, enqueue_cleanup,
+    CLEANUP_KIND, CONNECT_CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PREPARE_KIND,
+    PURGE_KIND, PurgeHandler, REPAIR_KIND, SWEEP_KIND, SweepHandler, WorkerPool, enqueue_cleanup,
     enqueue_sweep, handlers, next_cleanup_hour, next_period, next_sweep_day,
 };
 use signxline_core::envelope::{EnvelopeStatus, Folder};
@@ -608,4 +609,340 @@ async fn pool_runs_purge_and_sweep() {
     assert!(blob_row.is_none());
     assert!(!document_object.exists());
     assert!(!orphan_object.exists());
+}
+
+/// An account and its one user, a sender.
+async fn account(app: &App) -> (Account, User) {
+    let now = whole_millis(OffsetDateTime::now_utc());
+    let account = Account {
+        id: AccountId::new(),
+        name: "Account".to_owned(),
+        wrapped_key: app.keys.new_account_key().1,
+        settings: serde_json::json!({}),
+        created_at: now,
+    };
+    let user = User {
+        id: UserId::new(),
+        email: format!("{}@example.test", UserId::new()),
+        name: "Sender".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: now,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.upsert_account(&account).await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    tx.upsert_membership(&Membership {
+        user_id: user.id,
+        account_id: account.id,
+        is_default: true,
+        role: Role::Sender,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (account, user)
+}
+
+/// A draft of `account` with one valid document, and its prepare job as a
+/// create enqueues it.
+async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, JobId) {
+    let now = whole_millis(OffsetDateTime::now_utc());
+    let viewer = Viewer {
+        user: user.id,
+        admin: false,
+    };
+    let content = common::pdf_noting("prepared by the job");
+    let meta = app
+        .blobs
+        .put(account, "application/pdf", &content)
+        .await
+        .unwrap();
+    let envelope = EnvelopeRow {
+        id: EnvelopeId::new(),
+        account_id: account.id,
+        sender_user_id: user.id,
+        status: EnvelopeStatus::Created,
+        version: 1,
+        folder: Folder::Draft,
+        deleted_at: None,
+        created_at: now,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+        voided_at: None,
+        last_status_at: now,
+        email_subject: String::new(),
+        email_blurb: String::new(),
+        current_routing_order: None,
+        voided_reason: None,
+        purge_state: "unpurged".to_owned(),
+        transform_pdf_fields: false,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.insert_envelope(account.id, &envelope).await.unwrap();
+    tx.insert_blob_meta(&meta).await.unwrap();
+    let document = DocumentRow {
+        envelope_id: envelope.id,
+        document_id: 1,
+        order: 1,
+        name: "doc1.pdf".to_owned(),
+        file_extension: "pdf".to_owned(),
+        blob_id: meta.id,
+        size: meta.size,
+        sha256: meta.sha256,
+        source: None,
+    };
+    assert!(
+        tx.insert_document(account.id, &viewer, envelope.id, &document)
+            .await
+            .unwrap()
+    );
+    let job_id = tx
+        .enqueue_job(NewJob {
+            kind: PREPARE_KIND.to_owned(),
+            payload: serde_json::json!({
+                "accountId": account.id.to_string(),
+                "envelopeId": envelope.id.to_string(),
+                "senderUserId": user.id.to_string(),
+                "version": 1,
+            }),
+            lane: Some(format!("prepare:{}", account.id)),
+            ..NewJob::default()
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (envelope.id, job_id)
+}
+
+/// Waits until the job is done or was tried, up to five minutes: only there
+/// to end a test that hangs.
+async fn tried(app: &App, job: JobId) -> Job {
+    for _ in 0..3000 {
+        let job = app.store.get_job(job).await.unwrap().unwrap();
+        if job.status == JobStatus::Done || job.last_error.is_some() {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the job was not tried");
+}
+
+/// Waits until a child has made the file `path`, up to five minutes: only
+/// there to end a test that hangs.
+#[cfg(target_os = "linux")]
+async fn appears(path: &std::path::Path) {
+    for _ in 0..3000 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no child was started");
+}
+
+/// An app whose render worker is a script that runs `line` first and then,
+/// if it gets there, is the real one.
+#[cfg(target_os = "linux")]
+async fn app_with_worker(
+    config: signxline::config::Config,
+    dir: &std::path::Path,
+    line: &str,
+) -> Arc<App> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("worker.sh");
+    let text = format!("#!/bin/sh\n{line}\nexec '{}' \"$@\"\n", common::EXE);
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut app = signxline::bootstrap(config, signxline::Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    app.render_exe = Some(path);
+    Arc::new(app)
+}
+
+/// Runs the worker role until the token is cancelled.
+fn serve_jobs(
+    app: &Arc<App>,
+    token: &CancellationToken,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(signxline::server::serve(
+        app.clone(),
+        signxline::ServeRole::Worker,
+        handlers(&app.config.api),
+        token.clone(),
+    ))
+}
+
+/// `serve` with the worker role runs the prepare job on the API's state
+/// (Plan 1.4b Task 10): a queued draft is prepared by the real render pool,
+/// which starts the `signxline` binary, under the build `test-build-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_runs_prepare_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let owner = account(&app).await;
+    let (id, job_id) = draft(&owner, &app).await;
+    let (account, user) = owner;
+    let viewer = Viewer {
+        user: user.id,
+        admin: false,
+    };
+    let token = CancellationToken::new();
+    let run = serve_jobs(&app, &token);
+    let job = tried(&app, job_id).await;
+    token.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
+
+    let mut tx = app.store.begin().await.unwrap();
+    let preps = tx.document_preps(account.id, &viewer, id).await.unwrap();
+    let pages = tx.pages(account.id, &viewer, id, 1).await.unwrap();
+    let row = tx
+        .get_envelope(account.id, id, &viewer)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(preps[0].prepared_build.as_deref(), Some(common::TEST_BUILD));
+    assert_eq!(preps[0].page_count, Some(1));
+    let sizes: Vec<(u32, f64, f64)> = pages.iter().map(|p| (p.page, p.width, p.height)).collect();
+    assert_eq!(sizes, vec![(1, 612.0, 792.0)]);
+    assert_eq!(row.version, 2);
+    assert_eq!(row.status, EnvelopeStatus::Created);
+}
+
+/// A document that keeps its worker waiting to the wall limit fails with a
+/// stored error, also when that limit is above `api.send_budget_secs`: the
+/// job is not tried again and again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preparation_past_the_wall_limit_is_stored() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut config = common::config(dir.path());
+    config.api.send_budget_secs = 1;
+    config.render.prepare_wall_secs = 2;
+    let app = app_with_worker(config, dir.path(), "exec /bin/sleep 600").await;
+    let owner = account(&app).await;
+    let (id, job_id) = draft(&owner, &app).await;
+    let token = CancellationToken::new();
+    let run = serve_jobs(&app, &token);
+    // On a slow machine a start may take most of the two seconds; that is
+    // the server's fault, and the job is then tried again.
+    let mut job = tried(&app, job_id).await;
+    let started = std::time::Instant::now();
+    while job.status != JobStatus::Done && started.elapsed() < Duration::from_secs(300) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        job = app.store.get_job(job_id).await.unwrap().unwrap();
+    }
+    token.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
+    let viewer = Viewer {
+        user: owner.1.id,
+        admin: false,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    let prep = tx.envelope_prep(owner.0.id, &viewer, id).await.unwrap();
+    tx.rollback().await.unwrap();
+    let error = prep.unwrap().preparation_error;
+    assert_eq!(error, Some(("PDF_VALIDATION_FAILED".to_owned(), 1)));
+}
+
+/// `serve` claims no more prepare jobs than there are job slots, so none
+/// uses up its time or an attempt while it waits for one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_jobs_are_claimed_only_with_a_free_slot() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut config = common::config(dir.path());
+    config.render.job_workers = 1;
+    config.render.prepare_wall_secs = 600;
+    // A child says that it started, then waits until `open` is there.
+    let (first, open) = (dir.path().join("first"), dir.path().join("open"));
+    let line = format!(
+        ": > '{}'\nwhile ! [ -e '{}' ]; do /bin/sleep 0.1; done",
+        first.display(),
+        open.display()
+    );
+    let app = app_with_worker(config, dir.path(), &line).await;
+    // An account each, so that no lane keeps them apart.
+    let mut jobs = Vec::new();
+    for _ in 0..4 {
+        jobs.push(draft(&account(&app).await, &app).await.1);
+    }
+    let token = CancellationToken::new();
+    let run = serve_jobs(&app, &token);
+    appears(&first).await;
+    // A worker pool claims for all its free workers at once, so a second
+    // worker would have claimed a job before the first child started.
+    let mut attempts = Vec::new();
+    for id in &jobs {
+        attempts.push(app.store.get_job(*id).await.unwrap().unwrap().attempts);
+    }
+    attempts.sort_unstable();
+    assert_eq!(attempts, [0, 0, 0, 1]);
+    std::fs::write(&open, "").unwrap();
+    for id in jobs {
+        let job = tried(&app, id).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
+        assert_eq!(job.attempts, 1);
+    }
+    token.cancel();
+    run.await.unwrap().unwrap();
+}
+
+/// Slow preparations hold up neither the other jobs nor, where there are
+/// two job slots, another account's drafts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_preparations_hold_up_no_one_else() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut config = common::config(dir.path());
+    config.render.job_workers = 2;
+    config.render.prepare_wall_secs = 600;
+    // A child stays until `open` is there, and says that it started.
+    let (first, open) = (dir.path().join("first"), dir.path().join("open"));
+    let line = format!(
+        "[ -e '{}' ] || {{ : > '{}'; exec /bin/sleep 600; }}",
+        open.display(),
+        first.display()
+    );
+    let app = app_with_worker(config, dir.path(), &line).await;
+    let slow = account(&app).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(draft(&slow, &app).await.1);
+    }
+    let token = CancellationToken::new();
+    let run = serve_jobs(&app, &token);
+    appears(&first).await;
+    std::fs::write(&open, "").unwrap();
+    let (_, other) = draft(&account(&app).await, &app).await;
+    let mut tx = app.store.begin().await.unwrap();
+    let cleanup = NewJob {
+        kind: CLEANUP_KIND.to_owned(),
+        ..NewJob::default()
+    };
+    let cleanup = tx.enqueue_job(cleanup).await.unwrap();
+    tx.commit().await.unwrap();
+    for id in [other, cleanup] {
+        let job = tried(&app, id).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
+    }
+    // They did not wait for the slow ones to be given up: one of those runs
+    // still, and the others have not been tried.
+    let mut attempts = Vec::new();
+    for id in held {
+        let job = app.store.get_job(id).await.unwrap().unwrap();
+        assert_eq!(job.last_error, None);
+        attempts.push(job.attempts);
+    }
+    attempts.sort_unstable();
+    assert_eq!(attempts, [0, 0, 0, 1]);
+    // Not a shutdown: that would wait for the slow jobs.
+    run.abort();
 }

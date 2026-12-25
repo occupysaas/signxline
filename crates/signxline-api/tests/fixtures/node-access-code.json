@@ -1,0 +1,40 @@
+{
+  "emailSubject": "Please sign",
+  "emailBlurb": "A few words for the message",
+  "Status": "Sent",
+  "documents": [
+    {
+      "DocumentBase64": "JVBERi0xLjcKJSVFT0YK",
+      "DocumentId": "1",
+      "FileExtension": "pdf",
+      "Name": "Agreement"
+    }
+  ],
+  "recipients": {
+    "Signers": [
+      {
+        "Name": "Ada Signer",
+        "Email": "ada@example.test",
+        "RoutingOrder": "1",
+        "Status": "Created",
+        "DeliveryMethod": "Email",
+        "RecipientId": "1",
+        "Tabs": {
+          "signHereTabs": [
+            {
+              "Name": "SignHere",
+              "XPosition": "75",
+              "YPosition": "572",
+              "TabLabel": "SignHere",
+              "PageNumber": "1",
+              "DocumentId": "1"
+            }
+          ]
+        },
+        "AccessCode": "4711-made-up",
+        "smsAuthentication": null,
+        "requireIdLookup": "false"
+      }
+    ]
+  }
+}

@@ -13,7 +13,7 @@ use signxline::server::{metrics_router, router};
 use signxline::{Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, UserId};
 use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
-use signxline_store::{Account, Membership, Role, User, UserStatus};
+use signxline_store::{Account, KeyPurpose, Membership, Role, User, UserStatus};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
@@ -39,14 +39,16 @@ async fn get(
 #[tokio::test]
 async fn healthz_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let (status, body, _) = get(router(common::app(dir.path()).await), "/healthz", None).await;
+    let http = router(common::app(dir.path()).await, &common::render_setup());
+    let (status, body, _) = get(http, "/healthz", None).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
 }
 
 #[tokio::test]
 async fn readyz_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let (status, body, _) = get(router(common::app(dir.path()).await), "/readyz", None).await;
+    let http = router(common::app(dir.path()).await, &common::render_setup());
+    let (status, body, _) = get(http, "/readyz", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
@@ -62,7 +64,7 @@ async fn readyz_reports_blob_failure() {
     let blobs = dir.path().join("blobs");
     std::fs::remove_dir_all(&blobs).unwrap();
     std::fs::write(&blobs, b"not a directory").unwrap();
-    let (status, body, _) = get(router(app), "/readyz", None).await;
+    let (status, body, _) = get(router(app, &common::render_setup()), "/readyz", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
@@ -76,7 +78,7 @@ async fn readyz_reports_blob_failure() {
 #[tokio::test]
 async fn oauth_routes_merged_behind_host_check() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(common::app(dir.path()).await);
+    let app = router(common::app(dir.path()).await, &common::render_setup());
     let send = |path: &str, host: &str| {
         let req = Request::get(path)
             .header("host", host)
@@ -171,7 +173,7 @@ async fn serve_merges_restapi() {
     };
     let token = token::issue(&signer, &claims).unwrap().expose().to_owned();
 
-    let http = router(app);
+    let http = router(app, &common::render_setup());
     let path = format!("/restapi/v2.1/accounts/{account}");
     let send = |host: &str, token: Option<&str>| {
         let mut req = Request::get(path.as_str()).header("host", host);
@@ -206,7 +208,7 @@ async fn serve_merges_restapi() {
 async fn request_id_echoed() {
     let dir = tempfile::tempdir().unwrap();
     let (_, _, id) = get(
-        router(common::app(dir.path()).await),
+        router(common::app(dir.path()).await, &common::render_setup()),
         "/healthz",
         Some("abc-123"),
     )
@@ -217,7 +219,7 @@ async fn request_id_echoed() {
 #[tokio::test]
 async fn request_id_generated_when_absent_or_invalid() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(common::app(dir.path()).await);
+    let app = router(common::app(dir.path()).await, &common::render_setup());
     let long = "x".repeat(200);
     for given in [None, Some(long.as_str()), Some("has space")] {
         let (_, _, id) = get(app.clone(), "/healthz", given).await;
@@ -229,14 +231,15 @@ async fn request_id_generated_when_absent_or_invalid() {
 #[tokio::test]
 async fn metrics_not_on_main_listener() {
     let dir = tempfile::tempdir().unwrap();
-    let (status, _, _) = get(router(common::app(dir.path()).await), "/metrics", None).await;
+    let http = router(common::app(dir.path()).await, &common::render_setup());
+    let (status, _, _) = get(http, "/metrics", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn metrics_counts_requests() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(common::app(dir.path()).await);
+    let app = router(common::app(dir.path()).await, &common::render_setup());
     get(app.clone(), "/healthz", None).await;
     get(app, "/no-such-route", None).await;
     let (status, text, _) = get(metrics_router(), "/metrics", None).await;
@@ -332,7 +335,9 @@ async fn worker_refuses(key: &str, change: impl FnOnce(&mut signxline::config::C
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::config(dir.path());
     change(&mut config);
-    let app = std::sync::Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = std::sync::Arc::new(app);
     // Already cancelled: without the check the worker stops at once with
     // `Ok`, and the test fails rather than hangs.
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -346,4 +351,48 @@ async fn worker_refuses(key: &str, change: impl FnOnce(&mut signxline::config::C
     .await
     .unwrap_err();
     assert!(err.to_string().contains(key), "{err}");
+}
+
+/// A build ID that cannot be read refuses the start before anything is
+/// made or bound (Plan 1.4b Task 9a): no token signing key, no `serving`
+/// line (`run` writes it right after the binds), and the listen port can be
+/// bound again at once; with the worker role too. The message names the
+/// build ID and no path.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn unreadable_build_id_refuses_before_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap();
+    drop(free);
+    config.server.listen = listen;
+    let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+    app.render_exe = Some(std::path::PathBuf::from(common::EXE));
+    app.build = None;
+    app.build_from = Some(dir.path().join("no-such-signxline"));
+    let app = Arc::new(app);
+    for role in [signxline::ServeRole::All, signxline::ServeRole::Worker] {
+        // Already cancelled: a start that is not refused ends at once with
+        // `Ok`, and the test fails rather than hangs.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let err = signxline::server::serve(
+            app.clone(),
+            role,
+            std::collections::HashMap::new(),
+            shutdown,
+        )
+        .await
+        .expect_err("a build ID that cannot be read refuses the start");
+        assert!(err.to_string().contains("build ID"), "{role:?}: {err}");
+        let text = format!("{err:#}");
+        assert!(!text.contains("no-such-signxline"), "{role:?}: {text}");
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let found = tx.signing_keys(KeyPurpose::Token).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    assert!(!logs_contain("serving"));
+    std::net::TcpListener::bind(listen).expect("the listen port is still free");
 }

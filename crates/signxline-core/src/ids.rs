@@ -87,3 +87,11 @@ guid_id!(
     /// An account's seal key.
     SealKeyId
 );
+guid_id!(
+    /// A tab (Plan 1.4b spec §5.2).
+    TabId
+);
+guid_id!(
+    /// A page of a document (Plan 1.4b spec §8.2).
+    PageId
+);

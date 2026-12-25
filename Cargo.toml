@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-fonts", "crates/signxline-seal", "crates/signxline-api", "apps/signxline"]
-exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline", "crates/signxline-fonts", "crates/signxline-seal"]
+exclude = ["spikes", "crates/signxline-api/fuzz", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -14,6 +14,7 @@ publish = false
 # needs; only features every user wants are set here.
 [workspace.dependencies]
 signxline-core = { path = "crates/signxline-core" }
+signxline-pdf = { path = "crates/signxline-pdf" }
 signxline-store = { path = "crates/signxline-store" }
 signxline-oauth = { path = "crates/signxline-oauth" }
 signxline-apitool = { path = "crates/signxline-apitool" }
@@ -21,7 +22,9 @@ signxline-connect = { path = "crates/signxline-connect" }
 signxline-convert = { path = "crates/signxline-convert" }
 signxline-fonts = { path = "crates/signxline-fonts" }
 signxline-seal = { path = "crates/signxline-seal" }
+signxline-mail = { path = "crates/signxline-mail" }
 signxline-api = { path = "crates/signxline-api" }
+signxline-signing = { path = "crates/signxline-signing" }
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
@@ -38,15 +41,23 @@ object_store = { version = "0.14", features = ["aws"] }
 # As object_store builds it: rustls with aws-lc-rs and the system's roots. No
 # `system-proxy`.
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+# SMTP and MIME. Not `tracing`: it logs whole mails, with their links.
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
+# As lettre and url have it.
+idna = "1"
 aes-gcm = "0.11"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 argon2 = "0.6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a float parses back to the same bits it was written
+# from. Without it a render worker's reply (JSON over a pipe) can move an
+# anchor box by one bit (Plan 1.4b Task 9a, `render_parity`).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 serde_norway = "0.9"
+memchr = "2"
 figment = { version = "0.10", features = ["yaml", "env"] }
 clap = { version = "4.6", features = ["derive"] }
 tracing = "0.1"
@@ -65,6 +76,11 @@ icu_properties = "2"
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
 anyhow = "1"
+# The render worker (apps/signxline): resource limits, prctl and signals
+# without `unsafe`, and the page images it encodes.
+rustix = { version = "1.1", features = ["process", "thread"] }
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+png = "0.18"
 
 # PDF engine (signxline-pdf). hayro reads, lopdf writes, and krilla draws values. png
 # reads the images among them, and quick-xml the metadata.
@@ -76,7 +92,6 @@ hayro-ccitt = "0.5"
 flate2 = "1.1"
 weezl = "0.2"
 lopdf = { version = "0.47", default-features = false }
-png = "0.18"
 quick-xml = { version = "0.41", default-features = false }
 
 # Text of our own in PDFs (signxline-fonts). harfrust shapes it and krilla draws
@@ -106,3 +121,9 @@ zeroize = "1"
 tempfile = "3"
 assert_cmd = "2"
 tracing-test = "0.2"
+
+# The build ID hashes the whole executable once at start (Plan 1.4b Task
+# 9a): unoptimised, SHA-256 of a debug binary took 45 s on the build
+# machine.
+[profile.dev.package.sha2]
+opt-level = 3

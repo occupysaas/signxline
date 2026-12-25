@@ -1,0 +1,106 @@
+// Calls one of DocuSign's Node examples, as its own page would:
+//
+//   driver <scenario> <json>
+//
+// The JSON has `account`, `basePath`, `token`, `signer`, `copy` and `returnUrl`,
+// and what the scenario needs of `envelopeId`, `folderName`, `accessCode`,
+// `documentId` and `documents`, the list that the page before has kept.
+// The last line it prints is `{"envelopeId", "url", "data"}`, without what the
+// example didn't give, or `{"error"}`. The examples print lines of their own
+// before it.
+
+'use strict';
+
+const { once } = require('events');
+const path = require('path');
+
+const example = (name) => require(`/source/lib/eSignature/examples/${name}`);
+const demo = (name) => path.join('/source/demo_documents', name);
+const DOCX = demo('World_Wide_Corp_Battle_Plan_Trafalgar.docx');
+const PDF = demo('World_Wide_Corp_lorem.pdf');
+
+const made = ({ envelopeId, redirectUrl }) => ({ envelopeId, url: redirectUrl });
+const read = async (data) => ({ data: await data });
+
+// What the pages take from the person's session, then from the form.
+function argsOf({ token, basePath, account, envelopeId, signer, copy, returnUrl }) {
+  return {
+    session: { accessToken: token, basePath, accountId: account, envelopeId },
+    signer: { signerEmail: signer.email, signerName: signer.name },
+    copy: { ccEmail: copy.email, ccName: copy.name },
+    embedded: { signerClientId: 1000, dsReturnUrl: returnUrl },
+    pingUrl: new URL('/', returnUrl).href,
+  };
+}
+
+const SCENARIOS = {
+  1: async ({ session, signer, embedded, pingUrl }) =>
+    made(await require('/source/embeddedSigning').sendEnvelopeForEmbeddedSigning({
+      ...session, envelopeArgs: { ...signer, ...embedded, dsPingUrl: pingUrl, docFile: PDF },
+    })),
+  2: async ({ session, signer, copy }) =>
+    made(await example('signingViaEmail').sendEnvelope({
+      ...session, envelopeArgs: { ...signer, ...copy, status: 'sent', doc2File: DOCX, doc3File: PDF },
+    })),
+  3: async ({ session, signer, copy }) =>
+    made(await example('sendBinaryDocs').sendBinaryDocs({
+      ...session, envelopeArgs: { ...signer, ...copy }, doc2File: DOCX, doc3File: PDF,
+    })),
+  4: ({ session }) => read(example('listEnvelopes').listEnvelope(session)),
+  5: ({ session }) => read(example('envelopeInfo').getEnvelope(session)),
+  6: ({ session }) => read(example('envelopeRecipients').listRecipients(session)),
+  7: ({ session }) => read(example('envelopeDocs').getDocuments(session)),
+  8: async ({ session }, { documentId, documents }) => {
+    const { mimetype, docName, fileBytes } = await example('envelopeGetDoc').getDocument({
+      ...session, documentId, envelopeDocuments: { envelopeId: session.envelopeId, documents },
+    });
+    // A stream, which the page passes on.
+    const parts = [];
+    fileBytes.on('data', (part) => parts.push(part));
+    await once(fileBytes, 'end');
+    return { data: { mimetype, docName, base64: Buffer.concat(parts).toString('base64') } };
+  },
+  9: ({ session }) => read(example('envelopeTabData').getEnvelopeFormData(session)),
+  10: async ({ session, signer, embedded }) =>
+    made(await example('setTabValues').setTabValues({
+      ...session, envelopeArgs: { ...signer, ...embedded, docFile: demo('World_Wide_Corp_salary.docx') },
+    })),
+  11: async ({ session, signer }, { accessCode }) =>
+    made(await example('accessCodeAuthentication').accessCodeAuthentication({
+      ...session, envelopeArgs: { ...signer, accessCode },
+    })),
+  12: ({ session }) => read(example('envelopeCustomFieldData').listCustomFields(session)),
+  // The example has two pages: one deletes, and one restores to a folder that
+  // the person names.
+  13: async ({ session }, { folderName }) => {
+    const { deleteEnvelope, getFolders, moveEnvelopeToFolder } = example('deleteRestoreEnvelope');
+    if (!folderName) {
+      return read(deleteEnvelope({ ...session, deleteFolderId: 'recyclebin' }));
+    }
+    const { folders } = await getFolders(session);
+    const folderId = require('/source/lib/eSignature/getData').getFolderIdByName(folders, folderName);
+    if (!folderId) {
+      throw new Error(`the example finds no folder ${folderName}`);
+    }
+    return read(moveEnvelopeToFolder({ ...session, fromFolderId: 'recyclebin', folderId }));
+  },
+};
+
+async function main([scenario, text]) {
+  if (!Object.hasOwn(SCENARIOS, scenario)) {
+    throw new Error(`no driver for scenario ${scenario}`);
+  }
+  const input = JSON.parse(text);
+  const answer = await SCENARIOS[scenario](argsOf(input), input);
+  return { envelopeId: input.envelopeId, ...answer };
+}
+
+main(process.argv.slice(2)).then(
+  (answer) => console.log(JSON.stringify(answer)),
+  (error) => {
+    const { status, data, body } = error.response ?? {};
+    const said = status ? `: ${status} ${JSON.stringify(data ?? body)}` : '';
+    console.log(JSON.stringify({ error: `${error.message}${said}` }));
+    process.exitCode = 1;
+  },
+);

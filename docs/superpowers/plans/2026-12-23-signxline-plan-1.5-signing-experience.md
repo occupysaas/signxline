@@ -45,7 +45,8 @@ rounds are worked in. The second round's fixes were not reviewed again.
 - Limits, exact: link 120 days; view 5 minutes, once; session 20 minutes idle,
   12 hours at most; 5 wrong codes lock for 15 minutes; 10 codes a minute per
   address; `returnUrl` 470 characters; signature PNG 1 MiB and 1600×600;
-  JS and CSS under 150 KB (150 000 bytes) gzipped in total; interactive in 5 s.
+  JS and CSS under 150 KB (150 000 bytes) gzipped in total. Usable in
+  5 s is a target on hardware like production's, not a check (spec §1.1).
 - One migration, `NNNN_signing.sql`, the same number in both folders, taken at
   merge time. Every storage behaviour is a `storetest` case on both databases.
 - Decision IDs D-0150 to D-0156 (spec §10); D-0157 to D-0159 stay free.
@@ -88,29 +89,33 @@ rounds are worked in. The second round's fixes were not reviewed again.
 
 **Files:** Modify: this plan and the spec.
 
-- [ ] **Step 1:** From the merged code, fill in this table and correct the
+- [x] **Step 1:** From the merged code, fill in this table and correct the
   tasks named. This is reading, not design.
 
-| Needed | Used in |
-|---|---|
-| the tab row type, its `Tx` read and write, the 18 type names | 2, 7 |
-| the function that checks a `numericalTabs` value under `localePolicy` | 2 |
-| the function that gives a page's image at 480, 960 or 1600 px, and its text | 6 |
-| the request type of the render worker's child process | 7 |
-| the size of each page | 6 |
-| what 1.4b lets a sender change in tabs after a recipient has opened | 7 |
+| Needed | On `main` | Used in |
+|---|---|---|
+| the tab row type, its `Tx` read and write, the 18 type names | `signxline_store::TabRow`, by `Tx::tabs(.., &TabFilter)`; a radio group is a row without a position, each radio a row of kind `TabKind::Radio` with `parent_tab_id`. A signer's values are written by `SigningTx::fill_tabs`. The names are `tabs::TabType`, which `fields::FieldKind` now is | 2, 7 |
+| the function that checks a `numericalTabs` value under `localePolicy` | `tabs::numerical::parse_amount` and the bounds of `Numerical`. An amount is typed the same way under every locale; the policy only says how `display` shows it. `fields::check` uses it | 2 |
+| the function that gives a page's image at 480, 960 or 1600 px, and its text | the image: `signxline_api::pages::page_image_of`. **The text: missing**, see Step 3 | 6 |
+| the request type of the render worker's child process | `render::{RenderRequest, Call}`, run by `state.renderer`. **A call that rewrites a PNG: missing**, see Step 3 | 7 |
+| the size of each page | `signxline_api::pages::page_list_of`, in points as displayed | 6 |
+| what 1.4b lets a sender change in tabs after a recipient has opened | nothing of that recipient: only tabs of recipients still `created` | 7 |
 
-- [ ] **Step 2:** If #9 (Plan 1.7) has merged: note where `write.rs` queues
-  Connect events, so Task 3 keeps it, and that Task 5 must apply
-  `Action::AuthenticationFailed` on a wrong code. List its tests that expect
-  `envelope-delivered` at the first opening or `envelope-completed` at the last
-  signature (`signxline-core/tests/connect.rs`,
-  `signxline-connect/tests/deliver.rs`); Task 1 changes them.
-- [ ] **Step 3:** If something in the table is missing on `main`, stop and ask
-  the maintainer whether 1.5 or 1.4b adds it.
+- [x] **Step 2:** Plan 1.7 has merged. `write.rs::attempt` queues Connect
+  events (`connect::enqueue`) last, after the signing rows, the audit events
+  and the mails, in the same transaction; so an event holds the signer's final
+  values. `Action::AuthenticationFailed` is applied in `entry.rs`.
+- [ ] **Step 3:** Missing on `main`, for the maintainer to say who adds them:
+  - a worker call that gives the text of a page (Task 6, spec §7.5).
+    `signxline-pdf` reads text for anchors, but no `Call` answers it
+  - a worker call that decodes and rewrites a PNG (Task 7, spec §6.5)
+
+  To settle by whoever does Task 6, with a decision ID: a tab's `required` and
+  `locked` are `NULL` when the sender sent neither. The default of each type has
+  to come from the published specification.
 - [ ] **Step 4:** Have a strong model review the changed plan once more, as
   `CONTRIBUTING.md` asks, and work its findings in.
-- [ ] **Step 5:** Commit: `docs(plan): Plan 1.5 after 1.4b`.
+- [x] **Step 5:** Commit: `docs(plan): Plan 1.5 after 1.4b`.
 
 ### Task 1: Core: states and the recipient as actor
 
@@ -170,12 +175,10 @@ rounds are worked in. The second round's fixes were not reviewed again.
 **Interfaces — Produces:**
 
 ```rust
-pub enum FieldKind { SignHere, InitialHere, DateSigned, FullName, FirstName, LastName,
-    EmailAddress, Email, Company, Title, Text, Number, Numerical, Date, Checkbox,
-    RadioGroup, List, Note }
+pub use crate::tabs::TabType as FieldKind;
 pub struct Field { pub id: Uuid, pub kind: FieldKind, pub required: bool, pub locked: bool,
     pub max_length: Option<u32>, pub options: Vec<String>, pub initial: Option<Value>,
-    pub locale: Option<LocalePolicy> }  // LocalePolicy: 1.4b's type
+    pub numerical: Option<Numerical> }  // 1.4b's type: bounds and formats
 /// JSON: a string, a boolean, or {"adopted": "<id>"}.
 pub enum Value { Text(String), Checked(bool), Adopted(Uuid) }
 /// Where a field stands; a radio group has one place per option.
@@ -185,7 +188,8 @@ pub struct PlacedField { pub field: Field, pub places: Vec<Place> }
 /// What the signer sees: a locked field's or the server's own value, else the
 /// saved one (also a saved "cleared"), else `initial`.
 pub fn effective(field: &Field, saved: Option<&Option<Value>>) -> Option<Value>;
-pub enum ValueError { Locked, WrongType, TooLong, NotANumber, NotADate, NotAnEmail, NotAnOption }
+pub enum ValueError { Locked, WrongType, TooLong, NotANumber, NotADate, NotAnEmail, NotAnOption,
+    OutOfBounds }
 pub fn check(field: &Field, value: &Value) -> Result<(), ValueError>;
 /// IDs of the required fields without a value, in the order given.
 pub fn missing(fields: &[Field], values: &BTreeMap<Uuid, Value>) -> Vec<Uuid>;
@@ -228,7 +232,8 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
       another GUID or another address: an invitation
     - a create that sends (`before` is `None`)
 - [ ] **Step 2:** `cargo test -p signxline-core --test fields --test mail` — FAIL.
-- [ ] **Step 3: Implement.** `Numerical` calls the rule of 1.4b (Task 0).
+- [ ] **Step 3: Implement.** `Numerical` takes 1.4b's amounts within the tab's
+  bounds (Task 0).
   Dates are `MM/dd/yyyy`; e-mail uses the rule of `recipients::email_is_valid`,
   moved to core and called from there by the API.
 - [ ] **Step 4:** the same command, then `make lint && make test` — PASS.
@@ -334,6 +339,10 @@ pub struct SigningChange { pub recipient: RecipientRow, pub values: Option<BTree
   never leaves the server: `content.rs` alone turns it into an answer.
 - **Lock order everywhere:** envelope, recipient, session, then the rest. SQLite
   has one writer, so there the order doesn't matter.
+- **After Plan 1.4b:** a saved value refers to its tab by foreign key and goes
+  with it. `fill_tabs(&SessionGrant, idle, now, &[TabRow])` writes a signer's
+  final values into their tabs and keeps the sender's in `tab.original_value`.
+  `Writer` is also the system's (`Writer::system`).
 - `Fresh` gains `tabs`, `signing_values` and `adopted`, read when `signer` is
   set, so that `f` decides on rows of the same transaction, on each retry anew.
 - `Change` gains `signing: Option<SigningChange>` and `resend: bool`. `attempt`
@@ -524,7 +533,10 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
 - Modify: `src/{routes,state}.rs`; `crates/signxline-api/src/disclosure.rs`
 
 **Interfaces — Consumes:** `Signer`; `disclosure::in_language`, made `pub`; page
-image, text and size (Task 0). **Produces**, after `/{id}`:
+image and size: `pages::{page_image_of, page_list_of}`, which check no right of
+their own, so pass only the account, envelope and documents of the session. They
+fail with `pages::Failed`: `Busy` is a `503` (`pages::busy`). Page text (Task 0,
+Step 3). **Produces**, after `/{id}`:
 
 | Route | Answer |
 |---|---|
@@ -535,8 +547,10 @@ image, text and size (Task 0). **Produces**, after `/{id}`:
 | `GET /documents/{doc}/pages/{n}/image?width=480\|960\|1600` | the image, `no-store` |
 | `GET /documents/{doc}/pages/{n}/text` | `{"text"}`, empty for a scan |
 
-A field is `{"id","kind","places":[{"document","page","x","y","width","height","option"?}],"label","required","locked","options"?,"maxLength"?,"locale"?}`,
-sorted by its first place: document, page, y, then x. Only a radio group has
+A field is `{"id","kind","places":[{"document","page","x","y","width","height","option"?}],"label","required","locked","options"?,"maxLength"?,"numerical"?}`,
+sorted by its first place: document, page, y, then x. A list's options are
+`{"text","value"}` (`TabProps::list_items`); `Field::options` holds the values
+alone, which are what `check` and the hashes use. Only a radio group has
 more than one place, one per option. The state of `overview` also lists the
 pages without text (spec §7.5). For locked fields, names, the recipient's email
 address and the signing date, the server uses its own value and refuses another
@@ -574,12 +588,25 @@ with `invalid_value`.
 
 ### Task 7: Values, adoption, finish and decline
 
+**Rulings**
+
+- A JSON `null` clears a value. Represent a clear explicitly in the final map and in `signed_tabs.rs`. An empty string can select a real option.
+- Void after finish succeeds only while another signer remains open. After the last signer the usual completed-envelope error applies.
+- Return `done` for an already completed recipient before writing. Keep the session until it expires naturally so repeated finishes can read that answer.
+- Add a worker operation to rewrite PNGs and test malformed replies.
+
+
 **Files:**
 - Create: `crates/signxline-signing/src/{values,finish}.rs`; Test: `tests/finish.rs`
 - Modify: `src/routes.rs`; the render worker's requests (Task 0)
 
 **Interfaces — Consumes:** `fields::{check, missing, content_revision, signed_hash}`,
-`SigningChange`, `write_envelope`. **Produces**, after `/{id}`:
+`SigningChange`, `write_envelope`. `SigningChange::values` go into the tabs
+unchecked, so check them first. A tab that isn't named keeps the sender's
+value: name a cleared field with an empty text. The server's own values (date,
+names, address) are in the map too. A radio group is named by the group's ID.
+Tabs answer `status` `active` always (`tabs.rs`, `ACTIVE`): settle here what a
+signed one answers. **Produces**, after `/{id}`:
 
 | Route | Body → answer |
 |---|---|
@@ -687,6 +714,8 @@ JSON. Steps 4 to 7 need the crate of Task 5.
   390×844 viewport, 4× CPU slowdown and Fast 3G (1.6 Mbit/s, 150 ms) three
   times. It exits 1 if the median of the `interactive` audit is over 5000 ms **or
   the audit is missing**. It takes a URL, so that Task 14 can give it a real one.
+  Changed on 2026-12-24: it measures when the page is usable and judges nothing
+  (spec §1.1), as `make signing-ui-speed`; `make signing-ui-e2e` checks the size.
 - [ ] **Step 3:** Run both. **If the shell is over 60 000 bytes or 3500 ms**,
   too little is left for the rest: build the same page with Preact, compare,
   and tell the maintainer before going on. Write the numbers into the spec, §2.
@@ -847,16 +876,21 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
     page; the script fonts load; an adopted signature shows in its field as an
     image with a width above 0, also after a reload
   - no request leaves the signing origin but the last one, to `returnUrl`
-  - `lighthouse.mjs` against a real session on the field screen, with a document
-    of 10 pages and 50 fields; and a tap on a field works within 5 s
+  - a tap on a field works as soon as the app has set the mark `usable`
+    (`performance.mark`): the fields of the first page are there and its image has
+    loaded, after the next paint. No time is checked
+- [ ] **Step 2a, optional, by hand:** `lighthouse.mjs` against a real session on the
+  field screen, with a document of 10 pages and 50 fields. It prints times and fails
+  no build; the pull request names them and the hardware.
 - [ ] **Step 3:** `logs_signing.rs`: the logs of a whole signing, by link and by
   view, and of refused and failing requests to the same addresses, hold no token,
   code, value, decline reason or image bytes.
-- [ ] **Step 4:** The workflow runs lint, unit, licence, budget, Lighthouse and
-  browser jobs on changes to `apps/signing-ui`, `apps/signxline`, `crates/**`,
+- [ ] **Step 4:** The workflow runs lint, unit, licence, size and browser jobs,
+  never `make signing-ui-speed`, on changes to `apps/signing-ui`, `apps/signxline`,
+  `crates/**`,
   `Cargo.lock`, `Makefile`, `rust-toolchain.toml` or the workflow. `permissions: contents: read`, no secrets,
   `persist-credentials: false`, browsers pinned by Playwright's version.
-- [ ] **Step 5:** `make signing-ui-e2e && make test` — PASS.
+- [ ] **Step 5:** `make signing-ui-e2e` — PASS; the full suites run on GitHub.
 - [ ] **Step 6:** Commit: `test(signing): browser flows, accessibility and budget in CI`.
 
 ### Task 15: Documents, and the signing by hand
@@ -878,7 +912,8 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
   request.
 - [ ] **Step 5:** All of: `make lint`, `make deny`, `make test-pg`,
   `make test-s3`, `make api-check`, `make signing-ui-lint`,
-  `make signing-ui-test`, `make signing-ui-deny`, `make signing-ui-e2e`,
+  `make signing-ui-test`, `make signing-ui-deny`, `make signing-ui-e2e` (the size and
+  the browser tests; not `make signing-ui-speed`, which is optional),
   `scripts/check-migrations.sh upstream/main HEAD`.
 - [ ] **Step 6:** Commit: `docs: signing experience`. Open the pull request with
   the results, the budget numbers and the new dependencies.

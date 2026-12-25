@@ -58,6 +58,60 @@ fn serve_refuses_missing_master_key() {
     );
 }
 
+/// What cannot be opened or made is named.
+#[test]
+fn start_up_names_the_unusable_path() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where a folder is needed: no user can make anything below it.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let run = |url: String, blobs: &Path| {
+        let cfg = dir.path().join("c.yaml");
+        let blobs = blobs.display();
+        let yaml = format!(
+            "store:\n  url: {url}\nblobs:\n  kind: disk\n  path: {blobs}\n\
+             crypto:\n  master_key: {KEY_A}\n"
+        );
+        std::fs::write(&cfg, yaml).unwrap();
+        let out = signxline(&cfg).arg("migrate").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let err = stderr(&out);
+        assert_eq!(err.lines().count(), 1, "{err}");
+        err
+    };
+    let db = blocked.join("x.db");
+    let err = run(
+        format!("sqlite://{}?mode=rwc", db.display()),
+        &dir.path().join("b"),
+    );
+    assert!(
+        err.contains(&format!("cannot open {}", db.display())),
+        "{err}"
+    );
+    let blobs = blocked.join("blobs");
+    let good = dir.path().join("x.db");
+    let err = run(format!("sqlite://{}?mode=rwc", good.display()), &blobs);
+    assert!(
+        err.contains(&format!("cannot create {}", blobs.display())),
+        "{err}"
+    );
+}
+
+#[test]
+fn healthcheck_without_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("c.yaml");
+    // Port 9 is `discard`; nothing listens there.
+    std::fs::write(&cfg, "server:\n  listen: 0.0.0.0:9\n").unwrap();
+    let out = signxline(&cfg).arg("healthcheck").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("no answer from http://127.0.0.1:9/readyz"),
+        "{err}"
+    );
+}
+
 #[test]
 fn serve_refuses_pending_migrations() {
     let dir = tempfile::tempdir().unwrap();
@@ -959,11 +1013,11 @@ async fn serve_refuses_config_before_first_key() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     config.server.listen = port.local_addr().unwrap();
     config.server.mode = signxline::config::Mode::Prod;
-    let app = std::sync::Arc::new(
-        signxline::bootstrap(config, signxline::Boot::Migrate)
-            .await
-            .unwrap(),
-    );
+    let mut app = signxline::bootstrap(config, signxline::Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = std::sync::Arc::new(app);
     for role in [signxline::ServeRole::All, signxline::ServeRole::Api] {
         let err = signxline::server::serve(
             app.clone(),
@@ -1007,6 +1061,53 @@ fn worker_refused_api_config_exits_2() {
         "{}",
         stderr(&out)
     );
+}
+
+/// The worker sends the mails, so it needs `signing` and `email` too.
+#[test]
+fn worker_refused_mail_config_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let plain = std::fs::read_to_string(&cfg).unwrap();
+    for (more, says) in [
+        ("", "email is not set"),
+        ("email: {driver: log}\n", "signing.url is not set"),
+    ] {
+        std::fs::write(&cfg, format!("{plain}{more}")).unwrap();
+        let out = signxline(&cfg)
+            .args(["serve", "--role", "worker"])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+}
+
+/// An out-of-range `render` value refuses `serve` with each of the three
+/// roles, exit 2, naming the setting, before anything starts: with roles
+/// `api` and `all` before the empty host lists are refused too. The
+/// time-out makes a role that starts fail the test, not hang it.
+#[test]
+fn render_checked_for_every_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str("render:\n  memory_mib: 255\n");
+    std::fs::write(&cfg, yaml).unwrap();
+    for role in ["api", "worker", "all"] {
+        let out = signxline(&cfg)
+            .args(["serve", "--role", role])
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{role}: {err}");
+        assert!(err.contains("render.memory_mib"), "{role}: {err}");
+        assert!(!err.contains("hosts.oauth"), "{role}: {err}");
+    }
 }
 
 /// A font file that can't be used stops `serve` in every role (exit 2), with

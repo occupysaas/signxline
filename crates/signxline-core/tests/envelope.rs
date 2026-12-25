@@ -351,8 +351,19 @@ fn last_signature_waits_for_finalize() {
     // Nobody can act on a draft or a final envelope.
     assert!(!EnvelopeState::draft(true, vec![cc(1, 1)]).all_acted());
     let reason = "r".to_owned();
-    assert!(!step(&s, Action::Void { reason }, 3).all_acted());
-    assert!(!step(&s, Action::Finalize, 3).all_acted());
+    assert_eq!(
+        err(&s, Action::Void { reason }),
+        TransitionError::CannotVoidInvalidState
+    );
+    // The recycle bin would void it too. Once it is final it may go there.
+    let bin = Action::Move(Folder::RecycleBin);
+    assert_eq!(
+        err(&s, bin.clone()),
+        TransitionError::CannotVoidInvalidState
+    );
+    let done = step(&s, Action::Finalize, 3);
+    assert!(!done.all_acted());
+    assert_eq!(step(&done, bin, 4).status, EnvelopeStatus::Completed);
 }
 
 /// Signer 1 of order 2 has signed; the envelope waits for `Finalize`.
@@ -498,6 +509,10 @@ fn void_only_sent_or_delivered() {
     assert!(apply(&single, &void(), t(2)).is_ok());
 
     let completed = step(&single, Action::Completed { recipient_id: 1 }, 2);
+    assert_eq!(
+        err(&completed, void()),
+        TransitionError::CannotVoidInvalidState
+    );
     let completed = step(&completed, Action::Finalize, 2);
     assert_eq!(completed.status, EnvelopeStatus::Completed);
     let declined = step(&single, Action::Declined { recipient_id: 1 }, 2);

@@ -15,7 +15,10 @@ use axum::{Json, Router};
 use common::{OAUTH_HOST, account_path, env, error_code};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use signxline_api::{ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ROUTES, de_str_or_num};
+use signxline_api::{
+    ALL_CODES, ApiConfig, ApiError, ApiJson, Caller, ContractType, ROUTES, RequestBody,
+    de_str_or_num,
+};
 use signxline_oauth::AuthError;
 use signxline_store::Role;
 use tower::ServiceExt;
@@ -28,6 +31,7 @@ fn fill(path: &str) -> String {
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
+        .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
         .replace("{keyId}", "1")
 }
@@ -59,10 +63,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 37);
+    assert_eq!(ROUTES.len(), 46);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 37);
+    assert_eq!(ops.len(), 46);
 }
 
 #[tokio::test]
@@ -331,6 +335,9 @@ fn listed(e: &ApiError) {
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
+        | ApiError::NoSuchPerson
+        | ApiError::RecipientNotInSequence
+        | ApiError::AccountNotAuthorizedForEnvelope
         | ApiError::RecipientUpdateFailed
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
@@ -348,6 +355,12 @@ fn listed(e: &ApiError) {
         | ApiError::UnsupportedFileType
         | ApiError::RequestTooLarge
         | ApiError::NotImplementedInThisRelease { .. }
+        | ApiError::AnchorTagProcessingFailure { .. }
+        | ApiError::PageImageNotFound
+        | ApiError::AnchorTabStringNotFound { .. }
+        | ApiError::TabDoesNotExist { .. }
+        | ApiError::InvalidParameterAt { .. }
+        | ApiError::Busy
         | ApiError::Internal => {}
     }
 }
@@ -410,6 +423,17 @@ async fn error_codes_listed() {
                 recipient_id: "3".to_owned(),
             },
             "UNKNOWN_ENVELOPE_RECIPIENT",
+            bad,
+        ),
+        (ApiError::NoSuchPerson, "UNKNOWN_ENVELOPE_RECIPIENT", bad),
+        (
+            ApiError::RecipientNotInSequence,
+            "RECIPIENT_NOT_IN_SEQUENCE",
+            bad,
+        ),
+        (
+            ApiError::AccountNotAuthorizedForEnvelope,
+            "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE",
             bad,
         ),
         (
@@ -500,10 +524,35 @@ async fn error_codes_listed() {
             "NOT_IMPLEMENTED_IN_THIS_RELEASE",
             bad,
         ),
+        (
+            ApiError::AnchorTagProcessingFailure { document_id: 2 },
+            "ANCHOR_TAG_PROCESSING_FAILURE",
+            bad,
+        ),
+        (ApiError::PageImageNotFound, "PAGE_IMAGE_NOT_FOUND", bad),
+        (
+            ApiError::AnchorTabStringNotFound { document_id: 1 },
+            "ANCHOR_TAB_STRING_NOT_FOUND",
+            bad,
+        ),
+        (
+            ApiError::TabDoesNotExist {
+                path: "textTabs[2]".to_owned(),
+            },
+            "TAB_DOES_NOT_EXIST",
+            bad,
+        ),
+        (
+            ApiError::InvalidParameterAt {
+                path: "radioGroupTabs[0].value".to_owned(),
+            },
+            "INVALID_REQUEST_PARAMETER",
+            bad,
+        ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 26);
-    assert_eq!(distinct.len(), 26);
+    assert_eq!(ALL_CODES.len(), 32);
+    assert_eq!(distinct.len(), 32);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);
@@ -536,6 +585,14 @@ async fn error_codes_listed() {
     assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(res.headers().get(header::CONTENT_TYPE).is_none());
     assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+
+    // No free worker slot: 503, when to try again, and no body.
+    listed(&ApiError::Busy);
+    let res = ApiError::Busy.into_response();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers().get(header::RETRY_AFTER).unwrap(), "5");
+    assert!(res.headers().get(header::CONTENT_TYPE).is_none());
+    assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
 }
 
 // ------------------------------------------------------- JSON request bodies
@@ -546,6 +603,10 @@ async fn error_codes_listed() {
 struct Probe {
     documents: Vec<ProbeDocument>,
     recipients: ProbeRecipients,
+}
+
+impl RequestBody for Probe {
+    const CONTRACT: ContractType = ContractType::EnvelopeDefinition;
 }
 
 #[derive(Deserialize)]

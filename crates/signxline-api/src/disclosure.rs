@@ -65,6 +65,7 @@ use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{opt_str_or_bool, opt_str_or_num, shown_id};
+use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
 
 /// The language a read falls back to, and the placeholder's.
@@ -164,6 +165,10 @@ pub struct DisclosureInput {
     pub must_agree_to_esign: Option<bool>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub enable_esign: Option<bool>,
+}
+
+impl RequestBody for DisclosureInput {
+    const CONTRACT: ContractType = ContractType::ConsumerDisclosure;
 }
 
 impl DisclosureInput {
@@ -397,7 +402,7 @@ fn query_lang(query: Result<Query<LangQuery>, QueryRejection>) -> Result<String,
 
 /// The account's disclosure in `lang`, read in a transaction of its own that
 /// ends before this returns.
-async fn read(
+pub async fn read(
     state: &ApiState,
     account: AccountId,
     lang: &str,
@@ -443,9 +448,17 @@ async fn for_recipient(
     Ok(answer)
 }
 
+/// Whether a signer must accept the disclosure in `lang` first: not if the
+/// account has turned it off with `enableEsign` or `mustAgreeToEsign` (Plan 1.5
+/// spec §6.1).
+pub fn is_required(disclosure: &ConsumerDisclosure) -> bool {
+    let off = |flag: &Option<String>| flag.as_deref() == Some("false");
+    !off(&disclosure.enable_esign) && !off(&disclosure.must_agree_to_esign)
+}
+
 /// The account's disclosure in `lang` (canonical), else its `en` one, else
 /// the placeholder.
-async fn in_language(
+pub async fn in_language(
     tx: &mut (dyn Tx + '_),
     account: AccountId,
     lang: &str,

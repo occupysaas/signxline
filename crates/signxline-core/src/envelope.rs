@@ -100,7 +100,7 @@ impl EnvelopeStatus {
     }
 
     /// `sent` or `delivered`: in process, open to routing and void.
-    fn is_open(self) -> bool {
+    pub fn is_open(self) -> bool {
         matches!(self, Self::Sent | Self::Delivered)
     }
 }
@@ -415,7 +415,7 @@ pub fn apply(
     match action {
         Action::Send => send(&mut next, now, &mut effects)?,
         Action::Void { reason } => {
-            if !next.status.is_open() {
+            if !next.status.is_open() || next.all_acted() {
                 return Err(TransitionError::CannotVoidInvalidState);
             }
             if reason.trim().is_empty() {
@@ -741,6 +741,9 @@ fn move_to(
     }
     match target {
         Folder::RecycleBin => {
+            if state.all_acted() {
+                return Err(TransitionError::CannotVoidInvalidState);
+            }
             if state.status.is_open() {
                 void_in_place(state, DELETED_BY_SENDER, now, effects);
             }

@@ -10,9 +10,8 @@
 # Environment: DOCKER (default docker), SMOKE_LOGS (default
 #   ${TMPDIR:-/tmp}/signxline-sdk-smoke), SIGNXLINE_BIN (default
 #   target/debug/signxline of this repository).
-# Exit: 0 only for a full run in which node, python, java and both code
-#   flows PASS, csharp is EXPECTED-REFUSAL invalid_grant (D-0007) and
-#   csharp-envelopes PASS;
+# Exit: 0 only for a full run in which node, python, java, csharp,
+#   csharp-envelopes and both code flows PASS;
 #   1 when a runner did not meet that; 2 when the kit could not run;
 #   3 for a run of only some runners that all met it (not a full result).
 set -uo pipefail
@@ -100,9 +99,10 @@ run_runner() {
     "$(image_of "$r")" "/smoke/run-$r.sh"
 }
 
-# Gets the C# runner's access token with the plain-HTTP code flow (D-0007
-# refuses the C# SDK's own JWT grant) into the token volume, which only this
-# container may write. When it fails the whole run fails.
+# Gets the access token of the C# runner's envelope calls with the plain-HTTP
+# code flow, so that they run whatever the SDK's own JWT grant does, into the
+# token volume, which only this container may write. When it fails the whole
+# run fails.
 run_csharp_token() {
   "$DOCKER" run --rm --init --name signxline-smoke-csharp-token \
     --network "$NET" \
@@ -192,13 +192,13 @@ runner_ok() {
   local r="$1" text
   text="$(tr -d '\r' < "$2" | grep '^SMOKE ' || true)"
   [ "$3" -eq 0 ] || return 1
-  if grep -Eq '^SMOKE [^ ]+ (FAIL|UNEXPECTED-PASS)' <<< "$text"; then
+  if grep -Eq '^SMOKE [^ ]+ FAIL' <<< "$text"; then
     return 1
   fi
   case "$r" in
     node|python|java) grep -qx "SMOKE $r PASS" <<< "$text" ;;
     csharp)
-      grep -qx "SMOKE csharp EXPECTED-REFUSAL invalid_grant" <<< "$text" \
+      grep -qx "SMOKE csharp PASS" <<< "$text" \
         && grep -qx "SMOKE csharp-envelopes PASS" <<< "$text" ;;
     codeflow)
       grep -qx "SMOKE codeflow-password PASS" <<< "$text" \
@@ -231,7 +231,6 @@ done
 echo
 echo "== SDK smoke summary (logs: $logs) =="
 printf '%s\n' "${summary[@]}"
-echo "(csharp EXPECTED-REFUSAL is what D-0007 expects; it is never a pass of the C# SDK.)"
 
 if [ "$failed" -ne 0 ]; then
   echo "RESULT: FAIL"
@@ -243,5 +242,5 @@ for r in "${all[@]}"; do
     *) echo "RESULT: PARTIAL (only ${runners[*]} ran; a full run is needed for a result)"; exit 3 ;;
   esac
 done
-echo "RESULT: PASS (node, python, java and both code flows PASS; csharp EXPECTED-REFUSAL invalid_grant, its envelope calls PASS)"
+echo "RESULT: PASS (node, python, java, csharp, its envelope calls and both code flows)"
 exit 0

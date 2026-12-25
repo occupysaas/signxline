@@ -13,15 +13,29 @@
 //! them. It also records every job enqueued through it
 //! ([`Faults::enqueued`]). `Env::store` is the real store, for the test's own
 //! reads.
+//!
+//! The REST state's renderer is a [`renderer::LocalRenderer`], which runs
+//! the render worker's calls in this process, and its build is
+//! [`TEST_BUILD`].
 
 #![allow(dead_code)]
 
+/// The conversions and the call runner of the render worker, compiled here
+/// too, so that [`renderer::LocalRenderer`] runs the calls as the child
+/// does (Plan 1.4b Task 7).
+#[path = "../../../../apps/signxline/src/render/convert.rs"]
+pub mod convert;
+pub mod pdf;
+pub mod renderer;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
@@ -31,27 +45,33 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use signxline_api::{ApiConfig, ApiState, Preparer, router};
+use signxline_api::{ApiConfig, ApiState, BuildId, HeaderCheck, Preparer, router};
 use signxline_apitool::Contract;
 use signxline_connect::ConnectConfig;
+use signxline_core::access_code::CodeCheck;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
-    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
-    UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
+    SealedSecret, TabId, UserId,
 };
-use signxline_oauth::token;
 use signxline_oauth::{
     AccessClaims, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthState, ScopeLog,
     TokenKeys,
 };
+use signxline_oauth::{random, token};
+use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse,
-    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
-    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob,
-    Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey,
-    Store, StoreError, Tx, User, UserStatus, Viewer,
+    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
+    BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx,
+    Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived, Detach, DisclosureRow,
+    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, HmacKeyRow,
+    InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, LostCodes,
+    MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, PageImageRow,
+    PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow, RefreshToken, RefreshUse,
+    Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow,
+    SigningSessionRow, SigningTx, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
+    UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -63,8 +83,14 @@ pub const REST_HOST: &str = "api.example";
 /// `https://` and the OAuth host, as the server issues tokens (Plan 1.2
 /// spec §7.6).
 pub const ISS: &str = "https://auth.example";
+/// `signing.url`.
+pub const SIGNING_URL: &str = "https://sign.example";
 /// The largest response body the tests read.
 const MAX_BODY: usize = 1 << 20;
+/// The largest response body [`Env::send_bytes_large`] reads: an answer that
+/// echoes a request of `TABS_BODY_LIMIT` (8 MiB) can pass [`MAX_BODY`]
+/// (Plan 1.4b Task 11).
+const LARGE_BODY: usize = 32 << 20;
 
 pub fn t0() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
@@ -97,7 +123,89 @@ pub struct Env {
     pub blob_dir: PathBuf,
     /// The hooks of the REST state's [`FaultStore`].
     pub faults: Arc<Faults>,
+    /// The REST state's renderer, with its log of requests.
+    pub renderer: Arc<renderer::LocalRenderer>,
 }
+
+/// The build of the REST state in tests.
+pub const TEST_BUILD: &str = "test-build-1";
+
+tokio::task_local! {
+    /// The database of the environments a test makes, if it is PostgreSQL.
+    pub static POSTGRES: String;
+}
+
+/// Runs `test` with its environments in one schema of its own in the database of
+/// `SIGNXLINE_TEST_PG_URL`, which is dropped also when it panics. Skipped without
+/// the variable; `make test-pg` sets it.
+pub async fn on_postgres(test: impl Future<Output = ()>) {
+    use sqlx::Connection;
+    let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
+        println!("skipped: SIGNXLINE_TEST_PG_URL unset");
+        return;
+    };
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&base).await.unwrap();
+    let create = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"));
+    sqlx::raw_sql(create).execute(&mut admin).await.unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+    let ended = unwound(POSTGRES.scope(url, test)).await;
+    // What a failed test left running may still hold a lock.
+    let drop = sqlx::AssertSqlSafe(format!(
+        "SET lock_timeout = '10s'; DROP SCHEMA {schema} CASCADE"
+    ));
+    let dropped = sqlx::raw_sql(drop).execute(&mut admin).await;
+    // The test's own panic comes first: it says what is wrong.
+    if let Err(panic) = ended {
+        resume_unwind(panic);
+    }
+    dropped.unwrap();
+}
+
+/// Runs one of several cases of a test, each with an environment of its own: on
+/// PostgreSQL in a schema of its own.
+#[allow(dead_code)]
+pub async fn apart(case: impl Future<Output = ()>) {
+    if POSTGRES.try_with(|_| ()).is_ok() {
+        Box::pin(on_postgres(case)).await;
+    } else {
+        case.await;
+    }
+}
+
+/// Runs `test` to its end, or to its panic, which is the error.
+async fn unwound(test: impl Future<Output = ()>) -> std::thread::Result<()> {
+    let mut test = Box::pin(test);
+    poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| test.as_mut().poll(cx)));
+        polled.map_or_else(|panic| Poll::Ready(Err(panic)), |poll| poll.map(Ok))
+    })
+    .await
+}
+
+/// Makes a test on each database of the functions named, which take no
+/// argument. A file that uses it has [`on_postgres`] in scope.
+#[allow(unused_macros)]
+macro_rules! on_both_databases {
+    ($($name:ident,)*) => {
+        mod sqlite {
+            $(#[tokio::test]
+            async fn $name() {
+                super::$name().await;
+            })*
+        }
+
+        mod postgres {
+            $(#[tokio::test]
+            async fn $name() {
+                super::on_postgres(super::$name()).await;
+            })*
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use on_both_databases;
 
 /// The environment with the default `api` configuration.
 pub async fn env() -> Env {
@@ -108,8 +216,25 @@ pub async fn env_with(config: ApiConfig) -> Env {
     env_full(config, None).await
 }
 
-/// The environment with `config`, and `preparer` in place of the default
-/// [`signxline_api::HeaderCheck`] when given.
+/// The environment for the tests of Plan 1.4b that read PDFs: the default
+/// `api` configuration, a [`renderer::LocalRenderer`] and the build
+/// [`TEST_BUILD`], with the preparer `ApiState::new` sets, the worker's
+/// (`signxline_api::prepare::WorkerPreparer`, Task 9c). [`env`] keeps
+/// [`signxline_api::HeaderCheck`].
+pub async fn env_pdf() -> Env {
+    build_env(ApiConfig::default(), Preparing::Worker, |_| {}).await
+}
+
+/// [`env_pdf`] with `change` made to the REST state after it was built,
+/// for example another converter.
+pub async fn env_pdf_with(change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(ApiConfig::default(), Preparing::Worker, change).await
+}
+
+/// The environment with `config`, a [`renderer::LocalRenderer`], the build
+/// [`TEST_BUILD`], and `preparer` when given, else
+/// [`signxline_api::HeaderCheck`], so that Plan 1.3's tests run as before
+/// (Plan 1.4b Task 9c).
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
     env_built(config, |state| {
         if let Some(preparer) = preparer {
@@ -119,14 +244,34 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
     .await
 }
 
-/// The environment with `config`, and `change` made to the REST state.
+/// The environment with `config`, [`signxline_api::HeaderCheck`] as
+/// preparer (as [`env_full`]), and `change` made to the REST state.
 pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(config, Preparing::Header, change).await
+}
+
+/// Which preparer the REST state gets before `change`.
+enum Preparing {
+    /// [`signxline_api::HeaderCheck`].
+    Header,
+    /// The one `ApiState::new` sets.
+    Worker,
+}
+
+async fn build_env(
+    config: ApiConfig,
+    preparing: Preparing,
+    change: impl FnOnce(&mut ApiState),
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
         dir.path().join("db.sqlite").display()
     );
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let store: Arc<dyn Store> = match POSTGRES.try_with(String::clone) {
+        Ok(url) => Arc::new(PgStore::open(&url).await.unwrap()),
+        Err(_) => Arc::new(SqliteStore::open(&url).await.unwrap()),
+    };
     store.migrate().await.unwrap();
     let ring = KeyRing::new(MasterKey::generate());
     let fixed = Arc::new(FixedClock::new(t0()));
@@ -163,13 +308,21 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         inner: store.clone(),
         faults: faults.clone(),
     });
+    let renderer = renderer::LocalRenderer::new();
     let mut state = ApiState::new(
         oauth.clone(),
         api_store,
         blobs,
         config,
         ConnectConfig::default(),
+        renderer.clone(),
+        BuildId::new(TEST_BUILD),
     );
+    state.signing_url = Some(SIGNING_URL.parse().unwrap());
+    match preparing {
+        Preparing::Header => state.preparer = Arc::new(HeaderCheck),
+        Preparing::Worker => {}
+    }
     change(&mut state);
     let api = Arc::new(state);
     let app = router(api.clone());
@@ -196,6 +349,7 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         sender_a,
         blob_dir,
         faults,
+        renderer,
     }
 }
 
@@ -357,6 +511,76 @@ impl Env {
         body: Option<(String, Vec<u8>)>,
     ) -> (StatusCode, HeaderMap, Value) {
         let (status, headers, bytes) = self.send_bytes(REST_HOST, method, path, token, body).await;
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        let value = if is_json {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Err(errors) = self.contract.check_response(op_id, status.as_u16(), &value) {
+                panic!("{op_id} {status}: the answer breaks the contract: {errors:?}");
+            }
+            value
+        } else if bytes.is_empty() {
+            Value::Null
+        } else {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        (status, headers, value)
+    }
+
+    /// As [`Env::send_bytes`], reading an answer of up to [`LARGE_BODY`].
+    pub async fn send_bytes_large(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<(String, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = match body {
+            Some((content_type, bytes)) => req
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes)),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = to_bytes(res.into_body(), LARGE_BODY)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
+    /// JSON answer is checked against the contract as `call` checks it.
+    pub async fn call_large(
+        &self,
+        op_id: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let body = body.map(|body| {
+            (
+                "application/json".to_owned(),
+                serde_json::to_vec(body).unwrap(),
+            )
+        });
+        let (status, headers, bytes) = self
+            .send_bytes_large(REST_HOST, method, path, token, body)
+            .await;
         let is_json = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -725,6 +949,62 @@ impl Env {
         self.add_member(user.id, self.a.id, Role::Sender).await;
         self.token_a(&user).await
     }
+
+    /// Runs the `prepare_envelope` jobs queued now once each, in the order
+    /// they were enqueued (Plan 1.4b Task 10): claims them on the real
+    /// store, runs `prepare_job` on the REST state, then completes each job
+    /// or fails it as the worker pool would (a retried one waits for its
+    /// backoff, so a later call does not claim it again at once). Returns
+    /// each job's result, in that order.
+    pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
+        use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
+        let lease = StdDuration::from_secs(60);
+        let mut jobs = self
+            .store
+            .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap();
+        let order: Vec<JobId> = self
+            .faults
+            .enqueued(PREPARE_KIND)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        jobs.sort_by_key(|job| order.iter().position(|id| *id == job.id));
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let token = job.lease.clone().unwrap();
+            let result = prepare_job(&self.api, &job.payload).await;
+            match &result {
+                Ok(()) => self.store.complete_job(job.id, &token).await.unwrap(),
+                Err(JobFailure::Retry(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, false)
+                    .await
+                    .unwrap(),
+                Err(JobFailure::Permanent(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, true)
+                    .await
+                    .unwrap(),
+            }
+            results.push(result);
+        }
+        results
+    }
+
+    /// How many `prepare_envelope` jobs are due on the real store now. It
+    /// claims them to count them, so a test calls it only where it expects
+    /// none, or last.
+    pub async fn due_prepare_jobs(&self) -> usize {
+        use signxline_api::jobs::PREPARE_KIND;
+        let lease = StdDuration::from_secs(60);
+        self.store
+            .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap()
+            .len()
+    }
 }
 
 // ------------------------------------------------------------ fault store
@@ -735,7 +1015,7 @@ pub enum CommitMode {
     /// Commits.
     Pass,
     /// Commits the inner transaction, signals [`Faults::committed`], then
-    /// waits for a signal that never comes, so the caller never sees `Ok`.
+    /// waits for [`Faults::release`]; without it the caller never sees `Ok`.
     CommitThenHold,
     /// Returns an error without committing (the inner transaction rolls
     /// back when it is dropped).
@@ -747,6 +1027,8 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    /// Inject a fault on the nth write of a finish (zero disables it).
+    pub fail_write: AtomicUsize,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
@@ -757,8 +1039,8 @@ pub struct Faults {
     commit: Mutex<CommitMode>,
     /// Signalled once a held commit has committed.
     pub committed: Notify,
-    /// Never signalled: a held commit waits on it.
-    release: Notify,
+    /// A held commit waits for this.
+    pub release: Notify,
     /// How many `insert_envelope` calls there were.
     pub insert_envelope_calls: AtomicUsize,
     /// How many Connect deliveries were added, also in a transaction that
@@ -772,11 +1054,27 @@ pub struct Faults {
     /// ID the store gave it: also those of a transaction that did not
     /// commit. Recording changes nothing of the call.
     enqueued: Mutex<Vec<(JobId, NewJob)>>,
+    /// Every mail inserted, in order, also in a transaction that did not
+    /// commit.
+    mails: Mutex<Vec<MailRow>>,
+    /// `finish_mail` fails for this mail.
+    pub fail_finish_mail: Mutex<Option<Uuid>>,
 }
 
 impl Faults {
+    fn writing(&self) -> Result<(), StoreError> {
+        if self
+            .fail_write
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            return Err(StoreError::Db("injected write fault".into()));
+        }
+        Ok(())
+    }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            fail_write: AtomicUsize::new(0),
             after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
@@ -789,6 +1087,8 @@ impl Faults {
             config_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
+            mails: Mutex::new(Vec::new()),
+            fail_finish_mail: Mutex::new(None),
         }
     }
 
@@ -802,6 +1102,14 @@ impl Faults {
             .filter(|(_, job)| job.kind == kind)
             .cloned()
             .collect()
+    }
+
+    /// The mails inserted through the REST state's store so far, in order.
+    pub fn mails(&self) -> Vec<MailRow> {
+        self.mails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn set_commit(&self, mode: CommitMode) {
@@ -894,6 +1202,8 @@ fault_store! {
     complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
     fail_job(id: JobId, token: &str, error: &str, permanent: bool) -> Result<(), StoreError>;
     get_job(id: JobId) -> Result<Option<Job>, StoreError>;
+    view_frame_ancestors(token_hash: [u8; 32]) -> Result<Vec<String>, StoreError>;
+    session_frame_ancestors(session: Uuid) -> Result<Vec<String>, StoreError>;
 }
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
@@ -905,6 +1215,7 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*
@@ -931,6 +1242,7 @@ macro_rules! fault_tx {
                 envelope: &EnvelopeRow,
                 expected: u64,
             ) -> Result<bool, StoreError> {
+                self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
                     self.faults.lose_updates.store(left - 1, Ordering::SeqCst);
@@ -942,6 +1254,7 @@ macro_rules! fault_tx {
             }
 
             async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
+                self.faults.writing()?;
                 let id = self.inner.enqueue_job(job.clone()).await?;
                 self.faults
                     .enqueued
@@ -1034,6 +1347,77 @@ fault_connect_tx! {
     finish_delivery(account: AccountId, id: Uuid, outcome: DeliveryStatus, status: Option<u16>, error: Option<&str>, at: OffsetDateTime) -> Result<bool, StoreError>;
     repair_streams(max: u32) -> Result<u32, StoreError>;
     delete_finished_deliveries(before: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
+/// Writes the `SigningTx` impl of [`FaultTx`]: it forwards, and records the
+/// mails inserted.
+macro_rules! fault_signing_tx {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> SigningTx for FaultTx<'a> {
+            /// Recorded, committed or not.
+            async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
+                self.faults
+                    .mails
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(m.clone());
+                self.faults.writing()?;
+                self.inner.insert_mail(m).await
+            }
+
+            async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError> {
+                let fails = self.faults.fail_finish_mail.lock();
+                let fails = *fails.unwrap_or_else(PoisonError::into_inner);
+                if fails == Some(id) {
+                    return Err(StoreError::Db("refused by the test".to_owned()));
+                }
+                self.inner.finish_mail(id, status).await
+            }
+
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_signing_tx! {
+    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
+    insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
+    insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;
+    recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
+    open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
+    signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
+    session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
+    end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
+    begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
+    settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, check: &CodeCheck) -> Result<Settled, StoreError>;
+    settle_lost_codes(at: &RecipientAt, now: OffsetDateTime) -> Result<LostCodes, StoreError>;
+    settle_open_codes(at: &RecipientAt) -> Result<LostCodes, StoreError>;
+    recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
+    begin_mail(id: Uuid) -> Result<bool, StoreError>;
+    refuse_mail(id: Uuid) -> Result<bool, StoreError>;
+    code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
+    open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
+    put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
+    saved_answers(at:&RecipientAt)->Result<Vec<(Uuid,u64,Option<Value>)>,StoreError>;
+    signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
+    delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
+    fill_tabs(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, tabs: &[TabRow]) -> Result<Checked, StoreError>;
+    insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
+    adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
+    mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
+    mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
+    drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
+    mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
+    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
+    delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;
 }
 
 use signxline_core::{SealAuthorityId, SealKeyId};
@@ -1193,6 +1577,109 @@ fault_tx! {
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
+    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Option<EnvelopePrepRow>, StoreError>;
+    set_envelope_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &EnvelopePrepRow,
+    ) -> Result<bool, StoreError>;
+    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<DocumentPrepRow>, StoreError>;
+    set_document_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &DocumentPrepRow,
+    ) -> Result<bool, StoreError>;
+    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<Vec<PageRow>, StoreError>;
+    keep_or_replace_pages(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        pages: &[PageRow],
+    ) -> Result<bool, StoreError>;
+    insert_pages_if_none(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        opened_blob: BlobId,
+        pages: &[PageRow],
+    ) -> Result<InsertPages, StoreError>;
+    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<u64, StoreError>;
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+        -> Result<Vec<TabRow>, StoreError>;
+    find_radio_group(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+        group_name: &str,
+        document_id: u32,
+    ) -> Result<Option<TabRow>, StoreError>;
+    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow)
+        -> Result<bool, StoreError>;
+    update_tab(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab: &TabRow,
+        detach: Detach,
+    ) -> Result<bool, StoreError>;
+    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId)
+        -> Result<bool, StoreError>;
+    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed)
+        -> Result<u64, StoreError>;
+    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<AnchorSourceRow>, StoreError>;
+    insert_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    update_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId)
+        -> Result<bool, StoreError>;
+    set_anchor_source_state(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        state: SourceState,
+    ) -> Result<bool, StoreError>;
+    take_derived_blobs(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        derived: Derived,
+    ) -> Result<Vec<BlobMeta>, StoreError>;
+    page_image(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        rendered_blob: BlobId,
+        page: u32,
+        width: u32,
+    ) -> Result<Option<PageImageRow>, StoreError>;
+    insert_page_image_if_current(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        image: &PageImageRow,
+    ) -> Result<bool, StoreError>;
     purge_draft(
         account: AccountId,
         envelope: EnvelopeId,
@@ -1201,4 +1688,48 @@ fault_tx! {
         now: OffsetDateTime,
     ) -> Result<Purge, StoreError>;
     blob_ids_present(blobs: &[(AccountId, BlobId)]) -> Result<HashSet<BlobId>, StoreError>;
+}
+
+/// The writer that recipient `recipient_id` is in a new session.
+pub async fn signer_writer(
+    e: &Env,
+    id: EnvelopeId,
+    recipient_id: u32,
+) -> signxline_api::write::Writer {
+    let rows = e.read_recipients(id).await;
+    let row = rows
+        .iter()
+        .find(|r| r.recipient_id == recipient_id)
+        .unwrap();
+    let (token, secret_hash) = (link(e, row).await, [7; 32]);
+    let mut tx = e.store.begin().await.unwrap();
+    let hash = random::hash(&token);
+    let opened = tx.open_signing_link(hash, uuid::Uuid::new_v4(), secret_hash, t0());
+    let LinkUse::Opened(session, at) = opened.await.unwrap() else {
+        panic!("the link opens");
+    };
+    tx.commit().await.unwrap();
+    let grant = SessionGrant {
+        session: session.id,
+        secret_hash,
+        at,
+    };
+    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+}
+
+/// The token of a new link of the recipient.
+pub async fn link(e: &Env, row: &RecipientRow) -> String {
+    let token = random::token().expose().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_signing_link(&SigningLinkRow {
+        token_hash: random::hash(&token),
+        guid: row.recipient_id_guid,
+        link_version: row.link_version,
+        created_at: t0(),
+        expires_at: t0() + Duration::days(1),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    token
 }

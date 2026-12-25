@@ -5,8 +5,9 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, ConnectConfig, ConvertConfig, HostsConfig, Mode, TlsConfig,
-    check_serve_config, dev_http, load_config,
+    ApiConfig, Config, ConnectConfig, ConvertConfig, EmailConfig, HostsConfig, Mode, RenderConfig,
+    SigningConfig, TlsConfig, check_mail_config, check_render, check_serve_config, dev_http,
+    email_config, load_config, signing_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -116,7 +117,12 @@ fn serving() -> Config {
         oauth: vec!["auth.example".to_owned()],
         rest: vec!["api.example".to_owned()],
     };
+    c.signing = Some(signing("https://sign.example"));
     c
+}
+
+fn signing(url: &str) -> SigningConfig {
+    SigningConfig::new(url.parse().unwrap())
 }
 
 fn names(hosts: &[&str]) -> Vec<String> {
@@ -233,6 +239,7 @@ fn serve_refuses_plain_http_in_prod() {
 
     // With `server.tls`, prod is accepted on any address.
     c.server.tls = tls();
+    c.email = Some(EmailConfig::dev());
     for listen in ["127.0.0.1:8443", "0.0.0.0:8443", "[::]:8443"] {
         c.server.listen = listen.parse().unwrap();
         check_serve_config(&c).unwrap();
@@ -534,6 +541,95 @@ fn api_section_loads() {
     });
 }
 
+/// Without a `render` section: the defaults of Plan 1.4b spec §10.4, which
+/// `check_render` accepts. A section that sets one key keeps the others.
+#[test]
+fn render_defaults() {
+    Jail::expect_with(|jail| {
+        jail.create_file("none.yaml", "store:\n  url: sqlite://x.db\n")?;
+        let cfg = load_config(Some("none.yaml".as_ref())).unwrap();
+        let render = cfg.render;
+        assert_eq!(render.send_workers, 2);
+        assert_eq!(render.job_workers, 1);
+        assert_eq!(render.image_workers, 2);
+        assert_eq!(render.memory_mib, 2048);
+        assert_eq!(render.prepare_cpu_secs, 20);
+        assert_eq!(render.prepare_wall_secs, 30);
+        assert_eq!(render.image_cpu_secs, 10);
+        assert_eq!(render.image_wall_secs, 15);
+        assert!(!render.allow_unenforced_memory_limit);
+        assert_eq!(render, RenderConfig::default());
+        check_render(&render).unwrap();
+
+        jail.create_file("c.yaml", "render:\n  memory_mib: 4096\n")?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.render.memory_mib, 4096);
+        assert_eq!(
+            cfg.render,
+            RenderConfig {
+                memory_mib: 4096,
+                ..RenderConfig::default()
+            }
+        );
+        Ok(())
+    });
+}
+
+/// Each key of `render`: the low edge minus one and the high edge plus
+/// one are refused, naming the key; both edges are accepted.
+#[test]
+fn render_ranges_checked() {
+    type Set = fn(&mut RenderConfig, u64);
+    let keys: [(&str, u64, u64, Set); 8] = [
+        ("render.send_workers", 1, 64, |c, v| {
+            c.send_workers = v as u32;
+        }),
+        ("render.job_workers", 1, 64, |c, v| {
+            c.job_workers = v as u32;
+        }),
+        ("render.image_workers", 1, 64, |c, v| {
+            c.image_workers = v as u32;
+        }),
+        ("render.memory_mib", 256, 65_536, |c, v| c.memory_mib = v),
+        ("render.prepare_cpu_secs", 1, 600, |c, v| {
+            c.prepare_cpu_secs = v;
+        }),
+        ("render.prepare_wall_secs", 1, 600, |c, v| {
+            c.prepare_wall_secs = v;
+        }),
+        ("render.image_cpu_secs", 1, 600, |c, v| c.image_cpu_secs = v),
+        ("render.image_wall_secs", 1, 600, |c, v| {
+            c.image_wall_secs = v;
+        }),
+    ];
+    let defaults = RenderConfig::default();
+    check_render(&defaults).unwrap();
+    for (key, low, high, set) in keys {
+        for bad in [low - 1, high + 1] {
+            let mut c = defaults;
+            set(&mut c, bad);
+            let err = check_render(&c).expect_err("out of range").to_string();
+            assert!(err.contains(key), "{key} = {bad}: {err}");
+            assert!(err.contains(&format!("{low} to {high}")), "{err}");
+        }
+        for good in [low, high] {
+            let mut c = defaults;
+            set(&mut c, good);
+            check_render(&c).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn render_unknown_key_errors() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "render:\n  send_worker: 3\n")?;
+        let err = load_config(Some("c.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("send_worker"), "{err}");
+        Ok(())
+    });
+}
+
 #[test]
 fn unknown_key_in_hosts_errors() {
     Jail::expect_with(|jail| {
@@ -643,4 +739,105 @@ fn convert_checked() {
         assert!(error.contains(&format!("convert.{key}")), "{error}");
         assert!(!error.contains("marker"), "{error}");
     }
+}
+
+#[test]
+fn email_needs_a_driver_outside_dev_mode() {
+    let mut c = serving();
+    assert_eq!(c.email, None);
+    // In dev mode the mails become files.
+    let email = email_config(&c).unwrap();
+    assert_eq!(email.driver, signxline_mail::Driver::Log);
+    assert_eq!(email.dir, std::path::Path::new("./data/mail"));
+    check_serve_config(&c).unwrap();
+
+    c.server.mode = Mode::Prod;
+    c.server.tls = tls();
+    let err = refused(&c);
+    assert!(err.contains("email.driver"), "{err}");
+    assert_eq!(email_config(&c).unwrap_err().to_string(), err);
+    // Chosen, `log` is fine there too.
+    c.email = Some(EmailConfig::dev());
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn email_section_loads() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "server:\n  mode: dev\nhosts:\n  oauth: [localhost]\n  rest: [localhost]\n\
+             signing:\n  url: https://sign.example\n\
+             email:\n  driver: smtp\n  from: signxline <sign@example.test>\n  \
+             host: mail.example.test\n  tls: implicit\n  user: app\n",
+        )?;
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "mail-hunter2");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        check_serve_config(&cfg).unwrap();
+        let email = email_config(&cfg).unwrap();
+        assert_eq!(email.tls, signxline_mail::Tls::Implicit);
+        assert_eq!(email.password.unwrap().expose(), "mail-hunter2");
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("mail-hunter2"), "{shown}");
+
+        // Plain SMTP leaves this machine only over TLS, in dev mode too.
+        jail.set_env("SIGNXLINE_EMAIL__TLS", "none");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert!(refused(&cfg).contains("email.tls"));
+        jail.set_env("SIGNXLINE_EMAIL__HOST", "127.0.0.1");
+        check_serve_config(&load_config(Some("c.yaml".as_ref())).unwrap()).unwrap();
+
+        // Digits alone are read as a number, without their leading zero.
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "08675309");
+        let err = load_config(Some("c.yaml".as_ref()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quotes") && !err.contains("8675309"), "{err}");
+        jail.set_env("SIGNXLINE_EMAIL__PASSWORD", "\"08675309\"");
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.email.unwrap().password.unwrap().expose(), "08675309");
+
+        // No driver is chosen here, and it isn't guessed.
+        jail.create_file("bad.yaml", "email:\n  from: sign@example.test\n")?;
+        let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("driver"), "{err}");
+        Ok(())
+    });
+}
+
+#[test]
+fn serve_needs_a_signing_url() {
+    let mut c = serving();
+    c.signing = None;
+    // The worker too: it writes the links.
+    let err = check_mail_config(&c).unwrap_err().to_string();
+    assert!(err.contains("signing.url"), "{err}");
+    assert_eq!(refused(&c), err);
+
+    c.signing = Some(signing("http://localhost:8080"));
+    check_serve_config(&c).unwrap();
+    c.email = Some(EmailConfig::dev());
+    c.server.mode = Mode::Prod;
+    c.server.tls = tls();
+    assert!(refused(&c).contains("signing.url needs https"));
+    c.signing = Some(signing("https://sign.example"));
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn signing_section_loads() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "signing:\n  url: https://sign.example:8443\n")?;
+        let load = || load_config(Some("c.yaml".as_ref()));
+        let cfg = load().unwrap();
+        let signing = signing_config(&cfg).unwrap();
+        assert_eq!((signing.link_days, signing.session_idle_minutes), (120, 20));
+        assert_eq!(cfg.limits.access_code_per_minute, 10);
+        jail.set_env("SIGNXLINE_SIGNING__LINK_DAYS", "0");
+        let err = signing_config(&load().unwrap()).unwrap_err().to_string();
+        assert!(err.contains("signing.link_days"), "{err}");
+        jail.set_env("SIGNXLINE_SIGNING__URL", "sign.example");
+        assert!(load().is_err());
+        Ok(())
+    });
 }

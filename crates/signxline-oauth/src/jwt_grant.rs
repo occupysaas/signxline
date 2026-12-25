@@ -50,10 +50,12 @@ pub const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 /// assertion signed with an 8192-bit key takes well under 3 KiB.
 pub const MAX_ASSERTION_LEN: usize = 8 * 1024;
 
-/// The only header `alg` accepted (D-0007, as ruled 2026-12-16): the C#
-/// alias `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` is refused like
-/// every other value.
+/// The header `alg` of an assertion.
 pub const ALG_RS256: &str = "RS256";
+
+/// The C# SDK's name for the same algorithm, the only other `alg` accepted
+/// (D-0007). The header chooses nothing: every signature is checked as RS256.
+pub const ALG_RS256_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 
 /// The clock skew allowed on `exp`, `iat` and `nbf` (spec §7.2).
 pub const LEEWAY: Duration = Duration::seconds(60);
@@ -167,9 +169,9 @@ struct Assertion<'a> {
 impl<'a> Assertion<'a> {
     /// At most [`MAX_ASSERTION_LEN`] bytes; exactly three parts of strict
     /// base64url without padding; a header that is a JSON object with `alg`
-    /// exactly [`ALG_RS256`], no `crit` (RFC 7515 §4.1.11: no extension is
-    /// understood here), and a `kid`, if any, that is a GUID. Anything else
-    /// is `invalid_grant`.
+    /// exactly [`ALG_RS256`] or [`ALG_RS256_URI`], no `crit` (RFC 7515
+    /// §4.1.11: no extension is understood here), and a `kid`, if any, that
+    /// is a GUID. Anything else is `invalid_grant`.
     fn parse(s: &'a str) -> Result<Assertion<'a>, OAuthError> {
         if s.len() > MAX_ASSERTION_LEN {
             return Err(OAuthError::InvalidGrant);
@@ -255,7 +257,7 @@ fn header_kid(header: &[u8]) -> Result<Option<Uuid>, OAuthError> {
         return Err(OAuthError::InvalidGrant);
     }
     let h: Header = serde_json::from_slice(header).map_err(|_| OAuthError::InvalidGrant)?;
-    if h.alg != ALG_RS256 || h.crit {
+    if ![ALG_RS256, ALG_RS256_URI].contains(&h.alg.as_str()) || h.crit {
         return Err(OAuthError::InvalidGrant);
     }
     h.kid
@@ -449,6 +451,8 @@ mod tests {
     fn header_checks() {
         let kid = uuid::Uuid::new_v4();
         assert_eq!(header_kid(br#"{"alg":"RS256","typ":"JWT"}"#), Ok(None));
+        let alias = br#"{"alg":"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"}"#;
+        assert_eq!(header_kid(alias), Ok(None));
         assert_eq!(
             header_kid(format!(r#"{{"alg":"RS256","kid":"{kid}"}}"#).as_bytes()),
             Ok(Some(kid))
@@ -457,7 +461,7 @@ mod tests {
             br#"{"alg":"none"}"#,
             br#"{"alg":"HS256"}"#,
             br#"{"alg":"rs256"}"#,
-            br#"{"alg":"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"}"#,
+            br#"{"alg":"http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"}"#,
             br#"{"typ":"JWT"}"#,
             br#"{"alg":"RS256","alg":"RS256"}"#,
             br#"{"alg":"RS256","crit":["exp"]}"#,

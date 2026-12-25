@@ -1,0 +1,23 @@
+{
+  "id": "00000000-0000-0000-0000-00000000000d",
+  "kind": "numerical",
+  "label": "numerical",
+  "locked": false,
+  "numerical": {
+    "currency": "USD",
+    "locale": null,
+    "max": "999999999.99",
+    "min": "-999999999.99"
+  },
+  "places": [
+    {
+      "document": 1,
+      "height": 17.0,
+      "page": 1,
+      "width": 120.0,
+      "x": 100.0,
+      "y": 350.0
+    }
+  ],
+  "required": false
+}

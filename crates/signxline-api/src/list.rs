@@ -107,7 +107,14 @@ async fn respond(
         .map_err(store_error)?;
     let mut envelopes = Vec::with_capacity(rows.len());
     for row in &rows {
-        envelopes.push(embedded_response(&mut *tx, caller, row, includes).await?);
+        // Under READ COMMITTED a purge may commit after the list was read:
+        // that envelope is gone and is left out, as one the caller may not
+        // see is.
+        match embedded_response(&mut *tx, caller, row, includes).await {
+            Ok(envelope) => envelopes.push(envelope),
+            Err(ApiError::EnvelopeDoesNotExist) => {}
+            Err(e) => return Err(e),
+        }
     }
     tx.rollback().await.map_err(store_error)?;
 

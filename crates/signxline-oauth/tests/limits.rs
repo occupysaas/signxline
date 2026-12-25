@@ -121,6 +121,7 @@ async fn env() -> Env {
         limits: LimitsConfig {
             login_per_minute: N,
             token_per_minute: N,
+            ..LimitsConfig::default()
         },
         dev_http: true,
         scope_log: ScopeLog::default(),

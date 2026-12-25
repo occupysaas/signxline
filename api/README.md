@@ -15,6 +15,11 @@ tested against. It is generated, never edited by hand.
   from. The file starts with the MIT copyright and licence notice of the
   source repository.
 
+`crates/signxline-api/src/contract_names.rs` is generated from
+`esignature.yaml`: the field names of every request body, and what each field
+holds. signxline matches the names of a request against it, in any case
+(D-0180). `make test` fails if the two files don't fit together.
+
 What signxline does differently from the documentation of these operations
 is in [`docs/compat/matrix.md`](../docs/compat/matrix.md), and why in
 [`docs/compat/decisions.md`](../docs/compat/decisions.md).
@@ -34,11 +39,13 @@ which `make api` and `make api-check` check before they read it:
 ## Regenerating
 
 ```bash
-make api        # fetch the spec into api/.cache/, check it, write esignature.yaml
+make api        # fetch the spec into api/.cache/, check it, write both files
 make api-check  # the same, but compare: exit 1 and list each difference
 ```
 
 Both need the network once (the cache is git-ignored) and are not part of
 `make test` or CI. Run `make api-check` before a commit that changes `api/`.
 To add an operation, add it to `operations.yaml` with its reference page,
-then run `make api`.
+then run `make api`. If it has a JSON body, implement `RequestBody` for the
+type it is read into, and add it to the test in
+`crates/signxline-api/src/names.rs` that lists them.
