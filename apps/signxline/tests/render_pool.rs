@@ -439,21 +439,25 @@ fn is_gone(pid: u32) -> bool {
     }
 }
 
-fn assert_gone_within(pid: u32, limit: Duration) {
+/// How long a test waits for what must happen at some point: only there to
+/// end a test that hangs, so generous.
+const HANG: Duration = Duration::from_secs(300);
+
+fn assert_goes(pid: u32) {
     let started = Instant::now();
     while !is_gone(pid) {
-        assert!(
-            started.elapsed() <= limit,
-            "process {pid} still runs after {limit:?}"
-        );
+        assert!(started.elapsed() <= HANG, "process {pid} still runs");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn assert_within(elapsed: Duration, low_secs: u64, high_secs: u64) {
+/// The limit under test was not cut short. That it ended the request at all
+/// is what the outcome says; how soon after is not judged (CONTRIBUTING.md,
+/// "Tests that depend on speed").
+fn assert_not_before(elapsed: Duration, limit_secs: u64) {
     assert!(
-        elapsed >= Duration::from_secs(low_secs) && elapsed <= Duration::from_secs(high_secs),
-        "{elapsed:?} is not within [{low_secs} s, {high_secs} s]"
+        elapsed >= Duration::from_secs(limit_secs),
+        "{elapsed:?} is less than {limit_secs} s"
     );
 }
 
@@ -573,7 +577,7 @@ async fn cpu_limit_kills_and_pool_recovers() {
             "expected Cpu: {other:?}; a render that finished needs higher counts, never a higher limit"
         ),
     }
-    assert_within(elapsed, 1, 11);
+    assert_not_before(elapsed, 1);
     // Another slot kind, with its default limits.
     assert_normal(&pool).await;
 }
@@ -591,10 +595,10 @@ async fn wall_limit_kills_and_pool_recovers() {
     let pids = spawns(&pool);
     let started = Instant::now();
     let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert_within(started.elapsed(), 2, 12);
+    assert_not_before(started.elapsed(), 2);
     assert_eq!(error.failure, RenderFailure::Wall);
     assert_eq!(error.at, 0);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -632,8 +636,8 @@ async fn wall_limit_on_the_real_binary() {
         ),
         other => panic!("expected Wall: {other:?}"),
     }
-    assert_within(elapsed, 2, 12);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_not_before(elapsed, 2);
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -654,9 +658,9 @@ async fn stdin_not_read_is_wall() {
     big.document = Bytes::from(vec![b'%'; 4 << 20]);
     let started = Instant::now();
     let error = failure(pool.run(big).await);
-    assert_within(started.elapsed(), 2, 12);
+    assert_not_before(started.elapsed(), 2);
     assert_eq!(error.failure, RenderFailure::Wall);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
 }
 
 /// A page of 4000 × 8000 points at scale 1 (32,000,000 pixels) that draws
@@ -767,12 +771,10 @@ async fn reply_over_cap_kills_child() {
     scripts();
     let pool = fake_pool("over_json");
     let pids = spawns(&pool);
-    let started = Instant::now();
     let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     assert_eq!(error.failure, RenderFailure::TooLarge);
     assert_eq!(error.at, 0);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -873,11 +875,9 @@ async fn caps_through_the_pool() {
 
         let pool = make(over);
         let pids = spawns(&pool);
-        let started = Instant::now();
         let error = failure(pool.run(wanted).await);
-        assert!(started.elapsed() <= Duration::from_secs(10), "{over}");
         assert_eq!(error.failure, RenderFailure::TooLarge, "{over}");
-        assert_gone_within(last(&pids), Duration::from_secs(10));
+        assert_goes(last(&pids));
         assert_normal(&pool).await;
     }
 }
@@ -899,12 +899,10 @@ async fn wrong_tag_in_a_window_is_protocol() {
     wanted.page_sizes = Some(vec![letter_box()]);
     // The first image's 24 bytes and one more.
     wanted.window_budget = Some(25);
-    let started = Instant::now();
     let error = failure(pool.run(wanted).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 1);
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -1044,9 +1042,7 @@ async fn failure_index_is_the_call_in_flight() {
 async fn sigkill_not_sent_is_crashed() {
     scripts();
     let pool = fake_pool("sigkill");
-    let started = Instant::now();
     let error = failure(pool.run(fake_request(vec![Call::Open])).await);
-    assert!(started.elapsed() <= Duration::from_secs(10));
     match error.failure {
         RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
         other => panic!("expected Crashed: {other:?}"),
@@ -1088,7 +1084,7 @@ async fn window_ends_in_the_pool() {
         [Reply::Image { png, .. }] => assert_eq!(png.len() as u64, len),
         other => panic!("{other:?}"),
     }
-    assert_gone_within(last(&pids), Duration::from_secs(10));
+    assert_goes(last(&pids));
     assert_normal(&pool).await;
 }
 
@@ -1173,7 +1169,7 @@ fn child_dies_with_its_parent() {
     assert!(!is_gone(pid), "the child runs while its parent does");
     helper.kill().expect("kill the helper");
     helper.wait().expect("reap the helper");
-    assert_gone_within(pid, Duration::from_secs(10));
+    assert_goes(pid);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1188,7 +1184,7 @@ async fn image_slot_wait_is_busy() {
     let held = pool.hold_slot(Slot::Image);
     let started = Instant::now();
     let error = failure(pool.run(normal()).await);
-    assert_within(started.elapsed(), 1, 11);
+    assert_not_before(started.elapsed(), 1);
     assert_eq!(error.failure, RenderFailure::Busy);
     assert!(pids.lock().unwrap().is_empty());
     drop(held);

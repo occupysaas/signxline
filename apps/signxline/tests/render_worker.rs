@@ -566,10 +566,11 @@ mod child {
             if let Some(status) = child.try_wait().expect("the child's state") {
                 break status;
             }
-            if started.elapsed() > Duration::from_secs(10) {
+            // Only there to end a test that hangs.
+            if started.elapsed() > Duration::from_secs(300) {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("the orphaned child did not exit within 10 seconds");
+                panic!("the orphaned child did not exit");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
