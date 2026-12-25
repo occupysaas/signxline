@@ -731,7 +731,8 @@ preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
 `tabId`s. The first match takes the source's `tabId`, which no detached tab
 holds (above); changes made to it are written to the source as well, so
-they stay, on every match placed again. When a form field has the label of a tab of an
+they stay, on every match placed again, except that a radio is selected
+on one match at most. When a form field has the label of a tab of an
 anchor, or of an absent one, the transformed tabs are made again too
 (§9.2), as the field may need its own tab then. Once the envelope is
 sent, documents cannot change, and no preparation moves a placed tab again. D-0146 records this.

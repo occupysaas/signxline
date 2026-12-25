@@ -1308,6 +1308,34 @@ pub(crate) fn take_back_value(row_value: &mut String, props: &mut TabProps) {
     props.from_field = false;
 }
 
+/// The radio groups that have a selected radio, while anchored radios are
+/// placed in them: each match of a source would else be selected, or one
+/// beside a selected radio that stayed (D-0146).
+pub(crate) struct Chosen(BTreeSet<TabId>);
+
+impl Chosen {
+    /// From the groups' radios that are there already.
+    pub(crate) fn of<'a>(tabs: impl IntoIterator<Item = &'a TabRow>) -> Chosen {
+        let selected = tabs
+            .into_iter()
+            .filter(|t| t.tab_type == TabKind::Radio && t.props.selected == Some(true));
+        Chosen(selected.filter_map(|t| t.parent_tab_id).collect())
+    }
+
+    /// The props of the next tab placed from `source`: a radio is selected
+    /// only as the first of its group.
+    pub(crate) fn props(&mut self, source: &AnchorSourceRow) -> TabProps {
+        let mut props = source.fields.props.clone();
+        if props.selected == Some(true)
+            && let Some(group) = source.group_tab_id
+            && !self.0.insert(group)
+        {
+            props.selected = Some(false);
+        }
+        props
+    }
+}
+
 /// The rows a preparation writes (spec §9.1 step 4), after
 /// [`check_complete`]. A document is marked prepared only when its
 /// [`Prepared`] has at least one page. A transformed radio group whose
@@ -1516,6 +1544,11 @@ pub(crate) fn plan_write(
     // The placed anchor tabs (spec §6.3, §6.6), each with its source's
     // fields.
     let mut placed_sources = BTreeSet::new();
+    let mut chosen = Chosen::of(input.tabs.iter().filter(|t| {
+        // The tabs of a pending source are not there any more.
+        let source = source_of(t).and_then(|id| sources.get(&id));
+        source.is_none_or(|s| s.state != SourceState::Pending)
+    }));
     for placed in &prep.placed {
         let document_id = placed.position.document_id;
         let source = source_rows
@@ -1554,7 +1587,7 @@ pub(crate) fn plan_write(
             locked: source.fields.locked,
             required: source.fields.required,
             tab_order: source.fields.tab_order,
-            props: source.fields.props.clone(),
+            props: chosen.props(source),
             seq: 0,
         });
         if placed_sources.insert(placed.source) {

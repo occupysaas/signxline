@@ -1372,6 +1372,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Sources and placed tabs.** An anchor tab as sent is kept as its
     source. Its first match keeps the source's `tabId`; each further match
     is a new tab with its own `tabId`.
+  - **A selected radio** whose anchor matches more than once is selected on
+    its first match only, and on none when its group already has a selected
+    radio that stays.
   - **A placed tab that is moved** is detached from its source and stays a
     fixed tab. When that tab holds its source's `tabId`, the source takes a
     new one in the same write, and its other placed tabs follow it, so no

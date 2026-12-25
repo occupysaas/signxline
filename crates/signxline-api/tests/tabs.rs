@@ -2781,6 +2781,66 @@ async fn field_comes_back_from_a_second_match() {
     assert!(anchored(&rows).iter().all(|t| t.label == "Y"), "{rows:?}");
 }
 
+/// The IDs of the selected radios.
+fn chosen(tabs: &[TabRow]) -> Vec<String> {
+    tabs.iter()
+        .filter(|t| t.tab_type == TabKind::Radio && t.props.selected == Some(true))
+        .map(|t| t.tab_id.to_string())
+        .collect()
+}
+
+/// A selected radio whose anchor matches twice selects its first match
+/// only: when sent, after the send, and when a document change places a
+/// selection of the caller again; none beside a selected radio that stays.
+#[tokio::test]
+async fn anchored_radio_selects_one_match() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = || vec![inline_doc(1, &two_pages()), inline_doc(2, &letter_hello())];
+    let one = |selected: &str| {
+        json!({"radioGroupTabs": [group("G", "1", json!([
+            {"anchorString": "/sn1/", "value": "a", "selected": selected},
+        ]))]})
+    };
+    for selected in ["true", "false"] {
+        let id = e
+            .create_envelope(&token, &definition("created", documents(), one(selected)))
+            .await;
+        all_ok(&e.run_jobs().await);
+        let source = sources_of(&e, id).await[0].source_id.to_string();
+        let first = std::slice::from_ref(&source);
+        if selected == "true" {
+            assert_eq!(chosen(&tabs_of(&e, id).await), first);
+        }
+        let radio = by_id(&source, json!({"selected": "true"}));
+        let body = json!({"radioGroupTabs": [group("G", "1", json!([radio]))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(radio_codes(&got, 0), vec![""]);
+        replace_document(&e, &token, id, 2, &letter_hello()).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(anchored(&tabs_of(&e, id).await).len(), 2);
+        assert_eq!(chosen(&tabs_of(&e, id).await), first);
+
+        // Moved, it is a fixed tab that stays selected.
+        let radio = by_id(&source, json!({"xPosition": "300"}));
+        let body = json!({"radioGroupTabs": [group("G", "1", json!([radio]))]});
+        let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+        assert_eq!(radio_codes(&got, 0), vec![""]);
+        replace_document(&e, &token, id, 2, &letter_hello()).await;
+        all_ok(&e.run_jobs().await);
+        assert_eq!(chosen(&tabs_of(&e, id).await), first);
+    }
+
+    let mut sent = later("sent", documents(), json!({}));
+    sent["recipients"]["signers"][1]["tabs"] = json!({});
+    let id = e.create_envelope(&token, &sent).await;
+    let (_, got) = post_tabs(&e, &token, id, "2", &one("true")).await;
+    assert_eq!(codes(&got, "radioGroupTabs"), vec![""]);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(anchored(&tabs).len(), 2);
+    assert_eq!(chosen(&tabs).len(), 1);
+}
+
 /// Of two items with one value, the one the caller selects stays selected,
 /// though the field had selected the other.
 #[tokio::test]

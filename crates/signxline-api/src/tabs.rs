@@ -108,7 +108,7 @@ use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{bool_text, opt_date_time, shown_id};
 use crate::prepare::{
-    AnchorSourceWork, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
+    AnchorSourceWork, Chosen, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
     check_complete, invalid_on,
 };
 use crate::recipients::{RecipientsInput, RecipientsResponse, checked_id, takes_tabs};
@@ -1471,6 +1471,7 @@ pub(crate) async fn place_after_send(
                 .ok_or_else(|| fault("a tab of no document of the envelope"))?;
             opened.opened = Some(rows);
         }
+        let mut chosen = Chosen::of(&out.writes.tabs);
         for placed in &prepared.placed {
             let source = out
                 .writes
@@ -1504,7 +1505,7 @@ pub(crate) async fn place_after_send(
                 locked: source.fields.locked,
                 required: source.fields.required,
                 tab_order: source.fields.tab_order,
-                props: source.fields.props.clone(),
+                props: chosen.props(source),
                 seq: 0,
             });
             if !out.placed_sources.contains(&placed.source) {
