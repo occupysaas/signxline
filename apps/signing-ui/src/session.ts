@@ -15,7 +15,7 @@ let door: "link" | "view" | undefined;
 
 // Survives the idle screen and a new access-code challenge, only in this page.
 let link: string | undefined;
-export type Draft = Map<string, { value: Value | null; seq: number; label: string; revision: string }>;
+export type Draft = Map<string, { value: Value | null; incomplete?: boolean; seq: number; label: string; revision: string }>;
 const draft: Draft = new Map();
 const lost = ref<string[]>([]);
 let destination: string | undefined;
@@ -51,11 +51,17 @@ function show(next: State) {
       if (!busy.value) void Promise.resolve().then(reopen);
       return;
     }
+  }
+  const retryable = next.step === "problem" && ["offline", "too_many", "fault"].includes(next.problem ?? "");
+  const terminal = !LIVE.includes(next.step) && !["checking", "waiting", "locked"].includes(next.step)
+    && !retryable;
+  if (draft.size && (terminal || next.redirect)) {
     destination = next.redirect;
     lost.value = [...draft.values()].map(change => change.label);
-    next = { step: "over" };
+    if (next.redirect) next = { step: "over" };
   }
-  if (["done", "declined", "voided", "later", "over"].includes(next.step) || next.redirect) {
+  if (terminal || next.redirect || lost.value.length) {
+    reopening = false;
     draft.clear();
     link = undefined;
   }

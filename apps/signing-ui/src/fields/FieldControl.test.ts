@@ -1,6 +1,7 @@
-import { expect, test } from "vitest";
-import { at, field, openApp, opened, pages, fill } from "../test/server.ts";
+import { afterEach, vi, expect, test } from "vitest";
+import { at, field, press, settle, openApp, opened, pages, fill } from "../test/server.ts";
 
+afterEach(() => sessionStorage.removeItem("simpleMode"));
 test.each([
   ["signHere", "button", "button"], ["initialHere", "button", "button"],
   ["dateSigned", "output"], ["note", "output"],
@@ -20,7 +21,8 @@ test.each([
 ])("every kind has a control – %s", async (kind, element, type?: string, mode?: string, complete?: string) => {
   const one = field("A", kind);
   if (kind === "radioGroup") one.places[0].option = "yes";
-  if (kind === "radioGroup" || kind === "list") one.options = ["yes"];
+  if (kind === "radioGroup") one.options = ["yes"];
+  if (kind === "list") one.options = [{ text: "Yes", value: "yes" }];
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([one]) });
   const control = place.querySelector(`${element}[aria-label*="lease.pdf"]`)!;
   expect(control).toBeTruthy();
@@ -58,4 +60,77 @@ test("a radio group spans pages and saves once under its own id", async () => {
   second.blur();
   expect(calls[2].path).toMatch(/values\/Choice$/);
   expect(calls[2].body).toEqual({ seq: 5, value: "B" });
+});
+
+test.each(["signHere", "initialHere"])("the name begins with the visible action for %s", async kind => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([field("A", kind)]) });
+  const button = place.querySelector(".target button")!;
+  expect(button.getAttribute("aria-label")?.startsWith(button.textContent!)).toBe(true);
+});
+
+test.each(["checkbox", "radioGroup", "list"])("%s saves on change without focus", async kind => {
+  const one = field("A", kind);
+  one.places[0].option = "yes";
+  one.options = kind === "list" ? [{ text: "None", value: "" }] : ["yes"];
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body: pages([one]) }, { status: 204 });
+  if (kind === "list") {
+    const select = place.querySelector("select")!;
+    expect.soft(select.options[1].textContent).toBe("None");
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event("change"));
+  } else place.querySelector("input")!.click();
+  expect(calls[2]?.body).toMatchObject({ value: kind === "list" ? "" : kind === "checkbox" ? true : "yes" });
+  await settle();
+  expect(place.querySelector(".bar")?.textContent).toContain("Finish");
+});
+
+test.each(["date", "list", "radioGroup"])("an optional invalid %s prefill is visible and Next finds it", async kind => {
+  const one = field("A", kind);
+  one.required = false;
+  one.places[0].option = "yes";
+  if (kind === "list") one.options = [{ text: "Yes", value: "yes" }];
+  if (kind === "radioGroup") one.options = ["yes"];
+  const body = pages([one]);
+  body.values.A.value = "unexpected";
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  expect(place.textContent).toContain("unexpected");
+  await press(place, "Next");
+  expect(document.activeElement?.getAttribute("aria-invalid")).toBe("true");
+  expect(place.textContent).toMatch(/enter.*again/i);
+});
+
+test("locked date text and multiline text survive in both views", async () => {
+  const body = pages([{ ...field("Day", "date"), locked: true }, field("Text", "text", 200)]);
+  body.values.Day.value = "next Tuesday";
+  body.values.Text.value = "a\nb";
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  expect(place.querySelector("output")?.textContent).toBe("next Tuesday");
+  expect(place.querySelector("textarea")?.value).toBe("a\nb");
+  await press(place, "Simple mode");
+  await vi.dynamicImportSettled();
+  expect(place.querySelector("output")?.textContent).toBe("next Tuesday");
+  await press(place, "Next");
+  expect(place.querySelector("textarea")?.value).toBe("a\nb");
+});
+
+test.each([false, true])("partial date never saves as empty, simple %s", async simple => {
+  const body = pages([{ ...field("Day", "date"), required: false }]);
+  body.values.Day.value = "1/5/2027";
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body });
+  if (simple) {
+    await press(place, "Simple mode");
+    await vi.dynamicImportSettled();
+  }
+  expect.soft(place.textContent).toContain("1/5/2027");
+  await press(place, "Next");
+  expect(document.activeElement).toBe(place.querySelector("input"));
+  const date = place.querySelector("input")!;
+  await fill(date, "2027-01-05");
+  Object.defineProperty(date, "validity", { value: { badInput: true } });
+  await fill(date, "");
+  date.dispatchEvent(new Event("blur"));
+  await settle();
+  expect(calls).toHaveLength(2);
+  expect(date.getAttribute("aria-invalid")).toBe("true");
+  expect(place.textContent).toMatch(/enter.*again/i);
 });

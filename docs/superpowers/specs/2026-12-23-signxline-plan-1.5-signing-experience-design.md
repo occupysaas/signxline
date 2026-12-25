@@ -485,8 +485,9 @@ own:
   Continue, names the pages, and points to the sender (Help) and to Decline.
 - The whole path works by keyboard, also adoption, with visible focus that the
   bar never covers.
-- Every target is at least 24×24 CSS pixels, though a checkbox on a phone-sized
-  page is drawn smaller.
+- On the page each control stays at its mark and size. Its invisible hit area
+  grows towards 24×24 CSS pixels, at most halfway across each gap. Where
+  space is tight, Next and simple mode give access to the full-size field.
 - A step change moves the focus and is announced. Errors name the field.
 - A warning comes 2 minutes before the timeout, with a way to stay.
 - Usable at 400 % zoom and 320 CSS pixels wide; simple mode is the way there.

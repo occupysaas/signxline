@@ -4,7 +4,7 @@ import { label } from "../fields/order.ts";
 import type { Fields } from "../fields/store.ts";
 import { t } from "../strings.ts";
 
-const props = defineProps<{ fields: Fields; busy: boolean; current?: string; following?: boolean; readonly: boolean }>();
+const props = defineProps<{ fields: Fields; busy: boolean; editing?: string; current?: string; following?: boolean; readonly: boolean }>();
 const emit = defineEmits<{ next: []; finish: []; close: [] }>();
 const progress = computed(() => {
   const { done, total } = props.fields;
@@ -13,11 +13,16 @@ const progress = computed(() => {
 const message = computed(() => {
   const { fields, status, waiting } = props.fields;
   for (const state of ["invalid", "unsaved"] as const) {
-    const names = fields.filter(f => status[f.id] === state).map(label);
+    const names = fields.filter(f => status[f.id] === state && (state !== "unsaved" || f.id !== props.editing))
+      .map(f => {
+        const value = props.fields.values[f.id];
+        return state === "invalid" && typeof value === "string" && ["date", "radioGroup", "list"].includes(f.kind)
+          ? label(f) + " (" + value + ")" : label(f);
+      });
     if (names.length) return t(`pages.${state}`, { fields: names.join(", ") });
   }
   if (waiting || Object.values(status).includes("saving")) return t("pages.save");
-  return props.fields.confirmed ? t("pages.saved") : "";
+  return props.fields.confirmed && !Object.values(status).includes("unsaved") ? t("pages.saved") : "";
 });
 </script>
 

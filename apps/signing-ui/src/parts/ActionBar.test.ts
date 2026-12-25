@@ -39,3 +39,30 @@ test("focus alone never says Saved and a refusal names the field", async () => {
   expect(place.querySelector(".error")?.textContent).toContain("Town");
   expect(input.getAttribute("aria-invalid")).toBe("true");
 });
+
+test("Finish includes an unchecked option and the displayed revision", async () => {
+  const body = pages([{ ...field("Agree", "checkbox"), required: false }]);
+  body.revision = "updated";
+  body.values.Agree.value = false;
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body }, opened(at("done")));
+  await press(place, "Finish");
+  expect.soft(calls[2].body).toMatchObject({ revision: "updated" });
+  expect(calls[2].body).toMatchObject({ values: { Agree: false } });
+});
+
+test("Finish focuses the field named by the server", async () => {
+  const body = pages([field("Town"), field("County", "text", 200)]);
+  body.values.Town.value = body.values.County.value = "here";
+  const { place } = await openApp("/s/t", opened(at("fields")), { body },
+    refused(422, "invalid_value", { fields: ["County"] }));
+  await press(place, "Finish");
+  expect(document.activeElement).toBe(place.querySelector('[data-field="County"] input'));
+});
+
+test("typing keeps the unsaved warning quiet", async () => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const input = place.querySelector("input")!;
+  input.focus();
+  await fill(input, "here");
+  expect(place.querySelector(".bar")?.textContent).not.toMatch(/not saved/i);
+});

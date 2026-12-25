@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import { signatureImage, type Field, type Place, type Value } from "../api.ts";
 import { t } from "../strings.ts";
-import { fixed, label, pageName, toISO } from "./order.ts";
+import { choices, fixed, label, pageName, toISO, valid } from "./order.ts";
 
 const props = defineProps<{
   field: Field;
@@ -15,6 +15,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   "update:modelValue": [value: Value | null];
+  incomplete: [];
   save: [];
   adopt: [field: Field];
 }>();
@@ -25,6 +26,9 @@ const name = computed(() => t("pages.name", {
   label: label(props.field),
   page: pageName(props.place ?? props.field.places[0], props.documentName),
 }));
+const multiline = typeof props.modelValue === "string" && /[\r\n]/.test(props.modelValue);
+const options = computed(() => choices(props.field));
+const selection = computed(() => options.value.findIndex(option => option.value === props.modelValue));
 const attributes = computed(() => ({
   "aria-label": name.value,
   "aria-invalid": props.invalid || undefined,
@@ -42,37 +46,50 @@ function update(value: Value | null) {
   if (!locked.value) emit("update:modelValue", value);
 }
 
+function choose(value: Value | null) {
+  update(value);
+  emit("save");
+}
+
 function input(event: Event) {
-  const { value } = event.target as HTMLInputElement;
+  const { value, validity } = event.target as HTMLInputElement;
+  if (type.value === "date" && validity.badInput) {
+    emit("incomplete");
+    return;
+  }
   update(type.value === "date" ? value.replace(/^(\d{4})-(\d\d)-(\d\d)$/, "$2/$3/$1") || null : value || null);
 }
 </script>
 
 <template>
-  <output v-if="kind === 'note' || kind === 'dateSigned'" :aria-label="name" tabindex="0" dir="auto">{{
+  <output v-if="kind === 'note' || kind === 'dateSigned' ||
+    (locked && !valid(field, modelValue))" :aria-label="name" tabindex="0" dir="auto">{{
     modelValue || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
-    :aria-label="name" :disabled="locked" @click="emit('adopt', field)">
+    :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name" :disabled="locked" @click="emit('adopt', field)">
     <img v-if="modelValue && typeof modelValue === 'object'" :src="signatureImage(modelValue.adopted)" :alt="name" />
     <template v-else>{{ t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') }}</template>
   </button>
   <input v-else-if="kind === 'checkbox'" v-bind="attributes" type="checkbox" :disabled="locked"
-    :checked="modelValue === true" @change="update(($event.target as HTMLInputElement).checked)" @blur="emit('save')" />
+    :checked="modelValue === true" @change="choose(($event.target as HTMLInputElement).checked)" @blur="emit('save')" />
   <template v-else-if="kind === 'radioGroup'">
-    <label v-for="(radio, index) in place ? [place] : field.places" :key="index">
+    <component :is="placement === 'card' ? 'label' : 'span'" v-for="(radio, index) in place ? [place] : field.places" :key="index">
       <input v-bind="attributes" type="radio" :name="field.id" :disabled="locked"
         :aria-label="t('pages.option', { name, option: radio.option ?? '' })"
         :value="radio.option" :checked="modelValue === radio.option"
-        @change="update(radio.option ?? null)" @blur="emit('save')" />
+        @change="choose(radio.option ?? null)" @blur="emit('save')" />
       <template v-if="placement === 'card'">{{ radio.option }}</template>
-    </label>
+    </component>
   </template>
   <select v-else-if="kind === 'list'" v-bind="attributes" autocomplete="off" :disabled="locked"
-    :value="modelValue ?? ''" @change="update(($event.target as HTMLSelectElement).value || null)" @blur="emit('save')">
-    <option value="">{{ t("pages.choose") }}</option>
-    <option v-for="(option, index) in field.options" :key="index" :value="option">{{ option }}</option>
+    :value="String(selection)" @blur="emit('save')"
+    @change="choose(options[($event.target as HTMLSelectElement).selectedIndex - 1]?.value ?? null)">
+    <option value="-1">{{ t("pages.choose") }}</option>
+    <option v-for="(option, index) in options" :key="index" :value="String(index)">{{ option.text }}</option>
   </select>
+  <textarea v-else-if="multiline && type !== 'date'" v-bind="attributes" :readonly="locked"
+    :value="String(modelValue ?? '')" @input="input" @blur="emit('save')" />
   <input v-else v-bind="attributes" :type="type" :inputmode="mode" :autocomplete="auto[kind] ?? 'off'"
     :readonly="locked" :value="type === 'date' ? toISO(String(modelValue ?? '')) : modelValue ?? ''"
     @input="input" @blur="emit('save')" />

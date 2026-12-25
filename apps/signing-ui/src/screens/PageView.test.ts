@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { at, field, openApp, opened, pages, press, SESSION } from "../test/server.ts";
+import { at, field, openApp, opened, pages, press, settle, SESSION } from "../test/server.ts";
 
 test.each([[1, 480], [2, 960], [3, 1600]])("far pages have no image and the image fits the screen at %sx", async (ratio, width) => {
   vi.stubGlobal("innerWidth", 390);
@@ -11,18 +11,31 @@ test.each([[1, 480], [2, 960], [3, 1600]])("far pages have no image and the imag
   expect(calls).toHaveLength(2);
 });
 
-test("targets are 24 px even when adjacent marks are 6 px", async () => {
-  vi.stubGlobal("innerWidth", 390);
-  const fields = [40, 52].map(x => {
-    const one = field(String(x), "checkbox", x);
-    Object.assign(one.places[0], { width: 12, height: 12 });
-    return one;
+test.each([390, 320])("dense rows stay on their marks at %i px", async width => {
+  vi.stubGlobal("innerWidth", width);
+  const body = pages(Array.from({ length: 12 }, (_, i) => {
+    const row = field(String(i));
+    Object.assign(row.places[0], { width: 400, y: 100 + 24 * i });
+    return row;
+  }));
+  Object.assign(body.documents[0].pages[0], { width: 612, height: 792 });
+  const { place } = await openApp("/s/t", opened(at("fields")), { body });
+  const rows = place.querySelectorAll<HTMLElement>(".target");
+  expect(rows).toHaveLength(12);
+  let end = 0;
+  const scale = width / 612;
+  rows.forEach(({ style }, i) => {
+    const top = (100 + i * 24) * scale;
+    expect(parseFloat(style.top)).toBeCloseTo(top);
+    expect(parseFloat(style.left)).toBeCloseTo(20 * scale);
+    expect(parseFloat(style.width)).toBeCloseTo(400 * scale);
+    expect(parseFloat(style.height)).toBeCloseTo(20 * scale);
+    const above = parseFloat(style.getPropertyValue("--above"));
+    const below = parseFloat(style.getPropertyValue("--below"));
+    expect(top - above).toBeGreaterThanOrEqual(end - 1e-8);
+    expect(above).toBeGreaterThan(0);
+    end = top + 20 * scale + below;
   });
-  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages(fields) });
-  const [a, b] = [...place.querySelectorAll<HTMLElement>(".target")].map(el => el.style);
-  expect([a.width, a.height, b.width, b.height]).toEqual(Array(4).fill("24px"));
-  expect(Math.max(Math.abs(parseFloat(a.left) - parseFloat(b.left)),
-    Math.abs(parseFloat(a.top) - parseFloat(b.top)))).toBeGreaterThanOrEqual(24);
 });
 
 test("read_only can leave and makes no statement about a signature", async () => {
@@ -74,7 +87,33 @@ test("the hit areas still contain their original check marks", async () => {
   const boxes = place.querySelectorAll<HTMLElement>(".target");
   for (const [i, mark] of [40, 46].entries()) {
     const left = parseFloat(boxes[i].style.left);
-    expect(left).toBeLessThanOrEqual(mark);
-    expect(left + 24).toBeGreaterThanOrEqual(mark + 6);
+    expect(left).toBe(mark);
+    expect(boxes[i].style.width).toBe("6px");
+    expect(boxes[i].style.getPropertyValue(i ? "--before" : "--after")).toBe("0px");
   }
+});
+
+test("retry replaces the broken image and loading renews the idle clock", async () => {
+  vi.useFakeTimers();
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const { answered } = await import("../api.ts");
+  const image = place.querySelector("img")!;
+  image.dispatchEvent(new Event("error"));
+  await settle();
+  vi.advanceTimersByTime(1000);
+  const sent = Date.now();
+  await press(place, "Try again");
+  const retry = place.querySelector("img")!;
+  expect(retry).toBeTruthy();
+  expect(retry).not.toBe(image);
+  vi.advanceTimersByTime(500);
+  retry.dispatchEvent(new Event("load"));
+  expect(answered.value).toEqual({ sent, received: Date.now() });
+});
+
+test("keyboard focus scrolls the field clear of the bar", async () => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const scroll = vi.spyOn(place.querySelector(".target")!, "scrollIntoView");
+  place.querySelector("input")!.focus();
+  expect(scroll).toHaveBeenCalledWith({ block: "center" });
 });

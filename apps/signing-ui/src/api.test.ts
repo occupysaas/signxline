@@ -112,3 +112,17 @@ test("a link that opens no session starts no idle time", async () => {
   await api.open("link", TOKEN).catch(() => {});
   expect(api.answered.value.sent).toBe(0);
 });
+
+test("an old session's late answer cannot renew its replacement", async () => {
+  vi.useFakeTimers();
+  const { api } = await fresh();
+  const old = held();
+  serve(old.answer, { body: at("fields") });
+  const pending = api.resume("old");
+  await api.resume("new");
+  const times = { ...api.answered.value };
+  vi.advanceTimersByTime(1000);
+  await old.give({ body: at("fields") });
+  await pending;
+  expect(api.answered.value).toEqual(times);
+});

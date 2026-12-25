@@ -13,21 +13,22 @@ const place = computed(() => props.field.places[0]);
 const name = computed(() => props.content.documents.find(d => d.id === place.value.document)?.name);
 
 function focus() {
-  const control = card.value?.querySelector<HTMLElement>("input:enabled, select:enabled, button:enabled, output");
+  const control = card.value?.querySelector<HTMLElement>("input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), output");
   (control ?? card.value)?.focus();
 }
+defineExpose({ focus });
 onMounted(focus);
 watch(() => props.field, focus, { flush: "post" });
 </script>
 
 <template>
-  <section ref="card" class="card" tabindex="-1">
+  <section ref="card" class="card" :data-field="field.id" tabindex="-1">
     <h2>{{ label(field) }}</h2>
     <p>{{ pageName(place, name) }}</p>
     <FieldControl :key="field.id" placement="card" :field="field" :document-name="name"
       :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
       :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
-      @save="fields.save(field.id)" @adopt="emit('adopt', $event)" />
+      @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="emit('adopt', $event)" />
     <div class="buttons">
       <button v-if="fields.fields[0].id !== field.id" type="button" :disabled="busy"
         @click="emit('back')">{{ t("mode.back") }}</button>
@@ -37,7 +38,7 @@ watch(() => props.field, focus, { flush: "post" });
 </template>
 
 <style scoped>
-.card :deep(:is(input, select, button, output)) {
+.card :deep(:is(input, textarea, select, button, output)) {
   min-width: 0;
   max-width: 100%;
   scroll-margin-bottom: 30vh;

@@ -43,7 +43,7 @@ test("keyboard only", async () => {
   await press(place, "Adopt");
   expect(calls[2].path).toContain("/signatures/signature?method=typed&font=serif");
   expect(document.activeElement).toBe(a);
-}, 120000);
+});
 
 test("adopted once", async () => {
   const { place, calls, b } = await start();
@@ -61,7 +61,7 @@ test("adopted once", async () => {
     }
   }
   expect([...place.querySelectorAll<HTMLImageElement>(".target img")].map(i => i.src.split("/").pop())).toEqual(["two","two"]);
-}, 120000);
+});
 
 test("an empty pad can't be adopted", async () => {
   const { place } = await start();
@@ -71,7 +71,7 @@ test("an empty pad can't be adopted", async () => {
   place.querySelector("canvas")!.dispatchEvent(new PointerEvent("pointerdown"));
   await settle();
   expect(button.disabled).toBe(false);
-}, 120000);
+});
 
 test("turning the phone keeps the strokes", async () => {
   const { redraw } = await import("./strokes.ts");
@@ -82,13 +82,13 @@ test("turning the phone keeps the strokes", async () => {
   expect(c.arc.mock.lastCall?.slice(0,2)).toEqual([179,89.5]);
   redraw(pad, points, 800, 300);
   expect(c.arc.mock.lastCall?.slice(0,2)).toEqual([400,200]);
-}, 120000);
+});
 
 test("a glyph the font lacks", async () => {
   const { choices } = await import("./fonts.ts");
   for (const name of ["Nguyễn","李小龙"]) expect(choices(name, ["Pacifico"])).toEqual(["sans-serif","serif"]);
   expect(choices("Test", ["Pacifico"])).toContain("Pacifico");
-}, 120000);
+});
 
 test("background", async () => {
   const { clearBackground, photo } = await import("./image.ts");
@@ -105,7 +105,7 @@ test("background", async () => {
   expect(decode).not.toHaveBeenCalled();
   await expect(photo(png(4000))).rejects.toThrow();
   expect((await photo(png(4000))).size).toBeLessThanOrEqual(1048576);
-}, 120000);
+});
 
 test("an unreadable upload gives a message and leaves Adopt disabled", async () => {
   const { place } = await start();
@@ -116,7 +116,7 @@ test("an unreadable upload gives a message and leaves Adopt disabled", async () 
   await settle();
   expect(place.querySelector("dialog [role=alert]")?.textContent).toContain("PNG or JPEG");
   expect([...place.querySelectorAll("button")].find(b => b.textContent === "Adopt")?.disabled).toBe(true);
-}, 120000);
+});
 
 test("the server's initials are reused without changing signatures", async () => {
   const body = pages([field("a", "initialHere"), field("b", "signHere")]);
@@ -126,4 +126,4 @@ test("the server's initials are reused without changing signatures", async () =>
   await settle();
   expect(calls[2].body).toMatchObject({ value: { adopted: "short" } });
   expect(place.querySelectorAll(".target img")).toHaveLength(1);
-}, 120000);
+});

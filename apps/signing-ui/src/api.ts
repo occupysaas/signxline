@@ -90,7 +90,7 @@ export interface Field {
   label: string;
   required: boolean;
   locked: boolean;
-  options?: string[];
+  options?: string[] | { text: string; value: string }[];
   maxLength?: number;
   locale?: string;
 }
@@ -161,6 +161,14 @@ function use(id: string) {
     others = new BroadcastChannel(session);
     others.onmessage = ({ data }) => renewed(data);
   }
+}
+
+export function imageLoaded() {
+  const original = session;
+  const sent = Date.now();
+  return () => {
+    if (original === session) tell(sent);
+  };
 }
 
 function tell(sent: number) {

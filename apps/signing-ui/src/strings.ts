@@ -102,7 +102,7 @@ const texts = {
   "pages.save": "Please wait while we save your changes.",
   "pages.saved": "Saved",
   "pages.unsaved": "Changes not saved for {fields}.",
-  "pages.invalid": "Check the value for {fields}.",
+  "pages.invalid": "Check the value for {fields}. Enter it again.",
   "pages.blocked": "Changes not saved. Check the fields and your connection, then try again.",
   "pages.name": "{label}, {page}",
   "pages.option": "{name}, {option}",

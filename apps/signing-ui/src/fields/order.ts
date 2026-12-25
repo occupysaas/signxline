@@ -23,10 +23,16 @@ export function filled(value: Value | null) {
   return typeof value === "string" ? !!value.trim() : !!value;
 }
 
+export function choices(field: Field) {
+  return (field.options ?? []).filter(option => typeof option !== "string");
+}
+
 // Hints while typing. The server checks every value again.
 export function valid(field: Field, value: Value | null) {
+  if (value === null) return true;
+  if (field.kind === "list") return choices(field).some(option => option.value === value);
+  if (field.kind === "radioGroup") return field.places.some(place => place.option === value);
   if (typeof value !== "string" || !value) return true;
-  if (field.options) return field.options.includes(value);
   if (field.maxLength != null && [...value].length > field.maxLength) return false;
   switch (field.kind) {
     case "number":
@@ -38,6 +44,7 @@ export function valid(field: Field, value: Value | null) {
       return new TextEncoder().encode(value).length <= 254 && !/[\s\p{Cc}]/u.test(value)
         && /^[^@]+@[^@.]+(\.[^@.]+)+$/.test(value);
     case "date": {
+      if (!/^\d\d\/\d\d\/\d{4}$/.test(value)) return false;
       const iso = toISO(value);
       const date = new Date(iso);
       return /^\d{4}-\d\d-\d\d$/.test(iso) && !iso.startsWith("0000")

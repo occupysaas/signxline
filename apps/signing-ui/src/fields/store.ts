@@ -23,21 +23,22 @@ export function useFields(content: Content, draft: Draft = new Map()) {
   const waiting = ref(false);
   let disposed = false;
 
-  for (const { id } of fields) {
+  for (const field of fields) {
+    const { id } = field;
     values[id] = content.values[id]?.value ?? null;
     seq[id] = content.values[id]?.seq ?? 0;
-    status[id] = "saved";
+    status[id] = fixed(field) || valid(field, values[id]) ? "saved" : "invalid";
   }
 
   function missing(f: Field) {
-    return !filled(values[f.id]) || status[f.id] === "invalid";
+    return status[f.id] === "invalid" || (f.kind === "list" ? values[f.id] === null : !filled(values[f.id]));
   }
 
   function next(from?: Field | string) {
     const id = typeof from === "string" ? from : from?.id;
     const start = fields.findIndex(f => f.id === id) + 1;
     return [...fields.slice(start), ...fields.slice(0, start)]
-      .find(f => f.required && !fixed(f) && missing(f)) ?? null;
+      .find(f => !fixed(f) && (f.required || status[f.id] === "invalid") && missing(f)) ?? null;
   }
 
   function cancel(id: string) {
@@ -45,14 +46,14 @@ export function useFields(content: Content, draft: Draft = new Map()) {
     timers.delete(id);
   }
 
-  function set(id: string, value: Value | null) {
+  function set(id: string, value: Value | null, incomplete = false) {
     const field = byId.get(id);
     if (!field || fixed(field) || disposed || waiting.value) return;
     cancel(id);
     warning.value = "";
     values[id] = value;
-    status[id] = valid(field, value) ? "unsaved" : "invalid";
-    draft.set(id, { value, seq: seq[id], label: label(field), revision: content.revision });
+    status[id] = !incomplete && valid(field, value) ? "unsaved" : "invalid";
+    draft.set(id, { value, incomplete, seq: seq[id], label: label(field), revision: content.revision });
   }
 
   function retry(id: string) {
@@ -142,7 +143,7 @@ export function useFields(content: Content, draft: Draft = new Map()) {
 
   for (const [id, change] of draft) {
     seq[id] = Math.max(seq[id], change.seq);
-    set(id, change.value);
+    set(id, change.value, change.incomplete);
     save(id);
   }
 

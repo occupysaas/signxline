@@ -26,62 +26,46 @@ type Sheet = ReturnType<typeof sheets>[number];
 export function layout(sheet: Sheet, width: number) {
   const scale = width / sheet.width;
   const height = sheet.height * scale;
-  let bottom = height;
-  const boxes: { left: number; top: number; right: number; bottom: number }[] = [];
-  const targets = sheet.items.map(({ field, place }, index) => {
-    const w = Math.min(width, Math.max(24, place.width * scale));
-    const h = Math.min(Math.max(height, 24), Math.max(24, place.height * scale));
-    const cx = (place.x + place.width / 2) * scale;
-    const cy = (place.y + place.height / 2) * scale;
-    let x = cx - w / 2;
-    let y = cy - h / 2;
+  const targets = sheet.items.map(({ field, place }) => {
+    const left = place.x * scale;
+    const top = place.y * scale;
+    const w = place.width * scale;
+    const h = place.height * scale;
+    let before = Math.min(left, Math.max(0, (24 - w) / 2));
+    let after = Math.min(width - left - w, Math.max(0, (24 - w) / 2));
+    let above = Math.min(top, Math.max(0, (24 - h) / 2));
+    let below = Math.min(height - top - h, Math.max(0, (24 - h) / 2));
 
-    // For two small neighbours split the space halfway between their centres.
-    // This keeps each mark at its tab coordinates inside its larger target.
-    for (const neighbour of [sheet.items[index - 1], sheet.items[index + 1]]) {
-      if (!neighbour) continue;
-      const p = neighbour.place;
-      const dx = (p.x + p.width / 2) * scale - cx;
-      const dy = (p.y + p.height / 2) * scale - cy;
-      if (Math.abs(dx) >= 24 || Math.abs(dy) >= 24) continue;
-      if (Math.abs(dx) >= Math.abs(dy) && w === 24 && dx) {
-        x = cx + dx / 2 - (dx > 0 ? w : 0);
-      } else if (h === 24 && dy) {
-        y = cy + dy / 2 - (dy > 0 ? h : 0);
+    // Split the gap on the axis with more space. Document order need
+    // not put neighbouring marks next to one another.
+    for (const { place: other } of sheet.items) {
+      if (other === place) continue;
+      const dx = other.x - place.x;
+      const dy = other.y - place.y;
+      const gapX = dx >= 0 ? dx - place.width : -dx - other.width;
+      const gapY = dy >= 0 ? dy - place.height : -dy - other.height;
+      if (Math.max(gapX, gapY) * scale >= 24) continue;
+      if (gapX >= gapY && gapX >= 0) {
+        if (dx > 0) after = Math.min(after, gapX * scale / 2);
+        else before = Math.min(before, gapX * scale / 2);
+      } else if (gapY >= 0) {
+        if (dy > 0) below = Math.min(below, gapY * scale / 2);
+        else above = Math.min(above, gapY * scale / 2);
       }
     }
-    x = Math.max(0, Math.min(width - w, x));
-    let left = x;
-    let top = Math.max(0, Math.min(height - h, y));
-    // Make room for neighbouring hit areas. At the right edge continue below.
-    // Bound the search even for many tabs at the very same position.
-    for (let attempts = 0; ; attempts++) {
-      if (attempts === 16) {
-        left = x;
-        top = bottom;
-        break;
-      }
-      const other = boxes.find(b => left < b.right && left + w > b.left && top < b.bottom && top + h > b.top);
-      if (!other) break;
-      if (other.right + w <= width) left = other.right;
-      else {
-        left = x;
-        top = other.bottom;
-      }
-    }
-    boxes.push({ left, top, right: left + w, bottom: top + h });
-    bottom = Math.max(bottom, top + h);
     const style = {
       left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px`,
-      "--mark": `${Math.min(w, h, Math.min(place.width, place.height) * scale)}px`,
-      "--cx": `${cx - left}px`,
-      "--cy": `${cy - top}px`,
+      "--above": `${above}px`, "--below": `${below}px`,
+      "--before": `${before}px`, "--after": `${after}px`,
+      "--mark": `${Math.min(w, h)}px`,
+      "--cx": `${w / 2}px`,
+      "--cy": `${h / 2}px`,
       "--column": `${width}px`,
       "--room": `${width - left}px`,
     };
     return { field, place, style };
   });
-  return { ...sheet, height, bottom, targets };
+  return { ...sheet, height, targets };
 }
 
 export function imageWidth(width: number, ratio: number) {

@@ -6,7 +6,7 @@ import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 import PageView from "./PageView.vue";
 
-const { state, background, draft, leave, busy } = useSession();
+const { state, background, draft, savedDraft, leave, busy } = useSession();
 const shown = shallowRef<Content>();
 const view = ref<InstanceType<typeof PageView>>();
 const heading = ref<HTMLElement>();
@@ -27,6 +27,7 @@ async function load(replaced = false) {
       changed.value = true;
       lost.value = [...draft.values()].map(change => change.label);
       draft.clear();
+      savedDraft();
     }
     shown.value = result;
   } catch (e) {

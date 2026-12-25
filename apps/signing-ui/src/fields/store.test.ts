@@ -161,3 +161,62 @@ test("a refused replacement session does not keep opening more sessions", async 
   expect(place.textContent).toContain("Town");
   expect(place.textContent).not.toContain("here");
 });
+
+test("a different revision drops the old draft and a new edit can reopen", async () => {
+  const ended = refused(401, "session_over");
+  const changed = { ...pages(), revision: "updated" };
+  const { place, calls } = await openApp("/s/t", opened(at("fields")), { body: pages() },
+    ended, opened(at("fields")), { body: changed }, ended, opened(at("fields")), { body: changed }, saved);
+  for (const edit of ["old", "new"]) {
+    const input = place.querySelector("input")!;
+    if (edit === "new") {
+      expect(input.value).toBe("");
+      expect(calls).toHaveLength(5);
+    }
+    await fill(input, edit);
+    input.dispatchEvent(new Event("blur"));
+    await settle();
+    await settle();
+  }
+  expect(calls[8]?.body).toMatchObject({ value: "new" });
+});
+
+test.each([refused(404, "unknown_link"), opened(at("done"))])("a terminal replacement lists lost labels %j", async answer => {
+  const { place, draft } = await openApp("/s/t", opened(at("fields")), { body: pages() },
+    refused(401, "session_over"), answer);
+  const input = place.querySelector("input")!;
+  await fill(input, "secret");
+  input.dispatchEvent(new Event("blur"));
+  await settle();
+  await settle();
+  expect(place.textContent).toContain("Town");
+  expect(place.textContent).not.toContain("secret");
+  expect(draft.size).toBe(0);
+});
+
+test("the end forgets the original link", async () => {
+  const { run, calls, draft } = await openApp("/s/t", opened(at("done")));
+  draft.set("A", { label: "A", revision: "r", seq: 1, value: true });
+  await run(async () => at("over"));
+  await settle();
+  expect(calls).toHaveLength(1);
+});
+
+test("waiting blocks edits and disposal stops a queued save", async () => {
+  const { effectScope } = await import("vue");
+  const scope = effectScope();
+  const wait = held();
+  const calls = serve(wait.answer, saved);
+  const f = scope.run(() => useFields(pages()))!;
+  f.set("Town", "first");
+  const saving = f.save("Town");
+  f.set("Town", "second");
+  const finishing = f.proceed(() => {});
+  f.set("Town", "third");
+  expect.soft(f.values.Town).toBe("second");
+  scope.stop();
+  await wait.give(saved);
+  await saving;
+  await finishing;
+  expect(calls).toHaveLength(1);
+});

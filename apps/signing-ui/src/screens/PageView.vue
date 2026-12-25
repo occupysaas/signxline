@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, type ObjectDirective } from "vue";
 
-import { ApiError, finish, pageImage, type Content, type Field, type Value } from "../api.ts";
+import { ApiError, finish, imageLoaded, pageImage, type Content, type Field, type Value } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
 import { imageWidth, layout, sheets } from "../fields/layout.ts";
 import { label, pageName } from "../fields/order.ts";
@@ -17,6 +17,7 @@ const emit = defineEmits<{ reload: [] }>();
 const { state, draft, busy, run, leave } = useSession();
 const readonly = state.value.step === "read_only";
 const fields = useFields(props.content, readonly ? new Map() : draft);
+const editing = ref<string>();
 const current = ref<string>();
 const root = ref<HTMLElement>();
 const width = ref(0);
@@ -28,6 +29,7 @@ const pixels = computed(() => imageWidth(width.value, ratio.value));
 const blocked = computed(() => busy.value || fields.waiting);
 
 const SimpleMode = defineAsyncComponent(() => import("./SimpleMode.vue"));
+const card = ref<{ focus(): void }>();
 const simple = ref(false);
 try {
   simple.value = !!fields.fields.length && sessionStorage.getItem("simpleMode") === "true";
@@ -63,6 +65,7 @@ async function switchMode() {
 function move(field: Field) {
   if (simple.value) {
     fields.save(selected.value.id);
+    if (selected.value.id === field.id) card.value?.focus();
     current.value = field.id;
   } else focus(field);
 }
@@ -117,6 +120,7 @@ function attach(el: HTMLElement, index: number) {
     image.onerror = () => {
       if (images.get(index) === image) failed.value.add(index);
     };
+    image.onload = imageLoaded();
     image.src = url;
   }
   el.replaceChildren(image);
@@ -132,15 +136,26 @@ function retry(index: number) {
 
 async function focus(field: Field) {
   current.value = field.id;
-  if (simple.value) return;
+  if (simple.value) {
+    await nextTick();
+    card.value?.focus();
+    return;
+  }
   const { document, page } = field.places[0];
   first.value = pages.findIndex(p => p.document === document && p.page === page);
   await nextTick();
   if (!root.value) return;
   const target = [...root.value.querySelectorAll<HTMLElement>("[data-field]")]
     .find(el => el.dataset.field === field.id);
-  target?.querySelector<HTMLElement>("input, select, button, output")?.focus({ preventScroll: true });
-  target?.scrollIntoView({ block: "center" });
+  target?.querySelector<HTMLElement>("input, textarea, select, button, output")?.focus({ preventScroll: true });
+}
+
+function onFocus(event: FocusEvent, field: Field) {
+  current.value = field.id;
+  const target = event.currentTarget as HTMLElement;
+  // Moving a button between pointer down and up can cancel its click.
+  if (target.matches(":active")) return;
+  target.scrollIntoView({ block: "center" });
 }
 
 const Adopt = defineAsyncComponent(() => import("../adopt/Adopt.vue"));
@@ -205,9 +220,10 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 </script>
 
 <template>
-  <div ref="root">
+  <div ref="root" @focusin="editing = ($event.target as HTMLElement).closest<HTMLElement>('[data-field]')?.dataset.field"
+    @focusout="editing = undefined">
     <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked" @switch="switchMode" />
-    <SimpleMode v-if="simple" :field="selected" :fields="fields" :content="content" :readonly="readonly"
+    <SimpleMode v-if="simple" ref="card" :field="selected" :fields="fields" :content="content" :readonly="readonly"
       :busy="blocked" @back="move(fields.fields[index - 1])" @show="switchMode" @adopt="adopt" />
     <div v-else>
       <section v-for="(page, i) in arranged" :key="i" :data-page="i">
@@ -217,23 +233,23 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
           <p class="error">{{ t("pages.image") }}</p>
           <button type="button" @click="retry(i)">{{ t("retry") }}</button>
         </div>
-        <div class="sheet" :style="{ height: page.bottom + 'px' }">
+        <div class="sheet" :style="{ height: page.height + 'px' }">
           <div v-if="!failed.has(i) && width && Math.abs(i - first) <= 3" :key="pixels" v-image="i"
             class="picture" :style="{ height: page.height + 'px' }"></div>
-          <div v-for="({ field, place, style }, index) in page.targets" :key="index"
-            class="target" :style="style" :data-field="field.id" @focusin="current = field.id">
+          <label v-for="({ field, place, style }, index) in page.targets" :key="index"
+            class="target" :style="style" :data-field="field.id" @focusin="onFocus($event, field)">
             <FieldControl placement="page" :field="field" :place="place" :document-name="page.name"
               :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
               :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
-              @save="fields.save(field.id)" @adopt="adopt" />
-          </div>
+              @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="adopt" />
+          </label>
         </div>
       </section>
     </div>
     <p v-if="readonly && fields.warning" role="alert" class="error">{{ fields.warning }}</p>
     <Adopt v-if="adopting" :which="which(adopting)" :existing="existing(adopting)"
       @close="adopting = undefined" @apply="replace" />
-    <ActionBar :fields="fields" :current="current" :busy="blocked" :readonly="readonly"
+    <ActionBar :fields="fields" :current="current" :editing="editing" :busy="blocked" :readonly="readonly"
       :following="!!following" @next="move(following ?? fields.next(current)!)" @finish="complete"
       @close="leave().catch(e => fields.warning = problemText(e))" />
   </div>
@@ -251,19 +267,31 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 }
 .target {
   position: absolute;
-  scroll-margin-block: 25vh;
+  isolation: isolate;
+  margin: 0;
+  font-weight: inherit;
 }
-.target :deep(:is(input, label, button, output, select)) {
+.target::before {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--above)) calc(-1 * var(--after)) calc(-1 * var(--below)) calc(-1 * var(--before));
+  z-index: -1;
+}
+.target :deep(:is(input, textarea, span, button, output, select)) {
   width: 100%;
   min-width: 0;
-  min-height: 24px;
+  min-height: 0;
+  display: block;
   height: 100%;
   padding: 0;
   margin: 0;
   overflow: auto;
-  font-size: 1rem;
+  font-size: min(1rem, var(--mark));
 }
 .target :deep(input:is([type=checkbox], [type=radio])) {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
   appearance: none;
   position: relative;
   border: none;
@@ -290,7 +318,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 .target:focus-within {
   z-index: 2;
 }
-.target :deep(:is(input:not([type=checkbox], [type=radio]), select, output, button):focus) {
+.target :deep(:is(input:not([type=checkbox], [type=radio]), textarea, select, output, button):focus) {
   --expanded: min(var(--column), max(100%, 15rem));
   position: relative;
   width: var(--expanded);

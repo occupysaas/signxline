@@ -27,7 +27,7 @@ test("one field at a time at 320 CSS px, Back and Next keep values, Show in docu
   await press(place, "Simple mode");
   await vi.dynamicImportSettled();
   expect(input().value).toBe("B");
-}, 120000);
+});
 
 test("the choice lasts for the session", async () => {
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
@@ -36,4 +36,4 @@ test("the choice lasts for the session", async () => {
   const again = await openApp(location.pathname, { body: at("fields") }, { body: pages() });
   await vi.dynamicImportSettled();
   expect(again.place.querySelector(".card input")).toBeTruthy();
-}, 120000);
+});
