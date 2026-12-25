@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seals test files with the spike and checks that both validators judge each
+# Seals test files with signxline-seal and checks that both validators judge each
 # one as expected, and that each bad file fails for its own reason.
 # usage: tests/validators/run-table.sh
 # Run it with `make test-validators`. Needs Rust and Docker (or Podman).
@@ -8,7 +8,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-(cd "$here/../../spikes" && cargo run --quiet --locked -p pades -- cases "$work")
+(cd "$here/../.." && cargo run --quiet --locked -p signxline-seal --example validator_cases -- "$work")
 
 failed=0
 
@@ -76,6 +76,7 @@ pdfa() {
 
 # The good files pass without a warning from DSS.
 row sealed B-B pass '"level": *"B-B"' '"level": *"B-B".*"signature: TOTAL_PASSED"'
+row sealed-p384 B-B pass '"level": *"B-B"' '"level": *"B-B".*"signature: TOTAL_PASSED"'
 row timestamped B-T pass '"level": *"B-T"' '"level": *"B-T".*"signature: TOTAL_PASSED"'
 row sealed B-T fail 'level is B-B, wanted B-T' 'level is B-B, wanted B-T.*TOTAL_PASSED'
 row changed B-B fail 'HASH_FAILURE' 'HASH_FAILURE'
