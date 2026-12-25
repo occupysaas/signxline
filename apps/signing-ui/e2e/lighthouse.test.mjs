@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { SETTINGS, TARGET, failed, median, read, summary } from "./lighthouse.mjs";
+import { SETTINGS, TARGET, attempt, failed, median, read, summary } from "./lighthouse.mjs";
 
 // What Lighthouse gives for a run in which the mark `usable` is at `usable`.
 const report = ({ interactive = 1300, usable = 3500, ...more } = {}) => ({
@@ -47,7 +47,7 @@ test("a page is ready at the later of the mark and `interactive`", () => {
 test("without the mark nothing takes its place", () => {
   const run = read({ audits: { ...report().audits, "user-timings": { details: { items: [] } } } });
   assert.equal(run.ready, undefined);
-  assert.match(run.problem, /mark `usable`/);
+  assert.match(run.problem, /no mark `usable` within 15 s of the load event/);
   assert.equal(read(without("user-timings")).ready, undefined);
   const text = summary([run]);
   assert.match(text, /run 1: not measured/);
@@ -88,6 +88,16 @@ test("the summary counts the valid runs, and a slow page is no failure", () => {
   assert.match(text, /ready after 9050 ms, the median of 2 valid runs of 3/);
   assert.match(text, /target.* 5000 ms/);
   assert.equal(failed(runs), false);
+});
+
+test("the browser of a lost run is closed before the next one", async () => {
+  const steps = [];
+  const start = async () => ({ close: async () => steps.push("closed") });
+  // Lighthouse never comes back.
+  const look = () => new Promise(() => steps.push("started"));
+  const run = await attempt("http://localhost", Promise.reject(new Error("gone")), { start, look });
+  assert.deepEqual(steps, ["started", "closed"]);
+  assert.equal(run.problem, "gone");
 });
 
 test("only a measurement without any valid run fails", () => {

@@ -39,8 +39,9 @@ export const SETTINGS = {
     "user-timings",
   ],
   formFactor: "mobile",
-  // Lighthouse stops when the page is quiet for 5 s, but one open request counts as
-  // quiet. A page that waits longer for its fields would have no mark.
+  // From the load event. Lighthouse stops when the page is quiet for 5 s, but one open
+  // request counts as quiet. A page whose fields or image come later than this has no
+  // mark.
   pauseAfterLoadMs: 15_000,
   screenEmulation: { mobile: true, width: 390, height: 844, deviceScaleFactor: 3, disabled: false },
   // Really slowed down, not calculated from a fast load.
@@ -78,7 +79,7 @@ export function read(report) {
     return { ...run, problem: `Lighthouse gave no time for \`interactive\`: ${reason}` };
   }
   if (usable === undefined) {
-    return { ...run, problem: "the page never set the mark `usable`" };
+    return { ...run, problem: `no mark \`usable\` within ${SETTINGS.pauseAfterLoadMs / 1000} s of the load event` };
   }
   return { ...run, ready: Math.max(run.interactive, usable) };
 }
@@ -206,18 +207,27 @@ function freePort() {
   });
 }
 
-// Each run has a new browser, so its cache is empty.
-async function measure(url) {
-  const port = await freePort();
-  const browser = await launch(port);
+async function measure(url, port) {
+  const result = await lighthouse(url, { port, output: "json", logLevel: "error" }, {
+    extends: "lighthouse:default",
+    settings: SETTINGS,
+  });
+  return result.lhr;
+}
+
+// One run. It has a new browser, so its cache is empty, and that browser is closed before
+// the next run, also when this one is lost: then `lost` rejects.
+export async function attempt(url, lost, { start = launch, look = measure } = {}) {
+  let browser;
   try {
-    const result = await lighthouse(url, { port, output: "json", logLevel: "error" }, {
-      extends: "lighthouse:default",
-      settings: SETTINGS,
-    });
-    return result.lhr;
+    const port = await freePort();
+    browser = await start(port);
+    return read(await Promise.race([look(url, port), lost]));
+  } catch (error) {
+    return { problem: error?.message || String(error) };
   } finally {
-    await browser.close();
+    // One that is gone may refuse.
+    await browser?.close().catch(() => {});
   }
 }
 
@@ -225,8 +235,11 @@ async function main([given]) {
   const sample = given ? undefined : await serveSample();
   const url = given ?? sample.url;
   // Lighthouse can lose the browser outside of what it awaits. Then the run is lost,
-  // not the runs before it.
-  let lose = () => {};
+  // not the runs before it. Before the first run, nothing can go on.
+  let lose = (error) => {
+    console.error(error);
+    process.exit(1);
+  };
   process.on("uncaughtException", (error) => lose(error));
   try {
     if (sample) {
@@ -241,10 +254,7 @@ async function main([given]) {
       const lost = new Promise((_, reject) => {
         lose = reject;
       });
-      const run = await Promise.race([measure(url).then(read), lost]).catch((error) => ({
-        problem: error?.message || String(error),
-      }));
-      runs.push({ ...run, load: loadavg()[0].toFixed(1) });
+      runs.push({ ...(await attempt(url, lost)), load: loadavg()[0].toFixed(1) });
     }
     console.log(summary(runs));
     return failed(runs) ? 1 : 0;

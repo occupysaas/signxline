@@ -68,9 +68,9 @@ that, Preact replaces Vue and nothing else here changes.
 **Measured on 2026-12-24: Vue stays.** A page of 50 fields, with one image of
 960 px (164 KB), was usable after 3493, 3577 and 3722 ms: the medians of three
 series of three runs, of which the fastest was 3379 and the slowest 3976 ms. This
-was on a busy development machine, not on hardware like production's. `interactive`
-alone was 1429 to 2276 ms, but that can be the time of "Loading…"; the fields were
-there after 2.0 to 2.2 s, and the rest is mostly the image. The command is
+was on a busy development machine, not on hardware like production's. The medians of
+`interactive` alone were 1429 to 2276 ms, but that can be the time of "Loading…";
+those of the fields were 2.0 to 2.2 s, and the rest is mostly the image. The command is
 `make signing-ui-speed`: Lighthouse 13.9.1, Chromium 161, 390×844, 4× CPU slowdown,
 Fast 3G, empty cache. The shell has 25 037 bytes of JS and CSS, gzipped
 (`make signing-ui-e2e`). The limits for trying Preact were 60 000 bytes and 3500 ms
