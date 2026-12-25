@@ -8,7 +8,12 @@
 !NOTICE
 !licences
 !apps/signxline
+!apps/signing-ui
 !crates
 crates/*/fuzz
 crates/*/corpus
+apps/signing-ui/dist
+apps/signing-ui/dist-sample
+apps/signing-ui/e2e
+apps/signing-ui/node_modules
 **/target

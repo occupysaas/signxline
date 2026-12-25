@@ -52,7 +52,7 @@ services:
     volumes: *server-volumes
     networks:
       examples:
-        aliases: [account-d.docusign.com, demo.docusign.net]
+        aliases: [account-d.docusign.com, demo.docusign.net, sign.example.test]
       convert:
 
   # Sends the harness's own requests to signxline (`lib/api.mjs`). It is on the

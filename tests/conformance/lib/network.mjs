@@ -7,8 +7,9 @@
 import { fileURLToPath } from "node:url";
 import { docker, isPodman, run, serve } from "./command.mjs";
 
-// The names in the examples' source. They lead to signxline, inside a run only (D-0001).
-export const HOSTS = ["account-d.docusign.com", "demo.docusign.net"];
+// The names in the examples' source, then the one that recipients sign at (`server.yaml`).
+// They lead to signxline, inside a run only (D-0001).
+export const HOSTS = ["account-d.docusign.com", "demo.docusign.net", "sign.example.test"];
 
 // On whatever the harness starts without Compose, with the run's name as the value.
 export const LABEL = "org.signxline.conformance";

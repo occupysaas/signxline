@@ -219,6 +219,8 @@ store: { url: "sqlite:///data/signxline.db?mode=rwc" }
 blobs: { kind: disk, path: /data/blobs }
 crypto: { master_key_file: /etc/signxline/master_key }
 hosts: { oauth: [localhost], rest: [localhost] }
+signing: { url: "https://localhost:8443" }
+email: { driver: log, dir: /data/mail }
 YAML
 chmod a+r "$tmp"/alone/*
 with_config=(-v "$tmp/alone:/etc/signxline:ro,z")

@@ -12,7 +12,13 @@
 # `--build-arg LICENCES=required`, which fails if one is missing, as
 # .github/workflows/release.yml does it.
 
-# --- The signing app: no stage yet. It comes with Plan 1.8, Task 11.
+# --- The signing app
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS page
+WORKDIR /page
+COPY apps/signing-ui/package.json apps/signing-ui/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY apps/signing-ui ./
+RUN npm run build
 
 # --- The server
 FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.98.0-slim-trixie@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS server
@@ -38,6 +44,7 @@ RUN set -eu; \
 		> /usr/local/cargo/config.toml; \
 	echo "$target" > /target
 COPY . .
+COPY --from=page /page/dist apps/signing-ui/dist
 # Only what cargo downloads is cached. A cached target folder would be shared by
 # every checkout, as they all lie in /src here, and cargo goes by the files'
 # times: an older checkout would silently get another one's program.

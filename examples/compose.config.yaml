@@ -21,3 +21,11 @@ hosts:
   rest: [localhost]
 convert:
   gotenberg_url: http://gotenberg:3000
+# Where recipients sign. In use, give it a host of its own.
+signing:
+  url: https://localhost:8443
+# This writes every mail to a file and sends none. To send them, see "Mail" in
+# the README.
+email:
+  driver: log
+  dir: /data/mail
