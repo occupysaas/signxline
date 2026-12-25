@@ -66,7 +66,7 @@ use serde::{Deserialize, Deserializer};
 use signxline_core::AccountId;
 
 use crate::error::ApiError;
-use crate::json::parse_json;
+use crate::json::Body;
 use crate::names::{ContractType, RequestBody};
 
 /// The most `(account, field name)` pairs remembered.
@@ -221,9 +221,14 @@ pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "do
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_ON_CREATE`]. A body that is not
 /// JSON, or whose `documents`, `recipients` or recipient lists have the wrong
-/// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// shape, is `INVALID_REQUEST_BODY` as `parse_json` answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: DefinitionProbe = parse_json(body)?;
+    check_fields_of(&Body::new(body, DefinitionProbe::CONTRACT)?)
+}
+
+/// [`check_fields`] of a body that is parsed too.
+pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: DefinitionProbe = body.parse()?;
     if let Some(field) = probe.refused() {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
@@ -234,10 +239,15 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// one of [`ASKED_TOP`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
-/// JSON object is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// JSON object is `INVALID_REQUEST_BODY` as `parse_json` answers it.
 /// `documents` is not a field of this body and is not read.
 pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: UpdateProbe = parse_json(body)?;
+    check_update_fields_of(&Body::new(body, UpdateProbe::CONTRACT)?)
+}
+
+/// [`check_update_fields`] of a body that is parsed too.
+pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: UpdateProbe = body.parse()?;
     let refused = [
         probe.recipients,
         probe.envelope_documents,
@@ -270,7 +280,12 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, in the order
 /// [`check_fields`] looks for them. Wrong shapes are `INVALID_REQUEST_BODY`.
 pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
-    let probe: RecipientsProbe = parse_json(body)?;
+    check_recipients_fields_of(&Body::new(body, RecipientsProbe::CONTRACT)?)
+}
+
+/// [`check_recipients_fields`] of a body that is parsed too.
+pub(crate) fn check_recipients_fields_of(body: &Body<'_>) -> Result<(), ApiError> {
+    let probe: RecipientsProbe = body.parse()?;
     match probe.refused().or_else(|| probe.asked()) {
         Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
         None => Ok(()),
@@ -283,9 +298,14 @@ pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
 /// JSON object, or whose `documents` has the wrong shape, is
-/// `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// `INVALID_REQUEST_BODY` as `parse_json` answers it.
 pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    let probe: DocumentsProbe = parse_json(body)?;
+    check_documents_fields_of(&Body::new(body, DocumentsProbe::CONTRACT)?)
+}
+
+/// [`check_documents_fields`] of a body that is parsed too.
+pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+    let probe: DocumentsProbe = body.parse()?;
     let top = [
         probe.template_id,
         probe.template_roles,

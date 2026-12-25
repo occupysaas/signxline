@@ -204,7 +204,10 @@ it.
   (`draft_retention_days`, 30) and how long a send may spend preparing its
   documents (`send_budget_secs`, 30; more when it converts, see below). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
-  needs, plus 1 MiB, so plan the memory for several at once. The worker
+  needs, plus 1 MiB, so plan the memory for several at once. Reading its
+  JSON can take up to about 500 MB on top with these defaults. A JSON body
+  may hold 2,000,000 names and values, objects and lists counted twice, and
+  be nested 1000 levels deep; these two are fixed. The worker
   purges deleted drafts, so a deployment without a process of role `worker`
   or `all` keeps them.
 - **Orphaned documents.** A crash, or a client that disconnects while its

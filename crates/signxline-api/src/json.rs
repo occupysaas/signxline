@@ -9,6 +9,7 @@
 //! field's path (`recipients.signers[0].routingOrder`), from
 //! `serde_path_to_error`, and the log line holds nothing of the request.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use axum::body::Bytes;
@@ -18,7 +19,7 @@ use axum::http::{HeaderMap, header};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 
 use crate::error::ApiError;
-use crate::names::{Double, RequestBody, canonical};
+use crate::names::{ContractType, Refused, RequestBody, canonical};
 
 /// A string as it is, or an integer as its decimal digits. Anything else,
 /// a float included, is a type error.
@@ -163,18 +164,41 @@ pub(crate) fn content_type_is(headers: &HeaderMap, essence: &str) -> bool {
 /// one object counts once if both values are the same, and is
 /// `INVALID_REQUEST_BODY` if not ([`crate::names`], D-0180). A path has the
 /// contract's spelling.
+///
+/// So are a body nested too deep and one with too many names and values
+/// (`MAX_LEVELS` and `MAX_VALUES` in [`crate::names`]).
 pub fn parse_json<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(refused(None));
+    Body::new(bytes, T::CONTRACT)?.parse()
+}
+
+/// A body after [`parse_json`]'s checks of its text and with its names in the
+/// contract's spelling, to be parsed into one type or more. So an operation that
+/// looks for refused fields before it reads the body does this work once.
+pub(crate) struct Body<'a> {
+    text: Result<Cow<'a, [u8]>, Refused<'a>>,
+    contract: ContractType,
+}
+
+impl<'a> Body<'a> {
+    pub(crate) fn new(bytes: &'a [u8], contract: ContractType) -> Result<Self, ApiError> {
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(refused(None));
+        }
+        if has_nul_escape(bytes) {
+            return Err(refused(None));
+        }
+        let text = canonical(bytes, contract);
+        Ok(Body { text, contract })
     }
-    if has_nul_escape(bytes) {
-        return Err(refused(None));
-    }
-    match canonical(bytes, T::CONTRACT) {
-        Ok(bytes) => typed(&bytes),
-        // An error of type before the second name comes first, as it would
-        // in the whole text, and has its path.
-        Err(Double { read }) => Err(typed::<T>(&read).err().unwrap_or_else(|| refused(None))),
+
+    pub(crate) fn parse<T: RequestBody>(&self) -> Result<T, ApiError> {
+        assert_eq!(T::CONTRACT, self.contract, "the body of one operation");
+        match &self.text {
+            Ok(text) => typed(text),
+            // An error of type before the place where reading ended comes
+            // first, as it would in the whole text, and has its path.
+            Err(Refused { read }) => Err(typed::<T>(read).err().unwrap_or_else(|| refused(None))),
+        }
     }
 }
 
@@ -216,8 +240,8 @@ fn has_nul_escape(bytes: &[u8]) -> bool {
 
 fn refused(path: Option<String>) -> ApiError {
     tracing::debug!(
-        "request body refused: not valid JSON, a NUL character, a name with two values, or a \
-         field of the wrong type"
+        "request body refused: not valid JSON, a NUL character, a name with two values, too \
+         many values or levels, or a field of the wrong type"
     );
     ApiError::InvalidRequestBody { path }
 }
@@ -231,7 +255,7 @@ mod tests {
     use super::{parse_json, typed};
     use crate::error::ApiError;
     use crate::model::EnvelopeDefinition;
-    use crate::names::{ContractType, RequestBody};
+    use crate::names::{ContractType, MAX_LEVELS, RequestBody};
 
     /// Every field has a default, as in the request types: serde would build
     /// it from `[]` as well as from `{}`.
@@ -320,24 +344,35 @@ mod tests {
         }
     }
 
-    /// A field that nobody reads may be nested to any depth, spelled in any
+    /// A field that nobody reads may be nested up to the limit, spelled in any
     /// way, and one that is read has no more levels than its type.
     #[test]
-    fn depth_is_as_before() {
-        for (open, close) in [("[", "]"), (r#"{"a":"#, "}"), (r#"[{"Status":"#, "}]")] {
+    fn depth_has_a_limit() {
+        for (open, close, levels) in [
+            ("[", "]", 1),
+            (r#"{"a":"#, "}", 1),
+            (r#"[{"Status":"#, "}]", 2),
+        ] {
             for name in ["x", "Notification"] {
-                let depth = 100_000;
-                let value = format!("{}1{}", open.repeat(depth), close.repeat(depth));
-                let body = format!(r#"{{"{name}": {value}, "Status": "sent"}}"#);
-                let parsed = parse_json::<AllDefault>(body.as_bytes()).unwrap();
-                assert_eq!(parsed.status.as_deref(), Some("sent"));
-                let body = format!(r#"{{"Status": {value}}}"#);
-                assert_eq!(
-                    parse_json::<AllDefault>(body.as_bytes()).unwrap_err(),
-                    ApiError::InvalidRequestBody {
-                        path: Some("status".to_owned())
-                    }
-                );
+                let most = (MAX_LEVELS - 1) / levels;
+                for (depth, passes) in [(most, true), (most + 1, false), (100_000, false)] {
+                    let value = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+                    let body = format!(r#"{{"{name}": {value}, "Status": "sent"}}"#);
+                    let status = parse_json::<AllDefault>(body.as_bytes()).map(|p| p.status);
+                    let expected = if passes {
+                        Ok(Some("sent".to_owned()))
+                    } else {
+                        Err(ApiError::InvalidRequestBody { path: None })
+                    };
+                    assert_eq!(status, expected);
+                    let body = format!(r#"{{"Status": {value}}}"#);
+                    assert_eq!(
+                        parse_json::<AllDefault>(body.as_bytes()).unwrap_err(),
+                        ApiError::InvalidRequestBody {
+                            path: Some("status".to_owned())
+                        }
+                    );
+                }
             }
         }
     }

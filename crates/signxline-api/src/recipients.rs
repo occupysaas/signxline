@@ -48,9 +48,9 @@ use crate::envelopes::{
     client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, transition_error,
 };
 use crate::error::{ApiError, ErrorDetails};
-use crate::fields::check_recipients_fields;
+use crate::fields::check_recipients_fields_of;
 use crate::guard::Caller;
-use crate::json::parse_json;
+use crate::json::{Body, parse_json};
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
     shown_id,
@@ -602,8 +602,9 @@ pub async fn remove_recipient(
 /// built is refused by name first.
 async fn read_recipients(req: Request) -> Result<RecipientsInput, ApiError> {
     let raw = optional_json_body(req).await?;
-    check_recipients_fields(&raw)?;
-    parse_json(&raw)
+    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    check_recipients_fields_of(&body)?;
+    body.parse()
 }
 
 /// A recipient of a request: the type of the list it came in, and its ID.

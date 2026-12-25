@@ -79,11 +79,12 @@ use crate::custom_fields::NewCustomField;
 use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, PDF, PDF_CONTENT_TYPE, Received};
-use crate::json::{content_type_is, json_body, parse_json};
+use crate::json::{Body, content_type_is, json_body};
 use crate::model::{
     EnvelopeDefinition, EnvelopeResponse, EnvelopeSummary, EnvelopeUpdate, EnvelopeUpdateSummary,
     IncludeQuery, Includes, UpdateQuery, date_time, envelope_uri, opt_date_time,
 };
+use crate::names::RequestBody;
 use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
 use crate::state::ApiState;
@@ -118,9 +119,11 @@ pub async fn create_envelope(
 ) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
     let client_ip = client_ip(&req);
     let (raw, mut parts) = read_definition(req).await?;
-    let ignored = crate::fields::check_fields(&raw)?;
+    let body = Body::new(&raw, EnvelopeDefinition::CONTRACT)?;
+    let ignored = crate::fields::check_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let mut definition: EnvelopeDefinition = parse_json(&raw)?;
+    let mut definition: EnvelopeDefinition = body.parse()?;
+    drop(body);
     drop(raw);
     let notification = match definition.event_notification.take() {
         Some(input) => input.into_settings(state.connect.allow_private_targets)?,
@@ -927,9 +930,11 @@ pub async fn put_envelope(
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
-    let ignored = crate::fields::check_update_fields(&raw)?;
+    let body = Body::new(&raw, EnvelopeUpdate::CONTRACT)?;
+    let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let update = check_update(&query, parse_json(&raw)?)?;
+    let update = check_update(&query, body.parse()?)?;
+    drop(body);
 
     let target = Target::new(&state, &caller, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {

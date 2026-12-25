@@ -444,6 +444,29 @@ fn a_repeat_is_checked_as_one() {
     assert_eq!(check_fields(body.as_bytes()), Ok(vec![field]));
 }
 
+/// A create refuses a body nested too deep, in a field that nothing reads, and
+/// one with too many values. The answer says nothing about what it holds.
+#[tokio::test]
+async fn a_body_has_limits() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let usual = definition("sent").to_string();
+    let with = |value: &str| format!(r#"{{"madeUp":{value},{}"#, &usual[1..]);
+    let nested = |levels: usize| with(&format!("{}{}", "[".repeat(levels), "]".repeat(levels)));
+    let (status, summary) = create(&e, &token, &nested(999)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    for body in [
+        nested(1000),
+        with(&format!("[{}1]", "1,".repeat(2_000_000))),
+    ] {
+        let got = create(&e, &token, &body).await;
+        assert_code(&got, "INVALID_REQUEST_BODY");
+        let message = "The request body is not valid JSON or a field has the wrong type.";
+        assert_eq!(got.1["message"], message);
+    }
+    assert_eq!(e.envelope_count().await, 1);
+}
+
 /// A refused field can't hide behind a second one that asks for nothing.
 #[test]
 fn a_double_does_not_hide_a_refused_field() {

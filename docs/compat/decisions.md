@@ -1277,6 +1277,23 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - A name without a text (half of a surrogate pair, or no valid UTF-8) can
     stay repeated. Every reader refuses such a name, so only an object that
     nobody reads can have one.
+- **Limits:** Set while this was built, not decided by the maintainer: a
+  JSON body may be nested 1000 levels deep and hold 2,000,000 names and
+  values, each object and each list counted twice. Both are counted while
+  the text is read, and reading ends at the first one too many, with the
+  same error as for a body that is no valid JSON. No page read and no
+  published specification has a code for such a request. A document's base64
+  is one value, so the limits don't touch it.
+  - The levels: the parser goes 128 deep in what it reads, but skips any
+    depth in fields that nobody reads. So a body of more than 1000 levels
+    there was accepted before and is refused now.
+  - The number: DocuSign's page on limits names 100 recipients, 3000 anchor
+    tabs and 500 custom fields. With these, 1000 documents, and every plain
+    field of the contract in each, a request needs under a quarter of it. It
+    still passes if each tab also has all its metadata objects.
+    (developers.docusign.com, `/docs/esign-rest-api/esign101/rules-and-limits/`,
+    read 2026-12-24. It limits a request by its size, about 36 MB, and names
+    no limit of values or levels.)
 - **Rationale:** The published how-to code only works if such names are
   taken. What comes out of that one place has each name once, but for the
   second exception, and every reader reads that: the probe of refused

@@ -195,7 +195,9 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
   in any case, is kept once if all its values are exactly the same, and refused
   if one differs (amended by the maintainer on 2026-12-24: the Java SDK writes
   some fields twice). This is done while the text is read, before a map could
-  drop one. So a check and its use can't see different values.
+  drop one. So a check and its use can't see different values. A body may be
+  nested 1000 levels deep and hold 2,000,000 names and values. These limits
+  were set while building, not by the maintainer (D-0180).
 - **D-0182.** Only if a header's last quote is never closed, a final
   `;documentid=` with nothing but digits after it counts as the ID. In a correct
   header a semicolon inside quotes stays part of the name, as now.

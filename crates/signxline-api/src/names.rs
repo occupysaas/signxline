@@ -38,6 +38,11 @@
 //! many, however often names are repeated, however long they are and however
 //! deep they are nested. Memory is a fixed multiple of `n` too.
 //!
+//! A body may hold [`MAX_VALUES`] names and values and be nested [`MAX_LEVELS`]
+//! deep. Both are counted here, and what is one too many ends the reading before
+//! anything is kept for it. So all that is kept beside copies of the text has an
+//! upper limit, here and in the types that are read.
+//!
 //! This is a pass over the text and not a serde visitor. A visitor gets
 //! values, not their text, so it would write a number like `1.50` back in
 //! another form. It also couldn't skip a deeply nested field that nobody
@@ -56,6 +61,15 @@ use serde::de::DeserializeOwned;
 pub use crate::contract_names::{ContractType, Shape};
 use crate::same::{is_space, same, string_end, value};
 
+/// How many objects and lists may be open at once. serde_json goes 128 deep in
+/// what is read, and skips any depth in what is not.
+pub(crate) const MAX_LEVELS: usize = 1000;
+
+/// How many names and values a body may hold, each object and each list
+/// counted twice. The largest envelope to expect needs under a quarter
+/// (D-0180).
+pub(crate) const MAX_VALUES: usize = 2_000_000;
+
 /// A type that a JSON request body is read into: a request type, or a probe
 /// of [`crate::fields`]. All types that read the body of one operation name
 /// the same [`ContractType`], that of the operation's body in the contract.
@@ -63,24 +77,25 @@ pub trait RequestBody: DeserializeOwned {
     const CONTRACT: ContractType;
 }
 
-/// An object has the same name twice, with different values.
+/// An object has the same name twice, with different values, or the body has too
+/// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Double<'a> {
-    /// The text up to and with the second of them. It is no complete JSON, so
-    /// a parser finds an error in it: the one it would have found first in
-    /// the whole text.
+pub(crate) struct Refused<'a> {
+    /// The text up to and with the second name, or what is one too many. It
+    /// is no complete JSON, so a parser finds an error in it: the one it would
+    /// have found first in the whole text.
     pub(crate) read: Cow<'a, [u8]>,
 }
 
 /// `bytes` with every known field name in the contract's spelling, and each
 /// name once in an object; borrowed when it is so already. `body` is the type
 /// of the outermost object.
-pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]>, Double<'_>> {
+pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]>, Refused<'_>> {
     match pass(bytes, body, false) {
         Ok(read) => Ok(read),
-        Err(Stop::Double(double)) => Err(double),
+        Err(Stop::Refused(refused)) => Err(refused),
         Err(Stop::Repeat) => pass(bytes, body, true).map_err(|stop| match stop {
-            Stop::Double(double) => double,
+            Stop::Refused(refused) => refused,
             Stop::Repeat => unreachable!("this pass compares repeats"),
         }),
     }
@@ -90,7 +105,7 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Cow<'_, [u8]
 enum Stop<'a> {
     /// A name is repeated, and the pass doesn't compare.
     Repeat,
-    Double(Double<'a>),
+    Refused(Refused<'a>),
 }
 
 /// A field whose name its object has already. All places are in the text
@@ -118,6 +133,8 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
     // last comma in an object.
     let mut repeats: Vec<Repeat> = Vec::new();
     let mut comma = 0;
+    // The body is a value.
+    let mut values = 1;
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         match byte {
@@ -127,6 +144,11 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
                 };
                 if name_next {
                     name_next = false;
+                    // With its value.
+                    values += 2;
+                    if values > MAX_VALUES {
+                        return Err(out.refused(end));
+                    }
                     let object = match open.last() {
                         Some(&Open::Object(object)) => object,
                         _ => None,
@@ -162,6 +184,10 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
                 continue;
             }
             b'{' => {
+                values += 1;
+                if values > MAX_VALUES || open.len() == MAX_LEVELS {
+                    return Err(out.refused(at + 1));
+                }
                 open.push(Open::Object(match shape {
                     Shape::Object(object) => Some(object),
                     _ => None,
@@ -170,6 +196,11 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
                 name_next = true;
             }
             b'[' => {
+                // With its first item.
+                values += 2;
+                if values > MAX_VALUES || open.len() == MAX_LEVELS {
+                    return Err(out.refused(at + 1));
+                }
                 let items = match shape {
                     Shape::List(items) => Some(items),
                     _ => None,
@@ -190,7 +221,13 @@ fn pass(bytes: &[u8], body: ContractType, compare: bool) -> Result<Cow<'_, [u8]>
                     comma = out.len(at);
                     name_next = true;
                 }
-                Some(Open::List(items)) => shape = items.map_or(Shape::Value, Shape::Object),
+                Some(Open::List(items)) => {
+                    shape = items.map_or(Shape::Value, Shape::Object);
+                    values += 1;
+                    if values > MAX_VALUES {
+                        return Err(out.refused(at + 1));
+                    }
+                }
                 None => break,
             },
             // The first value of a name is read again for each repeat, so its
@@ -240,8 +277,7 @@ fn settle<'a>(
         return Ok(out);
     }
     out.cut(repeat.name.end);
-    let read = out.finish(at);
-    Err(Stop::Double(Double { read }))
+    Err(out.refused(at))
 }
 
 /// An object or a list the pass is inside of, and its type in the contract:
@@ -336,6 +372,12 @@ impl<'a> Rewrite<'a> {
         self.out.push(b'"');
         self.out.extend_from_slice(name.as_bytes());
         self.out.push(b'"');
+    }
+
+    /// Reading stops, with the text up to `end`.
+    fn refused(self, end: usize) -> Stop<'a> {
+        let read = self.finish(end);
+        Stop::Refused(Refused { read })
     }
 
     /// The text up to `end`.
@@ -433,7 +475,7 @@ pub fn fuzz(bytes: &[u8], body: ContractType) {
                 assert_eq!(names(map.to_string().as_bytes()), names(&once));
             }
         }
-        Err(Double { read }) => assert!(!is_json(&read)),
+        Err(Refused { read }) => assert!(!is_json(&read)),
     }
 }
 
@@ -544,11 +586,14 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{ContractType, Double, RequestBody, canonical, walk};
+    use super::{
+        ContractType, MAX_LEVELS, MAX_VALUES, Refused, RequestBody, Shape, canonical, walk,
+    };
     use crate::connect::ConfigInput;
     use crate::custom_fields::{CustomFieldRef, CustomFieldsInput};
     use crate::disclosure::DisclosureInput;
     use crate::folders::FoldersRequest;
+    use crate::json::Body;
     use crate::model::{
         DocumentRefs, DocumentsDefinition, EnvelopeDefinition, EnvelopeIdsRequest, EnvelopeUpdate,
     };
@@ -692,7 +737,7 @@ mod tests {
         );
         assert_eq!(
             double,
-            Err(Double {
+            Err(Refused {
                 read: Cow::Borrowed(br#"{"status": "a", "x": 1, "status""#)
             })
         );
@@ -847,7 +892,7 @@ mod tests {
             "{\"a\": 1, \"a\": 1, \"b\": \x0c 1}",
         ] {
             let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition)
-                .unwrap_or_else(|double| double.read);
+                .unwrap_or_else(|refused| refused.read);
             let is_json = serde_json::from_slice::<serde::de::IgnoredAny>(&read).is_ok();
             assert!(!is_json, "{body}: {}", String::from_utf8_lossy(&read));
         }
@@ -985,73 +1030,104 @@ mod tests {
             twice(&there, &object(&mut names.iter().rev()))
         };
 
-        let spaces = " ".repeat(size / 2);
-        let short = r#","x":[1]"#.repeat((size / 2 - 16) / 8);
+        // Where the limits leave fewer parts than fit in `size`, the parts are
+        // longer.
+        let count = ((size / 2 - 16) / 8).min((MAX_VALUES - 20) / 4);
+        let short = r#","x":[1]"#.repeat(count);
+        let spaces = " ".repeat(size - short.len() - 9);
         each(
             "a long value and many short ones",
             format!(r#"{{"x":[1{spaces}]{short}}}"#),
             true,
         );
+        drop(spaces);
+        let count = ((size - 2) / 6).min(MAX_VALUES / 2 - 1);
+        let field = format!(r#","X":{}"#, "1".repeat((size - 2) / count - 5));
         each(
             "many equal ones",
-            format!(r#"{{"x":1{}}}"#, r#","X":1"#.repeat((size - 7) / 6)),
+            format!("{{{}}}", &field.repeat(count)[1..]),
             true,
         );
-        // `twice` adds 11 bytes.
-        let levels = (size / 32).ilog2();
+        // `twice` adds 11 bytes, and 5 to what is counted.
+        let levels = (size / 32).min(MAX_VALUES / 6).ilog2();
         let mut nested = "1".repeat((size >> levels) - 11);
         for _ in 0..levels {
             nested = twice(&nested, &nested);
         }
         each("repeats in repeats", nested, true);
         // Each level compares again what is left of the long value.
-        let mut long = format!("[1{spaces}]");
-        drop(spaces);
+        let added = |levels: usize| 14 * levels + 3 * levels * levels;
+        let levels = (1..900).take_while(|l| added(*l) < size / 2).last();
+        let levels = levels.unwrap();
+        let mut long = format!("[1{}]", " ".repeat(size - added(levels) - 3));
         let mut short = "[1]".to_owned();
-        while long.len() + short.len() + 11 <= size {
+        for _ in 0..levels {
             long = twice(&long, &short);
             short = format!(r#"{{"x":{short}}}"#);
         }
         each("a long value on many levels", long, true);
-        let levels = (size - 16) / 24;
-        let body = twice(
-            &format!("{}1{}", r#"{"a":1,"b":"#.repeat(levels), "}".repeat(levels)),
-            &format!(
-                "{}1{}",
-                r#"{"b":"#.repeat(levels),
-                r#","a":1}"#.repeat(levels)
-            ),
+        // A list of `count` items, each `levels` deep.
+        let deep = |per_level: usize, values: usize| {
+            let all =
+                ((size / 2 - 40 - size / 1000) / per_level).min((MAX_VALUES / 2 - 10_000) / values);
+            let levels = all.min(900);
+            let count = all / levels;
+            (levels, count, (size / 2 - 40) / count - 1)
+        };
+        let list = |item: String, count: usize| {
+            let mut list = format!("[{}", format!("{item},").repeat(count));
+            list.pop();
+            list + "]"
+        };
+        let (levels, count, bytes) = deep(12, 5);
+        let a = "1".repeat((bytes - 1) / levels - 11);
+        let there = format!(
+            "{}1{}",
+            format!(r#"{{"a":{a},"b":"#).repeat(levels),
+            "}".repeat(levels)
         );
+        let back = format!(
+            "{}1{}",
+            r#"{"b":"#.repeat(levels),
+            format!(r#","a":{a}}}"#).repeat(levels)
+        );
+        let body = twice(&list(there, count), &list(back, count));
         each("another order on each level", body, true);
+        let (levels, count, bytes) = deep(2, 2);
         let lists = |space| {
-            let levels = (size - 16) / 4;
-            format!("{}{space}{}", "[".repeat(levels), "]".repeat(levels))
+            let inner = "1".repeat((bytes - 2 * levels).saturating_sub(1).max(1));
+            let item = format!("{}{space}{inner}{}", "[".repeat(levels), "]".repeat(levels));
+            list(item, count)
         };
         each("lists in lists", twice(&lists(""), &lists(" ")), true);
-        let small = |object: &str| {
-            let count = (size / 2 - 16) / (object.len() + 1);
-            format!("[{}1]", format!("{object},").repeat(count))
-        };
-        let body = twice(&small(r#"{"":1,"a":1}"#), &small(r#"{"a":1,"":1}"#));
+        let count = ((size / 2 - 16) / 14).min((MAX_VALUES / 2 - 100) / 6);
+        let one = "1".repeat((size / 2 - 16) / count - 13);
+        let body = twice(
+            &list(format!(r#"{{"":{one},"a":1}}"#), count),
+            &list(format!(r#"{{"a":1,"":{one}}}"#), count),
+        );
         each("many small objects", body, true);
 
-        let names = |count: usize, start: &str| -> Vec<String> {
-            (0..count).map(|i| format!("{start}{i:08}")).collect()
+        let names = |count: usize, start: &str, width: usize| -> Vec<String> {
+            (0..count).map(|i| format!("{start}{i:0width$}")).collect()
         };
+        let count = ((size - 20) / 26).min((MAX_VALUES - 100) / 4);
+        let width = (size / 2 - 10) / count - 5;
         each(
             "many names in another order",
-            turned(names((size - 20) / 26, "")),
+            turned(names(count, "", width)),
             true,
         );
         let start = "z".repeat(1000);
         each(
             "names that start alike",
-            turned(names((size - 20) / 2026, &start)),
+            turned(names((size - 20) / 2026, &start, 8)),
             true,
         );
-        // A quarter of the body is one name, in each of the two values.
-        let mut some = names((size / 4 - 20) / 13, "");
-        some.insert(0, "z".repeat(size / 4));
+        // At least a quarter of the body is one name, in each of the two values.
+        let count = ((size / 4 - 20) / 13).min(MAX_VALUES / 4 - 100);
+        let mut some = names(count, "", 8);
+        some.insert(0, "z".repeat(size / 2 - 20 - 13 * count));
         each("a long name among short ones", turned(some), true);
 
         let document = "QUJD".repeat((size - 100) / 8);
@@ -1088,22 +1164,170 @@ mod tests {
         assert!(over.is_empty(), "{over:#?}");
     }
 
-    /// How long the same bodies take. To measure, run this alone with
-    /// `--release`, `--ignored` and `--nocapture`. The size is that of the
-    /// largest body a server takes by default; `SIGNXLINE_TEST_BODY_BYTES`
-    /// gives another.
+    /// How long the same bodies take, and some more that fill memory. To
+    /// measure, run this alone with `--release`, `--ignored` and `--nocapture`.
+    /// The size is that of the largest body a server takes by default;
+    /// `SIGNXLINE_TEST_BODY_BYTES` gives another.
     #[test]
     #[ignore = "speed: run by hand"]
     fn hostile_repeats_speed() {
         let size = std::env::var("SIGNXLINE_TEST_BODY_BYTES");
         let size = size.map_or(140_858_709, |size| size.parse().unwrap());
-        hostile(size, |what, body, _| {
+        let show = |what: &str, body: &str| {
             let start = Instant::now();
-            let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition);
+            let read = Body::new(body.as_bytes(), ContractType::EnvelopeDefinition);
+            let ok = read.is_ok_and(|read| {
+                let checked = crate::fields::check_fields_of(&read);
+                checked.is_ok() && read.parse::<EnvelopeDefinition>().is_ok()
+            });
             let took = start.elapsed();
-            drop(read);
-            println!("{what}: {} bytes, {took:?}", body.len());
-        });
+            println!("{what}: {} bytes, accepted: {ok}, {took:?}", body.len());
+        };
+        hostile(size, |what, body, _| show(what, body));
+        let fill = |before: &str, item: &str, values: usize, after: &str| {
+            let items = item.repeat((MAX_VALUES - 20) / values);
+            let long = "z".repeat(size - before.len() - items.len() - after.len());
+            format!("{before}{items}{}", after.replacen('?', &long, 1))
+        };
+        show(
+            // The text is copied, for the name.
+            "many recipients",
+            &fill(
+                r#"{"Recipients":{"signers":["#,
+                "{},",
+                2,
+                r#"{}]},"x":"?"}"#,
+            ),
+        );
+        let recipient = r#"{"name":"a","email":"b","tabs":{},"note":"c"},"#;
+        show(
+            "many recipients with texts",
+            &fill(
+                r#"{"recipients":{"signers":["#,
+                recipient,
+                11,
+                r#"{}]},"x":"?"}"#,
+            ),
+        );
+        let count = MAX_VALUES / 2 - 10;
+        let width = size / count - 6;
+        let names = (0..count).map(|i| format!(r#""{i:0width$}":1,"#));
+        let names: String = names.collect();
+        show("many names, no repeat", &format!(r#"{{{names}"x":1}}"#));
+        drop(names);
+        // The least that is refused for its values.
+        show(
+            "too many values",
+            &format!("{{\"x\":[{}1]}}", "1,".repeat(MAX_VALUES)),
+        );
+    }
+
+    /// The text that a refused body was read up to.
+    fn refused(body: &str) -> usize {
+        let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition);
+        read.expect_err("the body is refused").read.len()
+    }
+
+    /// Nothing more is read once a body is nested too deep.
+    #[test]
+    fn levels_have_a_limit() {
+        for (open, close, levels) in [("[", "]", 1), (r#"{"a":"#, "}", 1), (r#"[{"a":"#, "}]", 2)] {
+            for name in ["x", "Notification"] {
+                let nested = |count: usize| {
+                    let (open, close) = (open.repeat(count), close.repeat(count));
+                    format!(r#"{{"{name}":{open}1{close}}}"#)
+                };
+                // The body itself is a level.
+                let most = (MAX_LEVELS - 1) / levels;
+                assert!(read(&nested(most)).is_some(), "{open}");
+                assert!(read(&nested(most + 1)).is_none(), "{open}");
+                assert!(refused(&nested(100_000)) < 10 * MAX_LEVELS);
+                // Side by side, there may be more.
+                let many = format!("[{0},{0}]", nested(most - 2));
+                assert!(read(&format!(r#"{{"x":{many}}}"#)).is_some());
+            }
+        }
+    }
+
+    /// Nothing more is read once a body has too many names and values.
+    #[test]
+    fn values_have_a_limit() {
+        // What comes before, and an item with how much it counts.
+        for (before, item, counts, after) in [
+            // The body is a value and an object, and has a name with a list.
+            (r#"{"x":["#, "1,", 1, "1]}"),
+            (r#"{"x":["#, "[],", 3, "1]}"),
+            (r#"{"recipients":{"signers":["#, "{},", 2, "{}]}}"),
+            (r#"{"x":["#, r#"{"a":1},"#, 4, "1]}"),
+            // Repeats count too, though each is dropped.
+            ("{", r#""x":1,"#, 2, r#""x":1}"#),
+        ] {
+            let items = |count: usize| format!("{before}{}{after}", item.repeat(count));
+            let most = MAX_VALUES / counts;
+            assert!(read(&items(most - 10)).is_some(), "{item}");
+            let read = refused(&items(most + 1000));
+            assert!(read <= before.len() + item.len() * (most + 1), "{item}");
+        }
+        // A text is one value, however long.
+        let text = "QUJD".repeat(MAX_VALUES);
+        let body = format!(r#"{{"documents":[{{"documentBase64":"{text}"}}]}}"#);
+        assert!(read(&body).is_some());
+        // An error of type before the limit is still the one that is given.
+        let body = format!(r#"{{"documents":1,"x":[{}1]}}"#, "1,".repeat(MAX_VALUES));
+        assert_eq!(
+            crate::json::parse_json::<EnvelopeDefinition>(body.as_bytes()).err(),
+            Some(crate::error::ApiError::InvalidRequestBody {
+                path: Some("documents".to_owned())
+            })
+        );
+        let body = body.replace(r#""documents":1"#, r#""documents":[]"#);
+        assert_eq!(
+            crate::fields::check_fields(body.as_bytes()),
+            Err(crate::error::ApiError::InvalidRequestBody { path: None })
+        );
+    }
+
+    /// An envelope with as much as DocuSign's limits let it have (100
+    /// recipients, 3000 anchor tabs, 500 custom fields) and as many documents as
+    /// signxline takes, each with every plain field of the contract, needs under
+    /// a quarter of the limit. If its tabs also have all metadata that an answer
+    /// can hold, as when a caller sends back what it got, it still passes.
+    #[test]
+    fn the_largest_envelope_to_expect_passes() {
+        fn object(of: ContractType, metadata: bool, more: &str) -> String {
+            let mut fields = Vec::new();
+            for (name, shape) in of.fields() {
+                match shape {
+                    Shape::Value => fields.push(format!(r#""{name}":"1""#)),
+                    Shape::Object(ContractType::PropertyMetadata) if metadata => {
+                        let value = object(ContractType::PropertyMetadata, false, "");
+                        fields.push(format!(r#""{name}":{value}"#));
+                    }
+                    _ => {}
+                }
+            }
+            format!("{{{}{more}}}", fields.join(","))
+        }
+        let list = |item: String, count: usize| format!("[{}]", vec![item; count].join(","));
+        for (metadata, part) in [(false, 4), (true, 1)] {
+            let tabs = list(object(ContractType::Text, metadata, ""), 30);
+            let tabs = format!(r#","tabs":{{"textTabs":{tabs}}}"#);
+            let signers = list(object(ContractType::Signer, false, &tabs), 100);
+            let documents = list(object(ContractType::Document, false, ""), 1000);
+            let fields = list(object(ContractType::TextCustomField, false, ""), 500);
+            let more = format!(
+                r#","documents":{documents},"recipients":{{"signers":{signers}}},"customFields":{{"textCustomFields":{fields}}}"#
+            );
+            let body = object(ContractType::EnvelopeDefinition, false, &more);
+            // Lists of single values fill it up to the limit.
+            let room = MAX_VALUES - MAX_VALUES / part;
+            let body = format!(
+                r#"{},"x":[{}1]}}"#,
+                &body[..body.len() - 1],
+                "1,".repeat(room)
+            );
+            assert!(read(&body).is_some(), "{metadata}");
+        }
     }
 
     /// A name without a text, such as half of a surrogate pair, isn't compared
