@@ -32,8 +32,8 @@ changing only the configuration. Then make a server that people can install.
 
 - PHP and Ruby (2.6); scenarios beyond the 13
 - Changing example source
-- Publishing. The workflow is built and tested, but nothing goes to a registry
-  before the maintainer's trademark search (roadmap §9.1).
+- Publishing by itself. The workflow is built and tested, but nothing goes to a
+  registry before the maintainer approves the run.
 - The desktop app's releases (4.1)
 - Contact with any DocuSign service. Containers that run examples have no way
   out of their network.
@@ -274,10 +274,10 @@ each job has only the rights it needs; only steps 4 and 5 may write.
 
 `docs/server-release.md` holds the steps for the maintainer, and what must be
 true before 1.0. The first releases are previews (`0.x`, and versions with a
-hyphen); before the first of them only the trademark search counts:
+hyphen) and wait for none of this. No release waits for a trademark search
+(maintainer, 2026-12-25, in place of roadmap §9.1):
 
-- the trademark search, and the review of the disclosure and certificate
-  wording (roadmap §9.1)
+- the review of the disclosure and certificate wording (roadmap §9.1)
 - the checks that other plans own are green **on the released commit**: the PDF
   corpus of at least 200 files and fuzzing (1.4a), size, speed and axe of the
   signing page (1.5), the validators (1.6)

@@ -35,7 +35,7 @@ Likely to touch:
 
 ## Decisions needed
 
-- Publishing crates or images waits on the maintainer's trademark search (roadmap §9.1).
+- Publishing crates or images waits on the maintainer's approval of the run, not on a trademark search (maintainer, 2026-12-25).
 
 ## Decision IDs
 

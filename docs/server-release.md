@@ -66,12 +66,10 @@ version has a tag already. Everything is tested and built, and nothing published
 fixes and the new version on it, and push it. It gets `0.1` as an image tag, but
 not `latest`.
 
-## Before the first release
+## Before 1.0
 
-- The trademark search (roadmap §9.1). The name of the image and of the release
-  are public from then on.
-
-And before 1.0:
+A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
+1.0 these must be done:
 
 - the review of the wording of the disclosure and the certificate (roadmap §9.1);
 - the sealed sample file opened in Adobe Reader;

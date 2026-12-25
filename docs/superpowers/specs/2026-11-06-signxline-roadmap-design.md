@@ -542,7 +542,7 @@ WebForms APIs.
   replace them per account.
 - **Repository:** create a local git repo named `signxline` now. Don't
   publish crates or a public repository until the maintainer clears the
-  trademark search.
+  trademark search. (The maintainer dropped this condition on 2026-12-25.)
 - **Test bars for sub-project 1:**
   - a PDF corpus of at least 200 files (real-world plus malformed), with
     the parser fuzzed in CI

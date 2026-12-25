@@ -47,7 +47,7 @@ plan where the code differs.
 - `not run` is never shown as a pass. The matrix is written from a full run only.
 - No links, codes or tokens in kept logs.
 - Jobs that run foreign code have a read-only token and no secrets.
-- Nothing is published before the trademark search (spec §7.2).
+- Nothing is published before the maintainer approves the run (spec §7.2).
 - Decision IDs D-0180 to D-0185; the others stay free.
 - Every commit is signed off. Rust tasks end with `make lint`, `make deny`,
   `make test`. Long runs follow `AGENTS.md`.
