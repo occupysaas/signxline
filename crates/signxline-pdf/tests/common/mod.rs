@@ -272,6 +272,206 @@ pub fn type3_font(doc: &mut Document) -> Dictionary {
     }
 }
 
+/// The ways in which the content of a page can draw other content.
+pub const WAYS: [&str; 9] = [
+    "form",
+    "form in a form",
+    "form with borrowed names",
+    "glyph",
+    "font of a state",
+    "pattern",
+    "mask",
+    "mask in a glyph",
+    "mask of a shading",
+];
+
+/// Puts content into something that the first page can draw, and returns the operators that
+/// draw it. The content can use `/Clear gs` and `/OC /Hidden BDC`.
+pub fn nest(doc: &mut Document, way: &str, content: &str) -> &'static str {
+    let layer = add_layer(doc, false);
+    let clear = dictionary! { "ca" => 0, "CA" => 0 };
+    let resources = dictionary! {
+        "Properties" => dictionary! { "Hidden" => layer },
+        "ExtGState" => dictionary! { "Clear" => clear },
+    };
+    let stream = |dict: Dictionary| Stream::new(dict, content.into());
+    let form = |resources: Dictionary| {
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => numbers(&[0.0, 0.0, 612.0, 792.0]),
+            "Resources" => resources,
+        }
+    };
+    let mask = |doc: &mut Document| {
+        let mut group = form(resources.clone());
+        group.set(
+            "Group",
+            dictionary! { "S" => "Transparency", "CS" => "DeviceGray" },
+        );
+        let group = doc.add_object(stream(group));
+        dictionary! { "SMask" => dictionary! { "S" => "Luminosity", "G" => group } }
+    };
+    let glyph = |doc: &mut Document, dict: Dictionary, content: Vec<u8>| {
+        let glyph = doc.add_object(Stream::new(dict, content));
+        let mut font = type3_font(doc);
+        font.set("CharProcs", dictionary! { "a" => glyph });
+        font.set("Resources", resources.clone());
+        font
+    };
+    match way {
+        "form" => {
+            let form = doc.add_object(stream(form(resources)));
+            add_resource(doc, 1, "XObject", "Nested", form);
+            "/Nested Do"
+        }
+        "form in a form" => {
+            let inner = doc.add_object(stream(form(resources.clone())));
+            let outer = dictionary! { "XObject" => dictionary! { "Inner" => inner } };
+            let outer = doc.add_object(Stream::new(form(outer), b"/Inner Do".to_vec()));
+            add_resource(doc, 1, "XObject", "Nested", outer);
+            "/Nested Do"
+        }
+        "form with borrowed names" => {
+            let inner = doc.add_object(stream(form(resources.clone())));
+            add_resource(doc, 1, "XObject", "Inner", inner);
+            let mut outer = form(Dictionary::new());
+            outer.remove(b"Resources");
+            let outer = doc.add_object(Stream::new(outer, b"/Inner Do".to_vec()));
+            add_resource(doc, 1, "XObject", "Nested", outer);
+            "/Nested Do"
+        }
+        "glyph" => {
+            let content = format!("500 0 d0 {content}");
+            let font = glyph(doc, Dictionary::new(), content.into());
+            add_resource(doc, 1, "Font", "Nested", font);
+            "BT /Nested 9 Tf (a) Tj ET"
+        }
+        "font of a state" => {
+            let content = format!("500 0 d0 {content}");
+            let font = glyph(doc, Dictionary::new(), content.into());
+            let font = doc.add_object(font);
+            let state = dictionary! { "Font" => vec![font.into(), 9.into()] };
+            add_resource(doc, 1, "ExtGState", "Nested", state);
+            "BT /Nested gs (a) Tj ET"
+        }
+        "pattern" => {
+            let pattern = dictionary! {
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => numbers(&[0.0, 0.0, 5.0, 5.0]),
+                "XStep" => 5,
+                "YStep" => 5,
+                "Resources" => resources,
+            };
+            let pattern = doc.add_object(stream(pattern));
+            add_resource(doc, 1, "Pattern", "Nested", pattern);
+            "/Pattern cs /Nested scn 0 0 9 9 re f"
+        }
+        "mask" => {
+            let state = mask(doc);
+            add_resource(doc, 1, "ExtGState", "Nested", state);
+            "q /Nested gs 0 0 9 9 re f Q"
+        }
+        "mask in a glyph" => {
+            let own = dictionary! { "ExtGState" => dictionary! { "Masked" => mask(doc) } };
+            let own = dictionary! { "Resources" => own };
+            let content = b"500 0 d0 /Masked gs 0 0 9 9 re f".to_vec();
+            let font = glyph(doc, own, content);
+            add_resource(doc, 1, "Font", "Nested", font);
+            "BT /Nested 9 Tf (a) Tj ET"
+        }
+        "mask of a shading" => {
+            let shading = dictionary! {
+                "ShadingType" => 2,
+                "ColorSpace" => "DeviceGray",
+                "Coords" => numbers(&[0.0, 0.0, 9.0, 9.0]),
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => numbers(&[0.0, 1.0]),
+                    "N" => 1,
+                },
+            };
+            let pattern = dictionary! {
+                "PatternType" => 2, "Shading" => shading, "ExtGState" => mask(doc),
+            };
+            add_resource(doc, 1, "Pattern", "Nested", pattern);
+            "/Pattern cs /Nested scn 0 0 9 9 re f"
+        }
+        _ => panic!("{way}"),
+    }
+}
+
+/// Content that can change what is drawn after the content that uses it, in one viewer or
+/// another.
+pub const LEAVING: [&str; 7] = [
+    "Q",
+    "Q Q Q Q 0 0 1 1 re W n",
+    "Q Q Q Q Q Q /Clear gs",
+    "Q 0 0 1 1 re W n q",
+    "/OC /Hidden BDC",
+    "BT 7 Tr",
+    "0 0 1 1 re W",
+];
+
+/// Content that can't.
+pub const BALANCED: [&str; 4] = [
+    "q q 0 0 1 1 re W n /Clear gs",
+    "/OC /Hidden BDC EMC EMC",
+    "BT 7 Tr ET q Q",
+    "0 0 1 1 re W n 0 0 9 9 re",
+];
+
+/// Lets all colours of the device mean white on the first page. hayro ignores that.
+pub fn add_white_defaults(doc: &mut Document) {
+    for (name, count) in [("DefaultGray", 1), ("DefaultRGB", 3), ("DefaultCMYK", 4)] {
+        let domain: Vec<Object> = [0, 1].repeat(count).into_iter().map(Object::from).collect();
+        let dict = dictionary! {
+            "FunctionType" => 4,
+            "Domain" => domain,
+            "Range" => numbers(&[0.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+        };
+        let code = format!("{{{} 1 1 1}}", "pop ".repeat(count));
+        let function = doc.add_object(Stream::new(dict, code.into_bytes()));
+        let inks: Vec<Object> = (0..count)
+            .map(|at| Object::from(format!("Ink{at}").as_str()))
+            .collect();
+        let space: Vec<Object> = vec![
+            "DeviceN".into(),
+            inks.into(),
+            "DeviceRGB".into(),
+            function.into(),
+        ];
+        add_resource(doc, 1, "ColorSpace", name, space);
+    }
+}
+
+/// How many forms say that the colours of the device are what they are.
+pub fn plain_defaults(doc: &Document) -> usize {
+    let is_plain = |object: &&Object| {
+        let resources = object.as_stream().ok()?.dict.get_deref(b"Resources", doc);
+        let spaces = resources
+            .ok()?
+            .as_dict()
+            .ok()?
+            .get_deref(b"ColorSpace", doc);
+        let spaces = spaces.ok()?.as_dict().ok()?;
+        let name = |key: &[u8]| spaces.get(key).and_then(Object::as_name).ok();
+        let names = [
+            name(b"DefaultGray"),
+            name(b"DefaultRGB"),
+            name(b"DefaultCMYK"),
+        ];
+        let plain: [&[u8]; 3] = [b"DeviceGray", b"DeviceRGB", b"DeviceCMYK"];
+        (names == plain.map(Some)).then_some(())
+    };
+    doc.objects
+        .values()
+        .filter(|object| is_plain(object).is_some())
+        .count()
+}
+
 /// A composite font with two-byte codes, not embedded and without `/ToUnicode`.
 pub fn type0_font() -> Dictionary {
     let descendant = dictionary! {

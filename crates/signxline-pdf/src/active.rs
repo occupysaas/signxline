@@ -140,7 +140,7 @@ fn read<'a>(dict: &Dict<'a>, key: &[u8], work: &Work) -> Option<syntax::Object<'
     work.spend(length(&object)).then_some(object)
 }
 
-fn length(object: &syntax::Object<'_>) -> usize {
+pub(crate) fn length(object: &syntax::Object<'_>) -> usize {
     let length = match object {
         syntax::Object::Dict(dict) => dict.data().len(),
         syntax::Object::Stream(stream) => stream.dict().data().len(),

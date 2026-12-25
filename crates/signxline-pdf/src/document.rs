@@ -149,7 +149,8 @@ impl Document {
     /// can have the printable characters of ASCII only. Other characters and a
     /// blank text are `UnsupportedText`. Text that is wider than the page is cut
     /// off there. Pages with too much content are `TooComplex`. A file that opens
-    /// can still be impossible to write again, which is `CannotRewrite`.
+    /// can still be impossible to write again, which is `CannotRewrite`. So is one with a
+    /// form, a pattern or the like that could hide the text.
     pub fn stamp_all_pages(&self, text: &str) -> Result<Vec<u8>, PdfError> {
         guarded(|| rewrite::stamp_all_pages(&self.data, text))
     }
@@ -177,7 +178,8 @@ impl Document {
     /// in another way than by default, without anybody choosing that, is
     /// `LayersNotSupported`. The file isn't encrypted. A file that opens can still be
     /// impossible to write again, which is `CannotRewrite`. So is one with a page that
-    /// leaves a state behind in which its annotations would look different.
+    /// leaves a state behind in which its annotations would look different, or draws a form,
+    /// a pattern or the like that could change what is drawn after it.
     ///
     /// Borders of links are drawn too, which page images of the original don't show. So
     /// show people the flattened document.
@@ -191,7 +193,7 @@ impl Document {
     ///
     /// Annotations are drawn over the page by every viewer, so a document that still has
     /// any but bare links is `CannotRewrite`, as is one where something else would hide a
-    /// value. A value that can't be drawn whole is `UnusableValue`. The ID can have the
+    /// value, or could in some viewer. A value that can't be drawn whole is `UnusableValue`. The ID can have the
     /// printable characters of ASCII only, otherwise it is `UnsupportedText`.
     pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError> {
         guarded(|| overlay::draw(&self.data, items, fonts, meta))

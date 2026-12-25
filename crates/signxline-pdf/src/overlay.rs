@@ -10,7 +10,7 @@ use std::sync::Arc;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Shape};
 use hayro_interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, SoftMask, TransformExt, font, interpret_page,
+    InterpreterCache, Paint, SoftMask, TransformExt, font, interpret_page,
 };
 use hayro_syntax::object::{self as syntax, Dict};
 use hayro_syntax::page::Page;
@@ -23,7 +23,6 @@ use krilla::paint::{Fill, LineCap, LineJoin, Stroke};
 use krilla::surface::Surface;
 use krilla::text::Font;
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
-use sha2::{Digest, Sha256};
 use signxline_core::layout::{Area, FontId, Laid, Metrics};
 use signxline_fonts::Fonts;
 
@@ -31,12 +30,16 @@ use crate::flatten::{is_kept_link, new_metadata, plain_metadata};
 use crate::geometry::Frame;
 use crate::rewrite::{
     Changes, Edits, Layer, Leaves, add, add_stamp_font, check_stamp, damaged, dictionary_of,
-    hayro_id, require, rewrite, stamp_content,
+    hayro_id, plain_colors, replaces_colors, require, rewrite, unique_name,
 };
 use crate::{PdfError, Point, form, text, xmp};
 
 /// The largest image that is read, in pixels. A signature is far smaller.
 const MAX_PIXELS: u64 = 16_000_000;
+/// How many different Type 3 glyphs are looked at on a page.
+const MAX_GLYPHS: usize = 100_000;
+/// How many glyphs inside each other are looked at.
+const MAX_GLYPH_DEPTH: usize = 4;
 /// How far a value may reach over the edge of its page or its area, for rounding.
 const SLACK: f32 = 0.01;
 /// How far a drawn value may be from its place in the written file, in points.
@@ -122,11 +125,21 @@ pub(crate) fn draw(
     }
     let values = Pdf::new(values(&source, &by_page, fonts)?).map_err(|_| PdfError::Internal)?;
 
-    let tag = tag(data);
+    // Marks the values on a page.
+    let tag = unique_name(data.as_ref());
     let edit = |file: &mut lopdf::Document, pdf: &Pdf| {
         check_annotations(pdf)?;
         let values = (&values, &*tag);
-        edit(file, pdf, values, &by_page, stamp.as_deref(), meta).map(Changes::Edited)
+        edit(
+            file,
+            pdf,
+            Layer::new(data),
+            values,
+            &by_page,
+            stamp.as_deref(),
+            meta,
+        )
+        .map(Changes::Edited)
     };
     rewrite(data, edit, |written| {
         if let Some(stamp) = &stamp {
@@ -166,9 +179,15 @@ fn is_bare(annotation: &Dict<'_>) -> bool {
 
 /// A file with one page for each page with values, in the same order.
 fn values(source: &Pdf, by_page: &ByPage<'_>, fonts: &Fonts) -> Result<Vec<u8>, PdfError> {
+    let pages = source.pages();
+    let mut drawn_on = by_page.keys().map(|number| &pages[*number as usize - 1]);
+    let no_device_cs = drawn_on.any(replaces_colors);
     let mut document = krilla::Document::new_with(SerializeSettings {
         xmp_metadata: false,
         enable_tagging: false,
+        // Ghostscript replaces the colours of an image in a form even if the form has its
+        // own.
+        no_device_cs,
         ..Default::default()
     });
     let mut brush = Brush {
@@ -431,9 +450,10 @@ fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         .then_some((width, height, pixels))
 }
 
-fn edit(
+fn edit<'a>(
     file: &mut lopdf::Document,
-    pdf: &Pdf,
+    pdf: &'a Pdf,
+    mut layer: Layer<'a>,
     (values, tag): (&Pdf, &str),
     by_page: &ByPage<'_>,
     stamp: Option<&str>,
@@ -446,20 +466,18 @@ fn edit(
     };
     edits.added.extend(font.map(hayro_id));
     let mut import = Import::new(values)?;
-    let mut layer = Layer::new();
     let pages: Vec<ObjectId> = file.page_iter().collect();
     for ((number, id), page) in (1..).zip(pages).zip(pdf.pages().iter()) {
         let frame = Frame::new(page)?;
         let mut content = String::new();
         if by_page.contains_key(&number) {
-            let form = import.next_page(file, frame)?;
+            let form = import.next_page(file, frame, replaces_colors(page))?;
             edits.added.insert(hayro_id(form));
             let name = layer.name(file, id, page, "XObject", form)?;
             let _ = write!(content, "/{tag} BMC\nq\n/{name} Do\nQ\nEMC\n");
         }
         if let (Some(font), Some(stamp)) = (font, stamp) {
-            let name = layer.name(file, id, page, "Font", font)?;
-            content += &stamp_content(frame, &name, stamp);
+            content += &layer.stamp(file, id, page, font, stamp, &mut edits.added)?;
         }
         edits.wrappers.push(if content.is_empty() {
             None
@@ -510,6 +528,7 @@ impl Import {
         &mut self,
         file: &mut lopdf::Document,
         frame: Frame,
+        needs_colors: bool,
     ) -> Result<ObjectId, PdfError> {
         let page = self.pages.next().ok_or(PdfError::Internal)?;
         let page = self.values.get_dictionary(page).map_err(damaged)?;
@@ -536,6 +555,21 @@ impl Import {
         let mut form: Dictionary = content.dict.clone();
         let content = content.content.clone();
         self.copy_references(file, &mut resources)?;
+        if needs_colors {
+            // They can be an object that other pages share, so the form gets its own.
+            let (_, own) = file.dereference(&resources).map_err(damaged)?;
+            let mut own = own.as_dict().map_err(damaged)?.clone();
+            let spaces = own.get_deref(b"ColorSpace", file);
+            let mut spaces = spaces
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default();
+            for (name, space) in plain_colors() {
+                spaces.set(name, space);
+            }
+            own.set("ColorSpace", spaces);
+            resources = own.into();
+        }
         form.extend(&dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
@@ -599,8 +633,9 @@ impl Import {
     }
 }
 
-/// Whether the page draws exactly these values, all at their place, and nothing before
-/// them can hide one: no clip, layer, mask, blend mode or group of the page is left.
+/// Whether hayro draws exactly these values on the page, all at their place and as visible
+/// as they are alone: no clip, layer, transparency, mask, blend mode or group of the page
+/// is left. What only another viewer would let through is found by `nested.rs`.
 fn is_drawn(page: &Page<'_>, values: &Page<'_>, tag: &str) -> bool {
     let expected = Watcher::watch(values, None, usize::MAX);
     // One more is enough to tell a difference.
@@ -622,17 +657,6 @@ fn is_drawn(page: &Page<'_>, values: &Page<'_>, tag: &str) -> bool {
         && found.marks.iter().zip(&expected.marks).all(is_same)
 }
 
-/// Marks the values on a page. No page can have it already, since it depends on every byte
-/// of the file.
-fn tag(data: &PdfData) -> String {
-    let hash = Sha256::digest(data.as_ref());
-    let mut tag = String::from("Signxline");
-    for byte in &hash[..16] {
-        let _ = write!(tag, "{byte:02x}");
-    }
-    tag
-}
-
 /// Something that is drawn.
 struct Mark {
     /// A hash of what it looks like, apart from its place.
@@ -640,7 +664,9 @@ struct Mark {
     /// The matrix, or the box of a path.
     place: [f64; 6],
     clips: usize,
-    groups: usize,
+    /// A hash of the groups around it, with how transparent they are. An image has its
+    /// transparency there.
+    groups: u64,
     /// Without a mask and a blend mode.
     is_plain: bool,
 }
@@ -653,7 +679,12 @@ struct Watcher<'t> {
     /// The tag that the values have, or `None` if everything on the page is a value.
     tag: Option<&'t str>,
     clips: usize,
-    groups: usize,
+    /// For each open group, a hash of it and those around it.
+    groups: Vec<u64>,
+    /// The Type 3 glyphs that leave nothing, and how many may still be looked at.
+    glyphs: HashSet<u128>,
+    glyphs_left: usize,
+    glyph_depth: usize,
     /// How many marked contents are open, from that of the values on.
     open: usize,
     /// Whether the values began once, and nothing of the page was left then.
@@ -678,7 +709,10 @@ impl<'t> Watcher<'t> {
             tag,
             has_begun: false,
             clips: 0,
-            groups: 0,
+            groups: Vec::new(),
+            glyphs: HashSet::new(),
+            glyphs_left: MAX_GLYPHS,
+            glyph_depth: 0,
             open: usize::from(tag.is_none()),
             is_clear: tag.is_none(),
         };
@@ -691,9 +725,33 @@ impl<'t> Watcher<'t> {
             look,
             place,
             clips: self.clips,
-            groups: self.groups,
+            groups: self.groups.last().copied().unwrap_or(0),
             is_plain,
         });
+    }
+
+    /// Finds a clip that a glyph leaves behind. It doesn't depend on where the glyph is.
+    fn look_into<'a>(
+        &mut self,
+        glyph: &font::Type3Glyph<'a>,
+        transform: Affine,
+        place: Affine,
+        paint: &Paint<'a>,
+    ) {
+        let key = glyph.cache_key();
+        // A glyph can show others, and itself.
+        let is_too_much = self.glyphs_left == 0 || self.glyph_depth == MAX_GLYPH_DEPTH;
+        if is_too_much || !self.glyphs.insert(key) {
+            return;
+        }
+        self.glyphs_left -= 1;
+        let clips = self.clips;
+        self.glyph_depth += 1;
+        glyph.interpret(self, transform, place, paint);
+        self.glyph_depth -= 1;
+        if self.clips != clips {
+            self.glyphs.remove(&key);
+        }
     }
 
     /// Whether the next mark counts. The marks of the page don't, and it can have very
@@ -729,16 +787,27 @@ impl<'a> Device<'a> for Watcher<'_> {
         self.clips += 1;
     }
 
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {
-        self.groups += 1;
+    fn push_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+    ) {
+        let is_plain = is_plain(&mask, blend_mode);
+        let around = self.groups.last();
+        let group = hash(&(around, opacity.to_bits(), is_plain));
+        self.groups.push(group);
     }
 
     fn draw_glyph_run(&mut self, run: &font::GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         let is_plain = is_plain(&props.soft_mask, props.blend_mode);
         let paint = props.paint.cache_key();
         for glyph in run.glyphs() {
+            if let font::Glyph::Type3(inner) = &**glyph {
+                self.look_into(inner, props.transform, glyph.transform(), &props.paint);
+            }
             if !self.is_recording() {
-                return;
+                continue;
             }
             // The same code can be another letter in another font.
             let outline = match &**glyph {
@@ -772,7 +841,7 @@ impl<'a> Device<'a> for Watcher<'_> {
     }
 
     fn pop_transparency_group(&mut self) {
-        self.groups = self.groups.saturating_sub(1);
+        self.groups.pop();
     }
 
     fn begin_marked_content(&mut self, tag: &[u8], _: Option<&Dict<'_>>) {
@@ -780,7 +849,7 @@ impl<'a> Device<'a> for Watcher<'_> {
             self.open += 1;
         } else if self.tag.is_some_and(|own| own.as_bytes() == tag) {
             self.open = 1;
-            self.is_clear = !self.has_begun && self.clips == 0 && self.groups == 0;
+            self.is_clear = !self.has_begun && self.clips == 0 && self.groups.is_empty();
             self.has_begun = true;
         }
     }
@@ -897,9 +966,63 @@ mod tests {
             let written = draw(&data, std::slice::from_ref(item), &fonts, &meta);
             let written = Pdf::new(written.expect("the file")).expect("the file");
             for (other, values) in alone.iter().enumerate() {
-                let is_same = is_drawn(&written.pages()[0], &values.pages()[0], &tag(&data));
+                let is_same = is_drawn(
+                    &written.pages()[0],
+                    &values.pages()[0],
+                    &unique_name(data.as_ref()),
+                );
                 assert_eq!(is_same, at == other, "{at} and {other}");
             }
         }
+    }
+
+    /// The second line of defence: these are errors even if nothing looked into the font or
+    /// the form.
+    #[test]
+    fn what_hides_a_value_is_noticed() {
+        let glyph = "9 0 d0 Q 0 0 1 1 re W n";
+        let watch = |content: &str, glyph: &str| {
+            let mut file = lopdf::Document::load_mem(blank().as_ref()).expect("the file");
+            let glyph = Stream::new(Dictionary::new(), glyph.into());
+            let glyph = file.add_object(glyph);
+            let numbers = |numbers: [i64; 4]| numbers.map(Object::from).to_vec();
+            let font = dictionary! {
+                "Type" => "Font", "Subtype" => "Type3", "FontBBox" => numbers([0, 0, 9, 9]),
+                "FontMatrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+                "CharProcs" => dictionary! { "a" => glyph },
+                "Encoding" => dictionary! { "Differences" => vec![97.into(), Object::from("a")] },
+                "FirstChar" => 97, "LastChar" => 97, "Widths" => vec![9.into()],
+            };
+            let image = dictionary! {
+                "Subtype" => "Image", "Width" => 1, "Height" => 1,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            };
+            let image = file.add_object(Stream::new(image, vec![0]));
+            let resources = dictionary! {
+                "Font" => dictionary! { "F" => font },
+                "XObject" => dictionary! { "I" => image },
+                "ExtGState" => dictionary! { "G" => dictionary! { "ca" => 0 } },
+            };
+            let content = Stream::new(Dictionary::new(), content.into());
+            let content = file.add_object(content);
+            let page = file.page_iter().next().expect("the page");
+            let page = file.get_dictionary_mut(page).expect("the page");
+            page.set("Contents", content);
+            page.set("Resources", resources);
+            let mut bytes = Vec::new();
+            file.save_to(&mut bytes).expect("the file");
+            let pdf = Pdf::new(bytes).expect("the file");
+            let watcher = Watcher::watch(&pdf.pages()[0], Some("A"), 9);
+            let groups = watcher.marks.first().map(|mark| mark.groups);
+            (watcher.is_clear, groups)
+        };
+        let value = "/A BMC /I Do EMC";
+        let (is_clear, seen) = watch(value, glyph);
+        assert!(is_clear && seen.is_some());
+        let (is_clear, hidden) = watch(&format!("/G gs {value}"), glyph);
+        assert!(is_clear && hidden.is_some() && hidden != seen);
+        let text = format!("BT /F 9 Tf (aa) Tj ET {value}");
+        assert!(!watch(&text, glyph).0);
+        assert!(watch(&text, "9 0 d0 q 0 0 1 1 re W n Q").0);
     }
 }

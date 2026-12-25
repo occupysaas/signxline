@@ -60,6 +60,11 @@ applied. Page numbers start at 1.
 - Page images show an annotation with whatever state the content of the page leaves,
   such as a clip or an open layer. A page that leaves one, and has annotations with
   an appearance, is `CannotRewrite`.
+- Forms, glyphs of Type 3 fonts, patterns, soft masks and appearances have to end as
+  they began. Viewers don't agree on what one does to the content after it if it takes
+  back a state that it didn't save, or leaves a layer, a text or a clip open. So a
+  page that uses such a one is `CannotRewrite` if anything is drawn into it. That holds
+  for `draw` and `stamp_all_pages` too.
 
 So flatten a document before anybody looks at it, and render the page images from the
 result. Then `draw` completes the very file that signers saw.

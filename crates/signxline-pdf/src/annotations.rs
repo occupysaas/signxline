@@ -9,16 +9,20 @@ use hayro_syntax::object::{self as syntax, Dict, Name, ObjectIdentifier};
 use lopdf::{Object, ObjectId};
 
 use crate::PdfError;
-use crate::active::Look;
+use crate::active::{Look, Work, length};
 use crate::flatten::lopdf_id;
 use crate::layers::Off;
-use crate::rewrite::require;
 
 /// How many bytes all appearances may have when they are decoded, each counted once.
 const MAX_APPEARANCES: usize = 1024 * 1024 * 1024;
 /// The flags of an annotation that no viewer shows on the screen.
 const HIDDEN: u32 = 1 << 1;
 const NO_VIEW: u32 = 1 << 5;
+
+/// The work of reading a byte of an object again. It is read more than once each time.
+const READ: usize = 8;
+/// How many dashes a border may have. Viewers don't take more.
+const MAX_DASHES: usize = 16;
 
 /// Something that is drawn into a page.
 pub(crate) enum Shown {
@@ -38,12 +42,13 @@ pub(crate) struct Appearances {
     off: Off,
     /// `None` if a form can't be drawn.
     forms: HashMap<ObjectId, Option<Appearance>>,
-    /// The forms that were looked at for layers that they leave open, and the lists of
-    /// names that lead to them. Pages can share both.
-    seen: HashSet<ObjectIdentifier>,
-    lists: HashSet<*const u8>,
+    /// Whether one of the states of a button can be drawn, by where they are written.
+    states: HashMap<*const u8, bool>,
     /// How many bytes were decoded.
     size: usize,
+    /// The objects that annotations refer to. Each is free once, and then costs work.
+    shared: HashSet<ObjectIdentifier>,
+    work: Work,
 }
 
 #[derive(Clone, Copy)]
@@ -58,9 +63,10 @@ impl Appearances {
         Appearances {
             off,
             forms: HashMap::new(),
-            seen: HashSet::new(),
-            lists: HashSet::new(),
+            states: HashMap::new(),
             size: 0,
+            shared: HashSet::new(),
+            work: Work::new(),
         }
     }
 
@@ -101,8 +107,10 @@ impl Appearances {
         } else {
             PdfError::AnnotationWithoutAppearance
         };
-        let normal = annotation.get::<Dict<'_>>("AP");
-        let normal = normal.and_then(|looks| looks.get::<syntax::Object<'_>>("N"));
+        let normal = match self.read_dict(annotation, "AP")? {
+            Some(looks) => self.read(&looks, "N")?,
+            None => None,
+        };
         if normal.is_none() && subtype == b"Popup" {
             return Ok(None);
         }
@@ -116,14 +124,18 @@ impl Appearances {
         }
 
         let form = match normal {
-            None if subtype == b"Link" => return Ok(border(annotation, rect)),
+            None if subtype == b"Link" => return self.border(annotation, rect),
             Some(syntax::Object::Stream(form)) => Some(form),
             Some(syntax::Object::Dict(states)) => {
                 let state = annotation.get::<Name<'_>>("AS");
                 let is_off = state.as_ref().is_some_and(|state| **state == *b"Off");
                 let state = state.as_deref().unwrap_or(b"Off");
                 let form = states.get::<syntax::Stream<'_>>(state);
-                if form.is_none() && is_off {
+                let is_missing = matches!(
+                    states.get::<syntax::Object<'_>>("Off"),
+                    None | Some(syntax::Object::Null(_))
+                );
+                if is_off && is_missing && self.has_usable_state(&states)? {
                     return Ok(None);
                 }
                 form
@@ -134,11 +146,7 @@ impl Appearances {
             Some(form) => {
                 self.check_layer(file, form.dict())?;
                 let id = lopdf_id(form.obj_id())?;
-                let look = self.form(file, id, &form)?;
-                if look.is_some_and(|look| look.paints) {
-                    self.check_layers_end(vec![form])?;
-                }
-                look.map(|look| (id, look))
+                self.form(file, id, &form)?.map(|look| (id, look))
             }
             None => None,
         };
@@ -165,42 +173,154 @@ impl Appearances {
         Ok(Some(Shown::Form(id, matrix)))
     }
 
-    /// Refuses a list of forms if one of them leaves marked content open, also through
-    /// another form. In a hidden layer, that hides what is drawn afterwards. A form that
-    /// nothing draws is refused too.
-    pub(crate) fn check_forms(&mut self, forms: &Dict<'_>) -> Result<(), PdfError> {
-        let forms = self.new_forms(forms);
-        self.check_layers_end(forms)
-    }
-
-    fn new_forms<'a>(&mut self, forms: &Dict<'a>) -> Vec<syntax::Stream<'a>> {
-        if forms.is_empty() || !self.lists.insert(forms.data().as_ptr()) {
-            return Vec::new();
+    /// An entry of an annotation, or of something that it leads to. Many annotations can
+    /// share a long one, and hayro reads all of it each time.
+    fn read<'a>(
+        &mut self,
+        dict: &Dict<'a>,
+        key: &str,
+    ) -> Result<Option<syntax::Object<'a>>, PdfError> {
+        let object = dict.get::<syntax::Object<'a>>(key);
+        let id = dict.get_ref(key).map(ObjectIdentifier::from);
+        if let (Some(object), Some(id)) = (&object, id) {
+            self.count_read(id, length(object))?;
         }
-        let streams = forms
-            .keys()
-            .filter_map(|name| forms.get::<syntax::Stream<'a>>(&*name));
-        let is_image = |dict: &Dict<'_>| dict.name("Subtype").as_deref() == Some(b"Image");
-        streams.filter(|form| !is_image(form.dict())).collect()
+        Ok(object)
     }
 
-    fn check_layers_end(&mut self, mut pending: Vec<syntax::Stream<'_>>) -> Result<(), PdfError> {
-        while let Some(form) = pending.pop() {
-            if !self.seen.insert(form.obj_id()) {
-                continue;
-            }
-            // hayro draws nothing of a form that it can't decode.
-            let Ok(content) = form.decoded_data() else {
-                continue;
-            };
-            self.count(content.len())?;
-            require(!leaves_marks(&content))?;
-            let resources = form.dict().get::<Dict<'_>>("Resources");
-            if let Some(forms) = resources.and_then(|all| all.get::<Dict<'_>>("XObject")) {
-                pending.extend(self.new_forms(&forms));
-            }
+    /// Counts that an object of this length is read. The first time is free.
+    pub(crate) fn count_read(
+        &mut self,
+        id: ObjectIdentifier,
+        length: usize,
+    ) -> Result<(), PdfError> {
+        if !self.shared.insert(id) && !self.work.spend(length.saturating_mul(READ)) {
+            return Err(PdfError::TooComplex);
         }
         Ok(())
+    }
+
+    fn read_dict<'a>(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Dict<'a>>, PdfError> {
+        Ok(match self.read(dict, key)? {
+            Some(syntax::Object::Dict(dict)) => Some(dict),
+            _ => None,
+        })
+    }
+
+    /// The first items of a list.
+    fn read_list<'a>(
+        &mut self,
+        dict: &Dict<'a>,
+        key: &str,
+        count: usize,
+    ) -> Result<Option<Vec<syntax::Object<'a>>>, PdfError> {
+        Ok(match self.read(dict, key)? {
+            Some(syntax::Object::Array(items)) => Some(items.iter().take(count).collect()),
+            _ => None,
+        })
+    }
+
+    /// Whether at least one state of a button can be drawn. Then it can be told from a
+    /// button whose appearance was lost.
+    fn has_usable_state(&mut self, states: &Dict<'_>) -> Result<bool, PdfError> {
+        let place = states.data().as_ptr();
+        if let Some(is_usable) = self.states.get(&place) {
+            return Ok(*is_usable);
+        }
+        let mut is_usable = false;
+        for state in states.keys() {
+            if let Some(form) = states.get::<syntax::Stream<'_>>(&*state) {
+                let content = form.decoded_data().ok();
+                self.count(content.as_ref().map_or(0, |content| content.len()))?;
+                if content.is_some_and(|content| measure(form.dict(), &content).is_some()) {
+                    is_usable = true;
+                    break;
+                }
+            }
+        }
+        self.states.insert(place, is_usable);
+        Ok(is_usable)
+    }
+
+    /// The border of a link. The standard has one of 1 point as the default, but no common
+    /// viewer draws a border that nothing asks for.
+    ///
+    /// It is simplified: a bevelled or inset one is a plain frame, a very thick one is as wide
+    /// as the area allows, and a list of dashes that viewers may not take is a solid line.
+    /// Signers see the flattened file, so this is what they sign, and a document needn't be
+    /// refused because of a border.
+    fn border(&mut self, annotation: &Dict<'_>, rect: Box) -> Result<Option<Shown>, PdfError> {
+        let mut radius = (0.0, 0.0);
+        let (width, style, dashes) = if let Some(style) = self.read_dict(annotation, "BS")? {
+            let dashes = self.read_list(&style, "D", MAX_DASHES + 1)?;
+            (
+                style.get::<f64>("W").unwrap_or(1.0),
+                style.name("S").unwrap_or_else(|| b"S".to_vec()),
+                dashes.map_or_else(|| vec![3.0], |dashes| numbers(&dashes)),
+            )
+        } else {
+            let Some(parts) = self.read_list(annotation, "Border", 4)? else {
+                return Ok(None);
+            };
+            let number = |at: usize| match parts.get(at) {
+                Some(syntax::Object::Number(number)) => Some(number.as_f64()),
+                _ => None,
+            };
+            let (Some(across), Some(up), Some(width)) = (number(0), number(1), number(2)) else {
+                return Ok(None);
+            };
+            radius = (across, up);
+            let dashes = match parts.get(3) {
+                Some(syntax::Object::Array(dashes)) => {
+                    // It can be an object that is shared, too.
+                    if !self.work.spend(dashes.data().len().saturating_mul(READ)) {
+                        return Err(PdfError::TooComplex);
+                    }
+                    numbers(&dashes.iter().take(MAX_DASHES + 1).collect::<Vec<_>>())
+                }
+                _ => Vec::new(),
+            };
+            let style: &[u8] = if dashes.is_empty() { b"S" } else { b"D" };
+            (width, style.to_vec(), dashes)
+        };
+        let color = match self.read_list(annotation, "C", 5)? {
+            None => String::from("0 G"),
+            Some(parts) => {
+                let parts = numbers(&parts);
+                let operator = match parts.len() {
+                    1 => "G",
+                    3 => "RG",
+                    4 => "K",
+                    _ => return Ok(None),
+                };
+                let parts = parts
+                    .iter()
+                    .map(|part| format!("{:.4}", part.clamp(0.0, 1.0)));
+                format!("{} {operator}", parts.collect::<Vec<_>>().join(" "))
+            }
+        };
+        if !(width > 0.0 && width.is_finite()) || color.contains("NaN") {
+            return Ok(None);
+        }
+        let width = width.min(rect.width().min(rect.height()) / 2.0);
+        let is_dash = |dash: &f64| dash.is_finite() && *dash >= 0.0;
+        let is_dashed = style == b"D" && dashes.len() <= MAX_DASHES && dashes.iter().all(is_dash);
+        let mut dashes: Vec<String> = dashes.iter().map(|dash| format!("{dash:.3}")).collect();
+        // A list of zeros isn't valid. Very short dashes can be written as zeros too.
+        if !is_dashed || dashes.iter().all(|dash| dash == "0.000") {
+            dashes.clear();
+        }
+        let inner = rect.inset(-width / 2.0);
+        let path = if style == b"U" {
+            let Box { x0, y0, x1, .. } = inner;
+            format!("{x0:.3} {y0:.3} m {x1:.3} {y0:.3} l S")
+        } else {
+            outline(inner, radius)
+        };
+        let dashes = dashes.join(" ");
+        Ok(Some(Shown::Operators(format!(
+            "q\n{color}\n{width:.3} w\n[{dashes}] 0 d\n{path}\nQ\n"
+        ))))
     }
 
     fn count(&mut self, size: usize) -> Result<(), PdfError> {
@@ -223,19 +343,7 @@ impl Appearances {
         let dict = form.dict();
         let content = form.decoded_data().ok();
         self.count(content.as_ref().map_or(0, |content| content.len()))?;
-        let look = content
-            .zip(dict.get::<[f32; 4]>("BBox"))
-            .and_then(|(content, bounds)| {
-                let [x0, y0, x1, y1] = bounds.map(f64::from);
-                let matrix = dict.get::<[f64; 6]>("Matrix");
-                let matrix = matrix.map_or(Affine::IDENTITY, Affine::new);
-                let bounds = (matrix * Box::new(x0, y0, x1, y1).to_path(0.1)).bounding_box();
-                let paints = paints(&content);
-                let has_area = bounds.width() > 0.0 && bounds.height() > 0.0;
-                // One without a size is fine if there is nothing to see anyway.
-                let is_usable = bounds.is_finite() && (has_area || !paints);
-                is_usable.then_some(Appearance { bounds, paints })
-            });
+        let look = content.and_then(|content| measure(dict, &content));
         if look.is_some() {
             let Some(Object::Stream(stream)) = file.objects.get_mut(&id) else {
                 return Err(PdfError::CannotRewrite);
@@ -254,19 +362,17 @@ impl Appearances {
     }
 }
 
-/// Whether marked content is open at the end.
-fn leaves_marks(content: &[u8]) -> bool {
-    let mut open = 0_usize;
-    let mut operators = UntypedIter::new(content);
-    while let Some(instruction) = operators.next() {
-        let operator: &[u8] = instruction.operator;
-        match operator {
-            b"BMC" | b"BDC" => open += 1,
-            b"EMC" => open = open.saturating_sub(1),
-            _ => {}
-        }
-    }
-    open > 0
+/// `None` if a form can't be drawn.
+fn measure(form: &Dict<'_>, content: &[u8]) -> Option<Appearance> {
+    let [x0, y0, x1, y1] = form.get::<[f32; 4]>("BBox")?.map(f64::from);
+    let matrix = form.get::<[f64; 6]>("Matrix");
+    let matrix = matrix.map_or(Affine::IDENTITY, Affine::new);
+    let bounds = (matrix * Box::new(x0, y0, x1, y1).to_path(0.1)).bounding_box();
+    let paints = paints(content);
+    let has_area = bounds.width() > 0.0 && bounds.height() > 0.0;
+    // One without a size is fine if there is nothing to see anyway.
+    let is_usable = bounds.is_finite() && (has_area || !paints);
+    is_usable.then_some(Appearance { bounds, paints })
 }
 
 /// Whether there is an operator that can leave a mark.
@@ -285,78 +391,12 @@ fn paints(content: &[u8]) -> bool {
     false
 }
 
-/// The border of a link. The standard has one of 1 point as the default, but no common
-/// viewer draws a border that nothing asks for.
-///
-/// It is simplified: a bevelled or inset one is a plain frame, a very thick one is as wide
-/// as the area allows, and a list of dashes that viewers may not take is a solid line.
-/// Signers see the flattened file, so this is what they sign, and a document needn't be
-/// refused because of a border.
-fn border(annotation: &Dict<'_>, rect: Box) -> Option<Shown> {
-    let numbers = |list: syntax::Array<'_>| -> Vec<f64> { list.iter::<f64>().collect() };
-    let mut radius = (0.0, 0.0);
-    let (width, style, dashes) = if let Some(style) = annotation.get::<Dict<'_>>("BS") {
-        let dashes = style.get::<syntax::Array<'_>>("D").map(numbers);
-        (
-            style.get::<f64>("W").unwrap_or(1.0),
-            style.name("S").unwrap_or_else(|| b"S".to_vec()),
-            dashes.unwrap_or_else(|| vec![3.0]),
-        )
-    } else {
-        let parts = annotation.get::<syntax::Array<'_>>("Border")?;
-        let parts: Vec<syntax::Object<'_>> = parts.iter().collect();
-        let number = |at: usize| match parts.get(at) {
-            Some(syntax::Object::Number(number)) => Some(number.as_f64()),
-            _ => None,
-        };
-        radius = (number(0)?, number(1)?);
-        let dashes = match parts.get(3) {
-            Some(syntax::Object::Array(dashes)) => numbers(dashes.clone()),
-            _ => Vec::new(),
-        };
-        let style: &[u8] = if dashes.is_empty() { b"S" } else { b"D" };
-        (number(2)?, style.to_vec(), dashes)
-    };
-    let color = match annotation.get::<syntax::Array<'_>>("C").map(numbers) {
-        None => String::from("0 G"),
-        Some(parts) => {
-            let operator = match parts.len() {
-                1 => "G",
-                3 => "RG",
-                4 => "K",
-                _ => return None,
-            };
-            let parts = parts
-                .iter()
-                .map(|part| format!("{:.4}", part.clamp(0.0, 1.0)));
-            format!("{} {operator}", parts.collect::<Vec<_>>().join(" "))
-        }
-    };
-    if !(width > 0.0 && width.is_finite()) || color.contains("NaN") {
-        return None;
-    }
-    let width = width.min(rect.width().min(rect.height()) / 2.0);
-    let is_dash = |dash: &f64| dash.is_finite() && *dash >= 0.0;
-    let has_dashes = style == b"D"
-        && (1..=16).contains(&dashes.len())
-        && dashes.iter().all(is_dash)
-        && dashes.iter().sum::<f64>() > 0.0;
-    let dashes: Vec<String> = if has_dashes {
-        dashes.iter().map(|dash| format!("{dash:.3}")).collect()
-    } else {
-        Vec::new()
-    };
-    let inner = rect.inset(-width / 2.0);
-    let path = if style == b"U" {
-        let Box { x0, y0, x1, .. } = inner;
-        format!("{x0:.3} {y0:.3} m {x1:.3} {y0:.3} l S")
-    } else {
-        outline(inner, radius)
-    };
-    let dashes = dashes.join(" ");
-    Some(Shown::Operators(format!(
-        "q\n{color}\n{width:.3} w\n[{dashes}] 0 d\n{path}\nQ\n"
-    )))
+fn numbers(items: &[syntax::Object<'_>]) -> Vec<f64> {
+    let numbers = items.iter().filter_map(|item| match item {
+        syntax::Object::Number(number) => Some(number.as_f64()),
+        _ => None,
+    });
+    numbers.collect()
 }
 
 /// A rectangle, with round corners if it has a radius in both directions.

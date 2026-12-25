@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use common::{Page, add_annotation, add_form};
 use golden_support::{GOLDEN_WIDTH, WHITE, assert_golden, pixel_at, pixels};
-use lopdf::{Dictionary, Object, dictionary};
+use lopdf::{Dictionary, Object, Stream, dictionary};
 use signxline_core::layout::{Area, Laid, lay_out};
 use signxline_fonts::Fonts;
 use signxline_pdf::{Document, Drawn, Meta, PageImage, PdfError, RenderSize};
@@ -438,6 +438,132 @@ fn the_page_never_hides_a_value() {
     };
     let result = try_draw(common::save_classic(doc), &[value], &meta());
     assert_eq!(result, Err(PdfError::CannotRewrite));
+}
+
+/// Content that the page draws can't hide a value or the stamp either.
+#[test]
+fn nested_content_that_leaves_something() {
+    let refused = Err(PdfError::CannotRewrite);
+    let place = area(100.0, 100.0, 80.0, 40.0);
+    let stamp = Meta {
+        stamp: true,
+        ..meta()
+    };
+    let nothing = Meta {
+        stamp: false,
+        ..meta()
+    };
+    for (contents, expected) in [
+        (common::LEAVING.as_slice(), refused),
+        (common::BALANCED.as_slice(), Ok(())),
+    ] {
+        for content in contents {
+            for way in common::WAYS {
+                for is_used in [true, false] {
+                    let mut doc = common::document(&[page("")]);
+                    let operators = common::nest(&mut doc, way, content);
+                    if is_used {
+                        let stream = Stream::new(Dictionary::new(), operators.into());
+                        let stream = doc.add_object(stream);
+                        common::page_mut(&mut doc, 1).set("Contents", stream);
+                    }
+                    let bytes = common::save_classic(doc);
+                    let expected = if is_used { expected.clone() } else { Ok(()) };
+                    let case = format!("{content}, {way}, used: {is_used}");
+                    let value = [text(1, "Ada", place)];
+                    let drawn = try_draw(bytes.clone(), &value, &nothing);
+                    if let Ok(drawn) = &drawn {
+                        let image = render(drawn.clone(), 1, 1.0);
+                        let has_ink = (100..140).any(|y| {
+                            (100..180)
+                                .any(|x| pixel_at(&image, 1.0, f64::from(x), f64::from(y))[0] < 99)
+                        });
+                        assert!(has_ink, "{case}");
+                    }
+                    assert_eq!(drawn.map(|_| ()), expected, "{case}");
+                    let stamped = try_draw(bytes.clone(), &[], &stamp).map(|_| ());
+                    assert_eq!(stamped, expected, "stamp, {case}");
+                    // There is nothing to hide.
+                    assert!(try_draw(bytes, &[], &nothing).is_ok(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A page can replace the colours of the device, also where only other viewers do it.
+#[test]
+fn colors_of_the_page_are_not_used() {
+    let place = area(100.0, 100.0, 80.0, 40.0);
+    let stamped = Meta {
+        stamp: true,
+        ..meta()
+    };
+    for (has_defaults, count) in [(false, 0), (true, 2)] {
+        let mut doc = common::document(&[page("")]);
+        if has_defaults {
+            common::add_white_defaults(&mut doc);
+        }
+        let bytes = common::save_classic(doc);
+        let image = Drawn::Image {
+            page: 1,
+            area: area(200.0, 100.0, 80.0, 40.0),
+            png: quarters(),
+        };
+        let values = [text(1, "Ada", place), image];
+        let drawn = try_draw(bytes, &values, &stamped).expect("a file");
+        let drawn = lopdf::Document::load_mem(&drawn).expect("the file");
+        let page = drawn.get_pages()[&1];
+        let content = drawn.get_page_content(page);
+        let sets_color = content.windows(4).any(|part| part == b"0 g\n");
+        assert_eq!(sets_color, !has_defaults);
+        let uses_device = drawn.objects.values().any(|object| {
+            let space = object
+                .as_stream()
+                .and_then(|image| image.dict.get(b"ColorSpace"));
+            space
+                .and_then(Object::as_name)
+                .is_ok_and(|name| name == b"DeviceRGB")
+        });
+        assert_eq!(uses_device, !has_defaults);
+        // The values and the stamp.
+        assert_eq!(common::plain_defaults(&drawn), count);
+    }
+}
+
+/// Glyphs that draw glyphs, also in a circle, are looked at without running out of stack.
+#[test]
+fn glyphs_in_glyphs() {
+    for count in [1, 2, 5000] {
+        let mut doc = common::document(&[page("BT /T 9 Tf (a) Tj ET")]);
+        let fonts: Vec<_> = (0..count).map(|_| doc.new_object_id()).collect();
+        for (at, id) in fonts.iter().enumerate() {
+            let next = fonts[(at + 1) % count];
+            let glyph = b"9 0 d0 BT /T 9 Tf (a) Tj ET".to_vec();
+            let glyph = doc.add_object(Stream::new(Dictionary::new(), glyph));
+            let mut font = common::type3_font(&mut doc);
+            font.set("CharProcs", dictionary! { "a" => glyph });
+            let names = dictionary! { "Font" => dictionary! { "T" => next } };
+            font.set("Resources", names);
+            doc.objects.insert(*id, font.into());
+        }
+        common::add_resource(&mut doc, 1, "Font", "T", fonts[0]);
+        let place = area(100.0, 100.0, 80.0, 40.0);
+        let result = try_draw(common::save_classic(doc), &[text(1, "Ada", place)], &meta());
+        assert!(result.is_ok(), "{count}");
+    }
+}
+
+/// A page can't draw a value a second time, by guessing its name.
+#[test]
+fn names_of_values_cannot_be_guessed() {
+    let guesses: String = (0..9)
+        .map(|at| format!("q 1 0 0 1 200 -300 cm /Signxline{at} Do Q "))
+        .collect();
+    let place = area(100.0, 100.0, 80.0, 40.0);
+    let bytes = common::save_classic(common::document(&[page(&guesses)]));
+    let image = render(draw(bytes, &[text(1, "Ada", place)]), 1, 1.0);
+    assert_ink_in(&image, 1.0, place, "guessed");
 }
 
 /// Values are drawn in the order in which they are given.

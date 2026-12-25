@@ -21,6 +21,7 @@ mod flatten;
 mod form;
 mod geometry;
 mod layers;
+mod nested;
 mod overlay;
 mod page_tree;
 mod render;

@@ -7,7 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::{self, Write};
+use std::fmt;
 use std::rc::Rc;
 
 use hayro_syntax::object::{self as syntax, Dict, MaybeRef, Name, ObjectIdentifier};
@@ -20,7 +20,8 @@ use crate::active::{self, ENTRY, Kind, LINK_ACTION, Look, Rules, Seen, Work};
 use crate::annotations::{Appearances, Shown, is_hidden};
 use crate::layers::Off;
 use crate::rewrite::{
-    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, require, rewrite,
+    Changes, Edits, Flat, Layer, Leaves, add, damaged, dictionary_of, hayro_id, replaces_colors,
+    require, rewrite,
 };
 use crate::xmp::{self, Claim};
 use crate::{PdfError, form, layers};
@@ -180,7 +181,7 @@ pub(crate) fn flatten(data: &PdfData) -> Result<Flattened, PdfError> {
         file.trailer = trailer
             .filter(|(key, _)| kept.contains(&key.as_slice()))
             .collect();
-        let edits = edit(file, pdf, off, &rules)?;
+        let edits = edit(file, pdf, Layer::new(data), off, &rules)?;
         claim_removed = edits.metadata.is_some();
         Ok(Changes::Edited(edits))
     };
@@ -245,10 +246,16 @@ fn acts(rules: &Rules, object: syntax::Object<'_>) -> bool {
     false
 }
 
-fn edit(file: &mut lopdf::Document, pdf: &Pdf, off: Off, rules: &Rules) -> Result<Edits, PdfError> {
+fn edit<'a>(
+    file: &mut lopdf::Document,
+    pdf: &'a Pdf,
+    layer: Layer<'a>,
+    off: Off,
+    rules: &Rules,
+) -> Result<Edits, PdfError> {
     let mut flat = Flat::default();
     let mut edits = Edits::default();
-    draw_annotations(file, pdf, (off, rules), &mut edits, &mut flat)?;
+    draw_annotations(file, pdf, layer, (off, rules), &mut edits, &mut flat)?;
     trim_catalog(file, rules, &mut edits, &mut flat)?;
     trim_page_tree(file, &mut flat)?;
     trim_outline(file, rules, &mut flat)?;
@@ -480,14 +487,14 @@ struct Plan {
 }
 
 /// Draws the annotations of all pages into them, and leaves only bare links in the lists.
-fn draw_annotations(
+fn draw_annotations<'a>(
     file: &mut lopdf::Document,
-    pdf: &Pdf,
+    pdf: &'a Pdf,
+    mut layer: Layer<'a>,
     (off, rules): (Off, &Rules),
     edits: &mut Edits,
     flat: &mut Flat,
 ) -> Result<(), PdfError> {
-    let mut layer = Layer::new();
     let mut looks = Appearances::new(off);
     // Pages can share a list.
     let mut plans: HashMap<*const u8, Rc<Plan>> = HashMap::new();
@@ -509,7 +516,13 @@ fn draw_annotations(
                 let items = dict.get_deref(b"Annots", file).and_then(Object::as_array);
                 let items = items.map_err(damaged)?.clone();
                 let mut plan = Plan::default();
-                plan.fill(file, pdf.xref(), (&list, items), (&mut looks, rules), flat)?;
+                plan.fill(
+                    file,
+                    pdf.xref(),
+                    (&list, items),
+                    (&mut looks, rules, left),
+                    flat,
+                )?;
                 if let Some(Object::Array(links)) = plan.links.take_if(|_| is_shared) {
                     plan.links = Some(add(file, links)?.into());
                 }
@@ -534,12 +547,18 @@ fn draw_annotations(
                 .iter()
                 .any(|shown| matches!(shown, Shown::Form(..)));
             let leaves = if has_forms {
-                looks.check_forms(&page.resources().x_objects)?;
                 Leaves::Nothing
             } else {
                 Leaves::Anything
             };
-            let drawing = drawing(file, &mut layer, id, page, &plan.drawn)?;
+            let drawing = drawing(
+                file,
+                pdf,
+                &mut layer,
+                (id, page),
+                &plan.drawn,
+                &mut edits.added,
+            )?;
             edits.wrappers.pop();
             let wrapper = layer.draw(file, pdf, id, page, drawing, leaves)?;
             edits.wrappers.push(Some(wrapper));
@@ -550,23 +569,38 @@ fn draw_annotations(
 }
 
 /// The operators that draw all this on a page.
-fn drawing(
+fn drawing<'a>(
     file: &mut lopdf::Document,
-    layer: &mut Layer,
-    id: ObjectId,
-    page: &Page<'_>,
+    pdf: &'a Pdf,
+    layer: &mut Layer<'a>,
+    (id, page): (ObjectId, &Page<'a>),
     drawn: &[Shown],
+    added: &mut HashSet<ObjectIdentifier>,
 ) -> Result<String, PdfError> {
     let mut content = String::new();
+    let replaces_colors = replaces_colors(page);
     for look in drawn {
         match look {
             Shown::Form(form, matrix) => {
+                layer.check_form(pdf, page, *form)?;
                 let name = layer.name(file, id, page, "XObject", *form)?;
                 let [a, b, c, d, e, f] = matrix.as_coeffs();
-                let _ = writeln!(
-                    content,
-                    "q\n{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm\n/{name} Do\nQ"
-                );
+                let operators =
+                    format!("q\n{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm\n/{name} Do\nQ\n");
+                // One without resources has those of the page, with its colours.
+                let own = file.get_object(*form).and_then(Object::as_stream);
+                let has_own = own.is_ok_and(|form| form.dict.has(b"Resources"));
+                if replaces_colors && has_own {
+                    let form = dictionary! { name.as_str() => *form };
+                    let resources = dictionary! { "XObject" => form };
+                    content += &layer.shield(file, id, page, operators, resources, added)?;
+                } else {
+                    content += &operators;
+                }
+            }
+            Shown::Operators(operators) if replaces_colors => {
+                let resources = Dictionary::new();
+                content += &layer.shield(file, id, page, operators.clone(), resources, added)?;
             }
             Shown::Operators(operators) => content.push_str(operators),
         }
@@ -581,13 +615,13 @@ pub(crate) fn is_kept_link(annotation: &Dict<'_>) -> bool {
 }
 
 impl Plan {
-    /// Takes the list as both readers have it.
+    /// Takes the list as both readers have it. At most `most` annotations are drawn.
     fn fill(
         &mut self,
         file: &mut lopdf::Document,
         xref: &XRef,
         (list, items): (&syntax::Array<'_>, Vec<Object>),
-        (looks, rules): (&mut Appearances, &Rules),
+        (looks, rules, most): (&mut Appearances, &Rules, usize),
         flat: &mut Flat,
     ) -> Result<(), PdfError> {
         form::check_complete(list).map_err(|_| PdfError::CannotRewrite)?;
@@ -597,9 +631,15 @@ impl Plan {
             let Some(annotation) = dictionary_of(xref, &item) else {
                 continue;
             };
+            if let MaybeRef::Ref(id) = &item {
+                looks.count_read((*id).into(), annotation.data().len())?;
+            }
             if let Some(shown) = looks.of(file, &annotation)? {
                 looks.check_layer(file, &annotation)?;
                 self.drawn.push(shown);
+                if self.drawn.len() > most {
+                    return Err(PdfError::TooComplex);
+                }
             }
             if !is_kept_link(&annotation) {
                 continue;

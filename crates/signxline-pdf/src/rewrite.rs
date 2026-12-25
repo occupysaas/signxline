@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::{ptr, vec};
 
@@ -20,12 +21,14 @@ use hayro_syntax::page::{Page, Resources};
 use hayro_syntax::xref::XRef;
 use hayro_syntax::{Pdf, PdfData};
 use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
+use sha2::{Digest, Sha256};
 
 use crate::active::{Kind, LINK_ACTION, Rules};
 use crate::document::{Document, has_name};
 use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
 use crate::form;
 use crate::geometry::Frame;
+use crate::nested::Nested;
 use crate::text::{self, RawGlyph};
 use crate::{PdfError, Point};
 
@@ -71,7 +74,7 @@ pub(crate) fn stamp_all_pages(data: &PdfData, text: &str) -> Result<Vec<u8>, Pdf
     }
     rewrite(
         data,
-        |file, pdf| stamp(file, pdf, text),
+        |file, pdf| stamp(file, pdf, Layer::new(data), text),
         |written| check_stamp(written, text),
     )
 }
@@ -1137,14 +1140,18 @@ pub(crate) fn add(
     file.try_add_object(object).map_err(damaged)
 }
 
-fn stamp(file: &mut lopdf::Document, pdf: &Pdf, text: &str) -> Result<Changes, PdfError> {
+fn stamp<'a>(
+    file: &mut lopdf::Document,
+    pdf: &'a Pdf,
+    mut layer: Layer<'a>,
+    text: &str,
+) -> Result<Changes, PdfError> {
     let font = add_stamp_font(file)?;
-    let mut layer = Layer::new();
     let mut wrappers = Vec::new();
+    let mut added = HashSet::from([hayro_id(font)]);
     let pages: Vec<ObjectId> = file.page_iter().collect();
     for (id, page) in pages.into_iter().zip(pdf.pages().iter()) {
-        let name = layer.name(file, id, page, "Font", font)?;
-        let content = stamp_content(Frame::new(page)?, &name, text);
+        let content = layer.stamp(file, id, page, font, text, &mut added)?;
         wrappers.push(Some(layer.draw(
             file,
             pdf,
@@ -1156,7 +1163,7 @@ fn stamp(file: &mut lopdf::Document, pdf: &Pdf, text: &str) -> Result<Changes, P
     }
     Ok(Changes::Edited(Edits {
         wrappers,
-        added: HashSet::from([hayro_id(font)]),
+        added,
         ..Default::default()
     }))
 }
@@ -1171,21 +1178,73 @@ pub(crate) fn add_stamp_font(file: &mut lopdf::Document) -> Result<ObjectId, Pdf
     add(file, font)
 }
 
+/// A name that no page of the file can use already, since it depends on every byte of the
+/// file. Otherwise a page could draw what is added to it a second time, in another place.
+pub(crate) fn unique_name(file: &[u8]) -> String {
+    let hash = Sha256::digest(file);
+    let mut name = String::from("Signxline");
+    for byte in &hash[..16] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
+}
+
+/// Whether the page has other colours for those of the device. They apply to what is drawn
+/// on the page itself, and some viewers use them in its forms too, unless a form has its own.
+pub(crate) fn replaces_colors(page: &Page<'_>) -> bool {
+    let spaces = &page.resources().color_spaces;
+    DEFAULTS.iter().any(|(name, _)| spaces.contains_key(*name))
+}
+
+/// Colour spaces with which the colours of the device are what they are.
+pub(crate) fn plain_colors() -> Dictionary {
+    let spaces = DEFAULTS.iter();
+    spaces
+        .map(|(name, space)| (*name, Object::from(*space)))
+        .collect()
+}
+
+const DEFAULTS: [(&str, &str); 3] = [
+    ("DefaultGray", "DeviceGray"),
+    ("DefaultRGB", "DeviceRGB"),
+    ("DefaultCMYK", "DeviceCMYK"),
+];
+
 /// Draws over the pages of one file.
-pub(crate) struct Layer {
+pub(crate) struct Layer<'a> {
     names: Additions,
+    nested: Nested<'a>,
     /// How many operators, and how much content of pages, may still be read.
     operators: usize,
     content: usize,
 }
 
-impl Layer {
-    pub(crate) fn new() -> Self {
+impl<'a> Layer<'a> {
+    /// `file` is the original, which the names of what is added depend on.
+    pub(crate) fn new(file: &PdfData) -> Self {
+        let names = Additions {
+            prefix: unique_name(file.as_ref()),
+            ..Default::default()
+        };
         Layer {
-            names: Additions::default(),
+            names,
+            nested: Nested::new(),
             operators: MAX_ADDED,
             content: MAX_CONTENT,
         }
+    }
+
+    /// Refuses a form that is about to be drawn on a page if it can change how the next
+    /// one is drawn.
+    pub(crate) fn check_form(
+        &mut self,
+        pdf: &'a Pdf,
+        page: &Page<'a>,
+        form: ObjectId,
+    ) -> Result<(), PdfError> {
+        let form = pdf.xref().get::<syntax::Stream<'_>>(hayro_id(form));
+        let form = form.ok_or(PdfError::CannotRewrite)?;
+        self.nested.check_form(form, page.resources())
     }
 
     /// Adds an object to the resources of a page and returns its name there.
@@ -1201,22 +1260,70 @@ impl Layer {
             .add_to_page(file, id, page.resources(), kind, object)
     }
 
+    /// Puts operators into a form in which the colours of the device are what they are, and
+    /// returns the operators that draw it. The form has these resources.
+    pub(crate) fn shield(
+        &mut self,
+        file: &mut lopdf::Document,
+        id: ObjectId,
+        page: &Page<'_>,
+        content: String,
+        mut resources: Dictionary,
+        added: &mut HashSet<ObjectIdentifier>,
+    ) -> Result<String, PdfError> {
+        resources.set("ColorSpace", plain_colors());
+        let area = page.media_box();
+        let area = [area.x0, area.y0, area.x1, area.y1].map(Object::from);
+        let form = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => area.to_vec(),
+            "Resources" => resources,
+        };
+        let form = add(file, Stream::new(form, content.into_bytes()))?;
+        added.insert(hayro_id(form));
+        let name = self.name(file, id, page, "XObject", form)?;
+        Ok(format!("q\n/{name} Do\nQ\n"))
+    }
+
+    /// The operators that draw the stamp on a page.
+    pub(crate) fn stamp(
+        &mut self,
+        file: &mut lopdf::Document,
+        id: ObjectId,
+        page: &Page<'_>,
+        font: ObjectId,
+        text: &str,
+        added: &mut HashSet<ObjectIdentifier>,
+    ) -> Result<String, PdfError> {
+        let frame = Frame::new(page)?;
+        if replaces_colors(page) {
+            let resources = dictionary! { "Font" => dictionary! { "F" => font } };
+            let content = stamp_content(frame, "F", text);
+            return self.shield(file, id, page, content, resources, added);
+        }
+        let name = self.name(file, id, page, "Font", font)?;
+        Ok(stamp_content(frame, &name, text))
+    }
+
     /// Draws `drawing` after the content of a page, with the state that the page
     /// starts with. Returns the streams around the old content. Once for each page. A page
-    /// that leaves more than it may is `CannotRewrite`.
+    /// that leaves more than it may, or draws other content that leaves something, is
+    /// `CannotRewrite`.
     pub(crate) fn draw(
         &mut self,
         file: &mut lopdf::Document,
         pdf: &Pdf,
         id: ObjectId,
-        page: &Page<'_>,
+        page: &Page<'a>,
         drawing: String,
         leaves: Leaves,
     ) -> Result<[ObjectIdentifier; 2], PdfError> {
         let streams = listed_streams(file, pdf.xref(), page.raw())?;
         let without_streams = self.operators.checked_sub(streams.len());
         self.operators = without_streams.ok_or(PdfError::TooComplex)?;
-        let wrapper = wrapper_for(pdf.xref(), &streams, &mut self.content)?;
+        let (wrapper, content) = wrapper_for(pdf.xref(), &streams, &mut self.content)?;
+        self.nested.check_page(&content, page.resources())?;
         let leaves_nothing = wrapper.before == 1 && wrapper.marks == 0;
         require(leaves == Leaves::Anything || leaves_nothing)?;
         let without_wrapper = self.operators.checked_sub(wrapper.operators());
@@ -1275,12 +1382,12 @@ fn listed_streams<'a>(
 
 /// Counts in the content of a page. hayro leaves out a stream that it can't
 /// decode. Another viewer may show a part of it, with operators that weren't
-/// counted, so that is an error here.
+/// counted, so that is an error here. Returns the content too.
 fn wrapper_for(
     xref: &XRef,
     streams: &[ObjectId],
     content_left: &mut usize,
-) -> Result<Wrapper, PdfError> {
+) -> Result<(Wrapper, Vec<u8>), PdfError> {
     let mut decoded: HashMap<ObjectId, Cow<'_, [u8]>> = HashMap::new();
     let mut size = 0_usize;
     for id in streams {
@@ -1307,7 +1414,8 @@ fn wrapper_for(
         content.push(b' ');
     }
     drop(decoded);
-    Wrapper::new(content, &gaps)
+    let wrapper = Wrapper::new(content.clone(), &gaps)?;
+    Ok((wrapper, content))
 }
 
 /// What is written around the content of a page, so that what is drawn after it starts with
@@ -1518,6 +1626,8 @@ struct Additions {
     done: HashSet<ObjectId>,
     /// The names that were given, by the dictionary that has them.
     names: HashMap<(Place, ObjectId), String>,
+    /// What the names start with.
+    prefix: String,
     count: u32,
 }
 
@@ -1555,7 +1665,7 @@ impl Additions {
         let is_free = |name: &String| named.is_none_or(|named| !named.has(name.as_bytes()));
         let name = loop {
             self.count = self.count.checked_add(1).ok_or(PdfError::CannotRewrite)?;
-            let name = format!("Signxline{}", self.count);
+            let name = format!("{}n{}", self.prefix, self.count);
             if is_free(&name) {
                 break name;
             }

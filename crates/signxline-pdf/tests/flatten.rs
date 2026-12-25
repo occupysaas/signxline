@@ -883,7 +883,7 @@ fn fields_look_the_same_whatever_the_page_leaves() {
                 common::add_resource(&mut doc, 1, "XObject", "Open", open);
                 common::add_resource(&mut doc, 1, "XObject", "Nested", nested);
             }
-            // A border isn't on a page image, so nothing can change it.
+            // A border isn't on a page image, so the state of the page doesn't matter.
             let style = dictionary! { "BS" => dictionary! { "W" => 2 } };
             add_annotation(&mut doc, 1, link(style));
             if has_field {
@@ -893,7 +893,9 @@ fn fields_look_the_same_whatever_the_page_leaves() {
                 common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
             }
             let result = open(&doc).flatten().map(|_| ());
-            let expected = if has_field { expected.clone() } else { Ok(()) };
+            // But a form can leave something that reaches even a border.
+            let is_checked = has_field || content.contains("Do");
+            let expected = if is_checked { expected.clone() } else { Ok(()) };
             assert_eq!(result, expected, "{content}, field: {has_field}");
             if has_field && expected.is_ok() {
                 // Without the border, which only the flattened file shows.
@@ -908,14 +910,180 @@ fn fields_look_the_same_whatever_the_page_leaves() {
     }
 }
 
-/// An appearance that leaves a layer open would hide the ones after it.
+/// Nothing that a page draws may reach what is drawn into it, not even a border.
 #[test]
-fn appearances_that_leave_a_layer_open() {
-    let mut doc = one_page();
-    let open_layer = add_form(&mut doc, UPRIGHT, "/P BMC 0 0 9 9 re f");
-    common::add_widget(&mut doc, 1, [100.0, 100.0, 200.0, 130.0], open_layer);
-    let result = open(&doc).flatten().map(|_| ());
-    assert_eq!(result, Err(PdfError::CannotRewrite));
+fn nested_content_that_leaves_something() {
+    let refused = Err(PdfError::CannotRewrite);
+    let contents = common::LEAVING
+        .iter()
+        .map(|content| (content, refused.clone()));
+    let contents = contents.chain(common::BALANCED.iter().map(|content| (content, Ok(()))));
+    for (content, expected) in contents {
+        for way in common::WAYS {
+            for drawn in ["field", "border", "nothing"] {
+                for is_used in [true, false] {
+                    let mut doc = one_page();
+                    let operators = common::nest(&mut doc, way, content);
+                    if is_used {
+                        let stream = Stream::new(Dictionary::new(), operators.into());
+                        let stream = doc.add_object(stream);
+                        common::page_mut(&mut doc, 1).set("Contents", stream);
+                    }
+                    let place = [100.0, 100.0, 300.0, 200.0];
+                    if drawn == "field" {
+                        let look = look(&mut doc, UPRIGHT, "0 1 0");
+                        common::add_widget(&mut doc, 1, place, look);
+                    }
+                    if drawn == "border" {
+                        let style = dictionary! { "BS" => dictionary! { "W" => 2 } };
+                        add_annotation(&mut doc, 1, link(style));
+                    }
+                    let result = open(&doc).flatten().map(|_| ());
+                    let is_checked = is_used && drawn != "nothing";
+                    let expected = if is_checked { expected.clone() } else { Ok(()) };
+                    let case = format!("{content}, {way}, {drawn}, used: {is_used}");
+                    assert_eq!(result, expected, "{case}");
+                    if is_checked && drawn == "field" && expected.is_ok() {
+                        assert_same_look(&doc, &case);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One appearance can't reach the next one either.
+#[test]
+fn appearances_that_leave_something() {
+    let refused = Err(PdfError::CannotRewrite);
+    for (contents, expected) in [
+        (common::LEAVING.as_slice(), refused),
+        (common::BALANCED.as_slice(), Ok(())),
+    ] {
+        for content in contents {
+            for way in [None, Some("form"), Some("glyph"), Some("mask")] {
+                let mut doc = one_page();
+                // Found on the page, since the appearance has no names of its own.
+                let inner = common::nest(&mut doc, way.unwrap_or("form"), content);
+                let inner = if way.is_some() { inner } else { content };
+                let first = add_form(&mut doc, UPRIGHT, &format!("0 0 9 9 re f {inner}"));
+                let stream = doc.get_object_mut(first).and_then(Object::as_stream_mut);
+                stream.expect("the form").dict.remove(b"Resources");
+                common::add_widget(&mut doc, 1, [10.0, 10.0, 90.0, 40.0], first);
+                let second = look(&mut doc, UPRIGHT, "0 1 0");
+                common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], second);
+                let result = open(&doc).flatten().map(|_| ());
+                assert_eq!(result, expected, "{content}, {way:?}");
+            }
+        }
+    }
+}
+
+/// Some viewers look for a name that a form doesn't have in what draws the form.
+#[test]
+fn names_that_only_other_viewers_find() {
+    for (content, expected) in [("Q Q Q", Err(PdfError::CannotRewrite)), ("q", Ok(()))] {
+        for place in ["page", "form", "glyph"] {
+            let mut doc = one_page();
+            let hidden = add_form(&mut doc, UPRIGHT, content);
+            // It has resources, without this name.
+            let user = add_form(&mut doc, UPRIGHT, "/X Do");
+            let drawn = match place {
+                "page" => {
+                    common::add_resource(&mut doc, 1, "XObject", "X", hidden);
+                    user
+                }
+                "form" => {
+                    let outer = add_form(&mut doc, UPRIGHT, "/User Do");
+                    let names = dictionary! { "User" => user, "X" => hidden };
+                    let stream = doc.get_object_mut(outer).and_then(Object::as_stream_mut);
+                    let dict = &mut stream.expect("the form").dict;
+                    dict.set("Resources", dictionary! { "XObject" => names });
+                    outer
+                }
+                _ => {
+                    common::add_resource(&mut doc, 1, "XObject", "X", hidden);
+                    let glyph = Stream::new(Dictionary::new(), b"9 0 d0 /X Do".to_vec());
+                    let glyph = doc.add_object(glyph);
+                    let mut font = common::type3_font(&mut doc);
+                    font.set("CharProcs", dictionary! { "a" => glyph });
+                    font.set("Resources", Dictionary::new());
+                    common::add_resource(&mut doc, 1, "Font", "T", font);
+                    add_form(&mut doc, UPRIGHT, "")
+                }
+            };
+            common::add_resource(&mut doc, 1, "XObject", "F", drawn);
+            let text = Stream::new(Dictionary::new(), b"/F Do BT /T 9 Tf (a) Tj ET".to_vec());
+            let text = doc.add_object(text);
+            common::page_mut(&mut doc, 1).set("Contents", text);
+            let look = look(&mut doc, UPRIGHT, "0 1 0");
+            common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+            let result = open(&doc).flatten().map(|_| ());
+            assert_eq!(result, expected, "{content}, {place}");
+        }
+    }
+}
+
+/// A page can replace the colours of the device, also where only other viewers do it.
+#[test]
+fn colors_of_the_page_are_not_used() {
+    for has_defaults in [false, true] {
+        let mut doc = one_page();
+        if has_defaults {
+            common::add_white_defaults(&mut doc);
+        }
+        let look = look(&mut doc, UPRIGHT, "0 1 0");
+        common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+        let style = dictionary! { "BS" => dictionary! { "W" => 2 } };
+        add_annotation(&mut doc, 1, link(style));
+        let flat = flat(&doc);
+        let page = flat.get_pages()[&1];
+        let content = String::from_utf8(flat.get_page_content(page)).expect("the content");
+        // The colours are set in forms, and those say what they mean.
+        assert_eq!(content.contains("0 G"), !has_defaults, "{content}");
+        assert_eq!(
+            common::plain_defaults(&flat),
+            if has_defaults { 2 } else { 0 }
+        );
+    }
+}
+
+/// A form without resources means something else on each page.
+#[test]
+fn borrowed_names_are_looked_up_on_each_page() {
+    for bad_page in [1, 2, 3] {
+        let mut doc = common::document(&[page("/F Do"), page("/F Do")]);
+        let shared = add_form(&mut doc, UPRIGHT, "/X Do");
+        let stream = doc.get_object_mut(shared).and_then(Object::as_stream_mut);
+        stream.expect("the form").dict.remove(b"Resources");
+        for page in [1, 2] {
+            let content = if page == bad_page { "Q Q Q" } else { "q" };
+            let inner = add_form(&mut doc, UPRIGHT, content);
+            common::add_resource(&mut doc, page, "XObject", "F", shared);
+            common::add_resource(&mut doc, page, "XObject", "X", inner);
+            let look = look(&mut doc, UPRIGHT, "0 1 0");
+            common::add_widget(&mut doc, page, [100.0, 100.0, 300.0, 200.0], look);
+        }
+        let result = open(&doc).flatten().map(|_| ());
+        let expected = if bad_page == 3 {
+            Ok(())
+        } else {
+            Err(PdfError::CannotRewrite)
+        };
+        assert_eq!(result, expected, "{bad_page}");
+    }
+}
+
+/// A page can't draw a flattened field a second time, by guessing its name.
+#[test]
+fn names_of_forms_cannot_be_guessed() {
+    let guesses: String = (0..9)
+        .map(|at| format!("q 0.5 0 0 0.5 300 500 cm /Signxline{at} Do Q "))
+        .collect();
+    let mut doc = common::document(&[page(&guesses)]);
+    let look = look(&mut doc, UPRIGHT, "0 1 0");
+    common::add_widget(&mut doc, 1, [100.0, 100.0, 300.0, 200.0], look);
+    assert_same_look(&doc, "guessed");
 }
 
 /// An appearance without fonts of its own uses those of the page, and one that isn't
@@ -1006,10 +1174,38 @@ fn field_without_appearance() {
 
     // There is nothing to see of these.
     assert_eq!(stream(flat, ""), Ok(0));
-    assert_eq!(
-        add(dictionary! { "FT" => "Btn", "AS" => "Off", "AP" => empty() }),
-        Ok(0)
-    );
+    // A button that is off, if there is something to see when it is on.
+    let table: [(&[(&str, &str)], _); 7] = [
+        (&[("Yes", "usable")], Ok(0)),
+        (&[("Yes", "usable"), ("No", "broken")], Ok(0)),
+        (&[("Yes", "usable"), ("Off", "null")], Ok(0)),
+        (&[], refused.clone()),
+        (&[("Yes", "null")], refused.clone()),
+        (&[("Yes", "broken")], refused.clone()),
+        (&[("Off", "broken"), ("Yes", "usable")], refused.clone()),
+    ];
+    for (looks, expected) in table {
+        let mut doc = one_page();
+        let mut states = Dictionary::new();
+        for (state, kind) in looks {
+            let mut dict = dictionary! { "BBox" => rect(0, 0, 9, 9) };
+            if *kind == "broken" {
+                dict.set("Filter", "DCTDecode");
+            }
+            let look = doc.add_object(Stream::new(dict, b"0 0 9 9 re f".to_vec()));
+            let look = if *kind == "null" {
+                Object::Null
+            } else {
+                look.into()
+            };
+            states.set(*state, look);
+        }
+        let states = dictionary! { "N" => states };
+        let button = dictionary! { "FT" => "Btn", "AS" => "Off", "AP" => states };
+        add_field(&mut doc, 1, button);
+        let result = open(&doc).flatten().map(|flat| flat.attachments_removed);
+        assert_eq!(result, expected, "{looks:?}");
+    }
     for flags in [2, 32, 2 + 4] {
         assert_eq!(
             add(dictionary! { "FT" => "Tx", "F" => flags }),
@@ -1181,6 +1377,76 @@ fn a_dashed_border_has_gaps() {
         ink.len(),
         gaps.len()
     );
+}
+
+/// Very short dashes would all be written as 0, which is no valid list of dashes.
+#[test]
+fn dashes_that_are_too_short_are_a_line() {
+    for (dash, is_solid) in [(0.0004, true), (0.0006, false)] {
+        let mut doc = one_page();
+        let style = dictionary! { "S" => "D", "D" => vec![Object::Real(dash), 0.into()] };
+        add_annotation(&mut doc, 1, link(dictionary! { "BS" => style }));
+        let flat = flat(&doc);
+        let page = flat.get_pages()[&1];
+        let content = flat.get_page_content(page);
+        let content = String::from_utf8(content).expect("the content");
+        assert_eq!(content.contains("\n[] 0 d"), is_solid, "{content}");
+        assert!(!content.contains("[0.000 0.000]"), "{content}");
+    }
+}
+
+/// Links can share a long list, and a list that was read is read again for each.
+#[test]
+fn shared_borders_are_not_read_without_end() {
+    let cases = [
+        "dashes",
+        "border",
+        "dashes of a border",
+        "color",
+        "states",
+        "annotation",
+    ];
+    for case in cases {
+        let mut doc = one_page();
+        let long = doc.add_object(vec![Object::from(1); 200_000]);
+        let style = dictionary! { "S" => "D", "D" => long };
+        let style = doc.add_object(style);
+        let mut annotation = link(Dictionary::new());
+        match case {
+            "dashes" => annotation.set("BS", style),
+            "border" => annotation.set("Border", long),
+            "dashes of a border" => {
+                let border = vec![0.into(), 0.into(), 1.into(), long.into()];
+                annotation.set("Border", border);
+            }
+            "annotation" => annotation.set("Border", vec![Object::from(1); 200_000]),
+            "color" => {
+                annotation.set("BS", dictionary! { "W" => 1 });
+                annotation.set("C", long);
+            }
+            _ => {
+                let look = add_form(&mut doc, UPRIGHT, "0 0 9 9 re f");
+                let states = (0..20_000).map(|at| (format!("S{at}"), Object::from(look)));
+                let states = doc.add_object(states.collect::<Dictionary>());
+                annotation.set("Subtype", "Widget");
+                annotation.set("AS", "Off");
+                annotation.set("AP", dictionary! { "N" => states });
+            }
+        }
+        let count = if case == "annotation" { 1 } else { 2_000 };
+        let list: Vec<Object> = (0..count)
+            .map(|_| doc.add_object(annotation.clone()).into())
+            .collect();
+        // One link again and again, with a list of its own.
+        let list = if case == "annotation" {
+            vec![list[0].clone(); 2_000]
+        } else {
+            list
+        };
+        common::page_mut(&mut doc, 1).set("Annots", list);
+        let result = open(&doc).flatten().map(|_| ());
+        assert_eq!(result, Err(PdfError::TooComplex), "{case}");
+    }
 }
 
 /// Nothing but what is asked for. The comparison in `rewrite.rs` checks every file that
