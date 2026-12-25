@@ -66,6 +66,9 @@ impl SigningError {
 
 impl From<ApiError> for SigningError {
     fn from(e: ApiError) -> SigningError {
+        if let ApiError::Unprintable(id) = e {
+            return Self::InvalidFields(vec![id]);
+        }
         SigningError::Fault(e.into_response().status())
     }
 }

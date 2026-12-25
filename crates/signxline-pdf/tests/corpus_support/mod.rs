@@ -315,7 +315,7 @@ pub fn read_notes() -> Result<BTreeMap<(String, String), String>, String> {
 }
 
 fn corpus_folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../signxline-pdf/corpus")
 }
 
 fn cache_folder() -> PathBuf {

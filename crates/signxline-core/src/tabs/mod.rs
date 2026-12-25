@@ -763,6 +763,9 @@ impl Alignment {
 /// §5.2). A field the type does not take stays at its default.
 #[derive(Clone, Default, PartialEq)]
 pub struct TabProps {
+    /// Preserve omitted dimensions across the default sizing of the REST tab.
+    pub auto_width: bool,
+    pub one_line: bool,
     /// Stored as sent; empty for a radio group.
     pub name: String,
     /// Stored as sent; empty for a radio group, which keeps none.
@@ -973,6 +976,10 @@ pub fn check_tab(
         ),
         SizeRule::ScaleOnly | SizeRule::NoSize => (None, None),
     };
+    if tab_type.is_text_like() {
+        props.auto_width = sent.0.is_none();
+        props.one_line = sent.1.is_none();
+    }
     let size = default_size(tab_type, props.font_size, props.scale_value, sent);
     if tab_type == TabType::InitialHere {
         props.unscaled = default_size(tab_type, None, None, sent);

@@ -66,3 +66,7 @@ CREATE TABLE font_file (
     hash BYTEA PRIMARY KEY NOT NULL CHECK (length(hash) = 32),
     bytes BYTEA NOT NULL
 );
+
+-- NULL for working copies made before flattening at send.
+ALTER TABLE document ADD COLUMN omitted_files INTEGER;
+ALTER TABLE envelope ADD COLUMN completion_budget BIGINT;

@@ -1,0 +1,264 @@
+//! A refusal leaves neither the envelope nor its working copy.
+mod common;
+use axum::http::Method;
+use common::*;
+use serde_json::json;
+
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, off_page_image, page_limit, tab_limit,}
+
+async fn missing_glyph() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    for key in ["subject", "name", "value"] {
+        let mut one = person(1, 1);
+        let bad = "\u{10ffff}";
+        if key == "name" {
+            one["name"] = json!(bad);
+        }
+        if key == "value" {
+            one["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","value":bad}]});
+        }
+        let definition = json!({"emailSubject":if key=="subject"{bad}else{"lease"},"status":"sent","documents":[inline_doc(1,&pdf::two_pages())],"recipients":{"signers":[one]}});
+        let (status, _, body) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&definition),
+            )
+            .await;
+        assert_code(&(status, body), "PDF_VALIDATION_FAILED");
+        assert_eq!(e.envelope_count().await, 0);
+        assert_eq!(e.blob_count(), 0);
+    }
+}
+
+async fn refused(bytes: Vec<u8>, tabs: serde_json::Value) {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut one = person(1, 1);
+    one["tabs"] = tabs;
+    let body =
+        json!({"status":"sent","documents":[inline_doc(1,&bytes)],"recipients":{"signers":[one]}});
+    let (status, _, reply) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert_code(&(status, reply), "PDF_VALIDATION_FAILED");
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+}
+async fn off_page_image() {
+    refused(
+        pdf::two_pages(),
+        json!({"signHereTabs":[{"anchorString":"/sn1/"}]}),
+    )
+    .await;
+}
+async fn page_limit() {
+    refused(
+        pdf::pdf(&(0..2001).map(|_| pdf::Page::default()).collect::<Vec<_>>()),
+        json!({}),
+    )
+    .await;
+}
+
+async fn refuses_recipient_change() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let before = e.read_envelope(id).await;
+    let got = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            id,
+            "",
+            &token,
+            Some(&json!({"emailSubject":"\u{10ffff}"})),
+        )
+        .await;
+    // D-0004 restricts direct subject edits to drafts.
+    assert_code(&got, "ENVELOPE_INVALID_STATUS");
+    let mut two = person(2, 2);
+    two["name"] = json!("\u{10ffff}");
+    let got = e
+        .on_envelope(
+            ("Recipients_PostRecipients", Method::POST),
+            id,
+            "/recipients",
+            &token,
+            Some(&json!({"signers":[two]})),
+        )
+        .await;
+    assert_code(&got, "PDF_VALIDATION_FAILED");
+    assert_eq!(e.read_envelope(id).await.version, before.version);
+    assert_eq!(e.read_recipients(id).await.len(), 1);
+    // A legacy subject must still be checked on a permitted correction.
+    e.set_row(id, |r| r.email_subject = "\u{10ffff}".into())
+        .await;
+    let before = e.read_envelope(id).await;
+    let got = e
+        .on_envelope(
+            ("Recipients_PostRecipients", Method::POST),
+            id,
+            "/recipients",
+            &token,
+            Some(&json!({"signers":[person(2,2)]})),
+        )
+        .await;
+    assert_code(&got, "PDF_VALIDATION_FAILED");
+    assert_eq!(e.read_envelope(id).await.version, before.version);
+    assert_eq!(e.read_recipients(id).await.len(), 1);
+}
+
+#[test]
+fn date_components_need_separators() {
+    for format in ["yyyyMMdd//", "/MM/ddyyyy", "dd..MMyyyy"] {
+        let dates = signxline_store::DateSettings {
+            date_format: format.into(),
+            time_zone: "UTC".into(),
+        };
+        assert!(
+            signxline_api::complete::date(&dates, time::OffsetDateTime::UNIX_EPOCH).is_err(),
+            "{format}"
+        );
+    }
+}
+
+async fn tab_limit() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    // Ten anchor sources each expand to 1,000 tabs, plus one fixed tab.
+    let mut tabs = vec![json!({"anchorString":"x"}); 10];
+    tabs.push(json!({"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}));
+    let mut one = person(1, 1);
+    one["tabs"] = json!({"textTabs":tabs});
+    let body = json!({"status":"sent","documents":[inline_doc(1,&pdf::many_x(1000))],"recipients":{"signers":[one]}});
+    let (status, _, reply) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert_code(&(status, reply), "INVALID_REQUEST_PARAMETER");
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+}
+
+async fn concurrent_write() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    e.renderer
+        .gate
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::join!(e.create_envelope(&token, &definition), async {
+        e.renderer.entered.notified().await;
+        e.add_user("other", "other@example.test").await;
+        e.renderer.resume.notify_one();
+    });
+}
+
+async fn failures() {
+    use signxline_api::render::{PdfFailure::*, RenderFailure::*};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"sent","documents":[inline_doc(7,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    for failure in [
+        Pdf(Signed),
+        Pdf(FieldWithoutAppearance),
+        Pdf(AnnotationWithoutAppearance),
+        Pdf(LayersNotSupported),
+        Pdf(UnusableValue),
+        Cpu,
+        TooLarge,
+        Aborted,
+        Wall,
+        Crashed {
+            detail: "test".into(),
+        },
+        Protocol,
+        Unavailable,
+        Busy,
+    ] {
+        let code = match failure {
+            Pdf(Signed) => Some("UNABLE_TO_LOAD_DOCUMENT"),
+            Pdf(_) | Cpu | TooLarge | Aborted => Some("PDF_VALIDATION_FAILED"),
+            _ => None,
+        };
+        *e.renderer.failure.lock().unwrap() = Some(failure);
+        let (status, _, body) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&definition),
+            )
+            .await;
+        if let Some(code) = code {
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("Document 7 ")),
+                "{body}"
+            );
+            assert_code(&(status, body), code)
+        } else {
+            assert_eq!(status, 503)
+        }
+        assert_eq!(e.envelope_count().await, 0);
+        assert_eq!(e.blob_count(), 0);
+    }
+}
+
+#[test]
+fn portable_dates() {
+    let zones = jiff::tz::TimeZoneDatabase::bundled();
+    assert!(zones.get("Asia/Tokyo").is_ok());
+    assert!(zones.get("Unknown/Nowhere").is_err());
+}
+
+async fn draft_race() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"created","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let send = json!({"status":"sent"});
+    e.renderer
+        .gate
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (got, ()) = tokio::join!(
+        e.on_envelope(op.clone(), id, "", &token, Some(&send)),
+        async {
+            e.renderer.entered.notified().await;
+            let changed = e
+                .on_envelope(
+                    op,
+                    id,
+                    "",
+                    &token,
+                    Some(&json!({"emailSubject":"\u{10ffff}"})),
+                )
+                .await;
+            assert!(changed.0.is_success(), "{changed:?}");
+            e.renderer.resume.notify_one();
+        }
+    );
+    assert_code(&got, "PDF_VALIDATION_FAILED");
+    let row = e.read_envelope(id).await;
+    assert_eq!(row.email_subject, "\u{10ffff}");
+    assert_eq!(row.status.as_str(), "created");
+    assert_eq!(e.blob_count(), 1);
+}

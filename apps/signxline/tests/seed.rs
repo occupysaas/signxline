@@ -691,3 +691,49 @@ async fn two_seeds_at_once_make_one_configuration() {
     drop(app);
     schema.drop().await;
 }
+
+#[tokio::test]
+async fn account_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let account = A1.parse().unwrap();
+    let seed=parse_seed(&format!("accounts:\n  - id: {A1}\n    name: First\n    dateFormat: yyyy-MM-dd\n    timeZone: Asia/Tokyo\n  - id: {A2}\n    name: Second\n")).unwrap();
+    apply_seed(&app, &seed).await.unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    let first = tx.account_dates(account).await.unwrap();
+    assert_eq!(first.date_format, "yyyy-MM-dd");
+    assert_eq!(first.time_zone, "Asia/Tokyo");
+    let second = tx.account_dates(A2.parse().unwrap()).await.unwrap();
+    assert_eq!(second.date_format, "MM/dd/yyyy");
+    assert_eq!(second.time_zone, "UTC");
+    tx.rollback().await.unwrap();
+    let cfg = &app.config;
+    let key = cfg.crypto.master_key.as_ref().unwrap().expose();
+    let yaml = dir.path().join("c.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "store:\n  url: {}\nblobs:\n  kind: disk\n  path: {}\ncrypto:\n  master_key: {key}\n",
+            cfg.store.url,
+            dir.path().join("blobs").display()
+        ),
+    )
+    .unwrap();
+    let set = |zone: &str| {
+        Command::cargo_bin("signxline")
+            .unwrap()
+            .arg("--config")
+            .arg(&yaml)
+            .args(["account", "set", "--account", A1, "--time-zone", zone])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!set("No/SuchZone"));
+    assert!(set("UTC"));
+    let mut tx = app.store.begin().await.unwrap();
+    let after = tx.account_dates(account).await.unwrap();
+    assert_eq!(after.time_zone, "UTC");
+    assert_eq!(after.date_format, "yyyy-MM-dd");
+}

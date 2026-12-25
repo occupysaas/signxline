@@ -630,6 +630,32 @@ impl Fonts {
         chain
     }
 
+    /// A visible character with the largest horizontal advance for a trial.
+    pub fn widest(&self, id: &FontId) -> Option<char> {
+        let (_, font) = self.face(id)?;
+        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let mut best = 0.;
+        let mut result = None;
+        for (cp, glyph) in font.charmap().mappings() {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            if c.is_control() || is_blank(c) || needs_no_glyph(c) || glyph == GlyphId::NOTDEF {
+                continue;
+            }
+            if let Some(w) = metrics.advance_width(glyph)
+                && w > best
+                && self
+                    .measure(id, 12., &c.to_string(), Direction::LeftToRight)
+                    .is_some()
+            {
+                result = Some(c);
+                best = w;
+            }
+        }
+        result
+    }
+
     /// The font's whole file; empty if there is no such font.
     pub fn bytes(&self, font: &FontId) -> &[u8] {
         self.file(&font.sha256)

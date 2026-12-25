@@ -47,8 +47,6 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 /// shows the configuration and the build ID only, nothing of the store,
 /// blobs, keys or renderer.
 pub struct ApiState {
-    /// The completion worker’s fonts, when previews are enabled.
-    pub fonts: Option<signxline_fonts::Fonts>,
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
@@ -69,6 +67,8 @@ pub struct ApiState {
     pub dev: bool,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
+    /// The fonts that every value is laid out and drawn with, the operator's included.
+    pub fonts: signxline_fonts::Fonts,
     /// The render worker (Plan 1.4b spec §10, §11.1).
     pub renderer: Arc<dyn Renderer>,
     /// This binary's build (Plan 1.4b spec §9.2).
@@ -89,7 +89,6 @@ impl ApiState {
         build: BuildId,
     ) -> ApiState {
         ApiState {
-            fonts: None,
             oauth,
             store,
             blobs,
@@ -101,6 +100,7 @@ impl ApiState {
             signing_url: None,
             dev: false,
             ignored: IgnoredFieldLog::default(),
+            fonts: signxline_fonts::Fonts::load(None).expect("bundled fonts"),
             renderer,
             build,
         }

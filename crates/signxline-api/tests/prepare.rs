@@ -243,6 +243,7 @@ async fn send_prepares_pages() {
     let prep = &preps_of(&e, id).await[0];
     assert_eq!(prep.prepared_build.as_deref(), Some(TEST_BUILD));
     assert_eq!(prep.page_count, Some(2));
+    assert!(prep.working_blob_id.is_some());
     assert_eq!(actions(&e, id).await, vec!["create", "prepare", "send"]);
     let prepare = &e.audit_records(id).await[1];
     assert_eq!(prepare.details["document_ids"], "1");
@@ -323,7 +324,13 @@ async fn document_pages(e: &Env, token: &str, id: EnvelopeId) -> Value {
     body["envelopeDocuments"][0]["pages"].clone()
 }
 
-// ----------------------------------------------------------------- anchors
+// Leave room for the whole signature on the rotated page as well.
+fn signature_pages() -> Vec<u8> {
+    pdf(&[
+        Page::with_text("Sign /sn1/ here"),
+        Page::default().text(72., 500., 12., "/sn1/").rotate(90),
+    ])
+}
 
 #[tokio::test]
 async fn anchor_tabs_placed_inline() {
@@ -336,7 +343,7 @@ async fn anchor_tabs_placed_inline() {
             &token,
             &definition(
                 "sent",
-                vec![inline_doc(1, &two_pages())],
+                vec![inline_doc(1, &signature_pages())],
                 json!({"signHereTabs": [tab]}),
             ),
         )
@@ -349,7 +356,7 @@ async fn anchor_tabs_placed_inline() {
     assert_eq!(placed.len(), 2, "{placed:?}");
     assert_eq!(placed[0].tab_id, sources[0].source_id);
     assert_ne!(placed[1].tab_id, sources[0].source_id);
-    let found = boxes(&two_pages(), "/sn1/");
+    let found = boxes(&signature_pages(), "/sn1/");
     assert_eq!(found.len(), 2);
     for (tab, m) in placed.iter().zip(&found) {
         let p = tab.position.unwrap();
@@ -504,12 +511,27 @@ async fn fixed_tab_off_page_fails() {
         ),
     )
     .await;
+    // The origin is on the page, but even one glyph cannot fit.
+    assert_code(&got, "PDF_VALIDATION_FAILED");
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+
+    let got = create(
+        &e,
+        &token,
+        &definition(
+            "sent",
+            vec![inline_doc(1, &letter_hello())],
+            json!({"textTabs": [fixed("580", "760")]}),
+        ),
+    )
+    .await;
     let id = created_id(&got);
     assert_eq!(got.1["status"], "sent");
     let fixed_tabs = with_origin(&tabs_of(&e, id).await, TabOrigin::Fixed);
     assert_eq!(fixed_tabs.len(), 1);
     let p = fixed_tabs[0].position.unwrap();
-    assert_eq!((p.x, p.y), (611, 791));
+    assert_eq!((p.x, p.y), (580, 760));
 }
 
 // --------------------------------------------------------------- transform
@@ -619,6 +641,7 @@ async fn converted_documents_prepared_on_send() {
         let prep = &preps_of(&e, id).await[0];
         assert_eq!(prep.prepared_build.as_deref(), Some(TEST_BUILD));
         assert_eq!(prep.page_count, Some(2));
+        assert!(prep.working_blob_id.is_some());
         let document = &e.read_documents(id).await[0];
         assert_eq!(document.file_extension, "pdf");
         let source = document.source.as_ref().expect("the original is kept");
@@ -754,7 +777,7 @@ async fn retransform_reads_the_original() {
     let (status, got) = send(&e, &token, id).await;
     assert_eq!(status, StatusCode::OK, "{got}");
     let requests = e.renderer.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].document.to_vec(), form_pdf());
     assert!(
         requests[0]
@@ -878,12 +901,9 @@ async fn signed_form_refused() {
         &definition("sent", vec![inline_doc(1, &signed_form())], json!({})),
     )
     .await;
-    let id = created_id(&got);
-    assert_eq!(got.1["status"], "sent");
-    assert_eq!(preps_of(&e, id).await[0].working_blob_id, None);
-    let document = &e.read_documents(id).await[0];
-    assert_eq!(e.read_content(document).await, signed_form());
-    assert!(tabs_of(&e, id).await.is_empty());
+    assert_code(&got, "UNABLE_TO_LOAD_DOCUMENT");
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
 }
 
 #[tokio::test]
@@ -1046,7 +1066,7 @@ async fn error_mapping() {
 }
 
 #[tokio::test]
-async fn form_without_fields_writes_no_working_copy() {
+async fn form_without_fields_still_gets_a_flattened_copy() {
     let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let got = create(
@@ -1058,10 +1078,11 @@ async fn form_without_fields_writes_no_working_copy() {
     let id = created_id(&got);
     assert_eq!(got.1["status"], "sent");
     let prep = &preps_of(&e, id).await[0];
-    assert_eq!(prep.working_blob_id, None);
+    assert!(prep.working_blob_id.is_some());
+    assert_eq!(prep.omitted_files, Some(0));
     assert_eq!(prep.prepared_build.as_deref(), Some(TEST_BUILD));
     assert!(tabs_of(&e, id).await.is_empty());
-    assert_eq!(e.blob_count(), 1);
+    assert_eq!(e.blob_count(), 2);
 }
 
 #[tokio::test]
@@ -1442,7 +1463,7 @@ async fn put_documents_keeps_each_documents_flag() {
     assert!(with_origin(&tabs, TabOrigin::Transform { document_id: 2 }).is_empty());
     assert!(prep_of(&e, id, 1).await.working_blob_id.is_some());
     assert!(prep_of(&e, id, 3).await.working_blob_id.is_some());
-    assert_eq!(prep_of(&e, id, 2).await.working_blob_id, None);
+    assert!(prep_of(&e, id, 2).await.working_blob_id.is_some());
     let documents = e.read_documents(id).await;
     let second = documents.iter().find(|d| d.document_id == 2).unwrap();
     let kept = signxline_pdf::Document::open(e.read_content(second).await).unwrap();
@@ -1507,7 +1528,7 @@ async fn create_transforms_only_flagged_documents() {
     let tabs = tabs_of(&e, id).await;
     assert!(with_origin(&tabs, TabOrigin::Transform { document_id: 1 }).is_empty());
     assert!(!with_origin(&tabs, TabOrigin::Transform { document_id: 2 }).is_empty());
-    assert_eq!(prep_of(&e, id, 1).await.working_blob_id, None);
+    assert!(prep_of(&e, id, 1).await.working_blob_id.is_some());
     assert!(prep_of(&e, id, 2).await.working_blob_id.is_some());
 }
 
@@ -1676,7 +1697,7 @@ async fn after_send_recipient_tabs_placed() {
         &create(
             &e,
             &token,
-            &definition("sent", vec![inline_doc(1, &two_pages())], json!({})),
+            &definition("sent", vec![inline_doc(1, &signature_pages())], json!({})),
         )
         .await,
     );
@@ -1704,7 +1725,7 @@ async fn after_send_recipient_tabs_placed() {
     let placed = anchored(&tabs);
     assert_eq!(placed.len(), 2, "{placed:?}");
     assert_eq!(placed[0].tab_id, sources[0].source_id);
-    let found = boxes(&two_pages(), "/sn1/");
+    let found = boxes(&signature_pages(), "/sn1/");
     assert_eq!(found.len(), 2);
     for (tab, m) in placed.iter().zip(&found) {
         let p = tab.position.unwrap();

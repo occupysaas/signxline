@@ -87,6 +87,9 @@ export interface Place {
 }
 
 export interface Field {
+  lines?: string[];
+  size?: number;
+  area?: { x: number; y: number; width: number; height: number };
   id: string;
   kind: string;
   places: Place[];

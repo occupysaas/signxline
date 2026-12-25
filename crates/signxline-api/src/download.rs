@@ -306,7 +306,7 @@ async fn serve(
             {
                 return Err(ApiError::EnvelopeIsIncomplete);
             }
-            let input = complete::inputs(&mut *tx, &t, fresh)
+            let input = complete::inputs(&mut *tx, &t, fresh, false)
                 .await
                 .map_err(|e| ApiError::internal("download snapshot", &e))?;
             tx.rollback().await.map_err(store_error)?;

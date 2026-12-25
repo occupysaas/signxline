@@ -27,6 +27,7 @@ pub struct EnvelopePrepRow {
     /// are set or neither (a `CHECK` on both drivers).
     pub preparation_error: Option<(String, u32)>,
     pub preparation_blocked: bool,
+    pub completion_budget: Option<i64>,
 }
 
 /// A document's preparation state (spec §9.2).
@@ -40,6 +41,8 @@ pub struct DocumentPrepRow {
     /// The build ID of the server that prepared it; `None` is "not
     /// prepared".
     pub prepared_build: Option<String>,
+    /// Some only for flattened working copies.
+    pub omitted_files: Option<u32>,
     pub page_count: Option<u32>,
 }
 
@@ -564,7 +567,7 @@ pub(crate) fn props_to_json(p: &TabProps) -> Result<Value, StoreError> {
         "bold": p.bold,
         "maxLength": p.max_length,
         "numerical": p.numerical.as_ref().map(numerical_to_json),
-        "fromField": p.from_field,
+        "fromField": p.from_field,"autoWidth":p.auto_width,"oneLine":p.one_line,
         "unscaledWidth": p.unscaled.map(|(width, _)| width),
         "unscaledHeight": p.unscaled.map(|(_, height)| height),
     }))
@@ -611,6 +614,8 @@ pub(crate) fn props_from_json(v: &Value) -> Result<TabProps, StoreError> {
         max_length: opt_u32(v, "maxLength")?,
         numerical,
         from_field: added_flag(v, "fromField")?,
+        auto_width: added_flag(v, "autoWidth")?,
+        one_line: added_flag(v, "oneLine")?,
         unscaled: added_u32(v, "unscaledWidth")?.zip(added_u32(v, "unscaledHeight")?),
     })
 }
@@ -793,6 +798,8 @@ mod tests {
                 negative_format: NEGATIVE_FORMATS[2],
             }),
             from_field: true,
+            auto_width: true,
+            one_line: false,
             unscaled: Some((80, 60)),
         }
     }

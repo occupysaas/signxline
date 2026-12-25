@@ -74,13 +74,8 @@ impl From<Error> for Problem {
     }
 }
 type Answers = BTreeMap<Uuid, Value>;
-fn answers(
-    body: &Final,
-    f: &Fresh,
-    r: &mut RecipientRow,
-    date: time::Date,
-) -> Result<Answers, Problem> {
-    let (revision, fields) = fields_of(f, r, date);
+fn answers(body: &Final, f: &Fresh, r: &mut RecipientRow) -> Result<Answers, Problem> {
+    let (revision, fields) = fields_of(f, r);
     if body.revision != hex(revision) {
         return Err(Error::Conflict.into());
     }
@@ -216,7 +211,7 @@ async fn decide(
         let step = screen(f, &recipient, s.disclosure.as_ref());
         let (action, values) = match &decision {
             Ok(body) if step == Step::Fields => {
-                let values = match answers(body, f, &mut recipient, target.now.date()) {
+                let values = match answers(body, f, &mut recipient) {
                     Ok(v) => v,
                     Err(p) => return unchanged(Some(p)),
                 };

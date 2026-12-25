@@ -159,6 +159,10 @@ pub fn run_local(request: &RenderRequest) -> RenderOutput {
 /// Runs every request in this process ([`run_local`]) and records it.
 #[derive(Default)]
 pub struct LocalRenderer {
+    pub gate: std::sync::atomic::AtomicBool,
+    pub entered: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+    pub failure: Mutex<Option<RenderFailure>>,
     log: Log,
 }
 
@@ -180,6 +184,80 @@ impl LocalRenderer {
 
 #[async_trait]
 impl Renderer for LocalRenderer {
+    async fn verify_file(
+        &self,
+        _: &signxline_api::render::FileJob,
+        b: &[u8],
+    ) -> Result<signxline_api::render::Space, RenderError> {
+        Ok(signxline_pdf::Document::open(b.to_vec())
+            .unwrap()
+            .find_space()
+            .unwrap())
+    }
+    async fn make_file(
+        &self,
+        j: &signxline_api::render::FileJob,
+    ) -> Result<(Vec<u8>, signxline_api::render::Space), RenderError> {
+        if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        if let Some(failure) = self.failure.lock().unwrap().take() {
+            return Err(RenderError { at: 0, failure });
+        }
+        use signxline_api::render::{Meta, Part};
+        use signxline_pdf::{Document, merge};
+        let f = signxline_api::render::Fonts::load(None)
+            .unwrap()
+            .with(j.fonts.clone())
+            .unwrap();
+        let failed = |e: signxline_pdf::PdfError| RenderError {
+            at: 0,
+            failure: RenderFailure::Pdf(convert::pdf_failure(&e)),
+        };
+        let mut parts = vec![];
+        for part in &j.parts {
+            let pdf = match part {
+                Part::Certificate(b) => b.clone(),
+                Part::Document { source, items } => Document::open(source.clone())
+                    .map_err(failed)?
+                    .draw(items, &f, &j.meta)
+                    .map_err(failed)?,
+            };
+            parts.push(Document::open(pdf).map_err(failed)?);
+        }
+        let doc = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            let merged = Document::open(merge(&parts).map_err(failed)?).map_err(failed)?;
+            Document::open(
+                merged
+                    .draw(
+                        &[],
+                        &f,
+                        &Meta {
+                            stamp: false,
+                            ..j.meta.clone()
+                        },
+                    )
+                    .map_err(failed)?,
+            )
+            .map_err(failed)?
+        };
+        doc.with_space(j.space, j.at).map_err(failed)
+    }
+
+    fn completion_enabled(&self) -> bool {
+        true
+    }
+    async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        signxline_pdf::Document::open(source.to_vec())
+            .and_then(|d| d.flatten())
+            .map_err(|e| RenderError {
+                at: 0,
+                failure: RenderFailure::Pdf(convert::pdf_failure(&e)),
+            })
+    }
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
         self.log.push(&request);
         // A panic in the library is a crash, as the child's would be.
@@ -274,6 +352,20 @@ impl ScriptedRenderer {
 
 #[async_trait]
 impl Renderer for ScriptedRenderer {
+    // Scripts override page and adoption requests only.
+    async fn make_file(
+        &self,
+        j: &signxline_api::render::FileJob,
+    ) -> Result<(Vec<u8>, signxline_api::render::Space), RenderError> {
+        LocalRenderer::new().make_file(j).await
+    }
+    async fn verify_file(
+        &self,
+        j: &signxline_api::render::FileJob,
+        b: &[u8],
+    ) -> Result<signxline_api::render::Space, RenderError> {
+        LocalRenderer::new().verify_file(j, b).await
+    }
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
         self.log.push(&request);
         let hook = self

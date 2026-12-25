@@ -95,6 +95,23 @@ impl fmt::Debug for SealIdentity {
 }
 
 impl SealIdentity {
+    /// A throwaway identity for a send trial. Neither key leaves memory.
+    pub fn trial(now: OffsetDateTime) -> Result<Self, KeysError> {
+        let id = SealAuthorityId::new();
+        let ca = authority::new_authority(id, now)?;
+        let issuer = Issuer::new(&ca.certificate, ca.key.as_bytes(), ca.not_after)
+            .ok_or(KeysError::Damaged(id.0))?;
+        let made = authority::new_seal(&issuer, AccountId::new(), None, now)?;
+        Ok(Self {
+            id: None,
+            key: PrivateKey::from_pkcs8_der(made.key.as_bytes())
+                .map_err(|_| KeysError::Damaged(id.0))?,
+            chain: vec![made.certificate, ca.certificate],
+            not_before: made.not_before,
+            not_after: made.not_after,
+        })
+    }
+
     /// The certificates that go into each signature (DER), the key's own first.
     pub fn chain(&self) -> &[Vec<u8>] {
         &self.chain

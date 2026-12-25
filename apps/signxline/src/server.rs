@@ -46,11 +46,6 @@ pub struct RenderSetup {
 /// of `convert` (Plan 1.7), and what `signing` says.
 pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
     let mut state = plain_state(app, setup.pool.clone(), setup.build.clone());
-    state.fonts = app
-        .fonts()
-        .cloned()
-        .map_err(|e| tracing::error!(error = %e, "preview fonts unavailable"))
-        .ok();
     match converter(&app.config.convert) {
         Ok(converter) => state.converter = converter,
         // `serve` has refused to start on it already.
@@ -112,6 +107,9 @@ fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiSta
     if let Some(signing) = &app.config.signing {
         state.session_idle = signing.session_idle();
         state.signing_url = Some(signing.url.clone());
+    }
+    if let Ok(fonts) = app.fonts() {
+        state.fonts = fonts.clone();
     }
     state.dev = app.config.server.mode == Mode::Dev;
     state
