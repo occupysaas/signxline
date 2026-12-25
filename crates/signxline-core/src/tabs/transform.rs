@@ -349,6 +349,11 @@ pub fn map_fields(
         if found == Fragment::Ignore {
             continue;
         }
+        // READING: U+0000 in a field's text fails its document, as not every
+        // database can store it.
+        if holds_nul(field) {
+            return Err(invalid(i, ""));
+        }
         // A field without a name matches nothing: a radio group's stored
         // label is empty.
         let label = sender_labels
@@ -459,6 +464,20 @@ fn field_value(field: &FieldRecord) -> Option<String> {
             .or_else(|| present(&field.default_value))
             .map(str::to_owned),
     }
+}
+
+/// Whether a text of the field holds U+0000.
+fn holds_nul(field: &FieldRecord) -> bool {
+    let nul = |s: &str| s.contains('\0');
+    let of_kind = match &field.kind {
+        FieldRecordKind::CheckBox { on_state, .. } | FieldRecordKind::Radio { on_state, .. } => {
+            nul(on_state)
+        }
+        FieldRecordKind::Choice { options, .. } => options.iter().any(|(e, d)| nul(e) || nul(d)),
+        _ => false,
+    };
+    let texts = [&field.tooltip, &field.value, &field.default_value];
+    of_kind || nul(&field.name) || texts.into_iter().flatten().any(|s| nul(s))
 }
 
 /// Whether the field is a check box or radio that is checked.

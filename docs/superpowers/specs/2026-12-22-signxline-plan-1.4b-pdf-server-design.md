@@ -859,6 +859,9 @@ choice's options.
   `assignTabsToRecipientId` that names no signer fails the document with
   `INVALID_REQUEST_PARAMETER`. D-0147 records how the two sources were
   combined.
+- A field whose name, tooltip, value, options or on-state holds U+0000
+  fails the document with `INVALID_REQUEST_PARAMETER`, whichever database
+  is used.
 - Transformed tabs count toward the 10,000 of §5.3 and are checked like
   sent ones (a value that is not a number on a `number` tab fails the
   document).

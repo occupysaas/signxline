@@ -619,3 +619,43 @@ fn sender_tab_debug_hides_values() {
         assert!(!shown.contains("MARKER-6"), "{shown}");
     }
 }
+
+/// Every text of a field a tab is made of, or a sender's tab takes, is
+/// looked at for U+0000; a field that makes no tab is not.
+#[test]
+fn nul_in_a_field_fails() {
+    let nul = || "a\0b".to_owned();
+    let mut tooltip = text("x", None);
+    tooltip.tooltip = Some(nul());
+    let mut default = text("x", None);
+    default.default_value = Some(nul());
+    let radio = FieldRecordKind::Radio {
+        on_state: nul(),
+        checked: false,
+    };
+    let choice = |option: (String, String)| FieldRecordKind::Choice {
+        options: vec![option],
+        combo: true,
+        multi_select: false,
+    };
+    let fields = [
+        text("a\0b", None),
+        text("x", Some("a\0b")),
+        tooltip,
+        default,
+        field("x_DocusignRadio", radio, None),
+        field("x", choice((nul(), String::new())), None),
+        field("x", choice((String::new(), nul())), None),
+    ];
+    for f in &fields {
+        assert_eq!(path(map(std::slice::from_ref(f))), "fields[0]", "{f:?}");
+    }
+    let taken = map_with(
+        &fields[1..2],
+        vec![("x", sender(TabType::Text, false, &[]))],
+    );
+    assert_eq!(path(taken), "fields[0]");
+    let mut hidden = text("a\0b", None);
+    hidden.hidden = true;
+    assert!(map(&[hidden]).unwrap().tabs.is_empty());
+}

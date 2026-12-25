@@ -1462,6 +1462,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     list's selection too, and comes from the fields there are then. A
     value the caller gives the tab makes it the sender's; one sent
     unchanged does not.
+  - **U+0000** in a field's name, tooltip, value, options or on-state fails
+    the document with `INVALID_REQUEST_PARAMETER`: PostgreSQL cannot store
+    it, and both databases answer alike.
   - **Conflicting values.** Two widgets of one name that give a sender's
     tab different values fail the document, as nothing says which one the
     tab takes, and so do two documents that would give one sender's tab two

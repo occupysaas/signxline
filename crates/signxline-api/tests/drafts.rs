@@ -1518,3 +1518,24 @@ async fn field_value_of_lists_and_two_documents() {
     assert_eq!(of_x.len(), 1, "{of_x:?}");
     assert_eq!(of_x[0].value, "same");
 }
+
+/// U+0000 in a field's text fails its document on every database: one of
+/// them cannot store it.
+#[tokio::test]
+async fn field_text_with_nul_fails_the_document() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let tabs = json!({"textTabs": [labelled(fixed("10", "20"))]});
+    for (bytes, tabs) in [
+        (one_field("Y", Some("A\0B")), json!({})),
+        (one_field("Y\0Z", None), json!({})),
+        (one_field("X", Some("A\0B")), tabs),
+    ] {
+        let definition = definition("created", vec![transformed(1, &bytes)], tabs);
+        let id = create(&e, &token, &definition).await;
+        all_ok(&e.run_jobs().await);
+        let error = envelope_prep(&e, id).await.preparation_error;
+        assert_eq!(error, Some((BAD.to_owned(), 1)));
+        assert!(made(&tabs_of(&e, id).await).is_empty());
+    }
+}
