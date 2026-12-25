@@ -3,10 +3,17 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    simultaneous_continue,
+    one_word_name,
+    blank_disclosure,
+    default_disclosure,
+    late_disclosure,
+    busy_text,
     disclosure_is_recorded,
     continue_delivers,
     steps_cannot_be_skipped,
-    certified_delivery_completes_on_continue,
+    certified_delivery_waits_for_finalize,
+    certified_read_only_survives_void,
     another_person_accepts_again,
     wire_examples_and_only_own_fields,
     language_follows_the_browser,
@@ -38,7 +45,7 @@ async fn start(s: &Signing) -> (signxline_core::EnvelopeId, Browser) {
 }
 async fn disclosure_is_recorded() {
     let s = signing().await;
-    s.disclosure(json!({"esignAgreement":"Read me"})).await;
+    s.disclosure(json!({"esignText":"Read me"})).await;
     let (id, b) = start(&s).await;
     let d = call(&s, &b, "/disclosure", None).await.body;
     assert_eq!(d["text"], "Read me");
@@ -72,7 +79,7 @@ async fn continue_delivers() {
     );
     assert_eq!(
         b.opened.body["state"]["envelope"]["documents"][0]["withoutText"],
-        json!([1])
+        Value::Null
     );
     for path in [
         "/documents/2/pages/1/text",
@@ -147,31 +154,45 @@ async fn steps_cannot_be_skipped() {
     }
 }
 
-async fn certified_delivery_completes_on_continue() {
+async fn certified_delivery_waits_for_finalize() {
+    certified(false).await;
+}
+async fn certified_read_only_survives_void() {
+    certified(true).await;
+}
+async fn certified(pending: bool) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let s = signing().await;
     let pdf = common::rest::pdf::pdf(&[common::rest::pdf::Page::default()]);
-    let body = json!({
+    let mut body = json!({
         "status":"sent","emailSubject":"Read",
         "documents":[{"documentId":"1","name":"read.pdf","documentBase64":STANDARD.encode(pdf)}],
         "recipients":{"certifiedDeliveries":[signer(1,1)]}
     });
+    if pending {
+        body["recipients"]["signers"] = json!([signer(2, 2)]);
+    }
     let made = s.rest(Method::POST, "/envelopes", &body).await;
     let id = made["envelopeId"].as_str().unwrap().parse().unwrap();
     let link = s.invitation().await;
     let b = s.enter("link", &link).await;
     assert_eq!(
         b.opened.body["state"]["envelope"]["documents"][0]["withoutText"],
-        json!([])
+        Value::Null
     );
     let result = call(&s, &b, "/continue", Some(json!({}))).await;
     assert_eq!(result.body["step"], "read_only", "{result:?}");
-    assert_eq!(s.count(id, "completed").await, 1);
+    assert_eq!(s.count(id, "completed").await, 0);
     assert_eq!(
         call(&s, &b, "/documents/1/pages/1/text", None).await.body["text"],
         "Hello"
     );
     assert_eq!(s.open("link", &link).await.body["state"]["step"], "done");
+    if pending {
+        s.void(id).await;
+        assert_eq!(s.look(&b).await.body["step"], "read_only");
+        assert_eq!(call(&s, &b, "/content", None).await.status, 200);
+    }
 }
 
 async fn another_person_accepts_again() {
@@ -252,6 +273,15 @@ async fn wire_examples_and_only_own_fields() {
         }
         let mut example = f.clone();
         example["id"] = json!(uuid::Uuid::from_u128(i as u128 + 1));
+        if kind == "radioGroup" {
+            for j in 0..2 {
+                assert_eq!(example["options"][j], example["places"][j]["option"]);
+                uuid::Uuid::parse_str(example["options"][j].as_str().unwrap()).unwrap();
+                let id = json!(uuid::Uuid::from_u128(100 + j as u128));
+                example["options"][j] = id.clone();
+                example["places"][j]["option"] = id;
+            }
+        }
         let bytes = std::fs::read(format!("tests/fields/{kind}.json")).unwrap();
         assert_eq!(example, serde_json::from_slice::<Value>(&bytes).unwrap());
     }
@@ -283,16 +313,22 @@ async fn language_follows_the_browser() {
     };
     let s = signing().await;
     s.disclosure(json!({"esignAgreement":"Original"})).await;
+    s.rest(
+        Method::PUT,
+        "/consumer_disclosure/de",
+        &json!({"esignText":"Deutsch"}),
+    )
+    .await;
     let (_, b) = start(&s).await;
     let req = Request::builder()
         .uri(format!("/signing/api/sessions/{}/disclosure", b.id))
         .header(header::HOST, common::HOST)
         .header(header::COOKIE, &b.cookie)
-        .header(header::ACCEPT_LANGUAGE, "es, en;q=0.5")
+        .header(header::ACCEPT_LANGUAGE, "es, de-AT;q=0.8, en;q=0.5")
         .body(Body::empty())
         .unwrap();
     let shown = s.request(req).await.body;
-    assert_eq!(shown["language"], "en");
+    assert_eq!(shown["language"], "de");
     s.disclosure(json!({"esignAgreement":"Changed"})).await;
     assert_eq!(
         call(&s, &b, "/disclosure", Some(json!({"hash":shown["hash"]})))
@@ -302,9 +338,53 @@ async fn language_follows_the_browser() {
     );
 }
 
+async fn leave(s: &Signing, b: &Browser, step: &str) {
+    assert_eq!(s.look(b).await.body["step"], step);
+    assert_eq!(
+        call(s, b, "/later", Some(json!({}))).await.body["step"],
+        "later",
+        "{step}"
+    );
+    assert_eq!(s.look(b).await.status, 401);
+}
+
 async fn denied(s: &Signing, b: &Browser, step: &str) {
     assert_eq!(s.look(b).await.body["step"], step);
+    if step != "fields" {
+        let r = s
+            .page(
+                Method::PUT,
+                &format!(
+                    "/signing/api/sessions/{}/values/00000000-0000-0000-0000-000000000001",
+                    b.id
+                ),
+                Some(&b.cookie),
+                Some(&json!({"seq":1,"value":null})),
+            )
+            .await;
+        assert_eq!(r.error(), "wrong_step", "{step}");
+    }
     for (route, body, allowed) in [
+        (
+            "/signatures/00000000-0000-0000-0000-000000000001",
+            None,
+            matches!(step, "fields" | "read_only"),
+        ),
+        (
+            "/signatures/signature?method=drawn",
+            Some(json!({})),
+            step == "fields",
+        ),
+        (
+            "/finish",
+            Some(json!({"revision":"old","values":{}})),
+            matches!(step, "fields" | "done" | "voided" | "declined"),
+        ),
+        (
+            "/decline",
+            Some(json!({"reason":"why"})),
+            matches!(step, "overview" | "fields" | "disclosure"),
+        ),
         ("/disclosure", None, step == "disclosure"),
         (
             "/disclosure",
@@ -341,25 +421,37 @@ async fn denied(s: &Signing, b: &Browser, step: &str) {
 async fn denied_pairs_at_each_step() {
     use signxline_core::envelope::RecipientStatus;
     let s = signing().await;
-    let (id, b) = start(&s).await;
+    let id = s.sent(vec![signer(1, 1)]).await;
+    let link = s.invitation().await;
+    let b = s.enter("link", &link).await;
+    let waiting = s.enter("link", &link).await;
+    let other = s.enter("link", &link).await;
     denied(&s, &b, "overview").await;
+    leave(&s, &other, "overview").await;
     s.set_first(id, |r| r.status = RecipientStatus::Created)
         .await;
     denied(&s, &b, "waiting").await;
+    leave(&s, &waiting, "waiting").await;
     s.set_first(id, |r| r.status = RecipientStatus::Sent).await;
     s.disclosure(json!({"esignAgreement":"Read"})).await;
     denied(&s, &b, "disclosure").await;
+    leave(&s, &s.enter("link", &link).await, "disclosure").await;
     s.disclosure(json!({"mustAgreeToEsign":"false"})).await;
     call(&s, &b, "/continue", Some(json!({}))).await;
     denied(&s, &b, "fields").await;
+    leave(&s, &s.enter("link", &link).await, "fields").await;
     s.set_first(id, |r| r.status = RecipientStatus::Completed)
         .await;
     denied(&s, &b, "done").await;
+    leave(&s, &b, "done").await;
     let (id, b) = start(&s).await;
     s.void(id).await;
     denied(&s, &b, "voided").await;
+    leave(&s, &b, "voided").await;
     let view = s.view(id, &[]).await;
-    denied(&s, &s.enter("view", &view).await, "read_only").await;
+    let read = s.enter("view", &view).await;
+    denied(&s, &read, "read_only").await;
+    leave(&s, &read, "read_only").await;
 }
 
 async fn declined_cannot_read() {
@@ -381,6 +473,7 @@ async fn declined_cannot_read() {
     );
     tx.commit().await.unwrap();
     denied(&s, &b, "declined").await;
+    leave(&s, &b, "declined").await;
 }
 
 async fn code_required_before_reading() {
@@ -388,10 +481,110 @@ async fn code_required_before_reading() {
     let mut person = signer(1, 1);
     person["accessCode"] = json!("right");
     s.sent(vec![person]).await;
-    let b = s.enter("link", &s.invitation().await).await;
+    let link = s.invitation().await;
+    let b = s.enter("link", &link).await;
     denied(&s, &b, "access_code").await;
+    leave(&s, &s.enter("link", &link).await, "access_code").await;
     for _ in 0..5 {
         s.code(&b, "wrong").await;
     }
     denied(&s, &b, "locked").await;
+    leave(&s, &b, "locked").await;
+}
+async fn late_disclosure() {
+    let s = signing().await;
+    let (_, b) = start(&s).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    s.disclosure(json!({"esignText":"Read"})).await;
+    let d = call(&s, &b, "/disclosure", None).await.body;
+    assert_eq!(
+        call(&s, &b, "/disclosure", Some(json!({"hash":d["hash"]})))
+            .await
+            .body["step"],
+        "fields"
+    );
+}
+async fn busy_text() {
+    use common::rest::renderer::{ScriptedRenderer, run_local};
+    use signxline_api::render::{Call, RenderError, RenderFailure};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let worker = ScriptedRenderer::new(move |r| {
+        if r.calls != [Call::Text] {
+            return Ok(run_local(r));
+        }
+        let request = seen.fetch_add(1, Ordering::Relaxed);
+        if request == 0 {
+            return Err(RenderError {
+                at: 0,
+                failure: RenderFailure::Busy,
+            });
+        }
+        let mut out = common::rest::renderer::empty_output();
+        out.replies.push(signxline_api::render::Reply::Text(vec![
+            if request == 1 { " � " } else { "Readable" }.into(),
+        ]));
+        Ok(out)
+    });
+    let s = common::signing_with(common::URL, |a| a.renderer = worker).await;
+    let id = s.sent(vec![signer(1, 1)]).await;
+    let b = s.enter("view", &s.view(id, &[]).await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    for expected in [false, false, true] {
+        assert_eq!(
+            call(&s, &b, "/content", None).await.body["documents"][0]["pages"][0]["hasText"],
+            expected
+        );
+    }
+}
+async fn simultaneous_continue() {
+    let s = signing().await;
+    let (id, b) = start(&s).await;
+    let go = || call(&s, &b, "/continue", Some(json!({})));
+    let r = s
+        .after_commit(2, go(), async {
+            assert_eq!(go().await.body["step"], "fields");
+        })
+        .await;
+    assert_eq!(r.body["step"], "fields", "{r:?}");
+    assert_eq!(s.count(id, "delivered").await, 1);
+}
+async fn one_word_name() {
+    let s = signing().await;
+    let mut one = signer(1, 1);
+    one["name"] = json!("Signer");
+    one["tabs"] = json!({"lastNameTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    s.sent(vec![one]).await;
+    let b = s.enter("link", &s.invitation().await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    let c = call(&s, &b, "/content", None).await.body;
+    assert_eq!(
+        c["values"][c["fields"][0]["id"].as_str().unwrap()]["value"],
+        ""
+    );
+}
+async fn default_disclosure() {
+    let s = common::with_default_disclosure(common::URL, |_| {}).await;
+    let (_, b) = start(&s).await;
+    let d = call(&s, &b, "/disclosure", None).await;
+    assert_eq!(
+        d.body["text"],
+        signxline_api::disclosure::placeholder().esign_text.unwrap()
+    );
+    for flag in ["enableEsign", "mustAgreeToEsign"] {
+        s.disclosure(json!({(flag):"false","esignText":"Read"}))
+            .await;
+        assert_eq!(s.look(&b).await.body["step"], "overview");
+    }
+}
+async fn blank_disclosure() {
+    let s = signing().await;
+    s.disclosure(json!({"esignText":"  "})).await;
+    let (id, b) = start(&s).await;
+    for body in [None, Some(json!({"hash":""}))] {
+        assert_eq!(call(&s, &b, "/disclosure", body).await.status, 500);
+    }
+    assert_eq!(s.count(id, "disclosure_accepted").await, 0);
 }

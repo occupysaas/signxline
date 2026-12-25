@@ -17,6 +17,7 @@ export type Step =
   | "voided"
   // The page's own.
   | "opening"
+  | "checking"
   | "leaving"
   | "over"
   | "later"
@@ -79,7 +80,10 @@ export interface Place {
   y: number;
   width: number;
   height: number;
+  /** The ID of a radio button, the value to send. */
   option?: string;
+  /** What the radio button is called. */
+  text?: string;
 }
 
 export interface Field {
@@ -89,9 +93,10 @@ export interface Field {
   label: string;
   required: boolean;
   locked: boolean;
-  options?: string[];
+  options?: string[] | { text: string; value: string }[];
   maxLength?: number;
   locale?: string;
+  numerical?: { min: string; max: string; currency: string; locale: string | null };
 }
 
 export interface Content {
@@ -129,14 +134,55 @@ export class ApiError extends Error {
   }
 }
 
-/** When the server last answered for the session: its idle time starts anew then. */
-export const answered = ref(0);
+/**
+ * The last request that renewed the session, here or in another tab. The server started its
+ * idle time anew somewhere between the two moments.
+ */
+export const answered = ref({ sent: 0, received: 0 });
+/** The other tabs of this session. */
+let others: BroadcastChannel | undefined;
 
 const SESSIONS = "/signing/api/sessions";
 /** Enough for a signature of 1 MiB on a slow phone. */
 const PATIENCE = 60_000;
 
 let session = SESSIONS;
+
+function renewed(times: { sent: number; received: number }) {
+  answered.value = {
+    sent: Math.max(answered.value.sent, times.sent),
+    received: Math.max(answered.value.received, times.received),
+  };
+}
+
+/** From here on, the calls are for the session `id`. */
+function use(id: string) {
+  session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  others?.close();
+  others = undefined;
+  // Safari before 15.4 has none. Its tabs then each know of their own requests only.
+  if (typeof BroadcastChannel !== "undefined") {
+    others = new BroadcastChannel(session);
+    others.onmessage = ({ data }) => renewed(data);
+  }
+}
+
+export function imageLoaded() {
+  const original = session;
+  const sent = Date.now();
+  return () => {
+    if (original === session) tell(sent);
+  };
+}
+
+function tell(sent: number) {
+  const times = { sent, received: Date.now() };
+  renewed(times);
+  others?.postMessage(times);
+}
+
+/** By these errors the server refused the session itself, not what was asked of it. */
+const NOT_RENEWED = ["session_over", "no_cookie", "unknown_link"];
 
 async function request(method: string, url: string, body?: unknown): Promise<any> {
   // The server refuses a change without this header.
@@ -147,6 +193,8 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   }
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), PATIENCE);
+  const sent = Date.now();
+  const original = session;
   let status: number;
   let text: string;
   try {
@@ -163,22 +211,29 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   } finally {
     clearTimeout(timer);
   }
-  if (status < 500 && status !== 401 && status !== 404) {
-    answered.value = Date.now();
-  }
-  if (status === 204) {
-    return;
-  }
+  const good = status >= 200 && status < 300;
   let given: any;
   try {
     given = JSON.parse(text);
   } catch {
     // Left empty.
   }
-  if (status >= 200 && status < 300 && given) {
+  const code = typeof given?.error === "string" ? given.error : "fault";
+  if (url === SESSIONS) {
+    if (good && given?.id) {
+      use(given.id);
+      tell(sent);
+    }
+  } else if (original === session && (good || !["fault", ...NOT_RENEWED].includes(code))) {
+    tell(sent);
+  }
+  if (method === "PUT" && good && status !== 204) {
+    throw new ApiError("fault");
+  }
+  if (good && (given || status === 204)) {
     return given;
   }
-  throw new ApiError(typeof given?.error === "string" ? given.error : "fault", given);
+  throw new ApiError(code, given);
 }
 
 const get = (path: string) => request("GET", session + path);
@@ -188,20 +243,16 @@ const post = (path: string, body?: unknown) => request("POST", session + path, b
  * Uses the token of a link or view. The answer has no `id` if there is no session: then
  * either nothing is left to do, or the page goes to `redirect`.
  */
-export async function open(
+export function open(
   kind: "link" | "view",
   token: string,
 ): Promise<{ id?: string; state?: State; redirect?: string }> {
-  const answer = await request("POST", SESSIONS, { kind, token });
-  if (answer.id) {
-    session = `${SESSIONS}/${encodeURIComponent(answer.id)}`;
-  }
-  return answer;
+  return request("POST", SESSIONS, { kind, token });
 }
 
 /** Goes on with the session `id`, after a reload. */
 export function resume(id: string): Promise<State> {
-  session = `${SESSIONS}/${encodeURIComponent(id)}`;
+  use(id);
   return getState();
 }
 
@@ -226,7 +277,19 @@ export async function putSignature(
   return (await post(`/signatures/${which}?${query}`, png)).id;
 }
 
-export const finish = (revision: string, values: Record<string, Value>): Promise<State> =>
+export const finish = (revision: string, values: Record<string, Value | null>): Promise<State> =>
   post("/finish", { revision, values });
 export const later = (): Promise<State> => post("/later");
 export const decline = (reason: string): Promise<State> => post("/decline", { reason });
+
+function pagePath(document: number, page: number) {
+  return `/documents/${document}/pages/${page}`;
+}
+
+export const pageText = (document: number, page: number): Promise<{ text: string }> =>
+  get(pagePath(document, page) + "/text");
+
+export const pageImage = (document: number, page: number, width: number) =>
+  session + pagePath(document, page) + `/image?width=${width}`;
+
+export const signatureImage = (id: string) => session + "/signatures/" + encodeURIComponent(id);

@@ -1,0 +1,100 @@
+import type { Locator } from "playwright-core";
+import { test, expect, button, sign, done, audit } from "./fixtures";
+
+test("read and sign with the keyboard", async ({ page, server }) => {
+  async function tabTo(target: Locator) {
+    await expect(target).toBeVisible();
+    // Bound the number of focus stops, never the speed of tabbing.
+    for (let step = 0; step < 30; step++) {
+      if (await target.evaluate(el => el === document.activeElement)) break;
+      await page.keyboard.press("Tab");
+      await expect.poll(() => page.evaluate(() => {
+        const el = document.activeElement!;
+        const bar = document.querySelector(".bar");
+        if (!bar || bar.contains(el) || el.closest("dialog") || el === document.body) return true;
+        const r = el.getBoundingClientRect();
+        const b = bar.getBoundingClientRect();
+        return r.bottom <= b.top || r.top >= b.bottom;
+      })).toBe(true);
+    }
+    await expect(target).toBeFocused();
+  }
+  async function enter(target: Locator) {
+    await expect(target).toBeEnabled();
+    await tabTo(target);
+    await page.keyboard.press("Enter");
+  }
+  await page.goto(await (await server.send({ text: true })).mail());
+  for (const name of ["I agree", "Continue"]) {
+    await expect(button(page, name)).toBeVisible();
+    await expect(page.locator("h1")).toBeFocused();
+    await expect(page.locator(".only-read")).toHaveText(await page.locator("h1").innerText());
+    await audit(page);
+    await enter(button(page, name));
+  }
+  await expect(sign(page)).toBeVisible();
+  await audit(page);
+  await enter(button(page, "Text of this page"));
+  await expect(page.locator("section .given")).toHaveText(/First clause\s+Second clause/);
+  await audit(page);
+  await tabTo(page.getByRole("textbox"));
+  await page.keyboard.type("Accepted");
+  await enter(sign(page));
+  await tabTo(page.getByLabel("Your name"));
+  await page.keyboard.type("Test Signer");
+  await enter(button(page, "Adopt"));
+  await enter(button(page, "Finish"));
+  await done(page);
+  await audit(page);
+});
+
+test("help and invalid link", async ({ page, server }) => {
+  await page.goto(await (await server.send()).mail());
+  await button(page, "Help").click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await audit(page);
+  await page.goto(server.origin + "/s/" + "a".repeat(43));
+  await expect(page.locator("h1")).toHaveText("This link doesn’t work");
+  await audit(page);
+});
+
+test("waiting for an earlier signer", async ({ page, server }) => {
+  const envelope = await server.send({ firstOrder: 2 });
+  await page.goto(await envelope.mail());
+  await expect(button(page, "I agree")).toBeVisible();
+  await envelope.addFirst();
+  await page.reload();
+  await expect(button(page, "Check again")).toBeVisible();
+  await audit(page);
+});
+
+test("read-only view after withdrawal", async ({ page, server }) => {
+  const envelope = await server.send({ embedded: true });
+  await envelope.void();
+  await page.goto(await envelope.view(false));
+  await expect(button(page, "Close")).toBeVisible();
+  await expect(page.locator(".picture img")).toBeVisible();
+  await audit(page);
+});
+
+test("opening and returning screens", async ({ page, server }) => {
+  const envelope = await server.send({ embedded: true });
+  const view = await envelope.view(false);
+  // Hold the first answer, so that the opening screen stays for the scan.
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  await page.route(/\/signing\/api\/sessions$/, async route => {
+    await gate;
+    await route.fallback();
+  }, { times: 1 });
+  await page.goto(view);
+  await expect(page.locator("h1")).toHaveText("Sign documents");
+  await audit(page);
+  resume();
+  await expect(button(page, "I agree")).toBeVisible();
+  // An answer without content leaves the browser on the page it has.
+  await page.route(/\/done\?/, route => route.fulfill({ status: 204 }));
+  await button(page, "Finish later").click();
+  await expect(page.locator("h1")).toHaveText("One moment…");
+  await audit(page);
+});

@@ -1410,6 +1410,7 @@ fault_signing_tx! {
     signing_values(at: &RecipientAt) -> Result<Vec<(Uuid, Value)>, StoreError>;
     delete_signing_values(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     fill_tabs(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, tabs: &[TabRow]) -> Result<Checked, StoreError>;
+    remove_adoption(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     insert_adopted_signature(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, adopted: &AdoptedSignatureRow) -> Result<Checked, StoreError>;
     adopted_signatures(at: &RecipientAt) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;

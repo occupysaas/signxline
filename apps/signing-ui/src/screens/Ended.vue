@@ -6,7 +6,7 @@ import { getState } from "../api.ts";
 import { useSession } from "../session.ts";
 import { problemText, t, type Key } from "../strings.ts";
 
-const { state, busy, run } = useSession();
+const { state, busy, run, lost, closeLost } = useSession();
 const error = ref("");
 
 const words: Partial<Record<string, [Key, Key]>> = {
@@ -21,6 +21,9 @@ const shown = computed(() => words[state.value.step] ?? (["over.title", "over.te
 const step = computed(() => state.value.step);
 
 async function look() {
+  if (busy.value) {
+    return;
+  }
   error.value = "";
   await run(getState).then(
     () => {
@@ -36,7 +39,12 @@ async function look() {
 <template>
   <h1 tabindex="-1">{{ t(shown[0]) }}</h1>
   <p>{{ t(shown[1]) }}</p>
-  <p v-if="step === 'over' || step === 'later'">{{ t("again") }}</p>
+  <template v-if="lost.length">
+    <p role="alert">{{ t("pages.lost") }}</p>
+    <ul><li v-for="(name, index) in lost" :key="index">{{ name }}</li></ul>
+    <button type="button" class="main" @click="closeLost">{{ t("close") }}</button>
+  </template>
+  <p v-else-if="step === 'over' || step === 'later'">{{ t("again") }}</p>
   <template v-if="step === 'waiting'">
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <button type="button" class="main" :aria-disabled="busy" @click="look">{{ t("waiting.again") }}</button>

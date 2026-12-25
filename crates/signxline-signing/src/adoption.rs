@@ -103,6 +103,7 @@ fn size(mut bytes: &[u8], output: bool) -> Option<(u32, u32)> {
 
 pub(crate) async fn adopt(
     State(state): State<Arc<SigningState>>,
+    headers: axum::http::HeaderMap,
     s: Signer,
     Path(path): Path<Image>,
     Query(method): Query<Method>,
@@ -140,7 +141,13 @@ pub(crate) async fn adopt(
             window_budget: None,
         })
         .await
-        .map_err(|_| Error::BadImage)?;
+        .map_err(|e| match e.failure {
+            signxline_api::render::RenderFailure::Busy => Error::Busy,
+            signxline_api::render::RenderFailure::Unavailable => {
+                Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            _ => Error::BadImage,
+        })?;
     let [Reply::Rewritten(bytes)] = result.replies.as_slice() else {
         return Err(Error::BadImage);
     };
@@ -177,17 +184,68 @@ pub(crate) async fn adopt(
         {
             return Err(Error::SessionOver);
         }
-        Ok(tx)
+        // Insertion holds the envelope lock. Re-read drafts here so a concurrent
+        // save cannot lose the picture it just referenced.
+        let rows = tx.adopted_signatures(&grant.at).await.map_err(fault)?;
+        let mut older = rows
+            .iter()
+            .filter(|a| a.initials == initials && a.id != id)
+            .collect::<Vec<_>>();
+        let mut removed = Vec::new();
+        if older.len() >= 20 {
+            let saved = tx.saved_answers(&grant.at).await.map_err(fault)?;
+            older.retain(|a| {
+                !saved
+                    .iter()
+                    .any(|(_, _, v)| v.as_ref().is_some_and(|v| v["adopted"] == json!(a.id)))
+            });
+            let count = rows.iter().filter(|a| a.initials == initials).count() - 20;
+            if older.len() < count {
+                return Err(Error::Conflict);
+            }
+            for old in older.into_iter().rev().take(count) {
+                let old_meta = tx
+                    .get_blob_meta(grant.at.account, old.blob)
+                    .await
+                    .map_err(fault)?
+                    .ok_or(Error::Fault(StatusCode::INTERNAL_SERVER_ERROR))?;
+                if tx
+                    .remove_adoption(&grant, state.api.session_idle, now, old)
+                    .await
+                    .map_err(fault)?
+                    != Checked::Done
+                {
+                    return Err(Error::SessionOver);
+                }
+                if tx
+                    .get_blob_meta(grant.at.account, old.blob)
+                    .await
+                    .map_err(fault)?
+                    .is_none()
+                {
+                    removed.push(old_meta);
+                }
+            }
+        }
+        Ok((tx, removed))
     }
     .await;
     match prepared {
         Err(e) => {
             let _ = state.api.blobs.delete(&meta).await;
+            if e == Error::SessionOver {
+                return crate::session::after_refusal(&state, s.writer, &headers).await;
+            }
             Err(e)
         }
-        Ok(tx) => {
+        Ok((tx, removed)) => {
             // An error at commit may still mean that the image is referenced.
             tx.commit().await.map_err(fault)?;
+            for old in removed {
+                if state.api.blobs.delete(&old).await.is_err() {
+                    tracing::warn!("could not delete expired adoption blob");
+                }
+            }
             Ok((StatusCode::CREATED, Json(json!({"id":id}))).into_response())
         }
     }

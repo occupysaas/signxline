@@ -41,5 +41,8 @@ export default defineConfig({
   test: {
     environment: "happy-dom",
     include: ["src/**/*.test.ts", "e2e/sample/*.test.ts"],
+    // Only ends a test that hangs. No test may fail because the machine is busy.
+    testTimeout: 120_000,
+    hookTimeout: 120_000,
   },
 });

@@ -574,6 +574,14 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
         adopted: &AdoptedSignatureRow,
     ) -> Result<Checked, StoreError>;
+    /// Remove an unused adoption and its blob metadata while the envelope is locked.
+    async fn remove_adoption(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+        row: &AdoptedSignatureRow,
+    ) -> Result<Checked, StoreError>;
     /// The recipient's adoptions, newest first.
     async fn adopted_signatures(
         &mut self,

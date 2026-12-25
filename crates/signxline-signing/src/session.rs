@@ -101,8 +101,8 @@ impl Visit {
         let view = Fresh::load_for_signer(&target).await?;
         let disclosure = if matches!(&view, SignerView::Envelope(fresh) if signer(&writer,fresh)?.disclosure.is_none())
         {
-            let lang = preferred_language(headers);
-            Some(disclosure::read(&state.api, writer.account().id, &lang).await?)
+            let langs = preferred_languages(headers);
+            Some(disclosure::preferred(&state.api, writer.account().id, &langs).await?)
         } else {
             None
         };
@@ -158,15 +158,15 @@ impl Visit {
                 without_text: None,
             };
             if step == Step::Overview {
-                let (pages, text) =
-                    crate::content::pages(state, &self.writer, fresh, doc.document_id).await?;
-                item.pages = Some(pages.len());
-                item.without_text = Some(
-                    text.iter()
-                        .enumerate()
-                        .filter_map(|(n, t)| t.trim().is_empty().then_some(n + 1))
-                        .collect(),
-                );
+                item.pages = signxline_api::pages::page_list_of(
+                    &state.api,
+                    self.writer.account(),
+                    fresh.envelope.id,
+                    doc.document_id,
+                )
+                .await
+                .ok()
+                .map(|p| p.len());
             }
             listed.push(item);
         }
@@ -309,9 +309,25 @@ impl FromRequestParts<Arc<SigningState>> for Visit {
     }
 }
 
-fn preferred_language(headers: &HeaderMap) -> String {
-    let mut best = disclosure::EN.to_owned();
-    let mut weight = 0.0;
+pub(crate) async fn after_refusal(
+    state: &SigningState,
+    writer: Writer,
+    headers: &HeaderMap,
+) -> Result<Response, SigningError> {
+    let current = Visit::of(state, writer, headers)
+        .await?
+        .state(state)
+        .await?;
+    if current.step == Step::Fields {
+        return Err(SigningError::SessionOver);
+    }
+    Ok(axum::response::IntoResponse::into_response(axum::Json(
+        current,
+    )))
+}
+
+fn preferred_languages(headers: &HeaderMap) -> Vec<String> {
+    let mut ranked = Vec::new();
     for entry in headers
         .get_all(header::ACCEPT_LANGUAGE)
         .iter()
@@ -328,12 +344,18 @@ fn preferred_language(headers: &HeaderMap) -> String {
                 .and_then(|q| q.parse::<f32>().ok())
                 .unwrap_or(0.0)
         });
-        if q > weight && q <= 1.0 {
-            best = lang;
-            weight = q;
+        if q > 0. && q <= 1.0 {
+            ranked.push((q, lang));
         }
     }
-    best
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut langs = Vec::new();
+    for (_, lang) in ranked.into_iter().take(32) {
+        let base = lang.split_once('-').map(|(base, _)| base.to_owned());
+        langs.push(lang);
+        langs.extend(base);
+    }
+    langs
 }
 
 pub(crate) fn screen(
