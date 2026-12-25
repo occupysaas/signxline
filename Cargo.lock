@@ -3766,6 +3766,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "signxline-certificate"
+version = "0.1.0-rc.1"
+dependencies = [
+ "krilla",
+ "lopdf",
+ "png",
+ "rand 0.10.4",
+ "signxline-core",
+ "signxline-fonts",
+ "signxline-pdf",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "signxline-connect"
 version = "0.1.0-rc.1"
 dependencies = [

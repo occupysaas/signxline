@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline", "crates/signxline-fonts", "crates/signxline-seal"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline", "crates/signxline-fonts", "crates/signxline-seal", "crates/signxline-certificate"]
 exclude = ["spikes", "crates/signxline-api/fuzz", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -22,6 +22,7 @@ signxline-connect = { path = "crates/signxline-connect" }
 signxline-convert = { path = "crates/signxline-convert" }
 signxline-fonts = { path = "crates/signxline-fonts" }
 signxline-seal = { path = "crates/signxline-seal" }
+signxline-certificate = { path = "crates/signxline-certificate" }
 signxline-mail = { path = "crates/signxline-mail" }
 signxline-api = { path = "crates/signxline-api" }
 signxline-signing = { path = "crates/signxline-signing" }
