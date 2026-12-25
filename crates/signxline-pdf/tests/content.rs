@@ -109,8 +109,8 @@ const OPERATORS: [(&str, &str); 68] = [
     ("S", ""),
     ("SC", "1"),
     ("sc", "1"),
-    ("SCN", "/A"),
-    ("scn", "/A"),
+    ("SCN", "1"),
+    ("scn", "1"),
     ("sh", "/A"),
     ("T*", ""),
     ("Tc", "1"),
@@ -147,7 +147,10 @@ fn operators_need_their_operands() {
         };
         let content = |operands: &str| format!("{operands} {operator} {end}").into_bytes();
         assert_content(&content(right), &Ok(()));
-        assert_content(&content(&format!("5 {right}")), &Ok(()));
+        // A colour has as many as its colour space has parts.
+        let is_color = matches!(operator, "SC" | "sc" | "SCN" | "scn");
+        let expected = if is_color { REFUSED } else { Ok(()) };
+        assert_content(&content(&format!("5 {right}")), &expected);
         // None of them has a space inside.
         let operands: Vec<&str> = right.split_whitespace().collect();
         for at in 0..operands.len().min(6) {
@@ -165,8 +168,8 @@ fn operators_need_their_operands() {
         }
     }
     for (content, expected) in [
-        ("/Pattern cs 1 0 0 /A scn", Ok(())),
-        ("1 2 3 4 5 scn", Ok(())),
+        ("/Pattern cs 1 0 0 /A scn", REFUSED),
+        ("1 2 3 4 5 scn", REFUSED),
         ("1 /A 1 scn", REFUSED),
         ("/A /B scn", REFUSED),
         ("[1] scn", REFUSED),
@@ -940,12 +943,202 @@ fn colours_have_the_parts_of_their_space() {
         ("1 g 1 0 sc", REFUSED),
         ("0 0 0 rg q 1 g 1 sc Q 1 0 0 sc", Ok(())),
         ("0 0 0 rg q 1 g Q 1 sc", REFUSED),
-        // Of these the parts aren't known.
-        ("1 0 0 sc", Ok(())),
-        ("/Own cs 1 0 sc", Ok(())),
-        ("/Pattern cs 1 0 /P scn", Ok(())),
+        // Content starts with black, as gray.
+        ("1 sc 1 SCN", Ok(())),
+        ("1 0 0 sc", REFUSED),
+        ("1 0 0 SCN", REFUSED),
+        ("/P scn", REFUSED),
+        // Nobody knows this one.
+        ("/Own cs 1 sc", REFUSED),
+        ("/Own cs /Own CS 1 g 1 sc", Ok(())),
+        ("/Pattern cs /P scn", Ok(())),
+        ("/Pattern cs 1 0 /P scn", REFUSED),
+        ("/Pattern cs 1 scn", REFUSED),
     ] {
         assert_content(content.as_bytes(), &expected);
+    }
+}
+
+/// The page images leave out what is drawn in a colour with too few parts, and other viewers
+/// show it. So a signer wouldn't see what others see in the signed file.
+#[test]
+fn colours_have_the_parts_of_named_spaces() {
+    let spaces = |doc: &mut lopdf::Document| {
+        let icc = |parts: i64| Stream::new(dictionary! { "N" => parts }, b"damaged".into());
+        let (gray, rgb, cmyk) = (icc(1), icc(3), icc(4));
+        let ids = [gray, rgb, cmyk, icc(2)].map(|profile| doc.add_object(profile));
+        let icc = |at: usize| Object::from(vec!["ICCBased".into(), ids[at].into()]);
+        let list = |items: Vec<Object>| Object::from(items);
+        let function = dictionary! {
+            "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
+        };
+        let ink = doc.add_object(Object::from("B"));
+        let bad = doc.add_object(Object::Integer(2));
+        let rgb = doc.add_object(Object::Integer(3));
+        let mut profile = |n: Object| {
+            let id = doc.add_object(Stream::new(dictionary! { "N" => n }, vec![]));
+            list(vec!["ICCBased".into(), id.into()])
+        };
+        let spots = |inks: Vec<Object>| {
+            list(vec![
+                "DeviceN".into(),
+                list(inks),
+                "DeviceRGB".into(),
+                function.clone().into(),
+            ])
+        };
+        dictionary! {
+            "Same" => "DeviceRGB",
+            "Listed" => list(vec!["DeviceCMYK".into()]),
+            "Gray" => icc(0),
+            "Rgb" => icc(1),
+            "Cmyk" => icc(2),
+            "Two" => icc(3),
+            "CalGray" => list(vec!["CalGray".into(), dictionary! {}.into()]),
+            "CalRgb" => list(vec!["CalRGB".into(), dictionary! {}.into()]),
+            "Lab" => list(vec!["Lab".into(), dictionary! {}.into()]),
+            "Indexed" => list(vec![
+                "Indexed".into(), "DeviceRGB".into(), 0.into(), Object::string_literal("abc"),
+            ]),
+            "Spot" => list(vec![
+                "Separation".into(), "A".into(), "DeviceGray".into(), function.clone().into(),
+            ]),
+            "Spots" => spots(vec!["A".into(), ink.into()]),
+            "NullInk" => spots(vec!["A".into(), Object::Null]),
+            "BadInk" => spots(vec!["A".into(), bad.into()]),
+            "Empty" => list(vec!["Pattern".into(), spots(vec![])]),
+            "Indirect" => profile(rgb.into()),
+            "Wrong" => profile("Three".into()),
+            "Fraction" => profile(1.5.into()),
+            "BadCount" => profile(bad.into()),
+            "Pattern1" => list(vec!["Pattern".into()]),
+            "Pattern3" => list(vec!["Pattern".into(), "DeviceRGB".into()]),
+            "Odd" => list(vec!["Other".into(), 1.into()]),
+        }
+    };
+    let check = |content: &str, expected: &Result<(), PdfError>| {
+        let mut doc = one_page();
+        for (name, space) in &spaces(&mut doc) {
+            let space = doc.add_object(space.clone());
+            let name = std::str::from_utf8(name).expect("a name");
+            add_resource(&mut doc, 1, "ColorSpace", name, space);
+        }
+        set_content(&mut doc, 1, plain(content));
+        assert_both(&doc, expected, &format!("page: {content}"));
+        let mut doc = one_page();
+        let own = spaces(&mut doc);
+        let form = add_form(&mut doc, UPRIGHT, content);
+        let object = doc.get_object_mut(form).and_then(Object::as_stream_mut);
+        let object = object.expect("the form");
+        let resources = dictionary! { "ColorSpace" => own };
+        object.dict.set("Resources", resources);
+        add_resource(&mut doc, 1, "XObject", "X", form);
+        assert_both(&doc, expected, &format!("form: {content}"));
+    };
+    for (name, parts) in [
+        ("Same", 3),
+        ("Listed", 4),
+        ("Gray", 1),
+        ("Rgb", 3),
+        ("Cmyk", 4),
+        ("CalGray", 1),
+        ("CalRgb", 3),
+        ("Lab", 3),
+        ("Indexed", 1),
+        ("Spot", 1),
+        ("Spots", 2),
+        ("Indirect", 3),
+    ] {
+        for count in 1..=5 {
+            let expected = if count == parts { Ok(()) } else { REFUSED };
+            check(&format!("/{name} cs {}sc", "0 ".repeat(count)), &expected);
+        }
+        let numbers = "0 ".repeat(parts);
+        check(&format!("/{name} CS {numbers}SCN"), &Ok(()));
+        check(&format!("/{name} cs {numbers}/P scn"), &REFUSED);
+    }
+    for (content, expected) in [
+        ("/Wrong cs 0 0 0 sc", REFUSED),
+        ("/Fraction cs 0 sc", REFUSED),
+        ("/BadCount cs 0 0 sc", REFUSED),
+        ("/NullInk cs 1 0 scn", REFUSED),
+        ("/NullInk cs 1 scn", REFUSED),
+        ("/BadInk cs 1 0 scn", REFUSED),
+        ("/Empty cs /P scn", REFUSED),
+        ("/Two cs 0 0 sc", REFUSED),
+        ("/Odd cs 0 sc", REFUSED),
+        ("/Odd cs", Ok(())),
+        ("/Pattern1 cs /P scn", Ok(())),
+        ("/Pattern3 cs 0 0 0 /P scn", Ok(())),
+        ("/Pattern3 cs 0 /P scn", REFUSED),
+        ("/Pattern3 cs /P scn", REFUSED),
+        ("/Pattern3 cs 0 0 0 scn", REFUSED),
+    ] {
+        check(content, &expected);
+    }
+}
+
+#[test]
+fn colours_respect_the_renderers_device_n_limit() {
+    for (count, expected) in [(32, Ok(())), (33, REFUSED)] {
+        let mut doc = one_page();
+        let inks = (0..count)
+            .map(|i| Object::Name(format!("Ink{i}").into_bytes()))
+            .collect();
+        let space = Object::Array(vec![
+            "DeviceN".into(),
+            Object::Array(inks),
+            "DeviceGray".into(),
+            dictionary! {}.into(),
+        ]);
+        add_resource(&mut doc, 1, "ColorSpace", "D", space);
+        set_content(
+            &mut doc,
+            1,
+            plain(format!("/D cs {}scn", "0 ".repeat(count))),
+        );
+        assert_both(&doc, &expected, &format!("{count} inks"));
+    }
+}
+
+#[test]
+fn colours_charge_each_device_n_space_once() {
+    // The same indirect list costs over 128 MiB if read for every selection.
+    for shared in [true, false] {
+        let mut doc = one_page();
+        let inks = doc.add_object(Object::Array(vec![Object::Name(vec![b'A'; 140_000])]));
+        let function =
+            dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1 };
+        let space = Object::Array(vec![
+            "DeviceN".into(),
+            inks.into(),
+            "DeviceGray".into(),
+            function.into(),
+        ]);
+        let space = if shared {
+            doc.add_object(space).into()
+        } else {
+            space
+        };
+        let mut content = String::new();
+        for i in 0..1024 {
+            let name = format!("C{i}");
+            add_resource(&mut doc, 1, "ColorSpace", &name, space.clone());
+            content.push_str(&format!("/{name} cs "));
+        }
+        set_content(&mut doc, 1, plain(content));
+        let expected = if shared { Ok(()) } else { TOO_MUCH };
+        assert_both(&doc, &expected, "DeviceN selections");
+    }
+}
+
+/// `flatten` draws nothing on this page, but signers look at it too.
+#[test]
+fn pages_without_fields_are_checked() {
+    let mut doc = common::document(&vec![Page::default(); 2]);
+    for (content, expected) in [("0 sc", Ok(())), ("0 0 0 sc", REFUSED)] {
+        set_content(&mut doc, 2, plain(content));
+        assert_both(&doc, &expected, content);
     }
 }
 

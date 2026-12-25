@@ -24,7 +24,7 @@ use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
 use sha2::{Digest, Sha256};
 
 use crate::active::{Kind, LINK_ACTION, Rules};
-use crate::colors::{Spaces, device};
+use crate::colors::{Parts, Profiles, Spaces};
 use crate::document::{Document, has_name};
 use crate::filters::spend;
 use crate::flatten::{OUTLINE_ITEMS, Role, is_kept_link};
@@ -1233,6 +1233,7 @@ pub(crate) struct Layer {
     /// written file is checked.
     /// The names of colour spaces belong to the page, so its list of them is a part of the key.
     wrappers: HashMap<(Vec<ObjectId>, *const u8), (Wrapper, usize)>,
+    profiles: Profiles,
 }
 
 impl Layer {
@@ -1247,6 +1248,7 @@ impl Layer {
             operators: MAX_ADDED,
             content: MAX_CONTENT,
             wrappers: HashMap::new(),
+            profiles: Profiles::default(),
         }
     }
 
@@ -1320,9 +1322,12 @@ impl Layer {
             spend(&mut self.content, *size)?;
             return Ok(*wrapper);
         }
-        let before = self.content;
-        let wrapper = wrapper_for(file, pdf.xref(), &key.0, named, &mut self.content)?;
-        let found = (wrapper, before - self.content);
+        let (before, spent) = (self.content, self.profiles.spent);
+        let mut spaces = Spaces::new(file, pdf.xref(), named.clone(), Some(&mut self.profiles));
+        let wrapper = wrapper_for(file, pdf.xref(), &key.0, &mut spaces, &mut self.content)?;
+        // Another page doesn't read the profiles again.
+        let spent = self.profiles.spent - spent;
+        let found = (wrapper, before - self.content - spent);
         self.wrappers.insert(key, found);
         Ok(wrapper)
     }
@@ -1406,7 +1411,7 @@ fn wrapper_for(
     file: &lopdf::Document,
     xref: &XRef,
     streams: &[ObjectId],
-    named: &Dict<'_>,
+    spaces: &mut Spaces<'_>,
     content_left: &mut usize,
 ) -> Result<Wrapper, PdfError> {
     let mut decoded: HashMap<ObjectId, Vec<u8>> = HashMap::new();
@@ -1435,8 +1440,7 @@ fn wrapper_for(
         content.push(b' ');
     }
     drop(decoded);
-    let mut spaces = Spaces::new(file, xref, named.clone());
-    Wrapper::new(content, &gaps, Some(&mut spaces), content_left)
+    Wrapper::new(content, &gaps, Some(spaces), content_left)
 }
 
 /// What is written around the content of a page, so that what is drawn after it starts with
@@ -1469,11 +1473,12 @@ struct Wrapper {
 pub(crate) fn ends_as_it_began(
     content: Vec<u8>,
     renames_device: bool,
+    spaces: &mut Spaces<'_>,
     left: &mut usize,
 ) -> Result<bool, PdfError> {
     const MARKS: [&[u8]; 3] = [b"BMC", b"BDC", b"EMC"];
     let has_marks = content.windows(3).any(|word| MARKS.contains(&word));
-    let end = Wrapper::new(content, &[], None, left)?;
+    let end = Wrapper::new(content, &[], Some(spaces), left)?;
     // Ghostscript takes the data of an inline image for operators where its user hides it or
     // makes it too large. Then a part of the data, or of a text after it, could begin a layer.
     // It takes back everything else itself.
@@ -1520,7 +1525,7 @@ impl Wrapper {
     /// comment, so they can see other operators. No wrapper is right for both
     /// then.
     ///
-    /// `spaces` are the colour spaces of the page. For other content they aren't known.
+    /// `spaces` are the colour spaces that the content has names for.
     fn new(
         mut content: Vec<u8>,
         gaps: &[usize],
@@ -1557,7 +1562,8 @@ impl Wrapper {
         // How many marks were open where the outermost layer began.
         let mut layer = None;
         let mut frames = Frames::default();
-        let mut colors = Colors::default();
+        let first = spaces.as_ref().map(|spaces| spaces.first());
+        let mut colors = Colors::new(first.unwrap_or(Parts::Inherited));
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
         // Other viewers have to find the same operators.
@@ -1566,7 +1572,7 @@ impl Wrapper {
             let operator: &[u8] = instruction.operator;
             tokens.expect(&instruction)?;
             at_end = operator == Wrapper::MARK;
-            require(colors.follow(depth, &instruction))?;
+            colors.follow(depth, &instruction, spaces.as_deref_mut(), left)?;
             match operator {
                 // Without an `EI`, hayro gives no image and goes on inside its
                 // data. Other viewers can take the rest of the page as data, and
@@ -1587,11 +1593,11 @@ impl Wrapper {
                     if depth == 0 {
                         below += 1;
                         frames = Frames::default();
-                        colors = Colors::default();
+                        colors.go_below();
                     } else {
                         depth -= 1;
                         frames.0.restore(depth);
-                        colors.0.restore(depth);
+                        colors.changed.restore(depth);
                     }
                 }
                 b"cm" => frames.concat(depth, &instruction),
@@ -1672,42 +1678,66 @@ impl<T: Copy + PartialEq> Saved<T> {
     }
 }
 
-/// How many parts the colours for areas and for lines have, or 0 if that isn't known. It is
-/// known after an operator that sets a colour space of the device.
-struct Colors(Saved<[u8; 2]>);
-
-impl Default for Colors {
-    fn default() -> Self {
-        Colors(Saved(Vec::new()))
-    }
+/// What the colours for areas and for lines have to have.
+struct Colors {
+    first: [Parts; 2],
+    changed: Saved<[Parts; 2]>,
 }
 
 impl Colors {
-    /// Whether an operator sets a colour with as many parts as it has.
-    fn follow(&mut self, depth: usize, found: &Instruction<'_, '_>) -> bool {
-        let operator: &[u8] = found.operator;
-        let mut colors = self.0.last().unwrap_or_default();
-        let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
-        *color = match operator {
-            b"g" | b"G" => 1,
-            b"rg" | b"RG" => 3,
-            b"k" | b"K" => 4,
-            b"cs" | b"CS" => match found.operands().last() {
-                Some(syntax::Object::Name(name)) => {
-                    device(name).map_or(0, |parts| u8::try_from(parts).unwrap_or(0))
-                }
-                _ => 0,
-            },
-            b"sc" | b"scn" | b"SC" | b"SCN" => {
-                let is_number = |part| matches!(part, &syntax::Object::Number(_));
-                return *color == 0
-                    || (found.operands().count() == usize::from(*color)
-                        && found.operands().all(is_number));
+    fn new(first: Parts) -> Self {
+        Colors {
+            first: [first; 2],
+            changed: Saved(Vec::new()),
+        }
+    }
+
+    fn last(&self) -> [Parts; 2] {
+        self.changed.last().unwrap_or(self.first)
+    }
+
+    /// A `Q` takes back more than the content saved. Some viewers pass over it, and keep the
+    /// colour spaces.
+    fn go_below(&mut self) {
+        for (first, last) in self
+            .first
+            .iter_mut()
+            .zip(self.changed.last().into_iter().flatten())
+        {
+            if *first != last {
+                *first = Parts::Unknown;
             }
-            _ => return true,
+        }
+        self.changed.0.clear();
+    }
+
+    /// Whether an operator sets a colour with what it has to have.
+    fn follow(
+        &mut self,
+        depth: usize,
+        found: &Instruction<'_, '_>,
+        spaces: Option<&mut Spaces<'_>>,
+        left: &mut usize,
+    ) -> Result<(), PdfError> {
+        let operator: &[u8] = found.operator;
+        let mut colors = self.last();
+        let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
+        let last = found.operands().last();
+        *color = match (operator, last) {
+            (b"g" | b"G", _) => Parts::Numbers(1),
+            (b"rg" | b"RG", _) => Parts::Numbers(3),
+            (b"k" | b"K", _) => Parts::Numbers(4),
+            (b"cs" | b"CS", Some(syntax::Object::Name(name))) => {
+                spaces.map_or(Ok(Parts::Unknown), |spaces| spaces.color(name, left))?
+            }
+            (b"sc" | b"scn" | b"SC" | b"SCN", last) => {
+                let has_pattern = matches!(last, Some(syntax::Object::Name(_)));
+                return require(color.fit(found.operands().count(), has_pattern));
+            }
+            _ => return Ok(()),
         };
-        self.0.set(depth, colors);
-        true
+        self.changed.set(depth, colors);
+        Ok(())
     }
 }
 
@@ -2298,6 +2328,38 @@ mod tests {
         assert_eq!(draw(3 * 900 - 1), Err(PdfError::TooComplex));
     }
 
+    /// Pages share a profile, with one list of colour spaces or with several.
+    #[test]
+    fn profile_is_charged_once() {
+        let content = "BI /W 1 /H 1 /BPC 8 /CS /R8 ID a EI";
+        let mut doc = common::document(&vec![page(content); 3]);
+        let mut profile = vec![0; 10_000];
+        profile[..4].copy_from_slice(&10_000_u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"GRAY");
+        profile[36..40].copy_from_slice(b"acsp");
+        let profile = Stream::new(dictionary! { "N" => 1 }, profile);
+        let profile = doc.add_object(profile);
+        for page in 1..=3 {
+            let space = Object::from(vec!["ICCBased".into(), profile.into()]);
+            let space = doc.add_object(space);
+            common::add_resource(&mut doc, page, "ColorSpace", "R8", space);
+        }
+        // The first two are the same page twice.
+        let first = common::page_mut(&mut doc, 1).clone();
+        *common::page_mut(&mut doc, 2) = first;
+        let pdf = open(doc);
+        let file = lopdf::Document::load_mem(pdf.data().as_ref()).expect("the file");
+        let mut layer = Layer::new(pdf.data());
+        let mut left = vec![layer.content];
+        for page in pdf.pages().iter() {
+            layer.check(&file, &pdf, page).expect("the page");
+            left.push(layer.content);
+        }
+        let spent: Vec<usize> = left.windows(2).map(|two| two[0] - two[1]).collect();
+        assert!(spent[0] > 10_000 && spent[0] < 11_000, "{spent:?}");
+        assert!(spent[1] < 1_000 && spent[2] < 1_000, "{spent:?}");
+    }
+
     fn wrapper(content: &[u8]) -> Result<Wrapper, PdfError> {
         Wrapper::new(content.to_vec(), &[], None, &mut MAX_CONTENT.clone())
     }
@@ -2382,11 +2444,18 @@ mod tests {
         assert_eq!(join("q 0 g % a", "Q 1 g"), refused);
     }
 
-    /// It goes back to a state that the content doesn't know.
+    /// If there is nothing to take back, some viewers keep the colour space.
     #[test]
     fn colours_of_an_outer_state_are_not_known() {
-        assert!(wrapper(b"1 g Q 1 0 0 sc").is_ok());
-        assert!(wrapper(b"1 g q Q 1 0 0 sc").is_err());
+        for (content, expected) in [
+            ("Q 1 sc", true),
+            ("0 0 0 rg q Q 1 0 0 sc", true),
+            ("0 0 0 rg Q 1 0 0 sc", false),
+            ("0 0 0 rg Q 1 sc", false),
+            ("0 0 0 rg Q 1 SC 0 g 1 sc", true),
+        ] {
+            assert_eq!(wrapper(content.as_bytes()).is_ok(), expected, "{content}");
+        }
     }
 
     /// Ghostscript passes over an image that is hidden or too large, and takes its data for

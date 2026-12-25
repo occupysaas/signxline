@@ -1,43 +1,215 @@
-//! The number of components of the colour spaces that a page has names for. The size of an
-//! inline image follows from it, and Ghostscript takes the data of an image for operators if
-//! it can't use the colour space. So only what all viewers can use counts here.
+//! The number of components of the colour spaces that content has names for. A colour with
+//! more or fewer is another one in each viewer, and can hide what is drawn in it. The size of
+//! an inline image follows from the number too, and Ghostscript takes the data of an image for
+//! operators if it can't use the colour space. So for images only what all viewers can use
+//! counts here.
 
 use std::collections::HashMap;
 
-use hayro_syntax::object::{Array, Dict, Object, Stream};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, Object, Stream};
 use hayro_syntax::xref::XRef;
+use lopdf::ObjectId;
 
 use crate::PdfError;
-use crate::filters::whole;
+use crate::filters::{spend, whole};
 use crate::flatten::lopdf_id;
 use crate::nested;
 
-/// The colour spaces of a page, by the names that its content uses.
+/// What the operands of a colour have to be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Parts {
+    /// The content takes the colour space from what draws it. That starts as gray.
+    Inherited,
+    /// Viewers may not agree on them.
+    Unknown,
+    Numbers(usize),
+    /// The name of a pattern, after the parts of its colour space if it has one.
+    Pattern(usize),
+}
+
+impl Parts {
+    /// Of a colour space in resources.
+    fn of(
+        space: &Object<'_>,
+        allow_pattern: bool,
+        xref: &XRef,
+        left: &mut usize,
+    ) -> Result<Parts, PdfError> {
+        let array = match space {
+            Object::Name(name) => return Ok(Parts::of_name(name)),
+            Object::Array(array) => array,
+            _ => return Ok(Parts::Unknown),
+        };
+        spend(left, array.data().len())?;
+        let mut items = array.iter::<Object<'_>>();
+        let Some(Object::Name(kind)) = items.next() else {
+            return Ok(Parts::Unknown);
+        };
+        if array.raw_iter().nth(1).is_none() {
+            return Ok(Parts::of_name(&kind));
+        }
+        // The base of an Indexed space can even refer back to itself. Only resolve
+        // the second entry when it determines the number of components.
+        Ok(match &*kind {
+            b"CalGray" | b"Indexed" | b"Separation" => Parts::Numbers(1),
+            b"CalRGB" | b"Lab" => Parts::Numbers(3),
+            b"ICCBased" => {
+                let Some(Object::Stream(profile)) = items.next() else {
+                    return Ok(Parts::Unknown);
+                };
+                let parts = profile.dict().get::<Object<'_>>("N");
+                match parts.and_then(|parts| whole(&parts)) {
+                    Some(parts @ (1 | 3 | 4)) => Parts::Numbers(parts),
+                    _ => Parts::Unknown,
+                }
+            }
+            b"DeviceN" => match items.next() {
+                Some(Object::Array(inks)) => Self::inks(&inks, xref, left)?,
+                _ => Parts::Unknown,
+            },
+            // A pattern cannot have another pattern as its base.
+            b"Pattern" if allow_pattern => match items
+                .next()
+                .map(|base| Parts::of(&base, false, xref, left))
+                .transpose()?
+            {
+                Some(Parts::Numbers(parts)) => Parts::Pattern(parts),
+                _ => Parts::Unknown,
+            },
+            _ => Parts::Unknown,
+        })
+    }
+
+    fn inks(inks: &Array<'_>, xref: &XRef, left: &mut usize) -> Result<Parts, PdfError> {
+        // The renderer stops at the first non-name and supports at most 32 inks.
+        // Check every raw entry so a broken reference cannot look like the end.
+        spend(left, inks.data().len())?;
+        let mut count = 0;
+        for ink in inks.raw_iter() {
+            match ink {
+                MaybeRef::NotRef(Object::Name(_)) => {}
+                MaybeRef::Ref(id) => {
+                    let Some(name) = xref.get::<Name<'_>>(id.into()) else {
+                        return Ok(Parts::Unknown);
+                    };
+                    spend(left, name.len())?;
+                }
+                _ => return Ok(Parts::Unknown),
+            }
+            count += 1;
+            if count > 32 {
+                return Ok(Parts::Unknown);
+            }
+        }
+        Ok(if count == 0 {
+            Parts::Unknown
+        } else {
+            Parts::Numbers(count)
+        })
+    }
+
+    fn of_name(name: &[u8]) -> Parts {
+        match name {
+            b"Pattern" => Parts::Pattern(0),
+            _ => device(name).map_or(Parts::Unknown, Parts::Numbers),
+        }
+    }
+
+    /// Whether a colour with these operands is the same one in all viewers. `has_pattern` is
+    /// whether the last one is a name.
+    pub(crate) fn fit(self, count: usize, has_pattern: bool) -> bool {
+        match self {
+            // Real files rely on the gray.
+            Parts::Inherited => count == 1 && !has_pattern,
+            Parts::Unknown => false,
+            Parts::Numbers(parts) => count == parts && !has_pattern,
+            Parts::Pattern(parts) => has_pattern && count == parts + 1,
+        }
+    }
+}
+
+/// Which colour profiles inline images can use. Pages share them, so each is read once.
+#[derive(Default)]
+pub(crate) struct Profiles {
+    usable: HashMap<ObjectId, bool>,
+    /// What reading them has cost.
+    pub(crate) spent: usize,
+}
+
+/// The colour spaces of content, by the names that it uses.
 pub(crate) struct Spaces<'a> {
     file: &'a lopdf::Document,
     xref: &'a XRef,
     named: Dict<'a>,
-    /// What was found for a name.
+    /// Those of a page. Other content can have none for its inline images.
+    profiles: Option<&'a mut Profiles>,
+    /// What was found for a name, for images and for colours.
     parts: HashMap<Vec<u8>, Option<usize>>,
+    colors: HashMap<Vec<u8>, Parts>,
+    indirect: HashMap<ObjRef, Parts>,
 }
 
 impl<'a> Spaces<'a> {
-    pub(crate) fn new(file: &'a lopdf::Document, xref: &'a XRef, named: Dict<'a>) -> Self {
+    /// `profiles` is there for the content of a page.
+    pub(crate) fn new(
+        file: &'a lopdf::Document,
+        xref: &'a XRef,
+        named: Dict<'a>,
+        profiles: Option<&'a mut Profiles>,
+    ) -> Self {
         Spaces {
             file,
             xref,
             named,
+            profiles,
             parts: HashMap::new(),
+            colors: HashMap::new(),
+            indirect: HashMap::new(),
         }
     }
 
-    /// How many components it has, or `None` if that isn't certain. Reading a profile or a
+    /// The colour space that the content starts with.
+    pub(crate) fn first(&self) -> Parts {
+        match self.profiles {
+            Some(_) => Parts::Numbers(1),
+            None => Parts::Inherited,
+        }
+    }
+
+    /// What a colour in this colour space has to have.
+    pub(crate) fn color(&mut self, name: &[u8], left: &mut usize) -> Result<Parts, PdfError> {
+        if let Some(parts) = self.colors.get(name) {
+            return Ok(*parts);
+        }
+        let mut parts = Parts::of_name(name);
+        if parts == Parts::Unknown {
+            // Look up the reference before parsing a possibly large array again.
+            let id = self.named.get_ref(name);
+            if let Some(found) = id.and_then(|id| self.indirect.get(&id)) {
+                parts = *found;
+            } else {
+                if let Some(space) = self.named.get::<Object<'_>>(name) {
+                    parts = Parts::of(&space, true, self.xref, left)?;
+                }
+                if let Some(id) = id {
+                    self.indirect.insert(id, parts);
+                }
+            }
+        }
+        self.colors.insert(name.to_vec(), parts);
+        Ok(parts)
+    }
+
+    /// How many components it has for an inline image, or `None` if that isn't certain. Reading a profile or a
     /// list of colours counts towards what is `left`.
     pub(crate) fn parts(
         &mut self,
         name: &[u8],
         left: &mut usize,
     ) -> Result<Option<usize>, PdfError> {
+        if self.profiles.is_none() {
+            return Ok(inline_device(name));
+        }
         if let Some(parts) = self.parts.get(name) {
             return Ok(*parts);
         }
@@ -55,7 +227,7 @@ impl<'a> Spaces<'a> {
         Ok(parts)
     }
 
-    fn indexed(&self, space: &Array<'_>, left: &mut usize) -> Result<Option<usize>, PdfError> {
+    fn indexed(&mut self, space: &Array<'_>, left: &mut usize) -> Result<Option<usize>, PdfError> {
         let items: Vec<Object<'_>> = space.iter().take(5).collect();
         let [Object::Name(kind), base, highest, colors] = &items[..] else {
             return Ok(None);
@@ -76,7 +248,7 @@ impl<'a> Spaces<'a> {
     }
 
     /// One that isn't made of others.
-    fn direct(&self, space: &Object<'_>, left: &mut usize) -> Result<Option<usize>, PdfError> {
+    fn direct(&mut self, space: &Object<'_>, left: &mut usize) -> Result<Option<usize>, PdfError> {
         let Object::Array(items) = space else {
             return Ok(simple(space));
         };
@@ -100,15 +272,25 @@ impl<'a> Spaces<'a> {
         {
             return Ok(None);
         }
+        let id = lopdf_id(profile.obj_id())?;
+        let profiles = self.profiles.as_ref();
+        if let Some(is_usable) = profiles.and_then(|profiles| profiles.usable.get(&id)) {
+            return Ok(is_usable.then_some(parts));
+        }
+        let before = *left;
         // Viewers do different things with a profile that is damaged, or for other colours.
-        let is_whole = self.read(profile, left)?.is_some_and(|profile| {
+        let is_usable = self.read(profile, left)?.is_some_and(|profile| {
             let size = profile.first_chunk().map(|size| u32::from_be_bytes(*size));
             size.and_then(|size| usize::try_from(size).ok()) == Some(profile.len())
                 && has_tag_table(&profile)
                 && profile.get(16..20) == Some(signature)
                 && profile.get(36..40) == Some(b"acsp")
         });
-        Ok(is_whole.then_some(parts))
+        if let Some(profiles) = &mut self.profiles {
+            profiles.usable.insert(id, is_usable);
+            profiles.spent += before - *left;
+        }
+        Ok(is_usable.then_some(parts))
     }
 
     fn read(&self, stream: &Stream<'_>, left: &mut usize) -> Result<Option<Vec<u8>>, PdfError> {
