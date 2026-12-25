@@ -8,7 +8,8 @@
 # its own image format has no health check.
 #
 # An image that is given to others must have the licence texts of the packages
-# in the program: `node scripts/notices.mjs licences` before the build, as
+# in the program: run `node scripts/notices.mjs licences` and build with
+# `--build-arg LICENCES=required`, which fails if one is missing, as
 # .github/workflows/release.yml does it.
 
 # --- The signing app: no stage yet. It comes with Plan 1.8, Task 11.
@@ -17,6 +18,7 @@
 FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.98.0-slim-trixie@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS server
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=4
+ARG LICENCES=
 # The version of this image, which is the one in rust-toolchain.toml.
 ENV RUSTUP_TOOLCHAIN=1.98.0
 WORKDIR /src
@@ -41,6 +43,9 @@ COPY . .
 # times: an older checkout would silently get another one's program.
 RUN --mount=type=cache,id=signxline-cargo,target=/usr/local/cargo/registry \
 	set -eu; \
+	for file in THIRD-PARTY.txt RUST-STANDARD-LIBRARY.html; do \
+		[ -z "$LICENCES" ] || [ -s "licences/$file" ] || { echo "licences/$file is missing: run scripts/notices.mjs" >&2; exit 1; }; \
+	done; \
 	cargo build --release --locked -p signxline; \
 	mkdir -p /image/usr/local/bin /image/usr/share/doc/signxline /image/etc/ssl/certs /image/etc/signxline /image/data; \
 	cp "target/$(cat /target)/release/signxline" /image/usr/local/bin/; \
@@ -48,6 +53,8 @@ RUN --mount=type=cache,id=signxline-cargo,target=/usr/local/cargo/registry \
 	cp LICENSE NOTICE /image/usr/share/doc/signxline/; \
 	if [ -d licences ]; then cp -r licences /image/usr/share/doc/signxline/; fi; \
 	cp /etc/ssl/certs/ca-certificates.crt /image/etc/ssl/certs/; \
+	mkdir /image/usr/share/doc/ca-certificates; \
+	cp /usr/share/doc/ca-certificates/copyright /image/usr/share/doc/ca-certificates/; \
 	chmod 0700 /image/data; \
 	chown 10001:10001 /image/data
 # Where the image keeps things. A file mounted over it replaces it, and

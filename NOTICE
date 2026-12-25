@@ -18,7 +18,29 @@ Third-party material
    858a3ae59b0edbc8beea4fa3a6d7fe803833dd68 (names and schemas only) and
    starts with that repository's copyright and licence notice. The field
    names in crates/signxline-api/src/contract_names.rs are generated from
-   api/esignature.yaml, and that file has the notice too.
+   api/esignature.yaml, and are compiled into the server. The notice:
+
+     The MIT License
+
+     Copyright (c) 2017- DocuSign, Inc. (https://www.docusign.com)
+
+     Permission is hereby granted, free of charge, to any person obtaining a copy
+     of this software and associated documentation files (the "Software"), to deal
+     in the Software without restriction, including without limitation the rights
+     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+     copies of the Software, and to permit persons to whom the Software is
+     furnished to do so, subject to the following conditions:
+
+     The above copyright notice and this permission notice shall be included in all
+     copies or substantial portions of the Software.
+
+     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+     SOFTWARE.
 
 2. DocuSign code-examples-* repositories (code-examples-node,
    code-examples-python, code-examples-java, code-examples-csharp)
@@ -243,3 +265,10 @@ Third-party material
    - Microsoft's WebView2 loader, which webview2-rs contains, BSD-3-Clause
    - objc2, MIT; the project only names the licence, so this is its
      standard text
+
+10. Mozilla's list of certificate authorities, in the container image only
+   The image has /etc/ssl/certs/ca-certificates.crt from Debian's package
+   ca-certificates. It is made from certdata.txt of Mozilla's NSS, under the
+   Mozilla Public License 2.0, whose text is in the image in
+   /usr/share/doc/ca-certificates/copyright. The source is public:
+   https://salsa.debian.org/debian/ca-certificates

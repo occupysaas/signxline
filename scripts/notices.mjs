@@ -65,6 +65,21 @@ export function withoutOwn({ crates, licenses }) {
   };
 }
 
+// The names of the contract are in the program. NOTICE has their licence, which the
+// contract begins with, as comments.
+export function checkContractNotice(notice, contract) {
+  const words = (text) => text.split(/\s+/).filter(Boolean).join(" ");
+  const lines = contract.split(/\r?\n/);
+  const end = lines.findIndex((line) => !line.startsWith("#"));
+  const licence = words(lines.slice(0, end).map((line) => line.slice(1)).join("\n"));
+  if (licence === "") {
+    throw new Error("api/esignature.yaml begins with no licence");
+  }
+  if (!words(notice).includes(licence)) {
+    throw new Error("NOTICE doesn't have the licence that api/esignature.yaml begins with");
+  }
+}
+
 function main(args) {
   if (args.length !== 1 || args[0].startsWith("-")) {
     console.error("usage: node scripts/notices.mjs <folder>");
@@ -88,6 +103,9 @@ function main(args) {
     checkText(text);
     return text;
   });
+  attempt(problems, "the contract", () =>
+    checkContractNotice(readText(REPOSITORY, "NOTICE"), readText(REPOSITORY, "api/esignature.yaml")),
+  );
   if (problems.length === 0) {
     mkdirSync(args[0], { recursive: true });
     writeFileSync(notices, makeNotices({ licence, rustVersion, packages, introduction: introduce(rustVersion) }));
