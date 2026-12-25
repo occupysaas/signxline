@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::{
     Env, SIGNING_URL, account_path, assert_code, details, env, env_built, inline_doc, pdf, person,
 };
+use common::{on_both_databases, on_postgres};
 use serde_json::{Value, json};
 use signxline_api::ApiConfig;
 use signxline_core::EnvelopeId;
@@ -105,7 +106,6 @@ async fn made(e: &Env, id: EnvelopeId) -> usize {
         .count()
 }
 
-#[tokio::test]
 async fn the_answer_is_a_link_for_five_minutes() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -129,7 +129,6 @@ async fn the_answer_is_a_link_for_five_minutes() {
     assert_ne!(token_of(&e, &token, id, &request(1)).await, view);
 }
 
-#[tokio::test]
 async fn matching() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -189,6 +188,10 @@ async fn matching() {
         (json!({"authenticationMethod": "x".repeat(256)}), PARAMETER),
         (json!({"assertionId": "x".repeat(256)}), PARAMETER),
         (json!({"securityDomain": "a\nb"}), PARAMETER),
+        // Also where nothing else is in it.
+        (json!({"securityDomain": "\n"}), PARAMETER),
+        (json!({"assertionId": " ".repeat(256)}), PARAMETER),
+        (json!({"authenticationMethod": ""}), PARAMETER),
     ];
     for (change, code) in wrong {
         let got = ask(&e, &token, id, &with(request(1), change)).await;
@@ -208,7 +211,6 @@ async fn matching() {
 
 /// One person can sign twice, in different routing orders: the view is for
 /// whoever of them can act.
-#[tokio::test]
 async fn of_two_that_match_the_one_who_can_act() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -243,7 +245,6 @@ async fn of_two_that_match_the_one_who_can_act() {
     assert_eq!(of("1").await.0, StatusCode::CREATED);
 }
 
-#[tokio::test]
 async fn not_before_their_turn() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -282,7 +283,6 @@ async fn not_before_their_turn() {
 }
 
 /// As every other operation on an envelope: its sender and the admins.
-#[tokio::test]
 async fn whoever_sees_the_envelope_may_ask() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -304,7 +304,6 @@ async fn whoever_sees_the_envelope_may_ask() {
     assert_eq!(made(&e, id).await, before);
 }
 
-#[tokio::test]
 async fn return_url() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -357,7 +356,7 @@ async fn return_url() {
 }
 
 /// Neither an origin nor the header made of it may be anything else.
-const NO_ORIGINS: [&str; 30] = [
+const NO_ORIGINS: [&str; 37] = [
     "https://a.test; script-src *",
     "https://a.test;script-src",
     "https://a.test,https://b.test",
@@ -366,6 +365,14 @@ const NO_ORIGINS: [&str; 30] = [
     "https://a.test\t",
     " https://a.test",
     "https://a.test'",
+    "https://.",
+    "https://a..test",
+    "https://.a.test",
+    // `frame-ancestors` has no such name.
+    "https://a.test.",
+    "https://-",
+    "https://a.-.test",
+    "https://a.---",
     "https://*.a.test",
     "https://*",
     "*",
@@ -390,7 +397,6 @@ const NO_ORIGINS: [&str; 30] = [
     "",
 ];
 
-#[tokio::test]
 async fn frame_ancestors() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -407,6 +413,10 @@ async fn frame_ancestors() {
             json!(["https://a.test", "https://192.0.2.1"]),
         ),
         (
+            json!(["https://a-b.test", "https://localhost"]),
+            json!(["https://a-b.test", "https://localhost"]),
+        ),
+        (
             json!(["https://xn--bcher-kva.test"]),
             json!(["https://xn--bcher-kva.test"]),
         ),
@@ -416,32 +426,46 @@ async fn frame_ancestors() {
         assert_eq!(json!(row(&e, &view).await.frame_ancestors), stored);
     }
     let before = made(&e, id).await;
-    // `messageOrigins` has no effect, and is held to the same.
-    for field in ["frameAncestors", "messageOrigins"] {
-        for bad in NO_ORIGINS {
-            let origins = json!(["https://a.test", bad]);
-            let got = ask(&e, &token, id, &with(request(1), json!({ field: origins }))).await;
-            assert_code(&got, PARAMETER);
-        }
-        let many: Vec<_> = (0..21).map(|n| format!("https://a{n}.test")).collect();
-        let got = ask(&e, &token, id, &with(request(1), json!({ field: many }))).await;
-        assert_code(&got, PARAMETER);
-        let long = format!("https://{}.test", "a".repeat(300));
-        let got = ask(&e, &token, id, &with(request(1), json!({ field: [long] }))).await;
-        assert_code(&got, PARAMETER);
+    for bad in NO_ORIGINS {
+        let origins = json!(["https://a.test", bad]);
         let got = ask(
             &e,
             &token,
             id,
-            &with(request(1), json!({ field: "https://a.test" })),
+            &with(request(1), json!({ "frameAncestors": origins })),
         )
         .await;
-        assert_code(&got, "INVALID_REQUEST_BODY");
+        assert_code(&got, PARAMETER);
     }
+    let many: Vec<_> = (0..21).map(|n| format!("https://a{n}.test")).collect();
+    let got = ask(
+        &e,
+        &token,
+        id,
+        &with(request(1), json!({ "frameAncestors": many })),
+    )
+    .await;
+    assert_code(&got, PARAMETER);
+    let long = format!("https://{}.test", "a".repeat(300));
+    let got = ask(
+        &e,
+        &token,
+        id,
+        &with(request(1), json!({ "frameAncestors": [long] })),
+    )
+    .await;
+    assert_code(&got, PARAMETER);
+    let got = ask(
+        &e,
+        &token,
+        id,
+        &with(request(1), json!({ "frameAncestors": "https://a.test" })),
+    )
+    .await;
+    assert_code(&got, "INVALID_REQUEST_BODY");
     assert_eq!(made(&e, id).await, before);
 }
 
-#[tokio::test]
 async fn plain_http_only_on_loopback_in_dev() {
     let e = env_built(ApiConfig::default(), |api| api.dev = true).await;
     let token = e.token_a(&e.sender_a).await;
@@ -468,7 +492,6 @@ async fn plain_http_only_on_loopback_in_dev() {
     }
 }
 
-#[tokio::test]
 async fn authentication_is_in_the_audit() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -483,13 +506,9 @@ async fn authentication_is_in_the_audit() {
     });
     let view = token_of(&e, &token, id, &with(request(1), given.clone())).await;
     assert_eq!(row(&e, &view).await.authentication, given);
-    token_of(
-        &e,
-        &token,
-        id,
-        &with(request(1), json!({"assertionId": ""})),
-    )
-    .await;
+    // An empty text is none; any other is kept as it was sent.
+    let sparse = json!({"assertionId": "", "securityDomain": "  "});
+    token_of(&e, &token, id, &with(request(1), sparse)).await;
     let records = e.audit_records(id).await;
     let [first, second] = &records[before..] else {
         panic!("one event for each view");
@@ -507,7 +526,11 @@ async fn authentication_is_in_the_audit() {
         ("security_domain", "app.example"),
     ]);
     assert_eq!(first.details, all);
-    let few = details(&[("recipient_id", "1"), ("authentication_method", "Password")]);
+    let few = details(&[
+        ("recipient_id", "1"),
+        ("authentication_method", "Password"),
+        ("security_domain", "  "),
+    ]);
     assert_eq!(second.details, few);
     assert_eq!(first.envelope_status, EnvelopeStatus::Sent);
     // A view is no change of the envelope.
@@ -553,6 +576,17 @@ async fn ignored_fields_are_logged_once() {
         assert!(row(&e, &view).await.frame_ancestors.is_empty());
         views.push(view);
     }
+    // What has no effect is not judged either.
+    for odd in [
+        json!(["https://marker.example/x", "*", "null", ""]),
+        json!(vec!["https://marker.example"; 50]),
+        json!("marker"),
+        json!({"marker": 1}),
+        json!(null),
+    ] {
+        body["messageOrigins"] = odd;
+        views.push(token_of(&e, &token, id, &body).await);
+    }
     logs_assert(|lines: &[&str]| {
         let logged: Vec<_> = lines
             .iter()
@@ -575,4 +609,16 @@ async fn ignored_fields_are_logged_once() {
         }
         Ok(())
     });
+}
+
+on_both_databases! {
+    the_answer_is_a_link_for_five_minutes,
+    matching,
+    of_two_that_match_the_one_who_can_act,
+    not_before_their_turn,
+    whoever_sees_the_envelope_may_ask,
+    return_url,
+    frame_ancestors,
+    plain_http_only_on_loopback_in_dev,
+    authentication_is_in_the_audit,
 }

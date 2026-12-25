@@ -60,8 +60,6 @@ struct ViewRequest {
     recipient_id: Option<String>,
     return_url: Option<String>,
     frame_ancestors: Option<Vec<String>>,
-    /// Checked only: signxline's page sends no messages.
-    message_origins: Option<Vec<String>>,
     assertion_id: Option<String>,
     authentication_instant: Option<String>,
     authentication_method: Option<String>,
@@ -178,6 +176,11 @@ impl Asked {
         if person.guid.is_none() && (person.name.is_none() || person.email.is_none()) {
             return Err(ApiError::InvalidRequestParameter);
         }
+        // Without a word there is nothing to keep about how they signed in.
+        let method = input.authentication_method.as_deref().unwrap_or_default();
+        if method.trim().is_empty() {
+            return Err(ApiError::InvalidRequestParameter);
+        }
         let authentication: Vec<Said> = [
             ("assertionId", "assertion_id", input.assertion_id),
             (
@@ -194,8 +197,7 @@ impl Asked {
         ]
         .into_iter()
         .filter_map(|(field, detail, value)| {
-            let value = value.filter(|value| !value.trim().is_empty())?;
-            Some(Said {
+            given(value).map(|value| Said {
                 field,
                 detail,
                 value,
@@ -206,17 +208,13 @@ impl Asked {
             said.value.chars().count() <= MAX_AUTHENTICATION
                 && !said.value.chars().any(char::is_control)
         };
-        let has_method = authentication
-            .iter()
-            .any(|said| said.field == "authenticationMethod");
-        if !has_method || !authentication.iter().all(usable) {
+        if !authentication.iter().all(usable) {
             return Err(ApiError::InvalidRequestParameter);
         }
         let return_url = input
             .return_url
             .filter(|url| is_return_url(url, dev))
             .ok_or(ApiError::InvalidRequestParameter)?;
-        origins(input.message_origins, dev)?;
         Ok(Asked {
             person,
             return_url,
@@ -267,9 +265,8 @@ impl Person {
 
     /// Whether all that is given but the `clientUserId` is the recipient's.
     fn names(&self, r: &RecipientRow) -> bool {
-        let guid = |given: &String| {
-            Uuid::parse_str(given).is_ok_and(|id| id.to_string() == r.recipient_id_guid.to_string())
-        };
+        let guid =
+            |given: &String| Uuid::parse_str(given).is_ok_and(|id| id == r.recipient_id_guid.0);
         self.guid.as_ref().is_none_or(guid)
             && self.name.as_ref().is_none_or(|name| *name == r.name)
             && self.email.as_ref().is_none_or(|email| *email == r.email)
@@ -354,8 +351,9 @@ fn origins(given: Option<Vec<String>>, dev: bool) -> Result<Vec<String>, ApiErro
 
 /// The origin `text` is, written as a browser writes it; None if it is
 /// anything more or less. A URL may have a `;` or `,` in its host, which in a
-/// header would begin something else, so only letters, digits, `.`, `-` and `_`
-/// pass. An IPv6 address doesn't: `frame-ancestors` can't name one.
+/// header would begin something else, so only letters, digits, `-` and `_` pass,
+/// in names between single dots. An IPv6 address and a dot at the end don't:
+/// `frame-ancestors` has no such host.
 fn origin(text: &str, dev: bool) -> Option<String> {
     if text.len() > MAX_ORIGIN {
         return None;
@@ -365,9 +363,12 @@ fn origin(text: &str, dev: bool) -> Option<String> {
         Some((host, port)) => (host, Some(port)),
         None => (rest, None),
     };
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    let label = |label: &str| {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+        label.bytes().all(plain) && label.bytes().any(|b| b != b'-')
+    };
     let digits = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    if !host.bytes().all(plain) || !port.is_none_or(digits) {
+    if !host.split('.').all(label) || !port.is_none_or(digits) {
         return None;
     }
     let url = Url::parse(text).ok()?;
@@ -388,20 +389,25 @@ pub fn framed_by(ancestors: &[String], dev: bool) -> String {
     }
 }
 
-/// The view's `returnUrl` with `event` set. The rest of the query and the
-/// fragment stay as they were given; an `event` that was there is replaced.
+/// The view's `returnUrl` with `event` set. The rest of the query, its empty
+/// parts too, and the fragment stay as they were given; an `event` that was
+/// there is replaced.
 pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
     let (url, fragment) = match row.return_url.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
         None => (row.return_url.as_str(), None),
     };
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    // An empty query has no parts, though splitting it gives one.
+    let parts = query.filter(|query| !query.is_empty());
+    let parts = parts.into_iter().flat_map(|query| query.split('&'));
     let mut to = format!("{base}?");
-    for pair in query.split('&') {
-        if !pair.is_empty() && !names_event(pair) {
-            to.push_str(pair);
-            to.push('&');
-        }
+    for part in parts.filter(|part| !names_event(part)) {
+        to.push_str(part);
+        to.push('&');
     }
     to.push_str("event=");
     to.push_str(event);
@@ -452,6 +458,23 @@ mod tests {
             (
                 "https://a.test/x?q=a+b%20c%2f&k",
                 "https://a.test/x?q=a+b%20c%2f&k&event=signing_complete",
+            ),
+            (
+                "https://a.test/x?a=1&&b=2&",
+                "https://a.test/x?a=1&&b=2&&event=signing_complete",
+            ),
+            (
+                "https://a.test/x?&a=1&event=x&&b=2",
+                "https://a.test/x?&a=1&&b=2&event=signing_complete",
+            ),
+            // Nothing is left of it.
+            (
+                "https://a.test/x?event=x",
+                "https://a.test/x?event=signing_complete",
+            ),
+            (
+                "https://a.test/x?&",
+                "https://a.test/x?&&event=signing_complete",
             ),
         ] {
             let now = OffsetDateTime::UNIX_EPOCH;

@@ -1416,12 +1416,15 @@ pub(super) async fn a_session_can_be_ended(store: Arc<dyn Store>) {
     s.set_code(1, "h").await;
     let view = s.view(1).await;
     let (framed, linked) = (s.session(1, Some(&view)).await, s.session(1, None).await);
-    assert_eq!(
-        tx!(s, tx => tx.session_frame_ancestors(framed.id)),
-        view.frame_ancestors
-    );
-    assert!(tx!(s, tx => tx.session_frame_ancestors(linked.id)).is_empty());
-    assert!(tx!(s, tx => tx.session_frame_ancestors(Uuid::new_v4())).is_empty());
+    let wanted = &view.frame_ancestors;
+    let of_view = async |hash| s.store.view_frame_ancestors(hash).await.unwrap();
+    let of_session = async |id| s.store.session_frame_ancestors(id).await.unwrap();
+    assert!(!wanted.is_empty());
+    assert_eq!(of_view(view.token_hash).await, *wanted);
+    assert!(of_view(hash()).await.is_empty());
+    assert_eq!(of_session(framed.id).await, *wanted);
+    assert!(of_session(linked.id).await.is_empty());
+    assert!(of_session(Uuid::new_v4()).await.is_empty());
 
     let grant = s.grant(1, &framed).await;
     s.give_code(&grant, at(1)).await;

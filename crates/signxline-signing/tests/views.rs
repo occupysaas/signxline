@@ -3,7 +3,10 @@
 
 mod common;
 
+use std::time::Duration as StdDuration;
+
 use axum::http::{Method, StatusCode, header};
+use common::rest::{on_both_databases, on_postgres};
 use common::{Answer, Browser, Signing, URL, signer, signing};
 use serde_json::{Value, json};
 use signxline_api::entry;
@@ -61,7 +64,6 @@ fn framed_by(page: &Answer) -> String {
     sources
 }
 
-#[tokio::test]
 async fn an_old_event_is_replaced() {
     let s = signing().await;
     let envelope = s.sent(vec![embedded(1, 1)]).await;
@@ -74,7 +76,6 @@ async fn an_old_event_is_replaced() {
     );
 }
 
-#[tokio::test]
 async fn frame_ancestors() {
     let s = signing().await;
     let envelope = s.sent(vec![embedded(1, 1)]).await;
@@ -108,7 +109,6 @@ async fn frame_ancestors() {
 }
 
 /// What is no origin in the database, however it got there, frames nothing.
-#[tokio::test]
 async fn the_header_is_made_of_origins_only() {
     let s = signing().await;
     let envelope = s.sent(vec![embedded(1, 1)]).await;
@@ -123,7 +123,6 @@ async fn the_header_is_made_of_origins_only() {
     }
 }
 
-#[tokio::test]
 async fn opened_twice_and_late() {
     let s = signing().await;
     let envelope = s.sent(vec![embedded(1, 1)]).await;
@@ -152,6 +151,22 @@ async fn opened_twice_and_late() {
     assert_eq!(s.count(envelope, "view_opened").await, 2);
 }
 
+/// Anyone can ask for a page: it must not wait for those who write, nor keep
+/// them waiting.
+async fn a_page_takes_no_lock() {
+    let s = signing().await;
+    let envelope = s.sent(vec![embedded(1, 1)]).await;
+    let view = ask(&s, envelope, json!({"frameAncestors": ["https://a.test"]})).await;
+    let browser = s.enter("view", token(&view)).await;
+    let writes = s.env.store.begin().await.unwrap();
+    for path in [view, format!("/signing/s/{}", browser.id)] {
+        let page = tokio::time::timeout(StdDuration::from_secs(2), get(&s, &path));
+        let page = page.await.expect("it waits for nobody");
+        assert_eq!(framed_by(&page), "https://a.test");
+    }
+    writes.rollback().await.unwrap();
+}
+
 /// The recipient does `action`, through the core and the store: the signing
 /// API has no way to finish yet (Plan 1.5 Tasks 6 and 7).
 async fn act(s: &Signing, writer: &Writer, envelope: EnvelopeId, action: Action) {
@@ -169,7 +184,6 @@ async fn writer(s: &Signing, browser: &Browser) -> Writer {
     resumed.unwrap()
 }
 
-#[tokio::test]
 async fn finished_is_read_only() {
     let s = signing().await;
     for how in ["signed", "voided"] {
@@ -205,7 +219,6 @@ async fn finished_is_read_only() {
 }
 
 /// The view is of the person it was asked for.
-#[tokio::test]
 async fn a_change_ends_the_view() {
     let s = signing().await;
     let envelope = s.sent(vec![embedded(1, 1)]).await;
@@ -219,4 +232,14 @@ async fn a_change_ends_the_view() {
     // As a link of a mail it opens nothing either.
     let as_link = s.open("link", token(&view)).await;
     assert_eq!(as_link.error(), "unknown_link");
+}
+
+on_both_databases! {
+    an_old_event_is_replaced,
+    frame_ancestors,
+    the_header_is_made_of_origins_only,
+    opened_twice_and_late,
+    a_page_takes_no_lock,
+    finished_is_read_only,
+    a_change_ends_the_view,
 }

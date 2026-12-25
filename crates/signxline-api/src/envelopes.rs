@@ -76,7 +76,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
-use crate::error::ApiError;
+use crate::error::{ApiError, unfinished};
 use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, PDF, PDF_CONTENT_TYPE, Received};
 use crate::json::{content_type_is, json_body, parse_json};
@@ -430,7 +430,7 @@ pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
     let code = Secret(code.expose().to_lowercase());
     tokio::task::spawn_blocking(move || hash_password(&code))
         .await
-        .map_err(|e| ApiError::internal("access code hash task", &e))?
+        .map_err(unfinished("access code hash task"))?
         .map_err(|e| ApiError::internal("access code hash", &e))
 }
 

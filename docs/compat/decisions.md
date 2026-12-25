@@ -825,7 +825,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Retention:** events outlive the purge of a draft, but no API call
     reads them after it. They name recipients, documents and fields by ID
     only and hold no void reason. They keep the acting user's name and
-    client address.
+    client address. `view_created` also keeps what the caller said about how
+    the recipient was authenticated (D-0151).
 - **Rationale:** The trail is evidence, so nothing of it is deleted, and it
   therefore holds as little personal data as it can.
 
@@ -1031,18 +1032,20 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     without a user name or password, spaces or backslashes. One of more than
     470 characters is refused, not cut.
   - **`frameAncestors`:** at most 20 origins of at most 300 characters, by the
-    same rule for the scheme. Wildcards, IPv6 addresses and names with other
-    characters than letters, digits, `.`, `-` and `_` are refused; an
-    international name is given in its `xn--` form. Without any, no page may
-    frame the view.
-  - **`authenticationMethod`** is required, with any value. It and
-    `authenticationInstant`, `assertionId` and `securityDomain` are at most 255
-    characters without control characters, and are kept in the audit trail.
+    same rule for the scheme. Refused are wildcards, IPv6 addresses, names
+    with other characters than letters, digits, `.`, `-` and `_`, and names with
+    an empty part, as `a..test` or one that ends with a dot, or a part of `-`
+    alone. An international name is given in its `xn--` form. Without any
+    origin, no page may frame the view.
+  - **`authenticationMethod`** is required: any text that is not blank. It and
+    the optional `authenticationInstant`, `assertionId` and `securityDomain` are
+    at most 255 characters without control characters, and are kept in the audit
+    trail as they were sent, spaces included. An empty optional one counts as
+    not given, and the event doesn't name it.
   - A web address or text that breaks a rule is `INVALID_REQUEST_PARAMETER`.
   - **Accepted without effect, and logged** (D-0005): `pingUrl`,
     `pingFrequency`, `messageOrigins`, `displayFormat`, `xFrameOptions`,
-    `xFrameOptionsAllowFromUrl` and `clientURLs`. `messageOrigins` must still
-    be origins.
+    `xFrameOptionsAllowFromUrl` and `clientURLs`, whatever their values.
 - **Rationale:** The codes are the documented ones. A cut address is a broken
   one, so refusing it shows the mistake where it was made. The origins become a
   security header, in which a loose rule would let a caller write other

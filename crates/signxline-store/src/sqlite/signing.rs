@@ -567,18 +567,6 @@ impl SigningTx for SqliteTx {
         Ok(Checked::Done)
     }
 
-    async fn session_frame_ancestors(&mut self, session: Uuid) -> Result<Vec<String>, StoreError> {
-        let stored: Option<String> = sqlx::query_scalar(
-            "SELECT v.frame_ancestors
-             FROM signing_session s JOIN recipient_view v ON v.token_hash = s.view_hash
-             WHERE s.id = ?1",
-        )
-        .bind(session.to_string())
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        stored.map_or(Ok(Vec::new()), |s| json(&s))
-    }
-
     async fn end_signing_session(
         &mut self,
         grant: &SessionGrant,

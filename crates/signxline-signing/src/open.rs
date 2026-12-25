@@ -96,12 +96,11 @@ pub(crate) async fn view_page(
     let Ok(Path(OfView { token })) = of else {
         return Ok(page("'none'"));
     };
-    let mut tx = state.api.store.begin().await.map_err(fault)?;
-    let view = tx.recipient_view(random::hash(&token)).await;
-    let view = view.map_err(fault)?;
-    tx.rollback().await.map_err(fault)?;
-    let ancestors = view.map(|view| view.frame_ancestors).unwrap_or_default();
-    Ok(page(&framed_by(&ancestors, state.api.dev)))
+    let ancestors = state.api.store.view_frame_ancestors(random::hash(&token));
+    Ok(page(&framed_by(
+        &ancestors.await.map_err(fault)?,
+        state.api.dev,
+    )))
 }
 
 /// The page at a session's own address, for a reload: framed as the view that
@@ -113,10 +112,11 @@ pub(crate) async fn session_page(
     let Ok(Path(At { id })) = at else {
         return Ok(page("'none'"));
     };
-    let mut tx = state.api.store.begin().await.map_err(fault)?;
-    let ancestors = tx.session_frame_ancestors(id).await.map_err(fault)?;
-    tx.rollback().await.map_err(fault)?;
-    Ok(page(&framed_by(&ancestors, state.api.dev)))
+    let ancestors = state.api.store.session_frame_ancestors(id);
+    Ok(page(&framed_by(
+        &ancestors.await.map_err(fault)?,
+        state.api.dev,
+    )))
 }
 
 /// The page, which `ancestors` may frame.

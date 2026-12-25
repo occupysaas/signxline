@@ -130,6 +130,14 @@ pub trait Store: Send + Sync {
     ) -> Result<(), StoreError>;
 
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError>;
+
+    /// The frame ancestors of the recipient view with this token hash, whether
+    /// it can still be opened or not; none if there is no such view. Not part
+    /// of a transaction, as [`session_frame_ancestors`](Self::session_frame_ancestors):
+    /// anyone can ask, and on SQLite a transaction keeps every writer waiting.
+    async fn view_frame_ancestors(&self, token_hash: [u8; 32]) -> Result<Vec<String>, StoreError>;
+    /// Those of the view that opened the session; none for a link.
+    async fn session_frame_ancestors(&self, session: Uuid) -> Result<Vec<String>, StoreError>;
 }
 
 /// A transaction. Dropping it without `commit` rolls it back. Its Connect

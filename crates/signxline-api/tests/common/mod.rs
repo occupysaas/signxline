@@ -45,6 +45,7 @@ use signxline_oauth::{
     AccessClaims, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthState, ScopeLog,
     TokenKeys,
 };
+use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
     Account, AdoptedSignatureRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta,
@@ -104,6 +105,53 @@ pub struct Env {
     pub faults: Arc<Faults>,
 }
 
+tokio::task_local! {
+    /// The database of the environments a test makes, if it is PostgreSQL.
+    static POSTGRES: String;
+}
+
+/// Runs `test` with its environments in one schema of its own in the database of
+/// `SIGNXLINE_TEST_PG_URL`. Skipped without the variable; `make test-pg` sets it.
+pub async fn on_postgres(test: impl Future<Output = ()>) {
+    use sqlx::Connection;
+    let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
+        println!("skipped: SIGNXLINE_TEST_PG_URL unset");
+        return;
+    };
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&base).await.unwrap();
+    let create = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"));
+    sqlx::raw_sql(create).execute(&mut admin).await.unwrap();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+    POSTGRES.scope(url, test).await;
+    let drop = sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"));
+    sqlx::raw_sql(drop).execute(&mut admin).await.unwrap();
+}
+
+/// Makes a test on each database of the functions named, which take no
+/// argument. A file that uses it has [`on_postgres`] in scope.
+#[allow(unused_macros)]
+macro_rules! on_both_databases {
+    ($($name:ident,)*) => {
+        mod sqlite {
+            $(#[tokio::test]
+            async fn $name() {
+                super::$name().await;
+            })*
+        }
+
+        mod postgres {
+            $(#[tokio::test]
+            async fn $name() {
+                super::on_postgres(super::$name()).await;
+            })*
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use on_both_databases;
+
 /// The environment with the default `api` configuration.
 pub async fn env() -> Env {
     env_with(ApiConfig::default()).await
@@ -131,7 +179,10 @@ pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) ->
         "sqlite://{}?mode=rwc",
         dir.path().join("db.sqlite").display()
     );
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let store: Arc<dyn Store> = match POSTGRES.try_with(String::clone) {
+        Ok(url) => Arc::new(PgStore::open(&url).await.unwrap()),
+        Err(_) => Arc::new(SqliteStore::open(&url).await.unwrap()),
+    };
     store.migrate().await.unwrap();
     let ring = KeyRing::new(MasterKey::generate());
     let fixed = Arc::new(FixedClock::new(t0()));
@@ -915,6 +966,8 @@ fault_store! {
     complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
     fail_job(id: JobId, token: &str, error: &str, permanent: bool) -> Result<(), StoreError>;
     get_job(id: JobId) -> Result<Option<Job>, StoreError>;
+    view_frame_ancestors(token_hash: [u8; 32]) -> Result<Vec<String>, StoreError>;
+    session_frame_ancestors(session: Uuid) -> Result<Vec<String>, StoreError>;
 }
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
@@ -1101,7 +1154,6 @@ fault_signing_tx! {
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
-    session_frame_ancestors(id: Uuid) -> Result<Vec<String>, StoreError>;
     end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     begin_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<CodeAttempt, StoreError>;
     settle_code_attempt(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, number: u64, check: &CodeCheck) -> Result<Settled, StoreError>;

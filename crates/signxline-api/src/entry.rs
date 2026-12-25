@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::connect;
 use crate::envelopes::{now_millis, store_error};
-use crate::error::ApiError;
+use crate::error::{ApiError, unfinished};
 use crate::state::ApiState;
 use crate::views::return_to;
 use crate::write::{Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_session};
@@ -201,7 +201,7 @@ pub async fn enter_code(
     let entry = async move { try_code(&state, &writer, client_ip, code).await };
     tokio::spawn(entry.in_current_span())
         .await
-        .map_err(|e| ApiError::internal("access code task", &e))?
+        .map_err(unfinished("access code task"))?
 }
 
 async fn try_code(
@@ -225,7 +225,7 @@ async fn try_code(
 
     let check = tokio::task::spawn_blocking(move || check_code(&hash, &code))
         .await
-        .map_err(|e| ApiError::internal("access code check", &e))?;
+        .map_err(unfinished("access code check"))?;
 
     target.stamp();
     let mut tx = state.store.begin().await.map_err(store_error)?;

@@ -444,8 +444,6 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Checked, StoreError>;
-    /// Those of the view that opened the session; none for a link.
-    async fn session_frame_ancestors(&mut self, id: Uuid) -> Result<Vec<String>, StoreError>;
     /// Ends the session.
     async fn end_signing_session(
         &mut self,

@@ -192,6 +192,8 @@ gate! {
     complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
     fail_job(id: JobId, token: &str, error: &str, permanent: bool) -> Result<(), StoreError>;
     get_job(id: JobId) -> Result<Option<Job>, StoreError>;
+    view_frame_ancestors(token_hash: [u8; 32]) -> Result<Vec<String>, StoreError>;
+    session_frame_ancestors(session: Uuid) -> Result<Vec<String>, StoreError>;
 }
 
 /// `test` on SQLite, and on PostgreSQL if there is one.

@@ -362,6 +362,27 @@ impl Store for PgStore {
         .map(job_row)
         .transpose()
     }
+
+    async fn view_frame_ancestors(&self, token_hash: [u8; 32]) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT frame_ancestors FROM recipient_view WHERE token_hash = $1")
+                .bind(token_hash.to_vec())
+                .fetch_optional(&self.pool)
+                .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
+
+    async fn session_frame_ancestors(&self, session: Uuid) -> Result<Vec<String>, StoreError> {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT v.frame_ancestors
+             FROM signing_session s JOIN recipient_view v ON v.token_hash = s.view_hash
+             WHERE s.id = $1",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        stored.map_or(Ok(Vec::new()), |s| json(&s))
+    }
 }
 
 const JOB_COLUMNS: &str =

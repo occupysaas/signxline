@@ -11,6 +11,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use tokio::task::JoinError;
 
 /// Every code an [`ApiError`] answers with (spec §7.2): the nineteen the
 /// public pages list, then signxline's own nine (D-0006).
@@ -325,6 +326,12 @@ impl ApiError {
     }
 }
 
+/// For a task that did not finish: [`ApiError::internal`] without the text of
+/// its panic, which could quote a request value.
+pub(crate) fn unfinished(what: &'static str) -> impl FnOnce(JoinError) -> ApiError {
+    move |_| ApiError::internal(what, &"the task did not finish")
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code())
@@ -371,7 +378,19 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, ErrorDetails};
+    use super::{ApiError, ErrorDetails, unfinished};
+
+    /// The text of a panic can quote what the task worked on.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_panic_is_not_quoted() {
+        let name = "Marigold Fenwick".to_owned();
+        let task = tokio::spawn(async move { assert!(name.is_empty(), "no code for {name}") });
+        let error = task.await.map_err(unfinished("a task")).unwrap_err();
+        assert_eq!(error, ApiError::Internal);
+        assert!(logs_contain("a task"));
+        assert!(!logs_contain("Marigold"));
+    }
 
     #[test]
     fn a_server_fault_is_no_items_error() {

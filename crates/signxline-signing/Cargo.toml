@@ -30,5 +30,7 @@ base64.workspace = true
 signxline-apitool.workspace = true
 signxline-connect.workspace = true
 signxline-convert.workspace = true
+# A schema for each test that also runs on PostgreSQL.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
 tower.workspace = true
