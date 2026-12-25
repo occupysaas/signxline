@@ -18,13 +18,16 @@ test.each([
   ["locked", t("locked.title"), [t("retry")]],
   ["disclosure", t("disclosure.title"), [t("disclosure.accept"), ...leaving]],
   ["overview", t("overview.title"), [t("continue"), ...leaving]],
-  ["fields", t("problem.no_pages.title"), leaving],
-  ["read_only", t("problem.no_pages.title"), []],
+  ["fields", t("pages.title"), [t("pages.finish"), ...leaving]],
+  ["read_only", t("pages.title"), [t("close")]],
   ["done", t("done.title"), []],
   ["declined", t("declined.title"), []],
   ["voided", t("voided.title"), []],
 ] as const)("step `%s` shows its screen", async (step, title, shown) => {
   const more: Answer[] = step === "disclosure" ? [{ body: text }] : [];
+  if (step === "fields" || step === "read_only") {
+    more.push({ body: { documents: [], fields: [], values: {}, adopted: {}, revision: "r" } });
+  }
   const { place, calls } = await openApp(LINK, opened(at(step)), ...more);
   expect(place.querySelectorAll("h1")).toHaveLength(1);
   expect(heading(place)?.textContent).toBe(title);
@@ -47,7 +50,7 @@ test("focus moves to the heading at a new step, and it is announced", async () =
 
   await press(place, t("continue"));
   expect(document.activeElement).toBe(heading(place));
-  expect(said()).toBe(t("problem.no_pages.title"));
+  expect(said()).toBe(t("pages.title"));
   // Only a region that was there before is read.
   expect(place.querySelector(".only-read")).toBe(region);
 });

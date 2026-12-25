@@ -1,6 +1,6 @@
 <!-- The screen of the step, and what stays around it. -->
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, type Component } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue";
 
 import type { Step } from "./api.ts";
 import Announcer from "./parts/Announcer.vue";
@@ -10,24 +10,32 @@ import IdleWarning from "./parts/IdleWarning.vue";
 import Shell from "./parts/Shell.vue";
 import AccessCode from "./screens/AccessCode.vue";
 import Disclosure from "./screens/Disclosure.vue";
+import Documents from "./screens/Documents.vue";
 import Ended from "./screens/Ended.vue";
 import Overview from "./screens/Overview.vue";
 import Problem from "./screens/Problem.vue";
 import { useSession } from "./session.ts";
 import { problemText, t } from "./strings.ts";
 
-const { state, busy, live, start, leave } = useSession();
+const { state, busy, live, start, leave, draft } = useSession();
 
 const screens: Partial<Record<Step, Component>> = {
   access_code: AccessCode,
   locked: AccessCode,
   disclosure: Disclosure,
   overview: Overview,
-  // The pages of the documents come later.
-  fields: Problem,
-  read_only: Problem,
   problem: Problem,
 };
+
+const documents = ref<InstanceType<typeof Documents>>();
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (draft.size) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+}
+window.addEventListener("beforeunload", beforeUnload);
+onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 
 const dialog = ref<"help" | "decline">();
 /** Kept here, so that a dialog closed by mistake loses nothing. */
@@ -53,7 +61,7 @@ watch(
 
 async function finishLater() {
   error.value = "";
-  await leave().catch((e) => (error.value = problemText(e)));
+  await (documents.value ? documents.value.finishLater() : leave()).catch((e) => (error.value = problemText(e)));
 }
 
 start();
@@ -65,6 +73,7 @@ start();
       <h1 tabindex="-1">{{ t("opening.title") }}</h1>
       <p>{{ t("wait") }}</p>
     </template>
+    <Documents v-else-if="state.step === 'fields' || state.step === 'read_only'" ref="documents" :key="state.step" />
     <component :is="screens[state.step] ?? Ended" v-else :key="state.step" />
     <div v-if="canLeave" class="others" role="group" :aria-label="t('actions')">
       <button type="button" class="quiet" :aria-disabled="busy" @click="finishLater">{{ t("later") }}</button>

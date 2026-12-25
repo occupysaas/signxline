@@ -6,7 +6,7 @@ import { useSession } from "../session.ts";
 import { t } from "../strings.ts";
 
 const { state, busy, start } = useSession();
-const problem = computed(() => state.value.problem ?? "no_pages");
+const problem = computed(() => state.value.problem ?? "fault");
 // The others stay as they are, however often one tries.
 const passes = computed(() => ["offline", "too_many", "fault"].includes(problem.value));
 const still = ref(false);

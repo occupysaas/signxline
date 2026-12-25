@@ -163,3 +163,21 @@ export function fill(field: HTMLInputElement | HTMLTextAreaElement, value: strin
   field.dispatchEvent(new Event("input"));
   return settle();
 }
+
+export function field(id: string, kind = "text", x = 20): import("../api.ts").Field {
+  return {
+    id, kind, label: id, required: true, locked: false,
+    places: [{ document: 7, page: 1, x, y: 100, width: 120, height: 20 }],
+  };
+}
+
+export function pages(fields = [field("Town")], count = 1): import("../api.ts").Content {
+  return {
+    revision: "r1", fields, adopted: {},
+    documents: [{
+      id: 7, name: "lease.pdf",
+      pages: Array.from({ length: count }, () => ({ width: 780, height: 1000, hasText: true })),
+    }],
+    values: Object.fromEntries(fields.map(({ id }) => [id, { value: null, seq: 4 }])),
+  };
+}

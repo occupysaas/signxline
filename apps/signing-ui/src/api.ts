@@ -182,6 +182,7 @@ async function request(method: string, url: string, body?: unknown): Promise<any
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), PATIENCE);
   const sent = Date.now();
+  const original = session;
   let status: number;
   let text: string;
   try {
@@ -211,8 +212,11 @@ async function request(method: string, url: string, body?: unknown): Promise<any
       use(given.id);
       tell(sent);
     }
-  } else if (good || !["fault", ...NOT_RENEWED].includes(code)) {
+  } else if (original === session && (good || !["fault", ...NOT_RENEWED].includes(code))) {
     tell(sent);
+  }
+  if (method === "PUT" && good && status !== 204) {
+    throw new ApiError("fault");
   }
   if (good && (given || status === 204)) {
     return given;
@@ -265,3 +269,15 @@ export const finish = (revision: string, values: Record<string, Value>): Promise
   post("/finish", { revision, values });
 export const later = (): Promise<State> => post("/later");
 export const decline = (reason: string): Promise<State> => post("/decline", { reason });
+
+function pagePath(document: number, page: number) {
+  return `/documents/${document}/pages/${page}`;
+}
+
+export const pageText = (document: number, page: number): Promise<{ text: string }> =>
+  get(pagePath(document, page) + "/text");
+
+export const pageImage = (document: number, page: number, width: number) =>
+  session + pagePath(document, page) + `/image?width=${width}`;
+
+export const signatureImage = (id: string) => session + "/signatures/" + encodeURIComponent(id);

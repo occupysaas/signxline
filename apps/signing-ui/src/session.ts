@@ -2,7 +2,7 @@
 
 import { computed, ref } from "vue";
 
-import { ApiError, answered, getState, later, open, resume, type Problem, type State, type Step } from "./api.ts";
+import { ApiError, answered, getState, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
 
 const state = ref<State>({ step: "opening" });
 const busy = ref(false);
@@ -13,12 +13,52 @@ const live = computed(() => LIVE.includes(state.value.step));
 /** The kind of address this page was opened at, if it had a token. */
 let door: "link" | "view" | undefined;
 
+// Survives the idle screen and a new access-code challenge, only in this page.
+let link: string | undefined;
+export type Draft = Map<string, { value: Value | null; seq: number; label: string; revision: string }>;
+const draft: Draft = new Map();
+const lost = ref<string[]>([]);
+let destination: string | undefined;
+let reopening = false;
+// One replacement per batch of offline edits. A server refusing the new
+// session too must not cause a loop of opens, content reads and saves.
+let replaced = false;
+
+function savedDraft() {
+  replaced = false;
+}
+
+let generation = 0;
+
+function closeLost() {
+  lost.value = [];
+  draft.clear();
+  show({ step: "over", redirect: destination });
+}
+
 /** One session per page, so everyone gets the same. */
 export function useSession() {
-  return { state, busy, live, run, background, start, leave, expire };
+  return { state, busy, live, run, background, start, leave, expire, draft, lost, closeLost, savedDraft };
 }
 
 function show(next: State) {
+  if (next.step !== state.value.step || next.redirect) generation++;
+  if (next.step === "over" && draft.size) {
+    if (link && !replaced) {
+      replaced = reopening = true;
+      state.value = { step: "checking" };
+      // Unmount the old fields before asking for the new session's content.
+      if (!busy.value) void Promise.resolve().then(reopen);
+      return;
+    }
+    destination = next.redirect;
+    lost.value = [...draft.values()].map(change => change.label);
+    next = { step: "over" };
+  }
+  if (["done", "declined", "voided", "later", "over"].includes(next.step) || next.redirect) {
+    draft.clear();
+    link = undefined;
+  }
   if (!next.redirect) {
     state.value = next;
   } else if (/^https?:\/\//i.test(next.redirect)) {
@@ -29,6 +69,10 @@ function show(next: State) {
   } else {
     state.value = { step: "over" };
   }
+}
+
+function reopen() {
+  if (reopening && link) return enter(() => exchange("link", link!));
 }
 
 const fail = (problem: Problem) => show({ step: "problem", problem });
@@ -75,6 +119,7 @@ async function run(call: () => Promise<State | void>): Promise<void> {
     return;
   }
   busy.value = true;
+  const started = generation;
   let next: State | void;
   try {
     next = await ask(call).catch(async (error) => {
@@ -95,8 +140,9 @@ async function run(call: () => Promise<State | void>): Promise<void> {
   } finally {
     // Before the next screen is there, which may have a call of its own.
     busy.value = false;
+    if (started !== generation) void reopen();
   }
-  if (next) {
+  if (next && started === generation) {
     show(next);
   }
 }
@@ -106,12 +152,12 @@ async function run(call: () => Promise<State | void>): Promise<void> {
  * if the page has gone on to another step instead.
  */
 async function background<T>(call: () => Promise<T>): Promise<T | undefined> {
-  const { step } = state.value;
+  const started = generation;
   try {
     const answer = await call();
-    return state.value.step === step ? answer : undefined;
+    return generation === started ? answer : undefined;
   } catch (error) {
-    if (state.value.step !== step) {
+    if (generation !== started) {
       return;
     }
     const end = ending(error);
@@ -120,12 +166,22 @@ async function background<T>(call: () => Promise<T>): Promise<T | undefined> {
     }
     if (error instanceof ApiError && error.code === "wrong_step") {
       await run(getState);
-      if (state.value.step !== step) {
+      if (generation !== started) {
         return;
       }
     }
     throw error;
   }
+}
+
+async function exchange(kind: "link" | "view", token: string): Promise<State> {
+  const { id, state, redirect } = await open(kind, token);
+  if (id) {
+    reopening = false;
+    window.history.replaceState(null, "", `/signing/s/${encodeURIComponent(id)}`);
+    link = kind === "link" ? token : undefined;
+  }
+  return state ?? { step: "over", redirect };
 }
 
 /** Opens what the address names. The token leaves the address bar once it is used. */
@@ -140,13 +196,9 @@ async function start(): Promise<void> {
   }
   await enter(async () => {
     if (kind === "signing/s") {
-      return resume(name);
+      return reopening && link ? exchange("link", link) : resume(name);
     }
-    const { id, state, redirect } = await open(door!, name);
-    if (id) {
-      window.history.replaceState(null, "", `/signing/s/${encodeURIComponent(id)}`);
-    }
-    return state ?? { step: "over", redirect };
+    return exchange(door!, name);
   });
 }
 
@@ -164,7 +216,7 @@ async function enter(call: () => Promise<State>): Promise<void> {
 function leave(): Promise<void> {
   return run(async () => {
     const next = await later();
-    return next.redirect ? next : { step: "later" };
+    return next.redirect ? next : { step: state.value.step === "read_only" ? "done" : "later" };
   });
 }
 

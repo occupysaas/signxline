@@ -159,7 +159,7 @@ test("without a connection at the end, the documents are hidden until it is back
 test("the time counts from the request, and the end is asked for after the answer's", async () => {
   vi.useFakeTimers();
   const slow = held();
-  const { place, calls } = await openApp("/s/t", opened(at("overview")), slow.answer, refused(401, "session_over"));
+  const { place, calls } = await openApp("/s/t", opened(at("overview")), slow.answer, "offline", refused(401, "session_over"));
   await press(place, t("continue"));
   await pass(10 * SECOND);
   await slow.give({ body: at("fields") });
@@ -168,10 +168,12 @@ test("the time counts from the request, and the end is asked for after the answe
   await pass(1);
   expect(dialog(place)).not.toBeNull();
   await pass(2 * MINUTE);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(3);
+  expect(calls[2].path).toBe(SESSION + "/content");
   expect(dialog(place)).toBeNull();
   await pass(11 * SECOND);
-  expect(calls).toHaveLength(3);
+  expect(calls).toHaveLength(4);
+  expect(calls[3].path).toBe(SESSION);
 });
 
 test("a call that is under way at the end decides, or the end comes after it", async () => {
