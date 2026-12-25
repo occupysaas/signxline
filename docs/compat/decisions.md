@@ -1919,6 +1919,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   path covers only its session under `/signing/api/sessions/`.
 - **Rationale:** A cross-site frame needs the cookie. Partitioning keeps
   it separate for each top-level site in browsers that support it.
+- **Known limit (2026-12-25):** A browser that supports no partitioned cookies
+  and blocks those of other sites can't sign in a frame. The page then says
+  that cookies are blocked. Our tests see this in Playwright's WebKit on Linux.
+  Per [Can I use](https://caniuse.com/mdn-http_headers_set-cookie_partitioned),
+  Safari on iOS lacks them from 18.5 to 26.1; no real Safari was tested. A view
+  opened as a page of its own works.
 
 ## D-0156: Completion waits for the sealed PDF
 

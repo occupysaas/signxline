@@ -3,7 +3,7 @@ import { test, expect, button, review, sign } from "./fixtures";
 for (const mode of ["top", "frame", "reload", "sandbox", "timeout"]) {
   test.describe(mode, () => {
     test.use({ idle: mode === "timeout" ? 1 : 20 });
-    test("returns inside the original browsing context", async ({ page, server }) => {
+    test("returns inside the original browsing context", async ({ page, server, browserName }) => {
       const framed = mode !== "top";
       const envelope = await server.send({ embedded: true });
       const view = await envelope.view(framed);
@@ -18,6 +18,12 @@ for (const mode of ["top", "frame", "reload", "sandbox", "timeout"]) {
         }, { view, sandbox: mode === "sandbox" });
       } else await page.goto(view);
       const app = framed ? page.frameLocator("iframe") : page;
+      if (framed && browserName === "webkit") {
+        // This WebKit keeps no partitioned cookie in a frame of another site (D-0155).
+        // Nobody can sign there; the page has to say why.
+        await expect(app.getByRole("heading", { name: "Your browser blocks cookies" })).toBeVisible();
+        return;
+      }
       await expect(button(app, "I agree")).toBeVisible();
       if (mode !== "timeout") {
         await review(app);
