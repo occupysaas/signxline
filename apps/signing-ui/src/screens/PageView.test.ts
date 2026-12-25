@@ -180,3 +180,20 @@ test("a lower field that still fits expands down", async () => {
   await settle();
   expect(place.querySelector(".target.up")).toBeNull();
 });
+
+test("usable waits for the first page image and a paint", async () => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([field("First")], 2) });
+  const mark = vi.spyOn(performance, "mark");
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => frames.push(fn));
+  const images = place.querySelectorAll("img");
+  images[1].dispatchEvent(new Event("load"));
+  expect(frames).toHaveLength(0);
+  images[0].dispatchEvent(new Event("load"));
+  expect(mark).not.toHaveBeenCalledWith("usable");
+  expect(frames).toHaveLength(1);
+  frames.shift()!(0);
+  expect(mark).not.toHaveBeenCalledWith("usable");
+  frames.shift()!(1);
+  expect(mark).toHaveBeenCalledWith("usable");
+});

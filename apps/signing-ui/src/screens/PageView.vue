@@ -140,7 +140,14 @@ function attach(el: HTMLElement, index: number) {
     image.onerror = () => {
       if (images.get(index) === image) failed.value.add(index);
     };
-    image.onload = imageLoaded();
+    const renew = imageLoaded();
+    image.onload = () => {
+      renew();
+      // The next frame paints the image and its controls together.
+      if (index === 0) requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (image?.isConnected && images.get(index) === image) performance.mark("usable");
+      }));
+    };
     image.src = url;
   }
   el.replaceChildren(image);

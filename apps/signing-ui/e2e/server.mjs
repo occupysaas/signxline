@@ -1,0 +1,219 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:https";
+import { createServer as createSocket } from "node:net";
+import { join, resolve } from "node:path";
+import { request } from "playwright-core";
+
+// Free ports, so that several workers can run side by side.
+const sockets = Array.from({ length: 3 }, () => createSocket().listen(0, "127.0.0.1"));
+await Promise.all(sockets.map(socket => once(socket, "listening")));
+const [port, parentPort, metricsPort] = sockets.map(socket =>
+  /** @type {import("node:net").AddressInfo} */ (socket.address()).port);
+await Promise.all(sockets.map(socket => new Promise(resolve => socket.close(resolve))));
+export const origin = "https://localhost:" + port;
+const parent = `https://127.0.0.1:${parentPort}/`;
+const key = "7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05";
+const account = "/restapi/v2.1/accounts/0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01";
+
+/** @param {string} mail @param {string} address */
+export function link(mail, address) {
+  const to = mail.match(/^To: (.+)$/im)?.[1];
+  if (to !== address && !to?.includes("<" + address + ">")) return;
+  const boundary = mail.match(/boundary="([^"]+)"/i)?.[1];
+  if (!boundary) return;
+  for (const part of mail.split("--" + boundary)) {
+    const [headers, ...lines] = part.split("\r\n\r\n");
+    if (!/^Content-Type: text\/plain/im.test(headers)) continue;
+    let body = lines.join("\r\n\r\n");
+    if (/encoding: base64/i.test(headers)) body = Buffer.from(body, "base64").toString();
+    if (/encoding: quoted-printable/i.test(headers)) {
+      body = body.replace(/=\r\n/g, "").replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    }
+    return body.split(/\s+/).find(word => word.startsWith(origin + "/s/"));
+  }
+}
+
+// One US Letter page with known positions and two lines in reading order.
+function document() {
+  const stream = "BT /F1 16 Tf 72 740 Td (First clause) Tj 0 -26 Td (Second clause) Tj ET\n";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    "<< /Length " + stream.length + " >>\nstream\n" + stream + "endstream",
+  ];
+  let pdf = "%PDF-1.4\n";
+  let table = "xref\n0 6\n0000000000 65535 f \n";
+  objects.forEach((body, index) => {
+    table += String(pdf.length).padStart(10, "0") + " 00000 n \n";
+    pdf += (index + 1) + " 0 obj\n" + body + "\nendobj\n";
+  });
+  pdf += table + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n";
+  return Buffer.from(pdf).toString("base64");
+}
+
+/** @param {string} kid @param {import("node:crypto").KeyObject} privateKey */
+function assertion(kid, privateKey) {
+  /** @param {object} value */
+  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const iat = Math.floor(Date.now() / 1000);
+  const payload = encode({ alg: "RS256", typ: "JWT", kid }) + "." + encode({
+    iss: key, sub: "5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02", aud: "localhost",
+    iat, exp: iat + 3000, scope: "signature impersonation",
+  });
+  return payload + "." + createSign("RSA-SHA256").update(payload).sign(privateKey, "base64url");
+}
+
+// One worker owns both loopback sites. Each starts with an empty mail directory.
+/**
+ * @param {number} idle
+ * @param {(ready: () => boolean | Promise<boolean>) => Promise<void>} waitFor
+ */
+export async function start(idle, waitFor) {
+  const cwd = mkdtempSync(resolve(".signing-"));
+  const binary = resolve(process.env.SIGNXLINE_BIN ?? "../../target/debug/signxline");
+  // Never let a developer's database or SMTP settings override the test config.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("SIGNXLINE_")));
+  /** @param {...string} args */
+  const run = (...args) => execFileSync(binary, args, { cwd, env, encoding: "utf8" });
+  /** @param {...string} args */
+  const cli = (...args) => run("--config", "dev.yaml", ...args);
+  const api = await request.newContext({ baseURL: origin, ignoreHTTPSErrors: true, timeout: 180_000 });
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  /** @type {import("node:https").Server | undefined} */
+  let site;
+  async function close() {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const stopped = once(child, "exit");
+      child.kill();
+      await stopped;
+    }
+    site?.close();
+    site?.closeAllConnections();
+    await api.dispose();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+  try {
+    mkdirSync(join(cwd, "data/mail"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cwd, "data/master.key"), run("keys", "generate-master"), { mode: 0o600 });
+    run("dev", "certs", "--out", "certs");
+    writeFileSync(join(cwd, "dev.yaml"), `
+server:
+  listen: 127.0.0.1:${port}
+  metrics_listen: 127.0.0.1:${metricsPort}
+  mode: dev
+  tls:
+    cert_file: certs/tls.crt
+    key_file: certs/tls.key
+store:
+  url: sqlite://data/signxline.db?mode=rwc
+blobs:
+  kind: disk
+  path: ./data/blobs
+crypto:
+  master_key_file: ./data/master.key
+log:
+  format: pretty
+  level: warn
+hosts:
+  oauth: [localhost]
+  rest: [localhost]
+signing:
+  url: ${origin}
+  session_idle_minutes: ${idle}
+limits:
+  access_code_per_minute: 100
+email:
+  driver: log
+  dir: ./data/mail
+  from: Test <sign@example.test>
+`);
+    cli("migrate");
+    cli("seed", resolve("../../examples/seed-oauth.yaml"));
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    writeFileSync(join(cwd, "jwt.pub"), publicKey.export({ type: "spki", format: "pem" }));
+    const kid = cli("integration-key", "rsa", "add", "--key", key, "--pem", "jwt.pub").trim();
+    site = createServer({
+      cert: readFileSync(join(cwd, "certs/tls.crt")), key: readFileSync(join(cwd, "certs/tls.key")),
+    }, (req, res) => {
+      res.setHeader("Content-Type", "text/html");
+      res.end(req.url?.startsWith("/done?") ? "Returned" : "<!doctype html><body></body>");
+    });
+    site.listen(parentPort, "127.0.0.1");
+    await once(site, "listening");
+    child = spawn(binary, ["--config", "dev.yaml", "serve"], { cwd, env, stdio: "inherit" });
+    await waitFor(async () => {
+      if (child?.exitCode !== null) throw new Error("signxline exited during startup");
+      return api.get("/readyz").then(r => r.ok(), () => false);
+    });
+    const token = await api.post("/oauth/token", {
+      form: { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: assertion(kid, privateKey) },
+      failOnStatusCode: true,
+    });
+    const headers = { authorization: "Bearer " + (await token.json()).access_token };
+    /** @param {string} method @param {string} path @param {object} [data] */
+    async function call(method, path, data) {
+      const response = await api.fetch(account + path, { method, headers, data, failOnStatusCode: true });
+      return JSON.parse((await response.text()) || "{}");
+    }
+    await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
+
+    /** @param {{count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string}} [options] */
+    async function send({ count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined } = {}) {
+      const id = randomUUID();
+      const signers = Array.from({ length: count }, (_, index) => {
+        const number = String(index + 1);
+        const at = { documentId: "1", pageNumber: "1", xPosition: "72" };
+        return {
+          recipientId: number, routingOrder: String(firstOrder + index), name: "Test Signer", email: id + number + "@example.test",
+          accessCode, clientUserId: embedded ? "42" : undefined,
+          tabs: {
+            signHereTabs: [{ ...at, yPosition: String(210 + index * 140), tabLabel: "Mark" + number }],
+            textTabs: text ? [{ ...at, yPosition: "120", tabLabel: "Terms", width: "160", height: "24",
+              required: "true", locked: "false" }] : [],
+          },
+        };
+      });
+      const made = await call("POST", "/envelopes", {
+        status: "sent", emailSubject: "Test agreement", recipients: { signers },
+        documents: [{ documentId: "1", name: "Agreement", fileExtension: "pdf", documentBase64: document() }],
+      });
+      const path = "/envelopes/" + made.envelopeId;
+      return {
+        status: async () => (await call("GET", path)).status,
+        addFirst: () => call("POST", path + "/recipients", { signers: [{
+          recipientId: "2", routingOrder: "1", name: "Earlier Signer", email: id + "2@example.test",
+        }] }),
+        void: () => call("PUT", path, { status: "voided", voidedReason: "Replaced" }),
+        /** @param {boolean} framed */
+        async view(framed) {
+          return (await call("POST", path + "/views/recipient", {
+            authenticationMethod: "none", clientUserId: "42", userName: signers[0].name, email: signers[0].email,
+            returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
+          })).url;
+        },
+        async mail(number = 1) {
+          const directory = join(cwd, "data/mail");
+          let url = "";
+          await waitFor(() => {
+            for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
+              url = link(readFileSync(join(directory, file), "utf8"), signers[number - 1].email) ?? "";
+              if (url) return true;
+            }
+            return false;
+          });
+          return url;
+        },
+      };
+    }
+    return { send, origin, parent, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

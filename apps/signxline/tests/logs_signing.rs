@@ -193,10 +193,15 @@ async fn the_way_in_logs_no_secret() {
         json!({"enableEsign":"false"}),
     )
     .await;
-    let view = view(&e, code).await;
+    let views = [view(&e, code).await, view(&e, code).await];
     let sessions = "/signing/api/sessions";
     let mut secrets = Vec::new();
-    for (kind, token) in [("link", &tokens[0]), ("view", &view)] {
+    for (kind, token, finish) in [
+        ("link", &tokens[0], false),
+        ("view", &views[0], false),
+        ("link", &tokens[1], true),
+        ("view", &views[1], true),
+    ] {
         let path = match kind {
             "link" => format!("/s/{token}"),
             _ => format!("/signing/view/{token}"),
@@ -247,6 +252,7 @@ async fn the_way_in_logs_no_secret() {
             .write_image_data(&[99])
             .unwrap();
         secrets.push(STANDARD.encode(&bytes));
+        secrets.push(format!("{bytes:?}"));
         let req = Request::post(format!(
             "{own}/signatures/signature?method=typed&font=private-font-516"
         ))
@@ -262,6 +268,22 @@ async fn the_way_in_logs_no_secret() {
         let body: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
         secrets.push(body["id"].as_str().unwrap().to_owned());
+        secrets.push(cookie.split_once('=').unwrap().1.to_owned());
+        if finish {
+            let path = format!("{own}/finish");
+            for (revision, expected) in [
+                (json!("stale"), StatusCode::CONFLICT),
+                (content["revision"].clone(), StatusCode::OK),
+            ] {
+                let body = json!({"revision":revision,"values":{(field):"private-final-376"}});
+                let result = page(&http, Method::POST, &path, &cookie, body).await;
+                assert_eq!(result.0, expected);
+                if expected == StatusCode::OK {
+                    assert_eq!(result.2["step"], "done");
+                }
+            }
+            continue;
+        }
         let declined = page(
             &http,
             Method::POST,
@@ -271,7 +293,6 @@ async fn the_way_in_logs_no_secret() {
         )
         .await;
         assert_eq!(declined.2["step"], "declined");
-        secrets.push(cookie.split_once('=').unwrap().1.to_owned());
     }
 
     let log = captured_log();
@@ -291,10 +312,11 @@ async fn the_way_in_logs_no_secret() {
         ("the name", NAME.to_owned()),
         ("the address", ADDRESS.to_owned()),
         ("the subject", SUBJECT.to_owned()),
-        ("the view's token", view),
+        ("a final value", "private-final-376".to_owned()),
         ("the client user ID", CLIENT_USER.to_owned()),
         ("what else the view's request says", SAID.to_owned()),
     ];
+    hidden.extend(views.into_iter().map(|token| ("a view token", token)));
     hidden.extend(tokens.into_iter().map(|token| ("a link's token", token)));
     hidden.extend(
         secrets

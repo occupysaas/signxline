@@ -10,7 +10,8 @@
   "scripts": {
     "build": "vue-tsc --noEmit && vite build",
     "build:sample": "vue-tsc --noEmit && vite build --config e2e/sample/vite.config.ts",
-    "check": "vue-tsc --noEmit",
+    "check": "vue-tsc --noEmit && tsc -p tsconfig.e2e.json",
+    "e2e": "playwright test",
     "test": "vitest run && node --test \"e2e/*.test.mjs\"",
     "budget": "node e2e/budget.mjs",
     "speed": "node e2e/lighthouse.mjs"
@@ -19,6 +20,9 @@
     "vue": "3.5.47"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "axe-core": "4.14.1",
     "@vitejs/plugin-vue": "6.1.1",
     "happy-dom": "21.0.4",
     "lighthouse": "13.9.1",
