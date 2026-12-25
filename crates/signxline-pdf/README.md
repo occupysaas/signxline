@@ -81,7 +81,7 @@ applied. Page numbers start at 1.
   where it ends. These are `CannotRewrite`:
   - one that has an entry twice, or by both its short and its long name
   - one with JPEG compression, or with a colour space that is named in the resources
-  - `EI` and white space inside the data
+  - `EI` and white space inside the data, or `EI` after the last byte that the image needs
   - fax data in the content that isn't Group 4 with the mark at its end
   - one inside a layer, one drawn more than 100,000 points large or far away, and one in a
     form or a glyph that has marked content too: Ghostscript can take the data for
