@@ -30,6 +30,9 @@ repository = "https://github.com/docusign/code-examples-java"
 commit = "e9aa39ed167cc743486cf0138a1270b884a0cbc5"
 sdk = "docusign-esign-java 6.4.0"
 added = []
+# In src/test/java/tests/eSignature: EmbeddedSigningTest, SigningViaEmailTest and
+# SetTabValuesTest.
+tests = ["1 CreateEnvelope_CorrectInputValues_EnvelopeId", "1 EmbeddedSigning_CorrectInputValues_ViewUrl", "2 SigningViaEmail_CorrectInputValues_EnvelopeSummary", "10 CreateEnvelope_CorrectInputValues_EnvelopeSummary", "10 CreateRecipientView_CorrectInputValues_ViewUrl"]
 
 [csharp]
 repository = "https://github.com/docusign/code-examples-csharp"

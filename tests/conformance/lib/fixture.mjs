@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { addSettings } from "./added.mjs";
 import { readCheckout, recipeOf } from "./checkout.mjs";
@@ -45,9 +46,9 @@ export function folder(t) {
   return dir;
 }
 
-// The status and the lines on stdout of a command in the image that was prepared
-// for a language, which has no network here. `options` are more for `docker run`.
-export async function inRunner(t, language, command, options = []) {
+// The image that was prepared for a language, after the options of `docker run`
+// for a container of it, which has no network here.
+async function runnerOf(t, language) {
   const cache = process.env.CONFORMANCE_CACHE || join(harness, ".cache");
   const prepared = join(cache, "prepared.json");
   const image = existsSync(prepared) && JSON.parse(readFileSync(prepared, "utf8")).runners?.[language]?.image;
@@ -60,7 +61,8 @@ export async function inRunner(t, language, command, options = []) {
   });
   writeFileSync(join(trust, "app.key"), privateKey);
   writeFileSync(join(trust, "app.json"), JSON.stringify({ user: "user", integrationKey: "key" }));
-  writeFileSync(join(trust, "ca.crt"), "");
+  // Any will do.
+  writeFileSync(join(trust, "ca.crt"), `${rootCertificates[0]}\n`);
   const { added } = parsePins(readFileSync(join(harness, "pins.toml"), "utf8")).sources[language];
   let source = join(cache, "sources", language);
   if (added.length > 0) {
@@ -71,13 +73,36 @@ export async function inRunner(t, language, command, options = []) {
   }
   const mounts = { [source]: "/source", [join(harness, language)]: "/harness", [trust]: "/trust" };
   const args = Object.entries(mounts).flatMap(([from, to]) => ["-v", `${from}:${to}:ro`]);
-  const all = ["run", "--rm", "--pull", "never", "--network", "none", "--security-opt", "label=disable", ...options, ...args];
+  return [["--pull", "never", "--network", "none", "--security-opt", "label=disable", ...args], image];
+}
+
+// The status of a command of `docker`, and its lines on stdout.
+function linesOf(args) {
   const text = (stdout) => stdout.trim().split("\n");
   try {
-    return { status: 0, lines: text(execFileSync("docker", [...all, image, ...command], { encoding: "utf8", stdio: "pipe" })) };
+    return { status: 0, lines: text(execFileSync("docker", args, { encoding: "utf8", stdio: "pipe" })) };
   } catch (error) {
     return { status: error.status, lines: text(error.stdout) };
   }
+}
+
+// The same for one command in the image of a language. `options` are more for
+// `docker run`.
+export async function inRunner(t, language, command, options = []) {
+  const [args, image] = await runnerOf(t, language);
+  return linesOf(["run", "--rm", ...options, ...args, image, ...command]);
+}
+
+// Starts a container of a language for several commands, and compiles the
+// examples in it as a run does. Gives the function that runs a command there;
+// its `options` are more for `docker exec`.
+export async function builtRunner(t, language) {
+  const [args, image] = await runnerOf(t, language);
+  // It ends by itself if the tests are killed.
+  const id = docker("run", "-d", "--rm", "--init", "-v", "/build", ...args, "--entrypoint", "sleep", image, "1800");
+  t.after(() => docker("rm", "-f", "-v", id));
+  docker("exec", id, "bash", "/harness/build.sh");
+  return (command, options = []) => linesOf(["exec", ...options, id, ...command]);
 }
 
 // Puts a `docker` in front of the real one, and gives the PATH for it. The
