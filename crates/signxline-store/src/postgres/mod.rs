@@ -1,5 +1,6 @@
 //! The PostgreSQL driver.
 
+mod completion;
 mod connect;
 mod seal;
 mod signing;
@@ -95,6 +96,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "seal_keys",
         sql: include_str!("../../migrations/postgres/0009_seal_keys.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "completion",
+        sql: include_str!("../../migrations/postgres/0010_completion.sql"),
     },
 ];
 

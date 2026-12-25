@@ -2,6 +2,7 @@
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
 mod blobs;
+mod completion;
 mod connect;
 mod envelopes;
 mod error;
@@ -31,6 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
+pub use completion::*;
 pub use connect::{
     CONNECT_DELIVER_KIND, CONNECT_DELIVER_MAX_ATTEMPTS, ConnectConfigRow, ConnectTarget, ConnectTx,
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
@@ -62,6 +64,11 @@ pub use tabs::{
 /// A database: SQLite or PostgreSQL.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Open envelopes with all recipients done acting and no live completion job.
+    async fn completable(&self, limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError> {
+        self.begin().await?.completion_candidates(limit).await
+    }
+
     fn driver(&self) -> Driver;
 
     /// Read one authority for public certificate and list downloads.
@@ -167,7 +174,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx {
+pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 

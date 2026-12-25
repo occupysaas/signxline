@@ -1,5 +1,6 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod completion;
 mod connect;
 mod seal;
 mod signing;
@@ -96,6 +97,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "seal_keys",
         sql: include_str!("../../migrations/sqlite/0009_seal_keys.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "completion",
+        sql: include_str!("../../migrations/sqlite/0010_completion.sql"),
     },
 ];
 
