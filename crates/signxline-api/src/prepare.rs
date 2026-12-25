@@ -25,6 +25,7 @@
 //! IDs, counts and lengths, and every error names a document ID or a path
 //! of our own (spec §13).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -906,7 +907,9 @@ pub(crate) fn build_work(
     let group = TabKind::Tab(TabType::RadioGroup);
     let mut fixed = Vec::new();
     let mut labels = BTreeMap::new();
-    // The tabs of the placed sources, the first of each source and label.
+    // The tabs of the placed sources, as one for each source and label: with
+    // a value only if every one has it, and of a list the items that all
+    // those without one have.
     let mut placed: BTreeMap<(TabId, &str), (TabId, SenderTab)> = BTreeMap::new();
     let mut stored = 0;
     for t in tabs {
@@ -923,11 +926,20 @@ pub(crate) fn build_work(
             && stays
         {
             let tab = sender_tab(tab_type, &t.value, &t.props);
-            let has_value = tab.has_value;
-            let (_, first) = placed
-                .entry((source_id, &t.label))
-                .or_insert((t.tab_id, tab));
-            first.has_value &= has_value;
+            match placed.entry((source_id, &t.label)) {
+                Entry::Vacant(slot) => {
+                    slot.insert((t.tab_id, tab));
+                }
+                Entry::Occupied(mut slot) if !tab.has_value => {
+                    let (_, one) = slot.get_mut();
+                    if one.has_value {
+                        *one = tab;
+                    } else {
+                        one.list_values.retain(|v| tab.list_values.contains(v));
+                    }
+                }
+                Entry::Occupied(_) => {}
+            }
         }
         if t.origin != TabOrigin::Fixed {
             continue;
@@ -1448,10 +1460,14 @@ pub(crate) fn plan_write(
                     .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
                 out.tab_updates.push(row);
             }
+            // The source's list may have other items than the matches left,
+            // when its first match was moved away: it then stays without.
             let source = input.sources.iter().find(|s| {
                 Some(s.source_id) == of_source
                     && s.fields.label == *label
                     && !has_value(s.tab_type, &s.fields.value, &s.fields.props)
+                    && (s.tab_type != TabKind::Tab(TabType::List)
+                        || s.fields.props.list_items.iter().any(|i| i.value == *value))
             });
             if let Some(source) = source {
                 let mut source = source.clone();

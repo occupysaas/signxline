@@ -2696,3 +2696,42 @@ async fn too_many_radios_named() {
     }
     assert_eq!(tabs_of(&e, id).await, before);
 }
+
+/// The matches of an anchored list may have different items: a field gives
+/// a value only when every match without one has it, else its document
+/// fails.
+#[tokio::test]
+async fn field_value_fits_every_placed_list() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let bytes = pdf(&[Page::with_text("Sign /sn1/ here")]);
+    let items = json!([{"text": "A", "value": "Ada"}, {"text": "B", "value": "Bob"}]);
+    let list = json!({"anchorString": "/sn1/", "tabLabel": "X", "listItems": items});
+    let documents = vec![
+        inline_doc(1, &bytes),
+        inline_doc(2, &bytes),
+        form_x(3, "Ada"),
+    ];
+    let id = e
+        .create_envelope(
+            &token,
+            &definition("created", documents, json!({"listTabs": [list]})),
+        )
+        .await;
+    all_ok(&e.run_jobs().await);
+    let placed = anchored(&tabs_of(&e, id).await);
+    assert!(placed.iter().all(|t| t.value == "Ada"), "{placed:?}");
+    let second = placed.iter().find(|t| t.document_id == Some(2)).unwrap();
+    let other = json!([{"text": "B", "value": "Bob"}]);
+    let body = json!({"listTabs": [by_id(second.tab_id, json!({"listItems": other}))]});
+    let (_, got) = put_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(codes(&got, "listTabs"), vec![""]);
+    all_ok(&e.run_jobs().await);
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prep.preparation_error, Some((BAD.to_owned(), 3)));
+}
