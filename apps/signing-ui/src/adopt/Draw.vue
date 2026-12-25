@@ -4,7 +4,7 @@ import { t } from "../strings.ts";
 import { redraw, type Point } from "./strokes.ts";
 import { toPng } from "./image.ts";
 
-const emit = defineEmits<{ ready: [value: boolean] }>();
+const emit = defineEmits<{ preview: [png?: Promise<Blob>] }>();
 const pad = ref<HTMLCanvasElement>();
 const strokes: Point[][] = [];
 let pointer: number | undefined;
@@ -26,6 +26,7 @@ function point(e: PointerEvent) {
   const canvas = pad.value;
   if (!canvas) return;
   if (e.type === "pointerdown" && pointer == null) {
+    emit("preview");
     pointer = e.pointerId;
     canvas.setPointerCapture?.(pointer);
     strokes.push([]);
@@ -36,20 +37,20 @@ function point(e: PointerEvent) {
     x: (e.clientX - rect.left) / rect.width, y: (e.clientY - rect.top) / rect.width, t: e.timeStamp,
   });
   paint();
-  emit("ready", true);
 }
 
 function end(e: PointerEvent) {
-  if (pointer === e.pointerId) pointer = undefined;
+  if (pointer == null || pointer !== e.pointerId) return;
+  pointer = undefined;
+  emit("preview", toPng(pad.value!));
 }
 
 function clear() {
   strokes.length = 0;
   pointer = undefined;
   paint();
-  emit("ready", false);
+  emit("preview");
 }
-defineExpose({ png: () => toPng(pad.value!) });
 </script>
 
 <template>

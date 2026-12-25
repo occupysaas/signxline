@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, type ObjectDirective } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type ObjectDirective } from "vue";
 
 import { ApiError, finish, imageLoaded, pageImage, type Content, type Field, type Value } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
@@ -12,7 +12,7 @@ import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 import PageText from "./PageText.vue";
 
-const props = defineProps<{ content: Content }>();
+const props = defineProps<{ content: Content; changed?: boolean }>();
 const emit = defineEmits<{ reload: [] }>();
 const { state, draft, busy, run, leave } = useSession();
 const readonly = state.value.step === "read_only";
@@ -28,19 +28,38 @@ const arranged = computed(() => pages.map(page => layout(page, width.value)));
 const pixels = computed(() => imageWidth(width.value, ratio.value));
 const blocked = computed(() => busy.value || fields.waiting);
 
-const SimpleMode = defineAsyncComponent(() => import("./SimpleMode.vue"));
+const SimpleMode = shallowRef<typeof import("./SimpleMode.vue").default>();
 const card = ref<{ focus(): void }>();
 const simple = ref(false);
-try {
-  simple.value = !!fields.fields.length && sessionStorage.getItem("simpleMode") === "true";
-} catch {
-  // Storage can be unavailable in an embedded view.
+const loading = ref(false);
+const sessionId = location.pathname.match(/^\/signing\/s\/([^/]+)$/)?.[1];
+
+function remember() {
+  try {
+    if (simple.value && sessionId) sessionStorage.setItem("simpleMode", sessionId);
+    else sessionStorage.removeItem("simpleMode");
+  } catch {
+    // Storage can be unavailable in an embedded view.
+  }
 }
 const index = computed(() => Math.max(0, fields.fields.findIndex(f => f.id === current.value)));
 const selected = computed(() => fields.fields[index.value]);
 const following = computed(() => simple.value ? fields.fields[index.value + 1] : undefined);
 
 async function switchMode() {
+  if (loading.value) return;
+  if (!SimpleMode.value) {
+    loading.value = true;
+    try {
+      SimpleMode.value = (await import("./SimpleMode.vue")).default;
+    } catch {
+      fields.warning = t("error.offline");
+      return;
+    } finally {
+      loading.value = false;
+    }
+    if (!root.value) return;
+  }
   await fields.proceed(() => {
     if (!simple.value) {
       observer.disconnect();
@@ -48,11 +67,7 @@ async function switchMode() {
     }
     simple.value = !simple.value;
     current.value = selected.value.id;
-    try {
-      sessionStorage.setItem("simpleMode", String(simple.value));
-    } catch {
-      // Keep the choice in this view.
-    }
+    remember();
   });
   if (root.value && !simple.value && !fields.warning) {
     await nextTick();
@@ -93,6 +108,11 @@ onMounted(() => {
     if (visible.size) first.value = Math.min(...visible);
   });
   observePages();
+  try {
+    if (!props.changed && fields.fields.length && sessionStorage.getItem("simpleMode") === sessionId) void switchMode();
+  } catch {
+    // Start in page view when storage is unavailable.
+  }
 });
 
 function observePages() {
@@ -158,7 +178,7 @@ function onFocus(event: FocusEvent, field: Field) {
   target.scrollIntoView({ block: "center" });
 }
 
-const Adopt = defineAsyncComponent(() => import("../adopt/Adopt.vue"));
+const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
 const adopting = ref<Field>();
 const adopted = { ...props.content.adopted };
 const which = (field: Field) => field.kind === "signHere" ? "signature" : "initials";
@@ -168,20 +188,31 @@ function apply(field: Field, id: string) {
   fields.save(field.id);
 }
 
-function adopt(field: Field) {
+async function adopt(field: Field) {
+  if (loading.value) return;
   const id = adopted[which(field)];
   if (id && !fields.values[field.id]) apply(field, id);
-  else adopting.value = field;
-}
-
-function replace(id: string) {
-  const target = adopting.value!;
-  adopted[which(target)] = id;
-  for (const field of fields.fields) {
-    if (!field.locked && field.kind === target.kind && (field.id === target.id || fields.values[field.id])) {
-      apply(field, id);
+  else {
+    loading.value = true;
+    try {
+      Adopt.value ??= (await import("../adopt/Adopt.vue")).default;
+      adopting.value = field;
+      if (fields.warning === t("error.offline")) fields.warning = "";
+    } catch {
+      fields.warning = t("error.offline");
+    } finally {
+      loading.value = false;
     }
   }
+}
+
+const affected = computed(() => fields.fields.filter(field =>
+  !field.locked && field.kind === adopting.value?.kind &&
+  (field.id === adopting.value.id || fields.values[field.id])));
+
+function replace(id: string) {
+  adopted[which(adopting.value!)] = id;
+  for (const field of affected.value) apply(field, id);
   adopting.value = undefined;
 }
 
@@ -200,6 +231,8 @@ async function complete() {
       await run(() => finish(props.content.revision, values));
     } catch (e) {
       if (e instanceof ApiError && e.code === "conflict") {
+        simple.value = false;
+        remember();
         emit("reload");
         return;
       }
@@ -222,7 +255,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
 <template>
   <div ref="root" @focusin="editing = ($event.target as HTMLElement).closest<HTMLElement>('[data-field]')?.dataset.field"
     @focusout="editing = undefined">
-    <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked" @switch="switchMode" />
+    <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked || loading" @switch="switchMode" />
     <SimpleMode v-if="simple" ref="card" :field="selected" :fields="fields" :content="content" :readonly="readonly"
       :busy="blocked" @back="move(fields.fields[index - 1])" @show="switchMode" @adopt="adopt" />
     <div v-else>
@@ -247,9 +280,9 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
       </section>
     </div>
     <p v-if="readonly && fields.warning" role="alert" class="error">{{ fields.warning }}</p>
-    <Adopt v-if="adopting" :which="which(adopting)" :existing="existing(adopting)"
+    <Adopt v-if="adopting" :count="affected.length" :which="which(adopting)" :existing="existing(adopting)"
       @close="adopting = undefined" @apply="replace" />
-    <ActionBar :fields="fields" :current="current" :editing="editing" :busy="blocked" :readonly="readonly"
+    <ActionBar :card="simple ? index + 1 : undefined" :fields="fields" :current="current" :editing="editing" :busy="blocked" :readonly="readonly"
       :following="!!following" @next="move(following ?? fields.next(current)!)" @finish="complete"
       @close="leave().catch(e => fields.warning = problemText(e))" />
   </div>

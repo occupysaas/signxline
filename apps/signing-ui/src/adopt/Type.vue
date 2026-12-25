@@ -1,34 +1,50 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { t } from "../strings.ts";
-import { choices, scripts } from "./fonts.ts";
+import { choices, missingGlyph, scripts } from "./fonts.ts";
 import { toPng } from "./image.ts";
 
-const emit = defineEmits<{ ready: [value: boolean] }>();
+const emit = defineEmits<{ preview: [png?: Promise<Blob>, font?: string] }>();
 const text = ref("");
 const loaded = ref<string[]>([]);
 scripts().then(names => loaded.value = names);
 const options = computed(() => choices(text.value, loaded.value));
 const font = ref("sans-serif");
-watch(text, value => {
-  if (!options.value.includes(font.value)) font.value = "sans-serif";
-  emit("ready", !!value.trim());
-});
-
-function png() {
+const error = ref("");
+watch([text, font], ([value, face]) => {
+  emit("preview");
+  error.value = "";
+  if (!options.value.includes(face)) {
+    font.value = "sans-serif";
+    return;
+  }
+  if (!value) return;
+  if (!/[^\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value)) {
+    error.value = t("ink.visible");
+    return;
+  }
+  if (missingGlyph(value, face)) {
+    error.value = t("ink.missing");
+    return;
+  }
   const canvas = document.createElement("canvas");
   canvas.width = 1600;
   canvas.height = 600;
   const ctx = canvas.getContext("2d")!;
   ctx.font = "240px " + font.value;
   const width = ctx.measureText(text.value).width;
-  ctx.font = Math.min(240, 1400 * 240 / width) + "px " + font.value;
+  const size = Math.min(240, 1400 * 240 / width);
+  // Leave at least a 12px em when a full line is shown at 240px wide.
+  if (size < 70) {
+    error.value = t("ink.shorter");
+    return;
+  }
+  ctx.font = size + "px " + face;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(text.value, 800, 300);
-  return toPng(canvas);
-}
-defineExpose({ png, font });
+  emit("preview", toPng(canvas), face);
+}, { flush: "sync" });
 </script>
 
 <template>
@@ -40,10 +56,9 @@ defineExpose({ png, font });
       <option v-for="name in options" :key="name">{{ name }}</option>
     </select>
   </label>
-  <p dir="auto" :style="{ fontFamily: font }">{{ text }}</p>
+  <p v-if="error" role="alert">{{ error }}</p>
 </template>
 
 <style scoped>
-p { font-size: 2rem; overflow-wrap: anywhere; }
 select { font: inherit; max-width: 100%; min-height: 44px; }
 </style>

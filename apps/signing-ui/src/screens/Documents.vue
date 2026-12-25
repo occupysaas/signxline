@@ -49,7 +49,7 @@ load();
   <h1 ref="heading" tabindex="-1">{{ t("pages.title") }}</h1>
   <p v-if="changed" class="error" role="alert">{{ t("pages.changed") }}</p>
   <p v-if="lost.length" class="error">{{ t("pages.unsaved", { fields: lost.join(", ") }) }}</p>
-  <PageView v-if="shown" ref="view" :content="shown" @reload="load(true)" />
+  <PageView v-if="shown" :changed="changed" ref="view" :content="shown" @reload="load(true)" />
   <template v-else>
     <template v-if="error">
       <p class="error" role="alert">{{ error }}</p>

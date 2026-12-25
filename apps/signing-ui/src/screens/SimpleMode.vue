@@ -10,7 +10,8 @@ const props = defineProps<{ field: Field; fields: Fields; content: Content; read
 const emit = defineEmits<{ show: []; adopt: [field: Field]; back: [] }>();
 const card = ref<HTMLElement>();
 const place = computed(() => props.field.places[0]);
-const name = computed(() => props.content.documents.find(d => d.id === place.value.document)?.name);
+const documentName = (id: number) => props.content.documents.find(d => d.id === id)?.name;
+const name = computed(() => documentName(place.value.document));
 
 function focus() {
   const control = card.value?.querySelector<HTMLElement>("input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), output");
@@ -25,7 +26,7 @@ watch(() => props.field, focus, { flush: "post" });
   <section ref="card" class="card" :data-field="field.id" tabindex="-1">
     <h2>{{ label(field) }}</h2>
     <p>{{ pageName(place, name) }}</p>
-    <FieldControl :key="field.id" placement="card" :field="field" :document-name="name"
+    <FieldControl :key="field.id" placement="card" :option-document="documentName" :field="field" :document-name="name"
       :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
       :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
       @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="emit('adopt', $event)" />

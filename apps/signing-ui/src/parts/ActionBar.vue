@@ -4,9 +4,10 @@ import { label } from "../fields/order.ts";
 import type { Fields } from "../fields/store.ts";
 import { t } from "../strings.ts";
 
-const props = defineProps<{ fields: Fields; busy: boolean; editing?: string; current?: string; following?: boolean; readonly: boolean }>();
+const props = defineProps<{ fields: Fields; card?: number; busy: boolean; editing?: string; current?: string; following?: boolean; readonly: boolean }>();
 const emit = defineEmits<{ next: []; finish: []; close: [] }>();
 const progress = computed(() => {
+  if (props.card) return t("pages.progress", { current: String(props.card), total: String(props.fields.fields.length) });
   const { done, total } = props.fields;
   return t("pages.progress", { current: String(Math.min(total, done + 1)), total: String(total) });
 });
@@ -30,7 +31,7 @@ const message = computed(() => {
   <div class="bar">
     <template v-if="!readonly">
       <div>
-        <span v-if="fields.total">{{ progress }}</span>
+        <span v-if="card || fields.total">{{ progress }}</span>
         <div class="hint" :class="{ error: Object.values(fields.status).includes('invalid') }" role="status">{{ message }}</div>
         <div v-if="fields.warning" class="error" role="alert">{{ fields.warning }}</div>
       </div>

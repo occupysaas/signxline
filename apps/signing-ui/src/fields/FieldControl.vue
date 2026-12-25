@@ -10,6 +10,7 @@ const props = defineProps<{
   placement: "page" | "card";
   place?: Place;
   documentName?: string;
+  optionDocument?: (id: number) => string | undefined;
   readonly?: boolean;
   invalid?: boolean;
 }>();
@@ -22,10 +23,11 @@ const emit = defineEmits<{
 
 const kind = computed(() => props.field.kind);
 const locked = computed(() => props.readonly || fixed(props.field));
-const name = computed(() => t("pages.name", {
+const fieldName = (place: Place) => t("pages.name", {
   label: label(props.field),
-  page: pageName(props.place ?? props.field.places[0], props.documentName),
-}));
+  page: pageName(place, props.optionDocument?.(place.document) ?? props.documentName),
+});
+const name = computed(() => fieldName(props.place ?? props.field.places[0]));
 const multiline = typeof props.modelValue === "string" && /[\r\n]/.test(props.modelValue);
 const options = computed(() => choices(props.field));
 const selection = computed(() => options.value.findIndex(option => option.value === props.modelValue));
@@ -67,7 +69,7 @@ function input(event: Event) {
     modelValue || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
-    :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name" :disabled="locked" @click="emit('adopt', field)">
+    :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name + t(modelValue ? 'ink.signed' : 'ink.empty')" :disabled="locked" @click="emit('adopt', field)">
     <img v-if="modelValue && typeof modelValue === 'object'" :src="signatureImage(modelValue.adopted)" :alt="name" />
     <template v-else>{{ t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') }}</template>
   </button>
@@ -76,7 +78,7 @@ function input(event: Event) {
   <template v-else-if="kind === 'radioGroup'">
     <component :is="placement === 'card' ? 'label' : 'span'" v-for="(radio, index) in place ? [place] : field.places" :key="index">
       <input v-bind="attributes" type="radio" :name="field.id" :disabled="locked"
-        :aria-label="t('pages.option', { name, option: radio.option ?? '' })"
+        :aria-label="t('pages.option', { name: fieldName(radio), option: radio.option ?? '' })"
         :value="radio.option" :checked="modelValue === radio.option"
         @change="choose(radio.option ?? null)" @blur="emit('save')" />
       <template v-if="placement === 'card'">{{ radio.option }}</template>

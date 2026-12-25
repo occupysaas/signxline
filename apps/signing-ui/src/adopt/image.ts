@@ -1,26 +1,39 @@
+// Estimate the darker end of the paper, including shadow. Ignore dark and
+// saturated ink when sampling. Feather the edge below the paper threshold.
 export function clearBackground(image: ImageData): ImageData {
   const { data } = image;
+  const histogram = new Uint32Array(256);
+  let samples = 0;
   for (let i = 0; i < data.length; i += 4) {
     const light = Math.min(data[i], data[i + 1], data[i + 2]);
-    if (light > 200) data[i + 3] *= Math.max(0, (245 - light) / 45);
+    if (data[i + 3] && light >= 150) {
+      histogram[light]++;
+      samples++;
+    }
+  }
+  let paper = 150;
+  let remaining = samples * 0.02;
+  while (paper < 255 && remaining > histogram[paper]) remaining -= histogram[paper++];
+  for (let i = 0; i < data.length; i += 4) {
+    const light = Math.min(data[i], data[i + 1], data[i + 2]);
+    data[i + 3] *= Math.min(1, Math.max(0, (paper - 18 - light) / 45));
   }
   return image;
 }
 
-function fit(width: number, height: number, scale = Math.min(1, 1600 / width, 600 / height)) {
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.floor(width * scale));
-  canvas.height = Math.max(1, Math.floor(height * scale));
-  return canvas;
+export function scale(width: number, height: number, ratio = Math.min(1, 1600 / width, 600 / height)) {
+  return [Math.max(1, Math.floor(width * ratio)), Math.max(1, Math.floor(height * ratio))];
 }
 
-export async function toPng(source: HTMLCanvasElement | ImageBitmap, background = false): Promise<Blob> {
-  const canvas = fit(source.width, source.height);
-  const { width, height } = canvas;
-  const ctx = canvas.getContext("2d")!;
-  ctx.drawImage(source, 0, 0, width, height);
-  const image = ctx.getImageData(0, 0, width, height);
-  if (background) clearBackground(image);
+function canvas(width: number, height: number) {
+  const element = document.createElement("canvas");
+  element.width = width;
+  element.height = height;
+  return element;
+}
+
+export function crop(image: ImageData) {
+  const { width, height } = image;
   let left = width, right = -1, top = height, bottom = -1;
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -32,14 +45,28 @@ export async function toPng(source: HTMLCanvasElement | ImageBitmap, background 
     }
   }
   if (right < 0) throw new Error("empty");
-  let out = fit(right - left + 1, bottom - top + 1);
-  out.getContext("2d")!.putImageData(image, -left, -top);
+  return { left, top, width: right - left + 1, height: bottom - top + 1 };
+}
+
+export async function toPng(source: HTMLCanvasElement | ImageBitmap, background = false): Promise<Blob> {
+  const original = canvas(source.width, source.height);
+  const ctx = original.getContext("2d")!;
+  ctx.drawImage(source, 0, 0);
+  const image = ctx.getImageData(0, 0, original.width, original.height);
+  if (background) clearBackground(image);
+  const { left, top, width, height } = crop(image);
+  if (background) ctx.putImageData(image, 0, 0, left, top, width, height);
+  const [w, h] = scale(width, height);
+  let out = canvas(w, h);
+  out.getContext("2d")!.drawImage(original, left, top, width, height, 0, 0, w, h);
+  original.width = 0;
   for (;;) {
     const png = await new Promise<Blob | null>(resolve => out.toBlob(resolve, "image/png"));
     if (!png) throw new Error("encode");
     if (png.size <= 1048576) return png;
     if (out.width === 1 && out.height === 1) throw new Error("size");
-    const smaller = fit(out.width, out.height, 0.75);
+    const [nextWidth, nextHeight] = scale(out.width, out.height, 0.75);
+    const smaller = canvas(nextWidth, nextHeight);
     smaller.getContext("2d")!.drawImage(out, 0, 0, smaller.width, smaller.height);
     out = smaller;
   }

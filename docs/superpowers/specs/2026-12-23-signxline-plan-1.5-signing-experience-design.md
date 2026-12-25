@@ -338,6 +338,10 @@ signing when the envelope was voided doesn't have it, and ends with
 A switch on every screen after the overview. One field per card, with its
 label, the document and page, a native input and "Show in document". The
 documents can still be read from here. Both modes edit the same values.
+The counter follows the current card, including optional fields. Each radio
+option names its own document and page. The tab remembers simple mode for
+the signing session. After a revision conflict the new documents open in
+page view.
 
 ### 6.4 Fields (1.4b)
 
@@ -364,7 +368,12 @@ help while typing.
   most 1 MiB and 1600×600 pixels, and decodes and rewrites it in the render
   worker's child process **(1.4b)**, never in the server process. The method
   and font are stored too.
-- Typing needs no pointer, so drawing is never the only way.
+- Each editor previews the PNG it will send. For uploads the app clears the
+  paper relative to its brightness and crops to the ink before shrinking.
+  Typing needs no pointer. If a name is invisible, lacks a glyph or would
+  be too small to read, the app explains why and offers Draw and Upload.
+- Signature and initials buttons announce whether the field is signed.
+  Change says how many fields it affects and moves focus to the editor.
 - The first adoption is reused in this envelope and can be changed until the
   finish. **Each adoption has its own ID and never changes**; a field holds the
   ID. So what one device shows can't be replaced from another.
