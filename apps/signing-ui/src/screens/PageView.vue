@@ -1,0 +1,438 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type ObjectDirective } from "vue";
+
+import { ApiError, finish, imageLoaded, pageImage, type Content, type Field } from "../api.ts";
+import FieldControl from "../fields/FieldControl.vue";
+import { imageWidth, layout, sheets } from "../fields/layout.ts";
+import { label, pageName } from "../fields/order.ts";
+import { useFields } from "../fields/store.ts";
+import ModeSwitch from "../parts/ModeSwitch.vue";
+import ActionBar from "../parts/ActionBar.vue";
+import { useSession } from "../session.ts";
+import { problemText, t } from "../strings.ts";
+import PageText from "./PageText.vue";
+
+const props = defineProps<{ content: Content; changed?: boolean }>();
+const emit = defineEmits<{ reload: [] }>();
+const { state, draft, busy, run, leave } = useSession();
+const readonly = state.value.step === "read_only";
+const fields = useFields(props.content, readonly ? new Map() : draft);
+const editing = ref<string>();
+const current = ref<string>();
+const root = ref<HTMLElement>();
+const width = ref(0);
+const ratio = ref(window.devicePixelRatio || 1);
+const first = ref(0);
+const pages = sheets(props.content);
+const arranged = computed(() => pages.map(page => layout(page, width.value)));
+const pixels = computed(() => imageWidth(width.value, ratio.value));
+const blocked = computed(() => busy.value || fields.waiting);
+
+const SimpleMode = shallowRef<typeof import("./SimpleMode.vue").default>();
+const card = ref<{ focus(): void }>();
+const simple = ref(false);
+const loading = ref(false);
+const sessionId = location.pathname.match(/^\/signing\/s\/([^/]+)$/)?.[1];
+
+function remember() {
+  try {
+    if (simple.value && sessionId) sessionStorage.setItem("simpleMode", sessionId);
+    else sessionStorage.removeItem("simpleMode");
+  } catch {
+    // Storage can be unavailable in an embedded view.
+  }
+}
+const index = computed(() => Math.max(0, fields.fields.findIndex(f => f.id === current.value)));
+const selected = computed(() => fields.fields[index.value]);
+const following = computed(() => simple.value ? fields.fields[index.value + 1] : undefined);
+
+async function switchMode() {
+  if (loading.value) return;
+  if (!SimpleMode.value) {
+    loading.value = true;
+    try {
+      SimpleMode.value = (await import("./SimpleMode.vue")).default;
+    } catch {
+      fields.warning = t("error.offline");
+      return;
+    } finally {
+      loading.value = false;
+    }
+    if (!root.value) return;
+  }
+  await fields.proceed(() => {
+    if (!simple.value) {
+      observer.disconnect();
+      visible.clear();
+    }
+    simple.value = !simple.value;
+    current.value = selected.value.id;
+    remember();
+  });
+  if (root.value && !simple.value && !fields.warning) {
+    await nextTick();
+    measure();
+    observePages();
+    await focus(selected.value);
+  }
+}
+
+function move(field: Field) {
+  if (simple.value) {
+    fields.save(selected.value.id);
+    if (selected.value.id === field.id) card.value?.focus();
+    current.value = field.id;
+  } else focus(field);
+}
+
+function measure() {
+  width.value = root.value?.clientWidth || window.innerWidth;
+  ratio.value = window.devicePixelRatio || 1;
+}
+
+const visible = new Set<number>();
+let observer: IntersectionObserver;
+let size: ResizeObserver;
+onMounted(() => {
+  measure();
+  size = new ResizeObserver(measure);
+  size.observe(root.value!);
+  window.addEventListener("resize", measure);
+
+  observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const index = Number((entry.target as HTMLElement).dataset.page);
+      if (entry.isIntersecting) visible.add(index);
+      else visible.delete(index);
+    }
+    if (visible.size) first.value = Math.min(...visible);
+  });
+  observePages();
+  try {
+    if (!props.changed && fields.fields.length && sessionStorage.getItem("simpleMode") === sessionId) void switchMode();
+  } catch {
+    // Start in page view when storage is unavailable.
+  }
+});
+
+function observePages() {
+  root.value!.querySelectorAll("[data-page]").forEach(el => observer.observe(el));
+}
+onBeforeUnmount(() => {
+  size.disconnect();
+  images.clear();
+  observer.disconnect();
+  window.removeEventListener("resize", measure);
+});
+
+// Reattach the same image on the way back. The response is no-store.
+const images = new Map<number, HTMLImageElement>();
+const failed = ref(new Set<number>());
+function attach(el: HTMLElement, index: number) {
+  const page = pages[index];
+  const url = pageImage(page.document, page.page, pixels.value);
+  let image = images.get(index);
+  if (image?.getAttribute("src") !== url) {
+    image = new Image();
+    images.set(index, image);
+    image.alt = "";
+    image.fetchPriority = index === first.value ? "high" : "low";
+    image.onerror = () => {
+      if (images.get(index) === image) failed.value.add(index);
+    };
+    image.onload = imageLoaded();
+    image.src = url;
+  }
+  el.replaceChildren(image);
+}
+const vImage: ObjectDirective<HTMLElement, number> = {
+  mounted: (el, binding) => attach(el, binding.value),
+};
+
+function retry(index: number) {
+  images.delete(index);
+  failed.value.delete(index);
+}
+
+async function focus(field: Field) {
+  current.value = field.id;
+  if (simple.value) {
+    await nextTick();
+    card.value?.focus();
+    return;
+  }
+  const { document, page } = field.places[0];
+  first.value = pages.findIndex(p => p.document === document && p.page === page);
+  await nextTick();
+  if (!root.value) return;
+  const target = [...root.value.querySelectorAll<HTMLElement>("[data-field]")]
+    .find(el => el.dataset.field === field.id);
+  target?.querySelector<HTMLElement>("input, textarea, select, button, output")?.focus({ preventScroll: true });
+}
+
+function onFocus(event: FocusEvent, field: Field) {
+  current.value = field.id;
+  const target = event.currentTarget as HTMLElement;
+  // Measure after the full text has appeared, while it still opens down.
+  nextTick(() => {
+    if (event.target !== document.activeElement || event.target instanceof HTMLButtonElement) return;
+    const sheet = target.parentElement!;
+    const top = parseFloat(target.style.top);
+    const below = parseFloat(sheet.style.height) - top;
+    if (top > below && target.scrollHeight > below) {
+      target.classList.add("up");
+      target.addEventListener("focusout", () => target.classList.remove("up"), { once: true });
+    }
+  });
+  // Moving a button between pointer down and up can cancel its click.
+  const center = () => target.scrollIntoView({ block: "center" });
+  if (target.matches(":active")) target.addEventListener("pointerup", center, { once: true });
+  else center();
+}
+
+const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
+const adopting = ref<Field>();
+const adopted = { ...props.content.adopted };
+const which = (field: Field) => field.kind === "signHere" ? "signature" : "initials";
+
+function apply(field: Field, id: string) {
+  fields.set(field.id, { adopted: id });
+  fields.save(field.id);
+}
+
+async function adopt(field: Field) {
+  if (loading.value) return;
+  const id = adopted[which(field)];
+  if (id && !fields.values[field.id]) apply(field, id);
+  else {
+    loading.value = true;
+    try {
+      Adopt.value ??= (await import("../adopt/Adopt.vue")).default;
+      adopting.value = field;
+      if (fields.warning === t("error.offline")) fields.warning = "";
+    } catch {
+      fields.warning = t("error.offline");
+    } finally {
+      loading.value = false;
+    }
+  }
+}
+
+const affected = computed(() => fields.fields.filter(field =>
+  !field.locked && field.kind === adopting.value?.kind &&
+  (field.id === adopting.value.id || fields.values[field.id])));
+
+function replace(id: string) {
+  adopted[which(adopting.value!)] = id;
+  for (const field of affected.value) apply(field, id);
+  adopting.value = undefined;
+}
+
+function existing(field: Field) {
+  const value = fields.values[field.id];
+  return value && typeof value === "object" ? value.adopted : undefined;
+}
+
+async function complete() {
+  await fields.proceed(async () => {
+    try {
+      await run(() => finish(props.content.revision, fields.values));
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "conflict") {
+        simple.value = false;
+        remember();
+        emit("reload");
+        return;
+      }
+      if (e instanceof ApiError && e.fields?.length) {
+        const missing = fields.fields.filter(f => e.fields!.includes(f.id));
+        if (missing.length) {
+          fields.warning = t("pages.invalid", { fields: missing.map(label).join(", ") });
+          await focus(missing[0]);
+          return;
+        }
+      }
+      fields.warning = problemText(e);
+    }
+  });
+}
+
+defineExpose({ proceed: fields.proceed, fields, current, focus });
+</script>
+
+<template>
+  <div ref="root" @focusin.capture="editing = ($event.target as HTMLElement).closest<HTMLElement>('[data-field]')?.dataset.field"
+    @focusout="editing = undefined">
+    <ModeSwitch v-if="fields.fields.length" :simple="simple" :busy="blocked || loading" @switch="switchMode" />
+    <SimpleMode v-if="simple" ref="card" :field="selected" :fields="fields" :content="content" :readonly="readonly"
+      :busy="blocked" @back="move(fields.fields[index - 1])" @show="switchMode" @adopt="adopt" />
+    <div v-else>
+      <section v-for="(page, i) in arranged" :key="i" :data-page="i">
+        <h2>{{ pageName(page, page.name) }}</h2>
+        <PageText :document="page.document" :page="page.page" :has-text="page.hasText" />
+        <div v-if="failed.has(i)">
+          <p class="error">{{ t("pages.image") }}</p>
+          <button type="button" @click="retry(i)">{{ t("retry") }}</button>
+        </div>
+        <div class="sheet" :style="{ height: page.height + 'px' }">
+          <div v-if="!failed.has(i) && width && Math.abs(i - first) <= 3" :key="pixels" v-image="i"
+            class="picture" :style="{ height: page.height + 'px' }"></div>
+          <label v-for="({ field, place, style }, index) in page.targets" :key="index"
+            class="target" :style="style" :data-field="field.id" @focusin="onFocus($event, field)">
+            <FieldControl placement="page" :focused="editing === field.id"
+              :field="field" :place="place" :document-name="page.name"
+              :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
+              :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
+              @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="adopt" />
+          </label>
+        </div>
+      </section>
+    </div>
+    <p v-if="readonly && fields.warning" role="alert" class="error">{{ fields.warning }}</p>
+    <Adopt v-if="adopting" :count="affected.length" :which="which(adopting)" :existing="existing(adopting)"
+      @close="adopting = undefined" @apply="replace" />
+    <ActionBar :card="simple ? index + 1 : undefined" :fields="fields" :current="current" :editing="editing" :busy="blocked" :readonly="readonly"
+      :following="!!following" @next="move(following ?? fields.next(current)!)" @finish="complete"
+      @close="leave().catch(e => fields.warning = problemText(e))" />
+  </div>
+</template>
+
+<style scoped>
+.sheet {
+  position: relative;
+  outline: 1px solid var(--border);
+}
+.picture :deep(img) {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.target {
+  position: absolute;
+  isolation: isolate;
+  --expanded: min(var(--column), max(100%, 15rem));
+  margin: 0;
+  font-weight: inherit;
+}
+.target :deep(span) { display: block; height: 100%; }
+.target::before {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--above)) calc(-1 * var(--after)) calc(-1 * var(--below)) calc(-1 * var(--before));
+  z-index: -1;
+}
+.target :deep(:is(input, textarea, button, output, select)) {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: block;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  overflow: auto;
+  font-size: min(1rem, calc(0.7 * var(--mark)));
+  line-height: 1;
+  border: none;
+  outline: 1px solid var(--border);
+}
+.target :deep([aria-invalid=true]:not([type=radio])) {
+  outline: 2px solid var(--danger);
+}
+.target :deep(input[type=radio][aria-invalid=true]::before) {
+  border-color: var(--danger);
+}
+.target :deep(input:is([type=checkbox], [type=radio])) {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  appearance: none;
+  position: relative;
+  border: none;
+  outline: revert;
+  background: transparent;
+  cursor: pointer;
+}
+.target :deep(input:is([type=checkbox], [type=radio])::before) {
+  content: "";
+  display: block;
+  position: absolute;
+  left: clamp(0px, var(--cx) - var(--mark) / 2, 100% - var(--mark));
+  top: clamp(0px, var(--cy) - var(--mark) / 2, 100% - var(--mark));
+  width: var(--mark);
+  height: var(--mark);
+  border: 1px solid var(--accent);
+  background: var(--background);
+}
+.target :deep(input[type=radio]::before) {
+  border-radius: 50%;
+}
+.target :deep(input:checked::before) {
+  background: var(--accent);
+  forced-color-adjust: none;
+}
+/* 0.7 of the mark by 1.4 is one line that fits, whole letters and all. */
+.target :deep(output) {
+  line-height: 1.4;
+}
+/* The tick, and the dot of a radio button. */
+.target :deep(input:checked::after) {
+  content: "";
+  position: absolute;
+  left: clamp(0px, var(--cx) - var(--mark) / 2, 100% - var(--mark));
+  top: clamp(0px, var(--cy) - var(--mark) / 2, 100% - var(--mark));
+  width: var(--mark);
+  height: var(--mark);
+  background: var(--background);
+  clip-path: polygon(17% 53%, 28% 42%, 43% 57%, 73% 24%, 84% 35%, 43% 79%);
+  forced-color-adjust: none;
+}
+.target :deep(input[type=radio]:checked::after) {
+  clip-path: circle(22%);
+}
+.target :deep(.more) {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  background: var(--accent);
+  color: var(--background);
+  font-size: min(1rem, var(--mark));
+  line-height: 1;
+  pointer-events: none;
+}
+.target:focus-within :deep(.more) {
+  display: none;
+}
+.target :deep(.full) {
+  pointer-events: none;
+  position: relative;
+  width: var(--expanded);
+  left: min(0px, var(--room) - var(--expanded));
+  padding: 0.5rem;
+  outline: 1px solid var(--accent);
+}
+.target:focus-within {
+  z-index: 2;
+}
+.target :deep(:is(input:not([type=checkbox], [type=radio]), textarea, select, output, button):focus) {
+  position: relative;
+  width: var(--expanded);
+  left: min(0px, var(--room) - var(--expanded));
+  max-width: none;
+  min-height: max(100%, 3rem);
+  font-size: 1.125rem;
+  outline: 3px solid var(--accent);
+}
+.target.up:focus-within {
+  display: flex;
+  flex-direction: column-reverse;
+}
+.target.up:focus-within :deep(*) {
+  flex-shrink: 0;
+}
+.target :deep(output:focus) {
+  height: auto;
+}
+section :deep(button) {
+  scroll-margin-bottom: 30vh;
+}
+</style>

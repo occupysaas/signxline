@@ -317,6 +317,9 @@ signing when the envelope was voided doesn't have it, and ends with
   jumps.
 - Each field is a real HTML control over the page, at the tab's position. The
   page never scrolls sideways at the default zoom; pinch zoom works.
+- A clipped value or date hint shows an ellipsis. Focus expands the field,
+  upwards if it would run off the bottom of the sheet. A tap outside the
+  control reaches the field underneath the extra text.
 - A bar at the bottom shows "Field 3 of 12" and one main button. It goes to
   the next required field that is empty, zooms to it and focuses it. It
   becomes **Finish** when none is left.
@@ -339,6 +342,10 @@ signing when the envelope was voided doesn't have it, and ends with
 A switch on every screen after the overview. One field per card, with its
 label, the document and page, a native input and "Show in document". The
 documents can still be read from here. Both modes edit the same values.
+The counter follows the current card, including optional fields. Each radio
+option names its own document and page. The tab remembers simple mode for
+the signing session. After a revision conflict the new documents open in
+page view.
 
 ### 6.4 Fields (1.4b)
 
@@ -354,7 +361,8 @@ documents can still be read from here. Both modes edit the same values.
 Locked fields are read-only. A label comes from the tab's label, else from its
 type, with the document and page. The rules for a value live in
 `signxline-core`, are run by the server, and are repeated in the app only to
-help while typing.
+help while typing. For numerical fields the app checks the supplied bounds
+and shows them in the supplied locale with the currency and input format.
 
 ### 6.5 Adopting a signature
 
@@ -366,7 +374,15 @@ help while typing.
   most 1 MiB and 1600×600 pixels, and decodes and rewrites it in the render
   worker's child process **(1.4b)**, never in the server process. The method
   and font are stored too.
-- Typing needs no pointer, so drawing is never the only way.
+- Each editor previews the PNG it will send. For uploads the app clears the
+  paper relative to its brightness unless the image is mostly transparent
+  or no paper was sampled. It rejects faint marks, crops before shrinking
+  and asks the signer to check that the whole signature is visible.
+  Typing needs no pointer. Long names can use two lines. If a name is
+  invisible, lacks a glyph or would be too small to read, the app explains
+  why and offers Draw and Upload.
+- Signature and initials buttons announce whether the field is signed.
+  Change says how many fields it affects and moves focus to the editor.
 - The first adoption is reused in this envelope and can be changed until the
   finish. **Each adoption has its own ID and never changes**; a field holds the
   ID. So what one device shows can't be replaced from another.
@@ -386,7 +402,8 @@ help while typing.
   Without a connection the app says what isn't saved and keeps it while the
   page is open. If the session ends meanwhile, a page opened by email link opens
   a new one and saves then. An embedded view can't, and says so.
-- **Finish** sends all values and the **content revision** the app was given: a
+- **Finish** sends all values, including `null` for cleared fields, and the
+  **content revision** the app was given: a
   SHA-256 over the documents' hashes and this recipient's fields. If it no
   longer matches, nothing is signed and the app shows the new content. §4.3
   already forbids such a change; this makes sure of it.
@@ -489,8 +506,9 @@ own:
   Continue, names the pages, and points to the sender (Help) and to Decline.
 - The whole path works by keyboard, also adoption, with visible focus that the
   bar never covers.
-- Every target is at least 24×24 CSS pixels, though a checkbox on a phone-sized
-  page is drawn smaller.
+- On the page each control stays at its mark and size. Its invisible hit area
+  grows towards 24×24 CSS pixels, at most halfway across each gap. Where
+  space is tight, Next and simple mode give access to the full-size field.
 - A step change moves the focus and is announced. Errors name the field.
 - A warning comes 2 minutes before the timeout, with a way to stay.
 - Usable at 400 % zoom and 320 CSS pixels wide; simple mode is the way there.

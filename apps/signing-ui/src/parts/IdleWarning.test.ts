@@ -1,9 +1,10 @@
 import { expect, test, vi } from "vitest";
 
 import { t } from "../strings.ts";
-import { SESSION, at, fill, openApp, opened, press, refused, settle, type Answer } from "../test/server.ts";
+import { ID, SESSION, at, fill, held, openApp, opened, press, refused, settle, type Answer } from "../test/server.ts";
 
 const MINUTE = 60_000;
+const SECOND = 1000;
 const BACK = "https://app.example/back?event=session_timeout";
 const dialog = (place: HTMLElement) => place.querySelector("dialog");
 const title = (place: HTMLElement) => place.querySelector("h1")?.textContent;
@@ -42,19 +43,21 @@ test("a warning comes two minutes before the end, and Stay asks for the state", 
 });
 
 test("at the end a view goes back", async () => {
-  const { replace } = await open(refused(401, "session_over", { redirect: BACK }));
+  const { place, replace } = await open(refused(401, "session_over", { redirect: BACK }));
   await pass(20 * MINUTE - 1);
   expect(replace).not.toHaveBeenCalled();
   await pass(1);
+  // Nothing of the envelope is left. The server is asked when its time is surely over too:
+  // earlier, asking would start it anew.
+  expect(place.textContent).not.toContain("The lease");
+  expect(replace).not.toHaveBeenCalled();
+  await pass(SECOND);
   expect(replace.mock.calls).toEqual([[BACK]]);
 });
 
-test.each([
-  ["the server says so", refused(401, "session_over")],
-  ["nobody can be asked", "offline" as const],
-])("at the end the page says that signing has ended: %s", async (_, answer) => {
-  const { place, calls } = await open(answer);
-  await pass(20 * MINUTE);
+test("a page opened by a link says that signing has ended", async () => {
+  const { place, calls } = await open(refused(401, "session_over"));
+  await pass(20 * MINUTE + SECOND);
   expect(title(place)).toBe(t("over.title"));
   expect(dialog(place)).toBeNull();
   await pass(60 * MINUTE);
@@ -63,7 +66,7 @@ test.each([
 
 test("another tab has kept the session alive", async () => {
   const { place } = await open({ body: at("overview") });
-  await pass(20 * MINUTE);
+  await pass(20 * MINUTE + SECOND);
   expect(title(place)).toBe(t("overview.title"));
   expect(dialog(place)).toBeNull();
 });
@@ -139,3 +142,90 @@ test.each(["done", "declined", "voided", "waiting", "locked"] as const)(
     expect(calls).toHaveLength(1);
   },
 );
+
+test("without a connection at the end, the documents are hidden until it is back", async () => {
+  const { place, calls, replace } = await open("offline", "offline", refused(401, "session_over", { redirect: BACK }));
+  await pass(20 * MINUTE + SECOND);
+  expect(title(place)).toBe(t("problem.offline.title"));
+  expect(place.textContent).not.toContain("The lease");
+  await press(place, t("retry"));
+  expect(replace).not.toHaveBeenCalled();
+  window.dispatchEvent(new Event("online"));
+  await settle();
+  expect(replace.mock.calls).toEqual([[BACK]]);
+  expect(calls[3].path).toBe(SESSION);
+});
+
+test("the time counts from the request, and the end is asked for after the answer's", async () => {
+  vi.useFakeTimers();
+  const slow = held();
+  const { place, calls } = await openApp("/s/t", opened(at("overview")), slow.answer, "offline", refused(401, "session_over"));
+  await press(place, t("continue"));
+  await pass(10 * SECOND);
+  await slow.give({ body: at("fields") });
+  await pass(18 * MINUTE - 10 * SECOND - 1);
+  expect(dialog(place)).toBeNull();
+  await pass(1);
+  expect(dialog(place)).not.toBeNull();
+  await pass(2 * MINUTE);
+  expect(calls).toHaveLength(3);
+  expect(calls[2].path).toBe(SESSION + "/content");
+  expect(dialog(place)).toBeNull();
+  await pass(11 * SECOND);
+  expect(calls).toHaveLength(4);
+  expect(calls[3].path).toBe(SESSION);
+});
+
+test("a call that is under way at the end decides, or the end comes after it", async () => {
+  const slow = held();
+  const { place, calls } = await open(slow.answer, refused(401, "session_over"));
+  await pass(20 * MINUTE - 10 * SECOND);
+  await press(place, t("continue"));
+  await pass(20 * SECOND);
+  expect(calls).toHaveLength(2);
+  await slow.give("offline");
+  await pass(3 * SECOND);
+  expect(calls).toHaveLength(3);
+  expect(title(place)).toBe(t("over.title"));
+});
+
+test("the access code has a warning too", async () => {
+  vi.useFakeTimers();
+  const { place } = await openApp("/s/t", opened(at("access_code")));
+  await pass(18 * MINUTE);
+  expect(dialog(place)).not.toBeNull();
+});
+
+test("a limit of three minutes warns two minutes before", async () => {
+  vi.useFakeTimers();
+  const { place } = await openApp("/s/t", opened(at("overview", { idleSeconds: 180 })));
+  await pass(MINUTE - 1);
+  expect(dialog(place)).toBeNull();
+  await pass(1);
+  expect(dialog(place)).not.toBeNull();
+});
+
+test("two tabs that nobody uses end together", async () => {
+  vi.useFakeTimers();
+  // As the server does: every answer of a session that holds starts its time anew.
+  let seen = 0;
+  const server = ({ method }: { method: string }): Answer => {
+    if (method === "GET" && Date.now() - seen >= 20 * MINUTE) {
+      return refused(401, "session_over");
+    }
+    seen = Date.now();
+    return method === "GET" ? { body: at("overview") } : opened(at("overview"));
+  };
+  const first = await openApp("/s/t", server);
+  await pass(7 * MINUTE);
+  const second = await openApp(`/signing/s/${ID}`, server);
+  await pass(18 * MINUTE - 1);
+  // The first has heard of the second.
+  expect(dialog(first.place)).toBeNull();
+  await pass(1);
+  expect(dialog(first.place)).not.toBeNull();
+  await press(second.place, t("idle.stay"));
+  expect(dialog(first.place)).toBeNull();
+  await pass(20 * MINUTE + SECOND);
+  expect([title(first.place), title(second.place)]).toEqual([t("over.title"), t("over.title")]);
+});

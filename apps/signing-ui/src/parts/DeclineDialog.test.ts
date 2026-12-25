@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { SESSION, at, fill, openApp, opened, press, refused, type Answer } from "../test/server.ts";
+import { SESSION, pages, at, fill, held, openApp, opened, press, refused, type Answer } from "../test/server.ts";
 
 async function open(...answers: Answer[]) {
   const app = await openApp("/s/t", opened(at("overview")), ...answers);
@@ -61,4 +61,31 @@ test.each([
   await press(dialog, t("decline.send"));
   expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(words);
   expect(field.value).toBe("No");
+});
+
+test("the dialog stays open until the answer is there", async () => {
+  const slow = held();
+  const { place, dialog, field } = await open(slow.answer);
+  await fill(field, "No");
+  await press(dialog, t("decline.send"));
+  await press(dialog, t("back"));
+  dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
+  await slow.give("offline");
+  expect(place.querySelector("dialog")).toBe(dialog);
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(t("error.offline"));
+  await press(dialog, t("back"));
+  expect(place.querySelector("dialog")).toBeNull();
+});
+
+test.each([false, true])("declining discards edits without a lost list, redirect %s", async back => {
+  const redirect = "https://back.example/declined";
+  const { place, replace } = await openApp("/s/t", opened(at("fields")), { body: pages() },
+    { body: back ? { redirect } : at("declined") });
+  await fill(place.querySelector("input")!, "draft");
+  await press(place, t("decline"));
+  await fill(place.querySelector("dialog textarea")!, "No");
+  await press(place, t("decline.send"));
+  if (back) expect(replace).toHaveBeenCalledWith(redirect);
+  else expect(place.textContent).toContain(t("declined.title"));
+  expect(place.textContent).not.toContain(t("pages.lost"));
 });

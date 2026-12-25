@@ -515,6 +515,10 @@ fn wire(f: &Fresh, placed: &[PlacedField], signed: bool) -> Result<(Vec<Value>, 
                 });
                 if let Some(option) = &x.option {
                     item["option"] = json!(option);
+                    // What the button is called; its ID means nothing to a signer.
+                    let named = field.options.iter().zip(&p.option_texts);
+                    let text = named.into_iter().find(|(id, _)| *id == option);
+                    item["text"] = json!(text.map(|(_, text)| text));
                 }
                 item
             })

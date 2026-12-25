@@ -6,22 +6,29 @@ import { ApiError, accept, disclosure, type Disclosure } from "../api.ts";
 import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 
-const { busy, run } = useSession();
+const { busy, background, run } = useSession();
 const shown = ref<Disclosure>();
 const changed = ref(false);
 const error = ref("");
 const heading = ref<HTMLElement>();
 
+// Beside the other calls, so that one can decline or leave without waiting for it.
 async function load() {
   error.value = "";
-  await run(async () => {
-    shown.value = await disclosure();
-  }).catch((e) => (error.value = problemText(e)));
+  // The button that was pressed is gone.
+  heading.value?.focus();
+  try {
+    shown.value = await background(disclosure);
+  } catch (e) {
+    error.value = problemText(e);
+  }
 }
 
 async function agree({ hash }: Disclosure) {
+  if (busy.value) {
+    return;
+  }
   error.value = "";
-  changed.value = false;
   try {
     await run(() => accept(hash));
   } catch (e) {
@@ -30,10 +37,8 @@ async function agree({ hash }: Disclosure) {
       return;
     }
     shown.value = undefined;
+    changed.value = true;
     await load();
-    changed.value = shown.value !== undefined;
-    // The start of the new text.
-    heading.value?.focus();
   }
 }
 

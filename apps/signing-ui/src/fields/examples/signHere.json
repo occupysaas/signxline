@@ -1,0 +1,17 @@
+{
+  "id": "00000000-0000-0000-0000-000000000001",
+  "kind": "signHere",
+  "label": "signHere",
+  "locked": false,
+  "places": [
+    {
+      "document": 1,
+      "height": 40.0,
+      "page": 1,
+      "width": 140.0,
+      "x": 100.0,
+      "y": 50.0
+    }
+  ],
+  "required": true
+}

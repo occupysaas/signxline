@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { at, fill, openApp, opened, press, refused } from "../test/server.ts";
+import { at, fill, held, openApp, opened, press, refused } from "../test/server.ts";
 
 const before = { step: "access_code", idleSeconds: 1200 } as const;
 const UNTIL = "2027-01-15T08:15:00Z";
@@ -42,7 +42,7 @@ test.each([
   await fill(input(place), code);
   await press(place, t("continue"));
   const field = input(place);
-  expect(calls).toHaveLength(code.trim() ? 2 : 1);
+  expect(calls.slice(1).map(({ body }) => body)).toEqual(code.trim() ? [{ code }] : []);
   expect(described(field)).toContain(words);
   expect(field.getAttribute("aria-invalid")).toBe("true");
   expect(document.activeElement).toBe(field);
@@ -74,4 +74,28 @@ test("the last wrong code locks, with the time it ends", async () => {
   expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("locked.still"));
   await press(place, t("retry"));
   expect(input(place).value).toBe("");
+});
+
+test("the answer belongs to the code that was sent", async () => {
+  const slow = held();
+  const { place } = await openApp("/s/t", opened(before), slow.answer);
+  await fill(input(place), "wrong ");
+  await press(place, t("continue"));
+  expect(input(place).readOnly).toBe(true);
+  await fill(input(place), "other");
+  await slow.give(refused(403, "wrong_code"));
+  expect(described(input(place))).toContain(t("code.wrong_space"));
+  expect(input(place).readOnly).toBe(false);
+});
+
+test("a second tap says nothing before the answer", async () => {
+  const slow = held();
+  const locked = { step: "locked", idleSeconds: 1200, lockedUntil: UNTIL } as const;
+  const { place, calls } = await openApp("/s/t", opened(locked), slow.answer);
+  await press(place, t("retry"));
+  await press(place, t("retry"));
+  expect(place.querySelector('[role="alert"]')).toBeNull();
+  await slow.give({ body: locked });
+  expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("locked.still"));
+  expect(calls).toHaveLength(2);
 });

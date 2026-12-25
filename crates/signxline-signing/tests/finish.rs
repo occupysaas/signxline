@@ -862,6 +862,9 @@ async fn duplicate_choices() {
             }
         };
         assert_ne!(option(0), option(1));
+        if f["kind"] != "list" {
+            assert_eq!(f["places"][0]["text"], "same");
+        }
         v[f["id"].as_str().unwrap()] = option(1).clone();
     }
     assert_eq!(

@@ -1,20 +1,71 @@
 // Where the signer is on their way. The server decides it; the page shows it.
 
-import { ref } from "vue";
+import { computed, ref } from "vue";
 
-import { ApiError, getState, later, open, resume, type Problem, type State } from "./api.ts";
+import { ApiError, answered, getState, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
 
 const state = ref<State>({ step: "opening" });
 const busy = ref(false);
+/** The steps that show something of the envelope, or let one enter something. */
+const LIVE: Step[] = ["access_code", "disclosure", "overview", "fields", "read_only"];
+const live = computed(() => LIVE.includes(state.value.step));
+
 /** The kind of address this page was opened at, if it had a token. */
 let door: "link" | "view" | undefined;
 
+// Survives the idle screen and a new access-code challenge, only in this page.
+let link: string | undefined;
+export type Draft = Map<string, { value: Value | null; incomplete?: boolean; seq: number; label: string; revision: string }>;
+const draft: Draft = new Map();
+const lost = ref<string[]>([]);
+let destination: string | undefined;
+let reopening = false;
+// One replacement per batch of offline edits. A server refusing the new
+// session too must not cause a loop of opens, content reads and saves.
+let replaced = false;
+
+function savedDraft() {
+  replaced = false;
+}
+
+let generation = 0;
+
+function closeLost() {
+  lost.value = [];
+  draft.clear();
+  show({ step: "over", redirect: destination });
+}
+
 /** One session per page, so everyone gets the same. */
 export function useSession() {
-  return { state, busy, run, start, leave, expire };
+  return { state, busy, live, run, background, start, leave, expire, draft, lost, closeLost, savedDraft };
 }
 
 function show(next: State) {
+  if (next.step !== state.value.step || next.redirect) generation++;
+  if (next.step === "declined") draft.clear();
+  if (next.step === "over" && draft.size) {
+    if (link && !replaced) {
+      replaced = reopening = true;
+      state.value = { step: "checking" };
+      // Unmount the old fields before asking for the new session's content.
+      if (!busy.value) void Promise.resolve().then(reopen);
+      return;
+    }
+  }
+  const retryable = next.step === "problem" && ["offline", "too_many", "fault"].includes(next.problem ?? "");
+  const terminal = !LIVE.includes(next.step) && !["checking", "waiting", "locked"].includes(next.step)
+    && !retryable;
+  if (draft.size && (terminal || next.redirect)) {
+    destination = next.redirect;
+    lost.value = [...draft.values()].map(change => change.label);
+    if (next.redirect) next = { step: "over" };
+  }
+  if (terminal || next.redirect || lost.value.length) {
+    reopening = false;
+    draft.clear();
+    link = undefined;
+  }
   if (!next.redirect) {
     state.value = next;
   } else if (/^https?:\/\//i.test(next.redirect)) {
@@ -27,26 +78,42 @@ function show(next: State) {
   }
 }
 
+function reopen() {
+  if (reopening && link) return enter(() => exchange("link", link!));
+}
+
 const fail = (problem: Problem) => show({ step: "problem", problem });
 
-/** What the call answers. An error that no screen can explain becomes a state. */
+/** The state that an error is, if no screen can explain it. */
+function ending(error: unknown): State | undefined {
+  const { code, redirect } = error instanceof ApiError ? error : new ApiError("fault");
+  if (code === "session_over") {
+    return { step: "over", redirect };
+  }
+  if (code === "no_cookie") {
+    // It was set a moment ago, or this is a reload, perhaps in another browser.
+    return { step: "problem", problem: door ? "cookies" : "no_session" };
+  }
+  if (code === "unknown_link") {
+    return { step: "problem", problem: door ?? "link" };
+  }
+}
+
 async function ask(call: () => Promise<State | void>): Promise<State | void> {
   try {
     return await call();
   } catch (error) {
-    const { code, redirect } = error instanceof ApiError ? error : new ApiError("fault");
-    if (code === "session_over") {
-      return { step: "over", redirect };
-    }
-    if (code === "no_cookie") {
-      // It was set a moment ago, or this is a reload, perhaps in another browser.
-      return { step: "problem", problem: door ? "cookies" : "no_session" };
-    }
-    if (code === "unknown_link") {
-      return { step: "problem", problem: door ?? "link" };
+    const end = ending(error);
+    if (end) {
+      return end;
     }
     throw error;
   }
+}
+
+/** The device slept, or the network did, until the session's time was over. */
+function overdue({ step, idleSeconds = 0 }: State) {
+  return LIVE.includes(step) && Date.now() - answered.value.sent >= idleSeconds * 1000;
 }
 
 /**
@@ -59,6 +126,7 @@ async function run(call: () => Promise<State | void>): Promise<void> {
     return;
   }
   busy.value = true;
+  const started = generation;
   let next: State | void;
   try {
     next = await ask(call).catch(async (error) => {
@@ -72,13 +140,55 @@ async function run(call: () => Promise<State | void>): Promise<void> {
       }
       return now;
     });
+    // Such an answer may show documents that nobody may see any more.
+    while (next && overdue(next)) {
+      next = await ask(getState);
+    }
   } finally {
     // Before the next screen is there, which may have a call of its own.
     busy.value = false;
+    if (started !== generation) void reopen();
   }
-  if (next) {
+  if (next && started === generation) {
     show(next);
   }
+}
+
+/**
+ * Makes a call that loads or saves something beside the others, and gives its answer: none
+ * if the page has gone on to another step instead.
+ */
+async function background<T>(call: () => Promise<T>): Promise<T | undefined> {
+  const started = generation;
+  try {
+    const answer = await call();
+    return generation === started ? answer : undefined;
+  } catch (error) {
+    if (generation !== started) {
+      return;
+    }
+    const end = ending(error);
+    if (end) {
+      return show(end) as undefined;
+    }
+    if (error instanceof ApiError && error.code === "wrong_step") {
+      await run(getState);
+      if (generation !== started) {
+        return;
+      }
+    }
+    throw error;
+  }
+}
+
+async function exchange(kind: "link" | "view", token: string): Promise<State> {
+  const { id, state, redirect } = await open(kind, token);
+  if (id) {
+    reopening = false;
+    window.history.replaceState(null, "", `/signing/s/${encodeURIComponent(id)}`);
+    link = kind === "link" ? token : undefined;
+  }
+  return state ?? { step: "over", redirect };
 }
 
 /** Opens what the address names. The token leaves the address bar once it is used. */
@@ -91,17 +201,18 @@ async function start(): Promise<void> {
   if (kind !== "signing/s") {
     door = kind === "s" ? "link" : "view";
   }
+  await enter(async () => {
+    if (kind === "signing/s") {
+      return reopening && link ? exchange("link", link) : resume(name);
+    }
+    return exchange(door!, name);
+  });
+}
+
+/** A call without which there is nothing to show: its errors are a problem of the page. */
+async function enter(call: () => Promise<State>): Promise<void> {
   try {
-    await run(async () => {
-      if (!door) {
-        return resume(name);
-      }
-      const { id, state, redirect } = await open(door, name);
-      if (id) {
-        window.history.replaceState(null, "", `/signing/s/${encodeURIComponent(id)}`);
-      }
-      return state ?? { step: "over", redirect };
-    });
+    await run(call);
   } catch (error) {
     const code = error instanceof ApiError ? error.code : "";
     fail(code === "offline" ? "offline" : code === "too_many_requests" ? "too_many" : "fault");
@@ -112,11 +223,20 @@ async function start(): Promise<void> {
 function leave(): Promise<void> {
   return run(async () => {
     const next = await later();
-    return next.redirect ? next : { step: "later" };
+    return next.redirect ? next : { step: state.value.step === "read_only" ? "done" : "later" };
   });
 }
 
-/** The idle time is over. The server knows where a view goes then. */
+/**
+ * The idle time is over: nothing is shown any more. The server knows where a view goes then.
+ * It is asked when the time is surely over there too, since asking before that would start
+ * it anew. A second more is for clocks that don't run alike.
+ */
 async function expire(): Promise<void> {
-  await run(getState).catch(() => show({ step: "over" }));
+  const end = answered.value.received + (state.value.idleSeconds ?? 0) * 1000 + 1000;
+  show({ step: "checking" });
+  if (end > Date.now()) {
+    await new Promise((resolve) => setTimeout(resolve, end - Date.now()));
+  }
+  await enter(getState);
 }

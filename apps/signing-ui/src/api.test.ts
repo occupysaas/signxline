@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 
 import { ApiError } from "./api.ts";
-import { ID, SESSION, at, fresh, opened, refused, serve } from "./test/server.ts";
+import { ID, SESSION, at, fresh, held, opened, refused, serve } from "./test/server.ts";
 
 const TOKEN = "a-secret-token";
 
@@ -85,17 +85,44 @@ test("a server that never answers is a lost connection after a minute", async ()
   await asked;
 });
 
-test("only an answer of a session that goes on counts as activity", async () => {
+test("only an answer that renewed the session counts, from when it was asked for", async () => {
   vi.useFakeTimers({ now: 1000 });
-  serve(opened(at("access_code")), refused(403, "wrong_code"), "offline", refused(401, "session_over"));
+  const slow = held();
+  serve(opened(at("access_code")), slow.answer, "offline", { status: 500 }, { status: 403 }, refused(401, "session_over"));
   const { api } = await fresh();
   await api.open("link", TOKEN);
-  expect(api.answered.value).toBe(1000);
+  expect(api.answered.value).toEqual({ sent: 1000, received: 1000 });
   vi.setSystemTime(2000);
-  await api.sendCode("x").catch(() => {});
-  expect(api.answered.value).toBe(2000);
+  const wrong = api.sendCode("x").catch(() => {});
+  vi.setSystemTime(2500);
+  await slow.give(refused(403, "wrong_code"));
+  await wrong;
+  expect(api.answered.value).toEqual({ sent: 2000, received: 2500 });
   vi.setSystemTime(3000);
-  await api.getState().catch(() => {});
-  await api.getState().catch(() => {});
-  expect(api.answered.value).toBe(2000);
+  for (let i = 0; i < 4; i++) {
+    await api.getState().catch(() => {});
+  }
+  expect(api.answered.value.sent).toBe(2000);
+});
+
+test("a link that opens no session starts no idle time", async () => {
+  serve({ body: { state: { step: "done", idleSeconds: 1200 } } }, refused(400, "invalid_value"));
+  const { api } = await fresh();
+  await api.open("link", TOKEN);
+  await api.open("link", TOKEN).catch(() => {});
+  expect(api.answered.value.sent).toBe(0);
+});
+
+test("an old session's late answer cannot renew its replacement", async () => {
+  vi.useFakeTimers();
+  const { api } = await fresh();
+  const old = held();
+  serve(old.answer, { body: at("fields") });
+  const pending = api.resume("old");
+  await api.resume("new");
+  const times = { ...api.answered.value };
+  vi.advanceTimersByTime(1000);
+  await old.give({ body: at("fields") });
+  await pending;
+  expect(api.answered.value).toEqual(times);
 });

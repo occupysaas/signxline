@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 
 import { t } from "../strings.ts";
-import { ID, at, openApp, opened, press, refused } from "../test/server.ts";
+import { ID, at, held, openApp, opened, press, refused, settle } from "../test/server.ts";
 
 test("blocked cookies are explained, without a way to loop", async () => {
   const { place, calls } = await openApp("/signing/view/t", opened(at("overview")), refused(401, "no_cookie"));
@@ -35,4 +35,23 @@ test.each([
   expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("problem.still"));
   await press(place, t("retry"));
   expect(place.querySelector("h1")?.textContent).toBe(t("overview.title"));
+});
+
+test("a second tap says nothing before the answer", async () => {
+  const slow = held();
+  const { place, calls } = await openApp("/s/t", "offline", slow.answer);
+  await press(place, t("retry"));
+  await press(place, t("retry"));
+  expect(place.querySelector('[role="alert"]')).toBeNull();
+  expect(calls).toHaveLength(2);
+});
+
+test("it goes on by itself when the connection is back", async () => {
+  const { place, calls } = await openApp("/s/t", "offline", opened(at("overview")));
+  window.dispatchEvent(new Event("online"));
+  await settle();
+  expect(place.querySelector("h1")?.textContent).toBe(t("overview.title"));
+  window.dispatchEvent(new Event("online"));
+  await settle();
+  expect(calls).toHaveLength(2);
 });
