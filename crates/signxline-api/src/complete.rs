@@ -472,7 +472,7 @@ struct Build<'a> {
 fn times(entries: &[(&str, Option<OffsetDateTime>)]) -> Vec<String> {
     entries
         .iter()
-        .filter_map(|(name, at)| at.map(|at| format!("{name} {at}")))
+        .filter_map(|(name, at)| at.map(|at| format!("{name} {}", cert::timestamp(at))))
         .collect()
 }
 
@@ -666,6 +666,7 @@ pub(crate) async fn unsealed(
     t: &Target<'_>,
     input: Input,
     kind: Option<SealedKind>,
+    in_progress: bool,
 ) -> Result<Vec<Vec<u8>>> {
     let fonts = preview_fonts(t.state.fonts.as_ref())?;
     let (mut facts, mut parts) =
@@ -675,6 +676,7 @@ pub(crate) async fn unsealed(
     let make = async |parts: Vec<Part>| {
         let (parts, fonts) = with_fonts(parts, fonts).await?;
         let job = FileJob {
+            in_progress,
             fonts,
             parts,
             meta: Meta {
@@ -772,6 +774,7 @@ impl Build<'_> {
         // Reuse these same unsealed parts for the combined files.
         let (prepared, fonts) = with_fonts(std::mem::take(parts), self.fonts).await?;
         let mut job = FileJob {
+            in_progress: false,
             fonts,
             parts: prepared,
             meta: Meta {

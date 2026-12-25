@@ -18,6 +18,7 @@ const CAP: u64 = 256 << 20;
 #[serde(deny_unknown_fields)]
 struct Header<T> {
     verify: bool,
+    in_progress: bool,
     fonts: usize,
     // None denotes the certificate, which is already drawn.
     parts: Vec<Option<T>>,
@@ -55,6 +56,7 @@ pub(super) async fn exchange(
     frames.extend(candidate);
     let header = Header {
         verify: candidate.is_some(),
+        in_progress: job.in_progress,
         fonts: job.fonts.len(),
         parts,
         meta: job.meta.clone(),
@@ -149,10 +151,19 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> Option<()
                     *png = binary()?;
                 }
             }
-            Document::open(source)
-                .ok()?
-                .draw(&items, &fonts, &header.meta)
-                .ok()?
+            let document = Document::open(source).ok()?;
+            if header.in_progress {
+                if header.space != 0 {
+                    return None;
+                }
+                document
+                    .draw_in_progress(&items, &fonts, &header.meta)
+                    .ok()?
+            } else {
+                document.draw(&items, &fonts, &header.meta).ok()?
+            }
+        } else if header.in_progress {
+            return None;
         } else {
             source
         };

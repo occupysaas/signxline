@@ -364,6 +364,13 @@ impl fmt::Debug for AdoptedSignatureRow {
 /// is only ever a fault.
 #[async_trait]
 pub trait SigningTx: Send {
+    /// Back a download code challenge with the shared attempt ledger.
+    /// The hash has no corresponding wire credential.
+    async fn download_challenge(
+        &mut self,
+        grant: &SessionGrant,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
     /// Locks the envelope's row until the end of the transaction. For one that
     /// takes a recipient's lock and then writes the envelope, which would
     /// otherwise take the two in the wrong order. False if it is not visible.

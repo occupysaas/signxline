@@ -29,6 +29,7 @@ on_both_databases! {
     download_during_completion,
     certificate_names_the_final_files,
     completes_once,
+    embedded_completion_mail,
     certificate_holds_the_final_hash,
     starts_again_when_a_name_changed,
     starts_again_when_an_event_was_added,
@@ -328,6 +329,31 @@ async fn certificate_names_the_final_files() {
         );
         assert!(cert.contains(&hex(&Sha256::digest(bytes))));
     }
+}
+
+async fn embedded_completion_mail() {
+    let c = Case::new(1).await;
+    let mut rows = c.e.read_recipients(c.id).await;
+    rows[0].client_user_id = Some("embedded".into());
+    let mut tx = c.e.store.begin().await.unwrap();
+    assert!(
+        tx.update_recipient(c.e.a.id, &c.e.admin_viewer(), c.id, &rows[0])
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    c.run().await.unwrap();
+    let targets: Vec<_> =
+        c.e.faults
+            .mails()
+            .into_iter()
+            .filter(|m| m.kind == signxline_core::mail::MailKind::Completed)
+            .map(|m| m.to)
+            .collect();
+    use signxline_store::MailTarget;
+    assert_eq!(targets.len(), 2);
+    assert!(targets.contains(&MailTarget::Sender(c.id)));
+    assert!(targets.contains(&MailTarget::Recipient(rows[1].recipient_id_guid)));
 }
 
 async fn completes_once() {

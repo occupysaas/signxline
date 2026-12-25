@@ -94,7 +94,7 @@ async fn finish_twice_is_one_signature() {
         .await;
     assert_eq!(tabs["textTabs"][0]["value"], "one");
     for r in [a, d, retry, finish(Value::Null).await] {
-        assert_eq!(r.body["step"], "done", "{r:?}");
+        assert_eq!(r.body["error"], "session_over", "{r:?}");
     }
     assert!(s.recipients(id).await[0].signed_hash.is_some());
     assert_eq!(s.count(id, "completed").await, 1);

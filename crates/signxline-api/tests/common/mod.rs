@@ -1409,6 +1409,7 @@ macro_rules! fault_signing_tx {
 }
 
 fault_signing_tx! {
+download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), StoreError>;
     lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
     insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
     insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;

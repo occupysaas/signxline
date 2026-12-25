@@ -215,7 +215,7 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn user(account: Account, viewer: Viewer, name: String) -> Self {
+    pub fn user(account: Account, viewer: Viewer, name: String) -> Self {
         Self {
             account,
             viewer,
@@ -711,6 +711,8 @@ pub struct SigningChange {
 /// What becomes of the signer's session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionChange {
+    /// Exchange the signing grant for a download cookie in the same commit.
+    OwnCopy([u8; 32]),
     Keep,
     /// It may only read from now on.
     ReadOnly,
@@ -1643,6 +1645,23 @@ async fn write_signing(
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
     match signing.session {
+        SessionChange::OwnCopy(hash) => {
+            use signxline_store::{DownloadKind, DownloadSession, DownloadTarget};
+            done.push(tx.end_signing_session(&grant, idle, now).await);
+            tx.insert_download_session(&DownloadSession {
+                hash,
+                kind: DownloadKind::OwnCopy,
+                envelope: grant.at.envelope,
+                target: DownloadTarget::Recipient {
+                    guid: grant.at.guid,
+                    version: grant.at.auth_version,
+                },
+                created_at: now,
+                expires_at: now + time::Duration::minutes(20),
+            })
+            .await
+            .map_err(store_error)?;
+        }
         SessionChange::Keep => {}
         SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),
         SessionChange::End => done.push(tx.end_signing_session(&grant, idle, now).await),

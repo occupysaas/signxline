@@ -206,6 +206,8 @@ fn request_id(given: Option<&HeaderValue>) -> String {
 fn logged_path(path: &str) -> &str {
     if path.starts_with("/s/") {
         "/s/{token}"
+    } else if path.starts_with("/signing/d/") {
+        "/signing/d/{token}"
     } else if path.starts_with("/signing/view/") {
         "/signing/view/{token}"
     } else {
@@ -507,4 +509,9 @@ async fn cancel_on_signal(shutdown: CancellationToken) {
     }
     tracing::info!("shutting down");
     shutdown.cancel();
+}
+
+#[test]
+fn redact_download() {
+    assert_eq!(logged_path("/signing/d/private"), "/signing/d/{token}");
 }

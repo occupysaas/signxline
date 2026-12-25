@@ -108,12 +108,28 @@ pub(crate) fn draw(
     fonts: &Fonts,
     meta: &Meta,
 ) -> Result<Vec<u8>, PdfError> {
+    draw_copy(data, items, fonts, meta, false)
+}
+
+pub(crate) fn draw_copy(
+    data: &PdfData,
+    items: &[Drawn],
+    fonts: &Fonts,
+    meta: &Meta,
+    in_progress: bool,
+) -> Result<Vec<u8>, PdfError> {
     let id = &meta.envelope_id;
     let printable = id.bytes().all(|byte| matches!(byte, 0x20..=0x7E));
     if !printable || id.trim().is_empty() {
         return Err(PdfError::UnsupportedText);
     }
-    let stamp = meta.stamp.then(|| format!("Envelope ID: {id}"));
+    // The marker and optional ID share a line so neither covers the other.
+    let stamp = match (in_progress, meta.stamp) {
+        (true, true) => Some(format!("In progress   Envelope ID: {id}")),
+        (true, false) => Some("In progress".into()),
+        (false, true) => Some(format!("Envelope ID: {id}")),
+        (false, false) => None,
+    };
 
     let source = Pdf::new(data.clone()).map_err(|_| PdfError::CannotRewrite)?;
     if form::has_signatures(&source) {

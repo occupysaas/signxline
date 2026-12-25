@@ -3,6 +3,7 @@
 import { createApp } from "vue";
 
 import App from "./App.vue";
+import Download from "./screens/Download.vue";
 import "./style.css";
 
-createApp(App).mount("#app");
+createApp(location.pathname.startsWith("/signing/d/") ? Download : App).mount("#app");

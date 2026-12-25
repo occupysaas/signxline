@@ -23,7 +23,9 @@ use signxline_core::{
     AccountId,
     envelope::{EnvelopeStatus, caller_id},
 };
-use signxline_store::{DocumentRow, SealedKind as Kind};
+use signxline_store::{
+    DocumentRow, DownloadKind, DownloadSession, DownloadTarget, SealedKind as Kind,
+};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -117,12 +119,47 @@ pub async fn get_document(
 ) -> Result<Response, ApiError> {
     let id = path_envelope_id(&params)?;
     let writer = caller.writer();
-    let mut t = Target::new(&state, &writer, id, client_ip(&req));
+    let t = Target::new(&state, &writer, id, client_ip(&req));
     let base64 = req
         .headers()
         .get("content-transfer-encoding")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"base64"));
-    let (a, v) = (caller.account.id, &caller.viewer);
+    serve(t, base64, None, || {
+        let asked = Asked::parse(
+            path_param(&params, "documentId")?,
+            query
+                .as_ref()
+                .map_err(|_| ApiError::InvalidRequestParameter)?,
+        )?;
+        Ok(asked)
+    })
+    .await
+}
+
+/// Serve only the file collection authorized by the download session.
+pub async fn session_file(
+    t: Target<'_>,
+    session: &DownloadSession,
+    file: &str,
+) -> Result<Response, ApiError> {
+    serve(t, false, Some(session), || match (session.kind, file) {
+        (DownloadKind::OwnCopy, "own-copy") => Ok(Asked::Combined(false)),
+        (DownloadKind::Sealed, "combined") => Ok(Asked::Combined(true)),
+        (DownloadKind::Sealed, n) => Ok(Asked::Single(
+            caller_id(n).map_err(|_| ApiError::InvalidRequestParameter)?,
+        )),
+        _ => Err(ApiError::InvalidRequestParameter),
+    })
+    .await
+}
+
+async fn serve(
+    mut t: Target<'_>,
+    base64: bool,
+    download: Option<&DownloadSession>,
+    ask: impl Fn() -> Result<Asked, ApiError>,
+) -> Result<Response, ApiError> {
+    let (state, a, v, id) = (t.state, t.account().id, &t.viewer(), t.envelope_id);
     let permit = DOWNLOADS.acquire(a).await?;
     let mut previous = None;
     loop {
@@ -130,19 +167,50 @@ pub async fn get_document(
         if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
-        let fresh = Fresh::read(&mut *tx, &t).await?;
-        let asked = Asked::parse(
-            path_param(&params, "documentId")?,
-            query
-                .as_ref()
-                .map_err(|_| ApiError::InvalidRequestParameter)?,
-        )?;
+        let fresh = if let Some(session) = download {
+            // A permit may have taken time. Recheck the grant against the
+            // same locked snapshot that supplies the file.
+            let fresh = Fresh::read_held(&mut *tx, &t).await?;
+            let current = match &session.target {
+                DownloadTarget::Recipient { guid, version } => fresh.recipients.iter().any(|r| {
+                    r.recipient_id_guid == *guid
+                        && r.auth_version == *version
+                        && r.client_user_id.is_none()
+                }),
+                DownloadTarget::Sender { user, address } => {
+                    fresh.envelope.sender_user_id == *user
+                        && tx
+                            .get_user(*user)
+                            .await
+                            .map_err(store_error)?
+                            .is_some_and(|u| u.email == *address)
+                }
+            };
+            if !current || session.envelope != id || session.expires_at <= state.oauth.clock.now() {
+                return Err(ApiError::EnvelopeDoesNotExist);
+            }
+            fresh
+        } else {
+            Fresh::read(&mut *tx, &t).await?
+        };
+        let asked = ask()?;
         let sealed_files = if fresh.envelope.status == EnvelopeStatus::Completed {
             tx.sealed_files(id).await.map_err(store_error)?
         } else {
             Vec::new()
         };
         let sealed = !sealed_files.is_empty();
+        let own = download.is_some_and(|s| s.kind == DownloadKind::OwnCopy);
+        if download.is_some()
+            && !(sealed
+                || own
+                    && matches!(
+                        fresh.envelope.status,
+                        EnvelopeStatus::Sent | EnvelopeStatus::Delivered
+                    ))
+        {
+            return Err(ApiError::EnvelopeDoesNotExist);
+        }
         let docs = &fresh.documents;
         let single = if let Asked::Single(document_id) = asked {
             Some(
@@ -206,7 +274,7 @@ pub async fn get_document(
                 out.push(
                     state
                         .blobs
-                        .get(&caller.account, &m)
+                        .get(t.account(), &m)
                         .await
                         .map_err(|e| ApiError::internal("sealed file", &e))?,
                 );
@@ -222,7 +290,7 @@ pub async fn get_document(
             if previous == Some(meta.id) {
                 return Err(ApiError::Internal);
             }
-            match state.blobs.get(&caller.account, &meta).await {
+            match state.blobs.get(t.account(), &meta).await {
                 Ok(bytes) => vec![bytes],
                 Err(_) if previous.is_none() => {
                     previous = Some(meta.id);
@@ -243,7 +311,7 @@ pub async fn get_document(
                 .map_err(|e| ApiError::internal("download snapshot", &e))?;
             tx.rollback().await.map_err(store_error)?;
             crate::render::DOWNLOADING
-                .scope((), complete::unsealed(&t, input, asked.kind()))
+                .scope((), complete::unsealed(&t, input, asked.kind(), own))
                 .await
                 .map_err(|e| ApiError::internal("unsealed download", &e))?
         };

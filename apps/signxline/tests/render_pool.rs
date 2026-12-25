@@ -1596,6 +1596,7 @@ async fn finished_files() {
         items: vec![],
     };
     let mut job = FileJob {
+        in_progress: false,
         parts: vec![part(5), part(50)],
         fonts: vec![],
         meta: signxline_pdf::Meta {
@@ -1606,6 +1607,27 @@ async fn finished_files() {
         at: time::OffsetDateTime::UNIX_EPOCH,
         space: 16384,
     };
+    job.in_progress = true;
+    job.space = 0;
+    job.meta.audit_hash = None;
+    job.meta.stamp = true;
+    let preview = pool.make_file(&job).await.unwrap().0;
+    let pages = signxline_pdf::Document::open(preview)
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(pages.len(), 2);
+    for page in pages {
+        let text: String = page.glyphs.into_iter().map(|g| g.text).collect();
+        assert!(
+            text.contains("In progress") && text.contains("Envelope ID: test"),
+            "{text}"
+        );
+    }
+    job.in_progress = false;
+    job.space = 16384;
+    job.meta.audit_hash = Some([1; 32]);
+    job.meta.stamp = false;
     let (bytes, s) = pool.make_file(&job).await.unwrap();
     assert_eq!(
         pool.make_file(&job).await.unwrap(),
@@ -1700,6 +1722,7 @@ async fn download_uses_image_slots() {
     use signxline_api::render::{FileJob, Part};
     let pool = real_pool(RenderConfig::default());
     let job = FileJob {
+        in_progress: false,
         parts: vec![Part::Document {
             source: pdf::letter(),
             items: vec![],

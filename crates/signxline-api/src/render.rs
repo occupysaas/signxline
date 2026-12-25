@@ -31,6 +31,8 @@ pub fn downloading() -> bool {
 
 /// All inputs for one file, including a trial at send time.
 pub struct FileJob {
+    /// Mark every page of an unsigned own copy.
+    pub in_progress: bool,
     pub parts: Vec<Part>,
     pub fonts: Vec<Vec<u8>>,
     pub meta: Meta,
