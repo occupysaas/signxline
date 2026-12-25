@@ -16,6 +16,7 @@ on_both_databases! {
     text_reserve,
     retained_font,
     wire_budget,
+    equal_line_breaks,
     tokyo_date,
     signed_view,
     omitted_default,
@@ -1281,6 +1282,69 @@ async fn retained_font() {
         .unwrap();
     let mut tx = e.store.begin().await.unwrap();
     assert_eq!(tx.sealed_files(id).await.unwrap().len(), 3);
+}
+
+/// The signing page shows a signed text with the line breaks of the PDF.
+async fn equal_line_breaks() {
+    let (s, id, b, c) = setup(json!({"textTabs":[{
+        "documentId":"1","pageNumber":"1","xPosition":"40","yPosition":"300",
+        "width":"90","height":"120","required":"false"
+    }]}))
+    .await;
+    let key = c["fields"][0]["id"].as_str().unwrap();
+    let text = "seven worn canvas sacks on our own narrow veranda";
+    let result = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{(key):text}})),
+    )
+    .await;
+    assert_eq!(result.body["step"], "done", "{result:?}");
+    let view = s.enter("view", &s.view(id, &[]).await).await;
+    let shown = call(&s, &view, "/content", None).await.body;
+    let shown: Vec<String> = shown["fields"][0]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().replace(' ', ""))
+        .collect();
+    assert!(shown.len() > 2, "{shown:?}");
+    assert_eq!(shown.concat(), text.replace(' ', ""));
+
+    let e = &s.env;
+    let keys =
+        signxline_seal::Keys::new(e.store.clone(), e.ring.clone(), e.clock.clone(), None, None);
+    signxline_api::complete::complete(&e.api, id, &keys, &e.api.fonts, &LocalSeal)
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    let file = tx
+        .sealed_files(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.kind == signxline_store::SealedKind::Document)
+        .unwrap();
+    let meta = tx.get_blob_meta(e.a.id, file.blob).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+    let pdf = e.api.blobs.get(&e.a, &meta).await.unwrap();
+    let pages = signxline_pdf::Document::open(pdf).unwrap().text().unwrap();
+    // The glyphs of the field, a new line wherever they go back to the left.
+    let mut printed: Vec<String> = vec![];
+    let mut last = f64::MAX;
+    for glyph in &pages[0].glyphs {
+        let at = glyph.bounds;
+        if at.y < 280. || at.y > 425. || at.x < 35. || at.x > 135. {
+            continue;
+        }
+        if at.x < last {
+            printed.push(String::new());
+        }
+        last = at.x;
+        printed.last_mut().unwrap().push_str(glyph.text.trim());
+    }
+    assert_eq!(printed, shown);
 }
 
 async fn wire_budget() {

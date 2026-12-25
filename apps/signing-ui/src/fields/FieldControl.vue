@@ -148,7 +148,8 @@ function input(event: Event) {
 
 <template>
   <output v-if="field.lines" ref="control" :aria-label="name" tabindex="0"
-    :style="{ whiteSpace: 'pre', fontSize: field.size + 'pt' }" dir="auto">{{ field.lines.join("\n") }}</output>
+    :style="placement === 'page' ? { whiteSpace: 'pre', fontSize: `calc(${field.size} * var(--point))`, lineHeight: 1.2 }
+      : { whiteSpace: 'pre-wrap' }" dir="auto">{{ field.lines.join("\n") }}</output>
   <output ref="control" v-else-if="asOutput" :aria-label="name" tabindex="0" dir="auto">{{
     display || (kind === 'dateSigned' ? t("pages.date") : "")
   }}</output>

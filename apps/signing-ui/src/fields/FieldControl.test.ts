@@ -35,6 +35,18 @@ test.each([
   }
 });
 
+test("a signed text has the lines and the size of the PDF, scaled with the page", async () => {
+  const one = { ...field("Terms", "text"), lines: ["first", "second"], size: 12 };
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages([one]) });
+  const text = place.querySelector<HTMLElement>("output[aria-label*='lease.pdf']")!;
+  expect(text.textContent).toBe("first\nsecond");
+  expect(text.getAttribute("style")).toContain("calc(12 * var(--point))");
+  const target = text.closest<HTMLElement>(".target")!;
+  const { width } = one.places[0];
+  expect(parseFloat(target.style.getPropertyValue("--point")))
+    .toBeCloseTo(parseFloat(target.style.width) / width);
+});
+
 test("checks while typing and dates travel in the server's format", async () => {
   const { place, calls } = await openApp("/s/t", opened(at("fields")),
     { body: pages([field("Cost", "number"), field("Day", "date", 300)]) }, { status: 204 });
