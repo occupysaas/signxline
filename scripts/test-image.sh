@@ -2,24 +2,19 @@
 # Tests the Docker image, examples/compose.yaml and the README's commands for
 # them (Plan 1.8, Task 4). Usage:
 #
-#   scripts/test-image.sh [--allow-unchecked worker-limits] [image]
+#   scripts/test-image.sh [image]
 #
 # Without an image it builds one from the Dockerfile and removes it afterwards.
 # Works with Docker and with Podman as `docker`. Everything it starts has a
 # name of its own, listens on 127.0.0.1 or on a network of its own, and is
 # removed at the end, also after a failure. Exit status: 0 if every check
-# passed, 1 if one failed or the test could not go on, 3 if none failed but one
-# could not be made. The option accepts one such gap, by its name:
-#
-#   worker-limits   the limits of the render worker, before Plan 1.4b is in
+# passed, 1 if one failed or the test could not go on.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 name=signxline-image-test-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 tmp=$(mktemp -d)
 failed=0
-unchecked=()
-allowed=
 ended=
 built=
 # Processes in a session of their own, so that Ctrl-C leaves them for `cleanup`.
@@ -58,11 +53,6 @@ ok() { echo "ok      $1"; }
 bad() {
 	echo "FAILED  $1${2:+: $2}" >&2
 	failed=1
-}
-# unchecked <gap> <why>: a check that can't be made.
-unchecked() {
-	echo "NOT CHECKED  $1: $2"
-	unchecked+=("$1")
 }
 # check <what> <command...>: the command must succeed.
 check() {
@@ -103,11 +93,6 @@ wait_health() {
 	return 1
 }
 
-if [ "${1:-}" = --allow-unchecked ]; then
-	allowed=${2:-}
-	[ "$allowed" = worker-limits ] || stop "there is no gap named '$allowed'"
-	shift 2
-fi
 case ${1:-} in -*) stop "there is no option $1" ;; esac
 
 for tool in docker python3 curl openssl; do
@@ -375,15 +360,12 @@ echo "== A hostile PDF"
 
 since=$(docker inspect -f '{{.State.StartedAt}}' "$server")
 create hostile
-# The render worker is a command of its own (Plan 1.4b). Without it the server
-# reads no more of a PDF than its first bytes, so there is no limit to hit.
-if docker exec "$server" signxline render-worker --help >/dev/null 2>&1; then
-	same "the worker's limits stop it" "$status $(python3 -c \
-		'import json, sys; print(json.load(open(sys.argv[1])).get("errorCode"))' "$tmp/answer.json" 2>&1 || true)" \
-		"400 PDF_VALIDATION_FAILED"
-else
-	unchecked worker-limits "this server has no render worker yet (Plan 1.4b)"
-fi
+same "the worker's limits stop it" "$status $(python3 -c \
+	'import json, sys; print(json.load(open(sys.argv[1])).get("errorCode"))' "$tmp/answer.json" 2>&1 || true)" \
+	"400 PDF_VALIDATION_FAILED"
+# The PDF library refuses files too. The server's log says that it was a limit.
+stopped=$(docker logs "$server" 2>&1 | grep -oE 'a render worker (passed its [A-Za-z-]+ limit|aborted)' | tail -1 || true)
+if [ -n "$stopped" ]; then ok "it was a limit: $stopped"; else bad "it was a limit" "the log doesn't say so"; fi
 create plain
 same "the next request works" "$status" 201
 same "and the server was not restarted" "$(docker inspect -f '{{.State.StartedAt}}' "$server")" "$since"
@@ -441,14 +423,4 @@ if [ "$failed" -ne 0 ]; then
 	echo "The image did not pass." >&2
 	exit 1
 fi
-for gap in "${unchecked[@]}"; do
-	if [ "$gap" != "$allowed" ]; then
-		echo "No check failed, but ${#unchecked[@]} could not be made: ${unchecked[*]}." >&2
-		exit 3
-	fi
-done
-if [ ${#unchecked[@]} -gt 0 ]; then
-	echo "Passed, except for ${#unchecked[@]} check that was not made, as allowed: ${unchecked[*]}."
-else
-	echo "Passed. Every check was made."
-fi
+echo "Passed."
