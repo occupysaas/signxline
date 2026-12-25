@@ -246,26 +246,35 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 
 ### 7.2 Workflow
 
-A tag `server-v*` starts it. The tag must be on `main` and match the version in
-`Cargo.toml`.
+Changed by the maintainer on 2026-12-25: modelled after zeroauthy and
+salescompel, with a release branch. Before, a tag `server-v*` was to start it and
+make a draft.
 
-1. Build both images; run §6 on the `amd64` one, and a short signing on
-   `arm64`.
-2. Collect the image archives, checksums, a list of contents (SBOM) and all
-   licence texts.
-3. Make a **draft** release with the digests of the tested images. The
-   maintainer checks it, tries the sealed sample file in Adobe Reader (roadmap
-   §9.1), and publishes it.
+A push to `release`, or to `release/**` for patches of older versions, starts
+`release.yml`. The version is that of the topmost heading of `CHANGELOG.md`, and
+must be the one in `Cargo.toml`. Without a version, or if its tag exists, it is a
+dry run that publishes nothing.
 
-Until the trademark search is done, a repository variable switches off step 3
-and the push to a registry. The images then exist only as files of the workflow
-run. As in the desktop workflow, actions are pinned by commit, and each job has
-only the rights it needs; only step 3 may write.
+1. Run the full suites on that commit (`ci.yml`), and build the program for both
+   platforms, each on a machine of its kind.
+2. Collect archives with the licence texts, and both images with provenance and a
+   list of contents (SBOM). Test both images with `scripts/test-image.sh`.
+3. Wait for a reviewer of the environment `production`.
+4. Push the tested images, byte for byte, to `ghcr.io/occupysaas/signxline`, and
+   attest them.
+5. Make the tag `v<version>` and the GitHub release, with the archives,
+   `SHA256SUMS`, and notes from the changelog and `.github/release-docker.md`.
+
+A version with a hyphen is a pre-release and never "latest". The conformance
+harness (§6) and the short signing on `arm64` join step 1 when they can run
+without stand-ins. As in the desktop workflow, actions are pinned by commit, and
+each job has only the rights it needs; only steps 4 and 5 may write.
 
 ### 7.3 Before 1.0
 
 `docs/server-release.md` holds the steps for the maintainer, and what must be
-true before the first public release:
+true before 1.0. The first releases are previews (`0.x`, and versions with a
+hyphen); before the first of them only the trademark search counts:
 
 - the trademark search, and the review of the disclosure and certificate
   wording (roadmap §9.1)

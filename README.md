@@ -57,6 +57,11 @@ can't open or sign documents yet, and there is no release of it.
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
 
+**Releases** of the server are made from the branch `release`
+([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in
+each and what doesn't yet. A version with a hyphen, such as `0.1.0-rc.1`, is a
+preview.
+
 Nothing here is ready for production use.
 
 ## Quick start
@@ -97,8 +102,11 @@ key for the JWT grant.
 
 [`examples/compose.yaml`](examples/compose.yaml) runs the server with
 PostgreSQL and Gotenberg on one machine. You need Docker 28 or later with
-Compose, and nothing else. No image is published yet, so build it first; this
-compiles the server and takes a while:
+Compose, and nothing else. Each
+[release](https://github.com/occupysaas/signxline/releases) has an image: to use
+it, `export SIGNXLINE_IMAGE=ghcr.io/occupysaas/signxline:<version>`, with the
+examples of the same version. Or build it, which compiles the server and takes a
+while:
 
 ```bash
 docker build -t signxline .
@@ -305,6 +313,9 @@ it.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
 - [apps/desktop/README.md](apps/desktop/README.md): building and changing the
   desktop app.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release.
+- [docs/server-release.md](docs/server-release.md): how the maintainer
+  releases the server.
 - [docs/desktop-release.md](docs/desktop-release.md): how the maintainer
   releases the desktop app.
 

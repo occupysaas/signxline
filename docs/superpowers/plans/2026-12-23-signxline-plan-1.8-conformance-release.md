@@ -76,7 +76,7 @@ plan where the code differs.
 | `tests/conformance/{node,python,java,csharp}/` | image and driver per language |
 | `tests/conformance/signer/sign.mjs` | the browser |
 | `Dockerfile`, `examples/compose.yaml` | the image |
-| `.github/workflows/{conformance,conformance-weekly,server-release}.yml` | CI and release |
+| `.github/workflows/{conformance,conformance-weekly,release,release-check}.yml` | CI and release |
 
 ---
 
@@ -387,25 +387,24 @@ authority, test authority); reuse `tests/validators`.
 
 ### Task 15: The release workflow
 
-**Files:** Create: `.github/workflows/server-release.yml`,
-`docs/server-release.md`.
+Changed on 2026-12-25, as the maintainer wants a release branch, modelled after
+zeroauthy and salescompel (spec §7.2).
 
-- [ ] **Step 1:** On a tag `server-v*`: check that it is on `main` and equals the
-  version in `Cargo.toml`; build both images; run the full harness on that
-  `amd64` digest, and a short signing on an `arm64` runner with the built
-  `arm64` digest; collect archives, checksums, SBOM and licence texts, those of
-  the Debian packages included.
-- [ ] **Step 2:** The draft release (`contents: write`) and the registry push
-  (`packages: write`) are separate jobs, both only if the repository variable
-  `SERVER_PUBLISH` is `true`. Both need both tests, and compare the digests with
-  those tested.
-- [ ] **Step 3:** `workflow_dispatch` is a rehearsal: it skips the tag check, builds
-  and tests everything, and keeps it as files of the run. The publishing jobs also
-  require a tag event, so a rehearsal can't publish even with the variable set.
-  The tag check is `scripts/check-release-tag.sh`, with tests of its own: a wrong
-  version and a commit not on `main` are refused.
-- [ ] **Step 4:** `docs/server-release.md`: spec §7.3, the Adobe Reader check and
-  how to switch publishing on. Commit: `ci: server release`.
+**Files:** Create: `.github/workflows/{release,release-check}.yml`,
+`.github/release-docker.md`, `CHANGELOG.md`, `docs/server-release.md`,
+`scripts/{check-release,check-release_test,dist}.sh`, `scripts/notices.mjs`,
+`apps/signxline/about.toml`.
+
+- [x] **Step 1:** `scripts/check-release.sh` with its tests: the topmost version of
+  the changelog equals that of `Cargo.toml` and the lock files; no release if the
+  tag exists or only "Unreleased" is there.
+- [x] **Step 2:** `release.yml` on pushes to `release` and `release/**`: the full
+  suites through `ci.yml`, archives and images of both platforms, a test of both
+  images, the approval in `production`, then the image, the tag and the release.
+- [x] **Step 3:** The changelog, the notes on Docker, and the maintainer's steps.
+- [ ] **Step 4:** Watch a dry run on GitHub, then the first pre-release.
+- [ ] **Step 5:** When signing is in: the full harness on the `amd64` image and a
+  short signing on `arm64`, both before the approval.
 
 ### Task 16: Review of the decisions, and the end
 

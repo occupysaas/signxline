@@ -41,7 +41,8 @@ each platform. The server and its checks need none of it.
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
-| `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. Until Plan 1.4b is in, exit status 3 says that the render worker's limits were not checked; `--allow-unchecked worker-limits` accepts that |
+| `scripts/test-image.sh` | Builds the Docker image and tests it, `examples/compose.yaml` and the README's commands; needs Python 3, `curl` and `openssl`. |
+| `scripts/check-release.sh` | Checks that `CHANGELOG.md`, `Cargo.toml` and the lock files name the same version, and says what a push to `release` would publish ([how releases are made](docs/server-release.md)) |
 | `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
 | `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
 | `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python` and with `LANG=java` |
@@ -176,6 +177,12 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 5. Open a pull request against `main` and complete the template, including
    the clean-room checklist. Write `Closes #<issue>` in it, so merging
    closes the item's issue.
+
+### The changelog
+
+If your change matters to people who run the server or write programs for it, add
+a line under "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md), in plain words. The
+maintainer makes [releases](docs/server-release.md) from the branch `release`.
 
 ### Migration numbers
 
