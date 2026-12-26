@@ -132,6 +132,23 @@ async fn missing_policy() {
         failure_code: None,
     };
     let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.put_workflow(&WorkflowRow {
+            manual_hold: true,
+            ..row.clone()
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        tx.put_workflow(&WorkflowRow {
+            phase: "routing".into(),
+            released_at: Some(1),
+            ..row.clone()
+        })
+        .await
+        .is_err()
+    );
     let mut foreign = row.clone();
     foreign.account_id = e.b.id;
     assert!(tx.put_workflow(&foreign).await.is_err());
@@ -146,6 +163,27 @@ async fn missing_policy() {
     );
     // Completion also writes through the version check, outside the HTTP writer.
     let old = e.read_envelope(id).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let (_, marker) = tx
+        .versioned_envelope(e.a.id, id, &e.admin_viewer())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut next = tx.workflow(e.a.id, id).await.unwrap().unwrap();
+    next.generation += 1;
+    next.visibility_enabled = true;
+    assert!(
+        tx.update_with_policy(e.a.id, &e.admin_viewer(), &old, old.version, Some(&next))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        tx.workflow_at(e.a.id, id, Some(marker)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(tx.workflow(e.a.id, id).await.unwrap(), Some(next));
+    assert!(tx.workflow_at(e.b.id, id, Some(0)).await.is_err());
+    tx.rollback().await.unwrap();
     let mut tx = e.store.begin().await.unwrap();
     assert!(
         !tx.update_envelope_if_version(e.a.id, &e.admin_viewer(), &old, old.version + 1)
@@ -180,6 +218,10 @@ async fn missing_policy() {
     let fresh = Fresh::load(&target).await.unwrap();
     assert_eq!(fresh.policy().unwrap().unwrap().generation, 2);
     for sql in [
+        "UPDATE workflow SET phase='routing',released_at=1",
+        "UPDATE workflow SET phase='draft',released_at=1",
+        "UPDATE workflow SET released_at=1",
+        "UPDATE workflow SET released_at=NULL, phase='routing'",
         "UPDATE workflow SET definition='bad'",
         "UPDATE workflow SET definition='{\"version\":1}', notification='{\"version\":2}'",
         "UPDATE workflow SET notification=NULL,generation=3",

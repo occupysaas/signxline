@@ -9,14 +9,15 @@ use sqlx::Row;
 
 #[async_trait]
 impl WorkflowTx for SqliteTx {
-    async fn workflow(
+    async fn workflow_at(
         &mut self,
         account: AccountId,
         id: EnvelopeId,
+        expected: Option<u64>,
     ) -> Result<Option<WorkflowRow>, StoreError> {
         // Read both markers in one snapshot, including an envelope missing its policy.
         let Some(r) = sqlx::query(
-            "SELECT e.policy_version, w.* FROM envelope e
+            "SELECT e.policy_version, (e.sent_at IS NOT NULL) AS sent, w.* FROM envelope e
              LEFT JOIN workflow w ON w.envelope_id=e.id
              WHERE e.account_id=? AND e.id=?",
         )
@@ -25,9 +26,15 @@ impl WorkflowTx for SqliteTx {
         .fetch_optional(&mut *self.tx)
         .await?
         else {
+            if expected.is_some() {
+                return Err(StoreError::Conflict("envelope gone".into()));
+            }
             return Ok(None);
         };
         let version: i64 = r.try_get("policy_version")?;
+        if expected.is_some_and(|v| Some(v) != u64::try_from(version).ok()) {
+            return Err(StoreError::Conflict("policy changed".into()));
+        }
         let generation: Option<i64> = r.try_get("generation")?;
         match (version, generation) {
             (0, None) => return Ok(None),
@@ -55,7 +62,7 @@ impl WorkflowTx for SqliteTx {
             visibility_enabled: r.try_get("visibility_enabled")?,
             failure_code: r.try_get("failure_code")?,
         };
-        row.validate()?;
+        row.validate_sent(r.try_get("sent")?)?;
         Ok(Some(row))
     }
 
@@ -65,6 +72,7 @@ impl WorkflowTx for SqliteTx {
         let changed = sqlx::query(
             "UPDATE envelope SET policy_version=?
              WHERE account_id=? AND id=? AND policy_version=?
+             AND (sent_at IS NOT NULL)=?
              AND policy_version=COALESCE((SELECT generation FROM workflow
                  WHERE envelope_id=envelope.id),0)",
         )
@@ -72,6 +80,7 @@ impl WorkflowTx for SqliteTx {
         .bind(row.account_id.to_string())
         .bind(row.envelope_id.to_string())
         .bind(generation - 1)
+        .bind(row.phase != "draft")
         .execute(&mut *self.tx)
         .await?;
         if changed.rows_affected() != 1 {

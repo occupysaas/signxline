@@ -1091,7 +1091,10 @@ pub async fn remove_recipients(
 ) -> Result<Json<RecipientsResponse<RecipientItem>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: RecipientsInput<RecipientRef> = read_recipients(req).await?;
+    let raw = optional_json_body(req).await?;
+    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    crate::fields::check_recipient_delete(&body)?;
+    let input: RecipientsInput<RecipientRef> = body.parse()?;
     let mut seen = HashSet::new();
     let items: Vec<Named> = input
         .by_kind()

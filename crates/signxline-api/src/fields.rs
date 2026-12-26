@@ -878,6 +878,34 @@ impl DefinitionProbe {
     }
 }
 
+pub(crate) fn check_recipient_delete(body: &Body<'_>) -> Result<(), ApiError> {
+    let probe: RecipientsProbe = body.parse()?;
+    let field = if probe.in_person_signers {
+        Some("inPersonSigners")
+    } else {
+        first(
+            probe.on_any(|r, _| {
+                [
+                    r.document_visibility,
+                    r.excluded_documents,
+                    r.bulk_send_v2_recipient,
+                    r.is_bulk_recipient,
+                ]
+            }),
+            [
+                "documentVisibility",
+                "excludedDocuments",
+                "bulkSendV2Recipient",
+                "isBulkRecipient",
+            ],
+        )
+    };
+    match field {
+        Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
+        None => Ok(()),
+    }
+}
+
 impl RecipientsProbe {
     /// The first refused recipient type, else the first refused field on a
     /// recipient, in the order of [`REFUSED_FIELDS`].
@@ -1157,7 +1185,7 @@ pub(crate) struct MailingFields {
 }
 #[derive(Deserialize)]
 struct FieldName {
-    name: Option<String>,
+    name: Option<serde_json::Value>,
 }
 impl RequestBody for MailingFields {
     const CONTRACT: ContractType = ContractType::EnvelopeCustomFields;
@@ -1172,7 +1200,8 @@ pub(crate) fn check_mailing(fields: Option<&MailingFields>) -> Result<(), ApiErr
             .flatten()
             .any(|f| {
                 f.name
-                    .as_deref()
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
                     .is_some_and(|n| n.eq_ignore_ascii_case("mailingListId"))
             })
     {
@@ -1238,9 +1267,10 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
         EnvelopesPostEnvelopes => check_fields(body).err(),
         EnvelopesPutEnvelope => check_update_fields(body).err(),
         DocumentsPutDocuments => check_documents_fields(body).err(),
-        RecipientsPostRecipients | RecipientsPutRecipients | RecipientsDeleteRecipients => {
-            check_recipients_fields(body).err()
+        RecipientsDeleteRecipients => {
+            check_recipient_delete(&Body::new(body, RecipientsProbe::CONTRACT).ok()?).err()
         }
+        RecipientsPostRecipients | RecipientsPutRecipients => check_recipients_fields(body).err(),
         CustomFieldsPostCustomFields
         | CustomFieldsPutCustomFields
         | CustomFieldsDeleteCustomFields => {

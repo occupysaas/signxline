@@ -243,8 +243,16 @@ async fn decide(
             .map(str::to_owned);
         let next =
             apply(&f.state(), &action, target.now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
-        let own =
-            values.is_some() && s.session.view.is_none() && recipient.client_user_id.is_none();
+        let own = values.is_some()
+            && s.session.view.is_none()
+            && signxline_api::download::file_rights(
+                f,
+                &signxline_store::DownloadTarget::Recipient {
+                    guid: recipient.recipient_id_guid,
+                    version: recipient.auth_version,
+                },
+            )
+            .own_copy;
         let mut change = Change::new(next, (None, own));
         change.signing = Some(SigningChange {
             recipient,

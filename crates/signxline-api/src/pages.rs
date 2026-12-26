@@ -1096,8 +1096,8 @@ fn page_images_answer(
 /// Signing callers supply their checked grant. A bare envelope is for trusted
 /// account reads only.
 pub struct PageScope(EnvelopeId, Option<signxline_store::RecipientAt>);
-impl From<EnvelopeId> for PageScope {
-    fn from(id: EnvelopeId) -> Self {
+impl PageScope {
+    pub fn full_account_view(id: EnvelopeId) -> Self {
         Self(id, None)
     }
 }

@@ -1036,6 +1036,7 @@ pub struct Faults {
     pub fail_write: AtomicUsize,
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
+    pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
@@ -1083,6 +1084,7 @@ impl Faults {
         Faults {
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
+            forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
@@ -1223,6 +1225,7 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
@@ -1256,13 +1259,12 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
-            async fn update_envelope_if_version(
+            async fn update_with_policy(
                 &mut self,
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: &EnvelopeRow,
-                expected: u64,
-            ) -> Result<bool, StoreError> {
+expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, StoreError> {
                 self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
@@ -1270,7 +1272,7 @@ macro_rules! fault_tx {
                     return Ok(false);
                 }
                 self.inner
-                    .update_envelope_if_version(account, viewer, envelope, expected)
+                    .update_with_policy(account,viewer,envelope,expected,policy)
                     .await
             }
 
@@ -1468,7 +1470,7 @@ macro_rules! forward_tx {
 forward_tx! { WorkflowTx,
 read_access(account: AccountId,id: EnvelopeId)->Result<Vec<signxline_core::visibility::AccessPair>,StoreError>;
 replace_access(account: AccountId,id: EnvelopeId,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;
- workflow(account: AccountId, id: EnvelopeId) -> Result<Option<signxline_store::WorkflowRow>, StoreError>;
+ workflow_at(account: AccountId, id: EnvelopeId,expected: Option<u64>) -> Result<Option<signxline_store::WorkflowRow>, StoreError>;
  put_workflow(row: &signxline_store::WorkflowRow) -> Result<(), StoreError>;
 }
 
@@ -1564,8 +1566,8 @@ fault_tx! {
     mark_totp_passed(session: [u8; 32]) -> Result<Option<bool>, StoreError>;
     count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
-    get_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
-        -> Result<Option<EnvelopeRow>, StoreError>;
+    versioned_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
+        -> Result<Option<(EnvelopeRow,u64)>, StoreError>;
     recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(

@@ -114,6 +114,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "document_access",
         sql: include_str!("../../migrations/sqlite/0012_document_access.sql"),
     },
+    Migration {
+        version: 13,
+        name: "restricted_delivery",
+        sql: include_str!("../../migrations/sqlite/0013_restricted_delivery.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -2126,14 +2131,14 @@ impl Tx for SqliteTx {
         Ok(())
     }
 
-    async fn get_envelope(
+    async fn versioned_envelope(
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError> {
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {ENVELOPE_COLUMNS} FROM envelope
+            "SELECT {ENVELOPE_COLUMNS}, policy_version FROM envelope
              WHERE account_id = ? AND id = ? AND (? OR sender_user_id = ?)"
         )))
         .bind(account.to_string())
@@ -2143,16 +2148,17 @@ impl Tx for SqliteTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
-        .map(envelope_row)
+        .map(|r| Ok((envelope_row(r)?, u64_from_db(r.try_get("policy_version")?)?)))
         .transpose()
     }
 
-    async fn update_envelope_if_version(
+    async fn update_with_policy(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         e: &EnvelopeRow,
         expected: u64,
+        policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(e.account_id, account)?;
         let done = sqlx::query(
@@ -2190,7 +2196,7 @@ impl Tx for SqliteTx {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
-        crate::workflow::advance(self, account, e.id).await?;
+        crate::workflow::advance(self, account, e.id, policy).await?;
         Ok(true)
     }
 

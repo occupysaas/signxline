@@ -302,7 +302,10 @@ impl Deliverer {
         };
         let account = tx.get_account(account_id).await?;
         let account = account.ok_or_else(|| unreadable("the account"))?;
+        let policy = tx.workflow(account_id, envelope_id).await?;
+        let scope = crate::payload::delivery_scope(delivery.restricted, policy.as_ref());
         let snapshot = match delivery.snapshot_id {
+            _ if scope == crate::payload::DeliveryScope::Metadata => None,
             Some(id) => tx.get_connect_snapshot(account_id, id).await?,
             None => None,
         };

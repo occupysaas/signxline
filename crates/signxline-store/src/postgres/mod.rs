@@ -113,6 +113,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "document_access",
         sql: include_str!("../../migrations/postgres/0012_document_access.sql"),
     },
+    Migration {
+        version: 13,
+        name: "restricted_delivery",
+        sql: include_str!("../../migrations/postgres/0013_restricted_delivery.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -2101,15 +2106,15 @@ impl Tx for PgTx {
         Ok(())
     }
 
-    async fn get_envelope(
+    async fn versioned_envelope(
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError> {
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         visible_query(
             format!(
-                "SELECT {ENVELOPE_COLUMNS} FROM envelope e
+                "SELECT {ENVELOPE_COLUMNS}, policy_version FROM envelope e
                  WHERE {VISIBLE}"
             ),
             account,
@@ -2119,16 +2124,17 @@ impl Tx for PgTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
-        .map(envelope_row)
+        .map(|r| Ok((envelope_row(r)?, u64_from_db(r.try_get("policy_version")?)?)))
         .transpose()
     }
 
-    async fn update_envelope_if_version(
+    async fn update_with_policy(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         row: &EnvelopeRow,
         expected: u64,
+        policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(row.account_id, account)?;
         let done = visible_query(
@@ -2167,7 +2173,7 @@ impl Tx for PgTx {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
-        crate::workflow::advance(self, account, row.id).await?;
+        crate::workflow::advance(self, account, row.id, policy).await?;
         Ok(true)
     }
 

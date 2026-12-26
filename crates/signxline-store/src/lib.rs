@@ -471,7 +471,18 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx {
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError>;
+    ) -> Result<Option<EnvelopeRow>, StoreError> {
+        Ok(self
+            .versioned_envelope(account, id, viewer)
+            .await?
+            .map(|(row, _)| row))
+    }
+    async fn versioned_envelope(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
     /// only if the envelope is visible and its version is `expected`.
     /// Advances an enabled policy in the same transaction. Roll back on error.
@@ -482,6 +493,17 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx {
         viewer: &Viewer,
         envelope: &EnvelopeRow,
         expected: u64,
+    ) -> Result<bool, StoreError> {
+        self.update_with_policy(account, viewer, envelope, expected, None)
+            .await
+    }
+    async fn update_with_policy(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+        policy: Option<&WorkflowRow>,
     ) -> Result<bool, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.

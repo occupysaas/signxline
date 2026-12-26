@@ -478,117 +478,127 @@ impl Fresh {
     ) -> Result<Fresh, ApiError> {
         let account = target.account().id;
         let viewer = target.viewer();
-        let envelope = tx
-            .get_envelope(account, target.envelope_id, &viewer)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::EnvelopeDoesNotExist)?;
-        let recipients = tx
-            .recipients(account, &viewer, target.envelope_id)
-            .await
-            .map_err(store_error)?;
-        let documents = tx
-            .documents(account, &viewer, target.envelope_id)
-            .await
-            .map_err(store_error)?;
-        let custom_fields = tx
-            .custom_fields(account, &viewer, target.envelope_id)
-            .await
-            .map_err(store_error)?;
-        // Every envelope row holds its preparation state, but under READ
-        // COMMITTED a purge may commit after the envelope was read: then
-        // it is gone, as one the caller may not see is.
-        let prep = tx
-            .envelope_prep(account, &viewer, target.envelope_id)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::EnvelopeDoesNotExist)?;
-        let (tabs, signing_values, adopted) = match &target.writer.signer {
-            Some(grant) => (
-                own_tabs(&mut *tx, target, grant.at.recipient).await?,
-                tx.saved_answers(&grant.at).await.map_err(store_error)?,
-                tx.adopted_signatures(&grant.at)
-                    .await
-                    .map_err(store_error)?,
-            ),
-            None => (Vec::new(), Vec::new(), Vec::new()),
-        };
-        let mut working_hashes = BTreeMap::new();
-        if target.writer.signer.is_some() {
-            for doc in tx
-                .document_preps(account, &viewer, target.envelope_id)
+        for _ in 0..ATTEMPTS {
+            let (envelope, marker) = tx
+                .versioned_envelope(account, target.envelope_id, &viewer)
                 .await
                 .map_err(store_error)?
-            {
-                if let Some(id) = doc.working_blob_id {
-                    let meta = tx
-                        .get_blob_meta(account, id)
+                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+            let recipients = tx
+                .recipients(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?;
+            let documents = tx
+                .documents(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?;
+            let custom_fields = tx
+                .custom_fields(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?;
+            // Every envelope row holds its preparation state, but under READ
+            // COMMITTED a purge may commit after the envelope was read: then
+            // it is gone, as one the caller may not see is.
+            let prep = tx
+                .envelope_prep(account, &viewer, target.envelope_id)
+                .await
+                .map_err(store_error)?
+                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+            let (tabs, signing_values, adopted) = match &target.writer.signer {
+                Some(grant) => (
+                    own_tabs(&mut *tx, target, grant.at.recipient).await?,
+                    tx.saved_answers(&grant.at).await.map_err(store_error)?,
+                    tx.adopted_signatures(&grant.at)
                         .await
-                        .map_err(store_error)?
-                        .ok_or_else(|| ApiError::internal("signing", &"missing working copy"))?;
-                    working_hashes.insert(doc.document_id, meta.sha256);
+                        .map_err(store_error)?,
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            let mut working_hashes = BTreeMap::new();
+            if target.writer.signer.is_some() {
+                for doc in tx
+                    .document_preps(account, &viewer, target.envelope_id)
+                    .await
+                    .map_err(store_error)?
+                {
+                    if let Some(id) = doc.working_blob_id {
+                        let meta = tx
+                            .get_blob_meta(account, id)
+                            .await
+                            .map_err(store_error)?
+                            .ok_or_else(|| {
+                                ApiError::internal("signing", &"missing working copy")
+                            })?;
+                        working_hashes.insert(doc.document_id, meta.sha256);
+                    }
                 }
             }
-        }
-        let (signing_date, laid) = if target.writer.signer.is_some() {
-            let dates = tx.account_dates(account).await.map_err(store_error)?;
-            let printed = crate::complete::date(&dates, target.now)
-                .map_err(|e| ApiError::internal("date", &e))?;
-            let mut laid = tx
-                .laid_values(target.envelope_id)
-                .await
-                .map_err(store_error)?;
-            laid.retain(|v| tabs.iter().any(|t| t.tab_id == v.tab));
-            (printed, laid)
-        } else {
-            Default::default()
-        };
-        let mut areas = crate::complete::Areas::new();
-        if target.writer.signer.is_some() && !tabs.is_empty() {
-            let all = tx
-                .tabs(account, &viewer, target.envelope_id, &Default::default())
-                .await
-                .map_err(store_error)?;
-            for doc in &documents {
-                let pages = tx
-                    .pages(account, &viewer, target.envelope_id, doc.document_id)
+            let (signing_date, laid) = if target.writer.signer.is_some() {
+                let dates = tx.account_dates(account).await.map_err(store_error)?;
+                let printed = crate::complete::date(&dates, target.now)
+                    .map_err(|e| ApiError::internal("date", &e))?;
+                let mut laid = tx
+                    .laid_values(target.envelope_id)
                     .await
                     .map_err(store_error)?;
-                areas.extend(crate::complete::areas(&all, &pages));
+                laid.retain(|v| tabs.iter().any(|t| t.tab_id == v.tab));
+                (printed, laid)
+            } else {
+                Default::default()
+            };
+            let mut areas = crate::complete::Areas::new();
+            if target.writer.signer.is_some() && !tabs.is_empty() {
+                let all = tx
+                    .tabs(account, &viewer, target.envelope_id, &Default::default())
+                    .await
+                    .map_err(store_error)?;
+                for doc in &documents {
+                    let pages = tx
+                        .pages(account, &viewer, target.envelope_id, doc.document_id)
+                        .await
+                        .map_err(store_error)?;
+                    areas.extend(crate::complete::areas(&all, &pages));
+                }
+                areas.retain(|id, _| tabs.iter().any(|t| t.tab_id.0 == *id));
+                for saved in &laid {
+                    areas.insert(saved.tab.0, saved.area);
+                }
             }
-            areas.retain(|id, _| tabs.iter().any(|t| t.tab_id.0 == *id));
-            for saved in &laid {
-                areas.insert(saved.tab.0, saved.area);
-            }
-        }
-        let workflow = tx
-            .workflow(account, target.envelope_id)
-            .await
-            .map_err(store_error)?;
-        let access = if workflow.as_ref().is_some_and(|w| w.visibility_enabled) {
-            tx.read_access(account, target.envelope_id)
+
+            let access = if marker != 0 {
+                tx.read_access(account, target.envelope_id)
+                    .await
+                    .map_err(store_error)?
+            } else {
+                Vec::new()
+            };
+            // Check the marker last, after all reads under READ COMMITTED.
+            let workflow = match tx
+                .workflow_at(account, target.envelope_id, Some(marker))
                 .await
-                .map_err(store_error)?
-        } else {
-            Vec::new()
-        };
-        Ok(Fresh {
-            workflow,
-            access,
-            areas,
-            signing_date,
-            laid,
-            working_hashes,
-            envelope,
-            recipients,
-            documents,
-            custom_fields,
-            prep,
-            session: None,
-            tabs,
-            signing_values,
-            adopted,
-        })
+            {
+                Err(signxline_store::StoreError::Conflict(_)) => continue,
+                result => result.map_err(store_error)?,
+            };
+            return Ok(Fresh {
+                workflow,
+                access,
+                areas,
+                signing_date,
+                laid,
+                working_hashes,
+                envelope,
+                recipients,
+                documents,
+                custom_fields,
+                prep,
+                session: None,
+                tabs,
+                signing_values,
+                adopted,
+            });
+        }
+        Err(ApiError::EnvelopeInvalidStatus)
     }
 
     /// The change that changes nothing, for a function that goes through the

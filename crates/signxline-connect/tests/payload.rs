@@ -344,3 +344,27 @@ fn completed_certificate_counts_toward_the_limit() {
         true
     );
 }
+
+#[test]
+fn nested_workflow_is_private() {
+    let settings = settings(&["recipients", "tabs"]);
+    let mut snap = snapshot();
+    snap["workflow"] = json!({"workflowStatus":"PRIVATE"});
+    snap["recipients"]["signers"][0]["recipientRouting"] =
+        json!({"conditionalRecipients":["PRIVATE"]});
+    snap["recipients"]["signers"][0]["scheduledSending"] = json!("PRIVATE");
+    let bytes = message(ConnectEvent::EnvelopeVoided, &settings, Some(&snap))
+        .body(None, MAX)
+        .unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("PRIVATE"));
+}
+
+#[test]
+fn withheld_certificate_is_reported() {
+    let mut s = settings(&[]);
+    s.include_certificate = true;
+    let m = message(ConnectEvent::EnvelopeCompleted, &s, None);
+    let data = &parse(m.body(None, MAX).unwrap())["data"];
+    assert_eq!(data["documentsOmitted"], true);
+    assert_eq!(data["summaryOmitted"], true);
+}
