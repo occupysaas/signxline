@@ -459,7 +459,11 @@ pub(crate) fn project(
                 .map(|index| Answer::Text(index.to_string())),
             _ => text(&t.value),
         };
-        let label = if t.label.is_empty() {
+        // Keep the question in the revision the signer accepts. The stored
+        // tab label still identifies the field to the sender.
+        let label = if !locked && !t.props.tooltip.trim().is_empty() {
+            t.props.tooltip.clone()
+        } else if t.label.is_empty() {
             format!(
                 "{} (document {}, page {})",
                 kind.type_name(),

@@ -588,3 +588,55 @@ async fn blank_disclosure() {
     }
     assert_eq!(s.count(id, "disclosure_accepted").await, 0);
 }
+
+#[tokio::test]
+async fn questions_for_editable_fields() {
+    let s = signing().await;
+    let mut one = signer(1, 1);
+    let mut tabs = json!({});
+    for (i, (list, label, tip)) in [
+        ("textTabs", "code", "Your code"),
+        ("checkboxTabs", "terms", "  "),
+        ("companyTabs", "company", "Employer"),
+        ("dateSignedTabs", "day", "Ignore"),
+        ("emailAddressTabs", "address", "Ignore"),
+        ("noteTabs", "note", "Ignore"),
+        ("titleTabs", "", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tab = json!({"documentId":"1","pageNumber":"1","xPosition":"50","yPosition":(50+i*40).to_string(),"tabLabel":label,"tooltip":tip});
+        if list == "companyTabs" {
+            tab["locked"] = json!("true");
+            tab["value"] = json!("Fixed");
+        }
+        if list == "noteTabs" {
+            tab["value"] = json!("Read");
+        }
+        tabs[list] = json!([tab]);
+    }
+    one["tabs"] = tabs;
+    s.sent(vec![one]).await;
+    let b = s.enter("link", &s.invitation().await).await;
+    call(&s, &b, "/continue", Some(json!({}))).await;
+    let c = call(&s, &b, "/content", None).await.body;
+    let questions: Vec<_> = c["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        questions,
+        [
+            "Your code",
+            "terms",
+            "company",
+            "day",
+            "address",
+            "note",
+            "title"
+        ]
+    );
+}

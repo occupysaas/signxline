@@ -2657,3 +2657,89 @@ explicit opt-out.
 - **Rationale:** The image has no `curl`, and a fixed address in the health
   check would be wrong for whoever changes `server.listen` or runs in dev
   mode.
+
+## D-0220: Native templates have a layout of our own, not Typst
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided by the agent that built it, on
+  2026-12-26, under the maintainer's instruction to go on without asking. It
+  departs from the roadmap (§9 there calls Typst "a call open to change"), so the
+  maintainer should look at it.
+- **Context:** Typst 0.15.1 always embeds the citation styles and locales of
+  `hayagriva` 0.10.1, which are under CC BY-SA 3.0. Share-alike isn't among the
+  approved licences, and `cargo deny` doesn't see it.
+- **Decision:** `signxline-templates` breaks lines and pages itself, on
+  `signxline-fonts` and `krilla`, which draw the certificate already.
+- **Rationale:** A template only says what is there. If Typst drops the embedded
+  data, it can take the place of our layout, and no file changes.
+- **Sources:** Plan 2.2 design §2.1.
+
+## D-0221: Unknown parts of a template are errors
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220.
+- **Decision:** A field or node that version 1 doesn't have is refused, with its
+  place. Every addition to the format is a new version, and a reader refuses a
+  version that is newer than itself.
+- **Rationale:** Whoever signs has to see all that the author wrote. A reader that
+  skips what it doesn't know would print a contract with a gap.
+- **Sources:** Plan 2.2 design §4 and §7.
+
+## D-0222: Values of a template are plain text
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220.
+- **Decision:** What fills a blank is never read as markup, and braces in it stay
+  braces. Characters that turn the direction of text around are refused.
+- **Rationale:** A value can't change the contract around it.
+- **Sources:** Plan 2.2 design §4.
+
+## D-0223: Month names and grouped numbers only in English
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220.
+- **Decision:** Version 1 has formats with words or grouped digits for English
+  templates only. All others have dates and numbers without words.
+- **Rationale:** A wrong month name in a contract is worse than a plain date. A
+  table for each language can follow.
+- **Sources:** Plan 2.2 design §4.
+
+## D-0224: A template's notice and sources aren't printed
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220. The maintainer should look at
+  it, because of the credit that CC BY 4.0 asks for.
+- **Decision:** `notice` is for the person who fills the template in, `sources`
+  names adapted texts. Whatever offers a template shows both. Neither is in the PDF.
+- **Rationale:** "This is not legal advice" would confuse in a signed contract.
+  CC BY 4.0 asks for the credit "in any reasonable manner".
+- **Sources:** Plan 2.2 design §4; CC BY 4.0, section 3(a)(2).
+
+## D-0225: A place to sign shows only a line below it
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220.
+- **Decision:** The PDF of a template has a thin line 2 points below the room for a
+  signature or a value, and nothing inside it. A checkbox gets its box when the
+  document is completed.
+- **Rationale:** Anything inside the room could hide a part of the signature.
+- **Sources:** Plan 2.2 design §5.
+
+## D-0226: The signing page asks with a field's `tooltip`
+
+- **Basis:** DocuSign's MIT-licensed schema describes `tooltip` as the text shown
+  when a user hovers over a field, and `tabLabel` as the label of the tab. Date
+  signed, email address, note, approve and decline tabs never show a tooltip. What
+  a signer sees without a tooltip isn't said there, nor in the guide to tabs. That
+  part is signxline's own choice.
+- **Status:** Built in Plan 2.2. Decided like D-0220.
+- **Decision:** For a field that the signer fills in, the page's question is its
+  `tooltip`, else its `tabLabel`, else its kind and place. Fields that aren't
+  filled in keep the `tabLabel`. The API gives both back unchanged.
+  When a name or another value of the server doesn't fit its field, the refusal of
+  the send names the `tabLabel`, if that looks like a program's name (lowercase
+  letters, digits and underscores). Other labels may hold private text and are
+  left out.
+- **Rationale:** A name for programs, such as `ref_2`, says nothing to a signer.
+- **Sources:** `esignature.rest.swagger-v2.1.json` in
+  `docusign/OpenAPI-Specifications`, read on 2026-12-26.

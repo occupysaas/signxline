@@ -127,7 +127,7 @@ failure of §1.3. Attributes that Tiptap writes with `null` count as absent.
 | `listItem` | | a paragraph, then paragraphs and lists |
 | `table` | | `tableRow`, each with the same number of cells, 1–12 |
 | `tableRow` | | `tableCell` or `tableHeader` |
-| `tableCell`, `tableHeader` | `colwidth`: absent, `null`, or one positive whole number in an array, as ProseMirror writes it; `colspan` and `rowspan` only as 1 | paragraphs and lists, at least one |
+| `tableCell`, `tableHeader` | `colwidth`: absent, `null`, or one whole number from 1 to 4,294,967,295 in an array, as ProseMirror writes it; `colspan` and `rowspan` only as 1 | paragraphs and lists, at least one |
 | `keepTogether` | | blocks other than `pageBreak` and `keepTogether`. Only directly in `doc`. Not split across pages if it fits on one: the signature block. |
 | `pageBreak` | | Only directly in `doc` |
 | `horizontalRule` | | Only directly in `doc` or `keepTogether` |
@@ -245,6 +245,7 @@ sender's matter.
 | Lists inside lists | 6 |
 | Spots | 1,000: the most tabs that one request takes |
 | One value, all values | 10,000 characters, 1 MiB |
+| Inline elements after filling in | 100,000 across the document, checked before expansion. Count each text run, hard break and spot once. |
 | The text after filling in | 2 MiB. Counted before a value is copied, each time it is used: 20,000 uses of one long value would be 200 million characters. |
 | Pages | 500 |
 | Work | Shaping and breaking a paragraph is bounded by its length; no step tries again more often than there are lines. |
@@ -279,7 +280,10 @@ is checked by the reader itself, not by the stack.
   page is dropped, never the content. Each step places something or ends with an error.
 - **Table rows** are split only if they are higher than a page. The rows at a table's
   start that have only `tableHeader` cells are repeated on each page; spots aren't
-  allowed in them, since a spot is one place.
+  allowed in them, since a spot is one place. They aren't repeated if a row would have
+  to be split for it, or if they take more than half a page. The pages of one row all
+  have them or all don't. A header cell below them,
+  in the first column, is the header of its row.
 - **PDF/A-2b**, tagged: headings, paragraphs, lists, tables with their header cells,
   title and language. A paragraph across lines, spots or pages is one element with
   several pieces of content. Repeated header rows, page numbers and the rules under
@@ -321,7 +325,9 @@ impl Rendered {
 }
 ```
 
-- `Problems` holds up to 100, in the order of the file, and how many more there are.
+- Check structure before meaning. Only check meaning if the structure passes.
+  `Problems` holds the first 100 problems from the failing stage in file order
+  and the count of any others from that stage.
   Each has the place (a JSON pointer, or a variable's ID), a stable code, and a
   sentence for people, so that a form can show it beside its blank.
 - `Filled` is the resolved document: a tree in which variables are text, already

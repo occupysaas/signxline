@@ -1,0 +1,1 @@
+{"format":"signxline-template","version":1,"title":"Test","language":"en","page":{"size":"letter"},"roles":[{"id":"r","name":"Reader"}],"variables":[{"id":"v","label":"Value","type":"text"}],"body":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"spot","attrs":{"id":"s","kind":"sign","role":"r"}},{"type":"variable","attrs":{"id":"v"}}]}]}}

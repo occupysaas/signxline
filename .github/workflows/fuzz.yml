@@ -1,6 +1,6 @@
 name: Fuzz
-# Fuzzes signxline-pdf and the JSON bodies of signxline-api: one minute per
-# target on pull requests that touch one of the crates or this file, 15
+# Fuzzes signxline-pdf, signxline-templates and the JSON bodies of signxline-api:
+# one minute per target on pull requests that touch one of the crates or this file, 15
 # minutes per target once a week, shared by two jobs. The nightly toolchain is
 # used in this workflow only. Runs on pull_request, so fork PRs get a read-only
 # token and no secrets.
@@ -9,7 +9,9 @@ on:
   pull_request:
     paths:
       - "crates/signxline-api/**"
+      - "crates/signxline-fonts/**"
       - "crates/signxline-pdf/**"
+      - "crates/signxline-templates/**"
       - ".github/workflows/fuzz.yml"
   schedule:
     # Once a week, Monday 03:17 UTC.
@@ -32,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [read, anchor, rewrite, finish, json]
+        target: [read, anchor, rewrite, finish, json, template, template_render]
         # Each job searches from another random start.
         part: ${{ fromJSON(github.event_name == 'schedule' && '[1, 2]' || '[1]') }}
         # What belongs to each target; these add no jobs.
@@ -42,6 +44,8 @@ jobs:
           - { target: rewrite, crate: signxline-pdf }
           - { target: finish, crate: signxline-pdf }
           - { target: json, crate: signxline-api, seeds: tests/fixtures }
+          - { target: template, crate: signxline-templates, seeds: ../../docs/template-format }
+          - { target: template_render, crate: signxline-templates, seeds: ../../docs/template-format }
     steps:
       - uses: actions/checkout@v4
         with:

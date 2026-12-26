@@ -14,12 +14,12 @@ mod server;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::render_setup;
+use common::rest::page;
 use common::rest::{Rest, rest};
 use eml::Eml;
 use serde_json::{Value, json};
@@ -85,34 +85,6 @@ fn link_token(mail: &str) -> String {
     let start = format!("{ORIGIN}/s/");
     let (_, rest) = text.split_once(&start).expect("it has a link");
     rest.split_whitespace().next().unwrap().to_owned()
-}
-
-/// A request of the page: the status, the cookie it set and the body.
-async fn page(
-    http: &Router,
-    method: Method,
-    path: &str,
-    cookie: &str,
-    body: Value,
-) -> (StatusCode, String, Value) {
-    let req = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(header::HOST, "localhost:8080")
-        .header(header::ORIGIN, ORIGIN)
-        .header("x-signxline-signing", "1")
-        .header(header::COOKIE, cookie)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let res = http.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let set = res.headers().get(header::SET_COOKIE);
-    let set = set.map_or("", |v| v.to_str().unwrap());
-    let set = set.split(';').next().unwrap().to_owned();
-    let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, set, body)
 }
 
 /// The token of a view of an envelope whose signer has a `clientUserId`.
