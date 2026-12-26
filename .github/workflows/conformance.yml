@@ -168,16 +168,19 @@ jobs:
           mode=pinned
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then mode=weekly; fi
           node tests/conformance/lib/ci.mjs "$mode"
+          # A name for each: a download of one artifact alone gets no folder.
+          mv report.json "report-$TASK.json"
+          if [[ "$mode" == weekly ]]; then mv cells.json "cells-$TASK.json"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: "!cancelled() && steps.sanitized.outcome == 'success'"
         with:
           name: report-${{ matrix.task }}
-          path: report.json
+          path: report-${{ matrix.task }}.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: "!cancelled() && github.event_name == 'schedule' && steps.sanitized.outcome == 'success'"
         with:
           name: cells-${{ matrix.task }}
-          path: cells.json
+          path: cells-${{ matrix.task }}.json
 
   compare:
     needs: examples
@@ -195,6 +198,7 @@ jobs:
         with:
           pattern: report-*
           path: reports
+          merge-multiple: true
       - run: |
           languages=(node)
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
