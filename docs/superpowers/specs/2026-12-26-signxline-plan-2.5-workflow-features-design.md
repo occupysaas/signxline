@@ -87,7 +87,8 @@ fictitious current order to indicate a hold. Require a gate to target an actual
 acting order. Parallel actors all finish before the next order. Keep
 `settle_delivered`, `all_acted` and `finalize` counting every acting slot, including
 an unresolved one but excluding a skipped one. Never schedule completion with a
-closed gate. Trailing copies still complete in `complete`.
+closed gate. Trailing copies still complete in `complete`. Match both stores’
+`completion.rs::completion_candidates` to `all_acted`, including skips.
 
 API `write.rs::{write_envelope_with,attempt,write_once}` must load rules, selected
 identities, deadlines and grants with the same fresh state. Use store `sqlite/mod.rs`
@@ -106,10 +107,12 @@ completion, builds files and reserves space from the largest file. Extend its in
 to the real host facts and every possible selected identity. Keep the smallest
 remaining budget. Preserve the existing charge for signed values. Bind replay to the
 same version and plan. `write_once` currently tests `target.is_caller()`. Make trial
-an explicit requirement of the operation so worker sends cannot bypass it. Keep
-expensive work outside locks. Recheck version, deadlines and authority at commit.
-After the last action use API `jobs.rs::schedule_completion` and
-`complete.rs::{complete,rescue}`. No subsequent timer can void a sealing envelope.
+an explicit requirement of the operation so worker sends cannot bypass it. Extend
+`write.rs::Change::authorized` to replay signer decisions with final answers and
+allow only the exact due transition for a worker. Keep expensive work outside locks.
+Recheck version, deadlines and authority at commit. After the last action use API
+`jobs.rs::schedule_completion` and `complete.rs::{complete,rescue}`. No subsequent
+timer can void a sealing envelope.
 
 ### Durable work
 
@@ -125,16 +128,17 @@ enabled envelope fail closed. Add an envelope policy version column defaulting t
 zero to distinguish these cases.
 
 - `workflow` keyed by envelope_id holds generation, definition, phase,
-  current_step_id, armed_at, send_due, released_at, expires_at, notification,
-  visibility_enabled. `workflow_step` keyed by envelope_id and step_id holds unique
-  routing_order per envelope, rule, status, triggered_at, resume_at, completed_at and
-  selected_label.
+  current_step_id, manual_hold, schedule_ready, armed_at, send_due, released_at,
+  expires_at, notification, failure_code, visibility_enabled. `workflow_step` keyed
+  by envelope_id and step_id holds unique routing_order per envelope, rule, status,
+  triggered_at, resume_at, completed_at, selected_rule_order and selected_label.
 - `workflow_due` keyed by envelope_id, kind and subject (step ID, recipient GUID or
   envelope sentinel) holds generation, occurrence, due_at and retry_at. Index next
   eligible time and envelope ID. Keep progress in the owning rows. Insert a queue job
   with these identifiers and run_at in the same transaction. Include generation and
-  occurrence in dedupe_key. Replace changed timers atomically. A superseded job
-  succeeds without work.
+  occurrence in dedupe_key. Replace changed timers atomically. Preserve unrelated
+  timers and never reuse a cancelled generation. A superseded job succeeds without
+  work.
 - Store
   `{sqlite,postgres}/mod.rs::{enqueue_job,claim_jobs_shared,complete_job,fail_job}`
   already provides a leased queue. Its active dedupe key stops protecting work after
@@ -184,14 +188,14 @@ changes must validate references against the resulting whole draft. Reject dangl
 IDs. Cancel a schedule before editing content. For recipient PUT preserve per-item
 errors for independent failures. Validate the successful subset together. Roll back
 the whole change with `RECIPIENT_UPDATE_FAILED` if its combined references would
-break a rule. Except for §5 timing changes, after dispatch freeze workflow structure,
-role membership, orders, visibility and referenced tabs. Reject changes to delivered
-actors and bound conditional slots. Allow contact corrections to ordinary unopened
-recipients after another trial. Rotate link and authentication versions, invalidate
-sessions, views, downloads and queued mail, then invite only if active. Keep existing
-correction rules on plain envelopes. Resend never advances a gate, resets expiry or
-repeats a completed recipient. For resend alone with no eligible recipient return
-wrong state.
+break a rule. Except for §4 and §5 timing changes, after dispatch freeze workflow
+structure, role membership, orders, visibility and referenced tabs. Reject changes to
+delivered actors and bound conditional slots. Allow contact corrections to ordinary
+unopened recipients after another trial. Rotate link and authentication versions,
+invalidate sessions, views, downloads and queued mail, then invite only if active.
+Keep existing correction rules on plain envelopes. Resend never advances a gate,
+resets expiry or repeats a completed recipient. For resend alone with no eligible
+recipient return wrong state.
 
 Void, decline and deletion invalidate all pending work and grants together. Use core
 `envelope.rs::{void_in_place,declined,move_to}`. Binning an open envelope voids it. A
@@ -286,12 +290,14 @@ membership. Retry store failures. On permanent loss of authority restore the dra
 audit and notify the sender.
 
 Return 404 RESOURCE_NOT_FOUND for absent workflow resources. Schedule PUT requires a
-workflow. During countdown it replaces the timer without cancelling intent. A date
-one minute ahead ends the wait promptly. Schedule DELETE works only in draft. During
-countdown it gives a workflow refusal. Whole workflow DELETE cancels the countdown
-and removes the rules. Whole replacement during countdown also resets intent per the
-definition operation. Clear sent time and require a fresh send after either reset.
-Use workflow refusal instead of ENVELOPE_INVALID_STATUS for prohibited edits after
+workflow. During countdown it replaces the timer without cancelling intent. Clear
+readiness on replacement, even if only the manual hold remains. Accept a date one
+minute ahead. Schedule DELETE works only in draft. During countdown it gives a
+workflow refusal. Whole workflow DELETE cancels the countdown and removes the rules.
+Whole replacement during countdown also resets intent per the definition operation.
+Clear sent time and require a fresh send after either reset. Reset readiness, holds,
+preparation and grants on cancellation. Recheck the schedule horizon at send. Use
+workflow refusal instead of ENVELOPE_INVALID_STATUS for prohibited edits after
 processing starts or ends, including schedule changes after dispatch.
 
 ### 5.2 Pause and delay (D-0254)
@@ -312,9 +318,9 @@ read the step first.
 
 Per `esign101/concepts/recipients/delayed-routing`, start a relative delay when the
 last actor at the preceding order finishes. Use dispatch for the first order.
-Evaluate conditions first. A skipped slot skips its delay. Release immediately for a
-past absolute time. Expiry continues through every routing hold. A decline cancels
-every remaining step.
+Evaluate conditions first. Skip the delay only if no actor remains at that order.
+Release immediately for a past absolute time. Expiry continues through every routing
+hold. A decline cancels every remaining step.
 
 A bare pause waits for resume. A delay substitutes a timer. Its status changes from
 pending to started on entry and completed at release. Persist resumeDate on entry.
@@ -356,15 +362,16 @@ greaterThanEquals, lessThan and lessThanEquals for checked decimal text.
 
 Pass final answers from signing `finish.rs::{answers,decide}` into apply before
 routing. Evaluate once at step entry. Persist the winning label and identity before
-starting any delay. Recompute derived fields. Release only after the delay. Retries
-reuse the decision.
+starting any delay. Key the choice by rule order and label. Recompute derived fields.
+Release only after the delay. Retries reuse the decision.
 
 On no match, audit and mail the sender once. Skip the slot and continue through
-parallel peers and later orders. Skip its tabs in validation and its identity in
-certificate and Connect facts. Never broaden visibility. If no signer would remain
-anywhere, hold instead and tell the sender to void and recreate. Manual resume cannot
-resolve this hold. Trial every selection and the possible skip separately before
-send. Reject an unsignable outcome with PDF_VALIDATION_FAILED.
+parallel peers and later orders. Exclude the slot from `complete.rs::queue`, grants
+and mail. Skip its tabs in validation and its identity in certificate and Connect
+facts. Never broaden visibility. If no signer would remain anywhere, hold instead and
+tell the sender to void and recreate. Manual resume cannot resolve this hold. Trial
+every selection and each completing skip separately before send. Reject an unsignable
+outcome with PDF_VALIDATION_FAILED.
 
 ## 6. In-person signing (D-0256)
 
@@ -377,7 +384,8 @@ an active member profile using find_user_by_email and memberships_for_user. Give
 invalid response for all mismatches. Refuse notary, embedded clientUserId on this
 type, and other authentication methods requiring separate integrations.
 
-Use an acting signer row with the guest name and optional email. Store
+Use an acting signer row with the guest name. Represent absent email as empty text
+(`recipient.email` is NOT NULL). Never address an empty value. Store
 `hosted_signer(envelope_id, recipient_guid, host_user_id, host_name, host_email,
 generation, handed_at, accepted_at)` keyed by envelope and GUID. Project as
 inPersonSigners on read. Add role and host generation to signing sessions. Send
@@ -386,29 +394,31 @@ invitation for one minute after activation. This local grace period lets the nex
 request claim the view. A successful recipient view request atomically cancels the
 pending invitation and revokes outstanding challenges. Already dispatched mail cannot
 be recalled. Use a single-use mail challenge to that registered address and recheck
-current membership and address. This proves mailbox access only. Give the host no
-document grant. Send completion links only to a guest with an address. Without it the
-guest receives no mail.
+current membership and address. This proves mailbox access only. Give the host
+session no document grant. Send completion links only to a guest with an address.
+Without it the guest receives no mail.
 
 For a recipient view trust the caller as for embedded signing. Match userName and
 email to the exact host profile and the active slot. Honour recipientId if supplied.
 Reject ambiguous matches. Issue a one-use URL opening the host session. Revalidate
 the profile at redemption. Update signing `deliver.rs::applies` and API
-`complete.rs::queue` to check the correct address for each kind.
+`complete.rs::queue` to check the correct address for each kind. Both stores’
+`signing.rs` must hash and compare that destination in the outbox, including
+invitation history.
 
 Extend signing `routes.rs::router`, `open.rs::open`, `session.rs::screen`,
 `apps/signing-ui/src/api.ts` and `App.vue` screens. Host sees the guest identity,
 confirms presence and hands over the device through a new session POST. Consume host
 authority, rotate the secret and bind a guest session to this slot. Guest confirms
 identity, passes any ordinary access code, accepts disclosure, continues, adopts and
-signs or declines. Only guest Continue counts as delivered. Enforce every step
-server-side, including signing `content.rs::go` and `finish.rs::decide`. A handoff
-replay cannot create a second guest. End or Later clears browser state, revokes the
-session and shows a neutral return screen. Disable on-device own-copy links. Lost or
-interrupted sessions require a fresh host invitation or view. Resend revokes prior
-handoffs. Allow host or guest correction before handoff only. Recheck host
-eligibility until finish. On loss block access and require correction if still
-possible, else void.
+signs or declines. Bind access code and disclosure to the guest generation. Only
+guest Continue counts as delivered. Enforce every step server-side, including signing
+`content.rs::go` and `finish.rs::decide`. A handoff replay cannot create a second
+guest. End or Later clears browser state, revokes the session and shows a neutral
+return screen. Disable on-device own-copy links. Lost or interrupted sessions require
+a fresh host invitation or view. Resend revokes prior handoffs. Allow host or guest
+correction before handoff only. Recheck host eligibility until finish. On loss block
+access and require correction if still possible, else void.
 
 Audit host confirmation and guest consent separately. Include host identity and
 handoff time alongside guest signing facts in the certificate using API
@@ -442,17 +452,18 @@ synchronously.
 Use one audience check before listing, loading bytes or computing counts. API
 `guard.rs::Caller::from_request_parts` supplies membership and viewer. Preserve full
 owner and account admin access within that viewer. A signing or download grant never
-inherits it, even for the same email. Use the exact GUID, version and account.
-Unknown envelope gives `ENVELOPE_DOES_NOT_EXIST`. Hidden and absent recipient
-resources both give 404. Apply the same rule on retries and cached responses.
+inherits it. `Writer::recipient` uses the sender as viewer. Check the grant first,
+with its exact GUID, version and account, including read-only sessions. Unknown
+envelope gives `ENVELOPE_DOES_NOT_EXIST`. Hidden and absent recipient resources both
+give 404. Apply the same rule on retries and cached responses.
 
 | Surface | Enforcement |
 |---|---|
 | REST and search | Restrict full reads to the authorised viewer. Apply scope before SQL filtering and pagination in API `list.rs::respond`. Cover includes, `documents.rs::{response_with_pages,add_certificate}`, tabs, form data, filenames, custom fields, page counts, base64 and `pages.rs::{get_page_image,get_page_images}`. Disable recipient-wide search. |
-| Signing and embedded | Signing `content.rs::check_document` currently checks only membership in the envelope. Pass audience to `content`, `project`, `pages`, `image`, `text` and API `pages.rs::{page_image_of,document_text}`. Filter before browser search, accessibility text or cache lookup. Guard signature images, values and finish against forged IDs. Mark responses private and no-store. |
-| Completion | Keep full sealed originals, combined, combined with certificate, archive and certificate for the sender. For a recipient missing any document offer only individually sealed visible PDFs. Omit combined, archive, certificate and own-copy, including their names and links. Deny direct guesses. Never cut a sealed PDF. |
+| Signing and embedded | Signing `content.rs::check_document` currently checks only membership in the envelope. Pass audience to `content`, `project`, `pages`, `image`, `text` and API `pages.rs::{page_image_of,document_text}`. Filter `session.rs::Visit::state` before `page_list_of`. Share visible hashes with `values.rs::fields_of` for save and finish. Filter before browser search, accessibility text or cache lookup. Guard signature images, values and finish against forged IDs. Mark responses private and no-store. |
+| Completion | Keep full sealed originals, combined, combined with certificate, archive and certificate for the sender. For a recipient missing any document offer only individually sealed visible PDFs. Prevent `finish.rs::decide` issuing the own-copy cookie. Omit combined, archive, certificate and own-copy, including their names and links. Deny direct guesses. Never cut a sealed PDF. |
 | Downloads and mail | Signing `download.rs::{visit,look,file}` and API `download.rs::{session_file,serve}` must recheck before resolving archive or combined. Today sealed combined includes the certificate. Restrict metadata as well. Use links only. Mail `message.rs::to_email` builds plain and HTML alternatives. Include no attachments or document names. Disable attachments for restricted audiences if later introduced. |
-| Connect | For enforced envelopes emit minimal event metadata to both account and envelope receivers. Suppress summaries, tabs, documents and certificate at API `connect.rs::enqueue` before snapshot and again at connect `payload.rs::body` on retry. Persist restriction on deliveries and signal omissions. Suppress unresolved alternatives on unrestricted workflows too. |
+| Connect | For enforced envelopes emit minimal event metadata to both account and envelope receivers. Suppress summaries, tabs, documents and certificate at API `connect.rs::enqueue` before snapshot, in connect `deliver.rs` before fetching files and in `payload.rs::body` on retry. Persist restriction on deliveries and signal omissions. Suppress unresolved alternatives on unrestricted workflows too. |
 
 Keep full evidence for verification in API `complete.rs::{files,verify}`. The sender
 controls document contents and free text. Visibility cannot redact secrets repeated
@@ -477,7 +488,7 @@ placeholders with validated identities. Never send the source.
 
 The pages `how-to/bulk-send-envelopes`, `esign101/concepts/envelopes/bulk-send` and
 the BulkSend reference establish the role-based draft flow in §11 and the copy
-limits. Accept envelope custom field POST after creation. Validate mailingListId
+limits. Keep API `custom_fields.rs::add_custom_fields`. Validate mailingListId
 against the chosen list when present. Apply each copy’s customFields by existing
 envelope field name and value. Reject unknown names, duplicate overrides and changes
 to mailingListId. Cap lists at 1,000 copies and account queues at 2,000 copies. Count
@@ -499,8 +510,8 @@ inconsistent inputs are invalid.
   definition and independent document blob references. Before admission copy source
   bytes once with store `blobs.rs::{get,put}`. Register the encrypted copies via both
   stores’ `insert_blob_meta` with `bulk_document(batch_id, document_id, blob_id)`.
-  Never share ownership with a purgeable source. On failure discard staged blobs. Let
-  sweep recover orphans. Give each child independent storage too.
+  Never share ownership with a purgeable source. On confirmed rollback discard staged
+  blobs. Let sweep recover orphans. Give each child independent storage too.
   `bulk_copy(batch_id, ordinal, child_id, state, error_code, retry_at)` has a
   composite primary key and unique preallocated child ID. Index pending state and
   retry time. Protect snapshots like the originals.
@@ -532,7 +543,8 @@ inconsistent inputs are invalid.
 A REST caller needs the signature scope and live membership via API
 `guard.rs::from_request_parts`. Require sender or current account admin for envelope
 management, sender alone for bulk submission. Allow no delegation from a recipient
-token. Return 401 `USER_AUTHENTICATION_FAILED` for missing authentication and 403
+token. Keep the guard’s OAuth 401 for missing or invalid tokens, 401
+`USER_AUTHENTICATION_FAILED` for missing signature scope and 403
 `USER_LACKS_PERMISSIONS` for an authenticated forbidden operation on a visible
 resource. Recheck access on background dispatch. A disabled sender blocks new
 release, never expiry.
@@ -543,7 +555,7 @@ release, never expiry.
 | Schedule × edit or delete | Countdown PUT replaces its generation. Whole cancellation or replacement restores the draft during countdown. Dispatch wins against stale edits. Binning invalidates dispatch. |
 | Expiry × pause, delay or no match | After dispatch the deadline survives holds and skips. At equality void wins over resume, reminder, correction and finish. |
 | Reminders × resend or correction | Resend keeps cadence. A corrected address loses old grants. A blocked future order gets nothing. |
-| Delay × conditional × parallel actors | The last parallel action selects once before timing. A miss bypasses delay. Invite only the winner at release. |
+| Delay × conditional × parallel actors | The last parallel action selects once before timing. A miss bypasses delay only for an empty acting order. Invite only the winner at release. |
 | Conditional × visibility or embedded | Access follows the slot even when delayed. A skip grants nothing. Only the chosen identity gets a link. Earlier embedded actors can supply answers. Embedded targets are unsupported. |
 | Host × reminder or expiry | A view suppresses pending host invitation mail. Host reminders stop at guest finish. Expiry revokes both sessions. |
 | Host × visibility or pause | A hold blocks host views. The host has no preview. Guest sees the slot's allowed set only after release and handoff. |
