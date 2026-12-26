@@ -19,8 +19,9 @@ pub async fn prepared() -> (Signing, signxline_core::EnvelopeId) {
     let s = signing().await;
     let mut who = signer(1, 1);
     who["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","required":"false","xPosition":"10","yPosition":"10"}]});
-    let bytes = pdf(&[Page::empty([0., 0., 612., 792.])]);
-    let made=s.rest(Method::POST,"/envelopes",&json!({"status":"created","enforceSignerVisibility":true,"emailSubject":"Lease","documents":[inline_doc(1,&bytes),inline_doc(2,&bytes)],"recipients":{"signers":[who]}})).await;
+    let bytes = pdf(&[Page::with_text("PublicMark")]);
+    let hidden = pdf(&[Page::with_text("SecretMark")]);
+    let made=s.rest(Method::POST,"/envelopes",&json!({"status":"created","enforceSignerVisibility":true,"emailSubject":"Lease","documents":[inline_doc(1,&bytes),inline_doc(2,&hidden)],"recipients":{"signers":[who]}})).await;
     let path = format!("/envelopes/{}", made["envelopeId"].as_str().unwrap());
     s.rest(
         Method::PUT,

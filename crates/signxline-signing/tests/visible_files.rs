@@ -1,6 +1,8 @@
 mod common;
 #[path = "common/visible.rs"]
 mod visible;
+#[path = "common/visible_seal.rs"]
+mod visible_seal;
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, header},
@@ -13,56 +15,13 @@ use serde_json::json;
 use signxline_core::EnvelopeId;
 on_both_databases! {no_partial_cookie,sealed_subset,full_sender,}
 
-async fn finish() -> (Signing, EnvelopeId, Answer) {
-    let (s, b, id) = visible::setup().await;
-    let path = |p: &str| format!("/signing/api/sessions/{}/{p}", b.id);
-    s.page(
-        Method::POST,
-        &path("continue"),
-        Some(&b.cookie),
-        Some(&json!({})),
-    )
-    .await;
-    let c = s
-        .page(Method::GET, &path("content"), Some(&b.cookie), None)
-        .await;
-    let done = s
-        .page(
-            Method::POST,
-            &path("finish"),
-            Some(&b.cookie),
-            Some(&json!({"revision":c.body["revision"],"values":{}})),
-        )
-        .await;
-    assert_eq!(done.body["step"], "done", "{done:?}");
-    (s, id, done)
-}
 async fn no_partial_cookie() {
-    let (_, _, done) = finish().await;
+    let (_, _, done) = visible_seal::finish().await;
     assert!(done.body.get("ownCopy").is_none());
     assert!(!done.headers.contains_key(header::SET_COOKIE));
 }
-struct LocalSeal;
-#[async_trait::async_trait]
-impl signxline_api::complete::Sign for LocalSeal {
-    async fn sign(
-        &self,
-        key: &signxline_seal::SealIdentity,
-        b: &mut [u8],
-        space: &signxline_seal::Space,
-    ) -> Result<(), signxline_seal::SealError> {
-        key.sealer(None)?.seal(b, space).await?;
-        Ok(())
-    }
-}
 async fn open(sender: bool) -> (Signing, EnvelopeId, Answer) {
-    let (s, id, _) = finish().await;
-    let e = &s.env;
-    let keys =
-        signxline_seal::Keys::new(e.store.clone(), e.ring.clone(), e.clock.clone(), None, None);
-    signxline_api::complete::complete(&e.api, id, &keys, &e.api.fonts, &LocalSeal)
-        .await
-        .unwrap();
+    let (s, id) = visible_seal::sealed().await;
     let mails = s.mails().await;
     let mail = mails
         .iter()
@@ -120,6 +79,18 @@ async fn sealed_subset() {
         file(&s, &page, "1").await,
         (200, e.api.blobs.get(&e.a, &meta).await.unwrap().to_vec())
     );
+    let bytes = file(&s, &page, "1").await.1;
+    let pages = signxline_pdf::Document::open(bytes)
+        .unwrap()
+        .text()
+        .unwrap();
+    let text: String = pages
+        .iter()
+        .flat_map(|p| &p.glyphs)
+        .map(|g| g.text.as_str())
+        .collect();
+    assert!(text.contains("PublicMark"));
+    assert!(!text.contains("SecretMark"));
     for n in [
         "2",
         "3",
@@ -132,6 +103,11 @@ async fn sealed_subset() {
     ] {
         assert_eq!(file(&s, &page, n).await, (404, vec![]), "{n}");
     }
+    // Visit succeeds, but the session is gone by the locked read.
+    e.faults
+        .revoke_download_on_read
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(file(&s, &page, "1").await, (404, vec![]));
     let mut r = s.recipients(id).await.remove(0);
     r.email = "changed@example.test".into();
     let mut tx = e.store.begin().await.unwrap();

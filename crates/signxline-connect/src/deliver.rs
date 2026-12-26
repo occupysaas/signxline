@@ -86,6 +86,7 @@ pub struct Deliverer {
 
 /// What a message is made of, read in one transaction.
 struct Parts {
+    scope: crate::payload::DeliveryScope,
     account: Account,
     snapshot: Option<Value>,
     /// The account's HMAC secrets, when signatures are asked for.
@@ -372,6 +373,7 @@ impl Deliverer {
             }
         }
         Ok(Parts {
+            scope,
             account,
             snapshot,
             secrets,
@@ -401,6 +403,7 @@ impl Deliverer {
             documents = Some(read.map_err(|_| "reading the documents took too long")??);
         }
         let message = Message {
+            scope: parts.scope,
             event: delivery.event,
             account: delivery.account_id,
             sender: delivery.sender,

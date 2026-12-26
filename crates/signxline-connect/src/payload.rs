@@ -39,6 +39,13 @@ pub fn strip_workflow(value: &mut Value) {
                     "workflow"
                         | "workflowstatus"
                         | "workflowsteps"
+                        | "currentworkflowstepid"
+                        | "workflowstepid"
+                        | "resumedate"
+                        | "triggereddate"
+                        | "completeddate"
+                        | "workflowstep"
+                        | "envelopedelayrule"
                         | "recipientrouting"
                         | "conditionalrecipients"
                         | "scheduledsending"
@@ -59,6 +66,7 @@ pub fn strip_workflow(value: &mut Value) {
 
 /// Everything a body is made of.
 pub struct Message<'a> {
+    pub scope: DeliveryScope,
     pub event: ConnectEvent,
     pub account: AccountId,
     /// The envelope's sender.
@@ -110,7 +118,10 @@ impl Message<'_> {
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
         max: u64,
     ) -> Result<Vec<u8>, PayloadError> {
-        let summary = self.snapshot.filter(|_| self.settings.wants_summary());
+        let summary = match self.scope {
+            DeliveryScope::Metadata => None,
+            DeliveryScope::Full => self.snapshot.filter(|_| self.settings.wants_summary()),
+        };
         let certificate = self.settings.include_certificate
             && summary.is_some_and(|v| v["status"] == "completed");
         let wanted = self.settings.wants_documents()

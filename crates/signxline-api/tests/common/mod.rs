@@ -1036,6 +1036,7 @@ pub struct Faults {
     pub fail_write: AtomicUsize,
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
+    pub revoke_download_on_read: AtomicUsize,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
@@ -1084,6 +1085,7 @@ impl Faults {
         Faults {
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
+            revoke_download_on_read: AtomicUsize::new(0),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             blob_dir,
@@ -1454,9 +1456,10 @@ use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
 /// Forward transaction methods, counting writes of files and links.
 macro_rules! forward_tx {
-    ($trait:ident, $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    ($trait:ident, $({$extra:item})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> signxline_store::$trait for FaultTx<'a> {
+            $($extra)?
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
@@ -1476,6 +1479,17 @@ replace_access(account: AccountId,id: EnvelopeId,generation:u64,pairs:&[signxlin
 }
 
 forward_tx! { CompletionTx,
+    {
+        async fn download_session(&mut self, hash: &[u8; 32]) -> Result<Option<DownloadSession>, StoreError> {
+            let left = self.faults.revoke_download_on_read.fetch_update(
+                Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1),
+            );
+            if left == Ok(1) {
+                return Ok(None);
+            }
+            self.inner.download_session(hash).await
+        }
+    }
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
@@ -1483,7 +1497,6 @@ forward_tx! { CompletionTx,
     insert_download_link(link: &DownloadLink) -> Result<(), StoreError>;
     download_link(hash: &[u8; 32]) -> Result<Option<DownloadLink>, StoreError>;
     insert_download_session(session: &DownloadSession) -> Result<(), StoreError>;
-    download_session(hash: &[u8; 32]) -> Result<Option<DownloadSession>, StoreError>;
     insert_laid_values(values: &[LaidValue]) -> Result<(), StoreError>;
     laid_values(envelope: EnvelopeId) -> Result<Vec<LaidValue>, StoreError>;
     keep_font(hash: &[u8; 32], bytes: &[u8]) -> Result<(), StoreError>;

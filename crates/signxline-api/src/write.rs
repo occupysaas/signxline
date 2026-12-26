@@ -663,6 +663,7 @@ impl Fresh {
     pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
+            route_plan: Default::default(),
             status: row.status,
             folder: row.folder,
             deleted_at: row.deleted_at,

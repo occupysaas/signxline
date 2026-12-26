@@ -43,6 +43,7 @@ fn message<'a>(
     snapshot: Option<&'a Value>,
 ) -> Message<'a> {
     Message {
+        scope: signxline_connect::payload::DeliveryScope::Full,
         event,
         account: "00000000-0000-4000-8000-00000000000a".parse().unwrap(),
         sender: "00000000-0000-4000-8000-00000000000b".parse().unwrap(),
@@ -367,4 +368,36 @@ fn withheld_certificate_is_reported() {
     let data = &parse(m.body(None, MAX).unwrap())["data"];
     assert_eq!(data["documentsOmitted"], true);
     assert_eq!(data["summaryOmitted"], true);
+}
+
+#[test]
+fn restricted_retry() {
+    let mut s = settings(&["recipients", "documents", "tabs"]);
+    s.include_documents = true;
+    let snap = snapshot();
+    let mut m = message(ConnectEvent::EnvelopeCompleted, &s, Some(&snap));
+    m.retry_count = 1;
+    m.scope = signxline_connect::payload::DeliveryScope::Metadata;
+    let data = &parse(
+        m.body(
+            Some(&BTreeMap::from([(1, b"private".to_vec()), (2, vec![2])])),
+            MAX,
+        )
+        .unwrap(),
+    )["data"];
+    assert_eq!(data["summaryOmitted"], true);
+    assert_eq!(data["documentsOmitted"], true);
+    assert!(data.get("envelopeSummary").is_none());
+}
+#[test]
+fn workflow_retry() {
+    let s = settings(&["recipients"]);
+    let mut snap = snapshot();
+    snap["currentWorkflowStepId"] = json!("private");
+    snap["recipients"]["signers"][0]["nested"] =
+        json!([{"WorkflowStepId":"private","resumeDate":"private","keep":true}]);
+    let mut m = message(ConnectEvent::EnvelopeCompleted, &s, Some(&snap));
+    m.retry_count = 2;
+    let body = parse(m.body(None, MAX).unwrap()).to_string();
+    assert!(body.contains("keep") && !body.contains("private"), "{body}");
 }

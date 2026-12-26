@@ -67,7 +67,11 @@ pub struct MailSide<'a> {
 impl<'a> MailSide<'a> {
     /// The recipients who get mail at all, by routing order, then ID.
     fn mailed(self) -> Vec<(&'a MailRecipient, &'a RecipientState)> {
-        let states = self.state.recipients.iter();
+        let states = self
+            .state
+            .recipients
+            .iter()
+            .filter(|r| !self.state.route_plan.skipped.contains(&r.recipient_id));
         let states: HashMap<u32, &RecipientState> = states.map(|r| (r.recipient_id, r)).collect();
         let mut out: Vec<_> = self
             .recipients
