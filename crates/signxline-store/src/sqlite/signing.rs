@@ -44,7 +44,7 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version";
+const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
 
 fn lock_row(r: &SqliteRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -120,6 +120,7 @@ fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
         &r.try_get::<String, _>("kind")?,
         &r.try_get::<String, _>("status")?,
     )?;
+    mail.carries_warning = r.try_get("carries_warning")?;
     if let Some(generation) = r.try_get("generation")? {
         mail.notice = Some(crate::NoticeStamp {
             generation,
@@ -1072,8 +1073,9 @@ impl SigningTx for SqliteTx {
         };
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
-                                       address_hash, generation, occurrence, address_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                       address_hash, generation, occurrence, address_version,
+                                       carries_warning)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1084,6 +1086,7 @@ impl SigningTx for SqliteTx {
         .bind(m.notice.map(|n| n.generation))
         .bind(m.notice.map(|n| n.occurrence))
         .bind(m.notice.map(|n| n.address_version))
+        .bind(m.carries_warning)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1176,7 +1179,7 @@ impl SigningTx for SqliteTx {
         sqlx::query(
             "UPDATE email_outbox SET status = ?3
              WHERE recipient_guid = ?1 AND status = ?2 AND (in_doubt > 0 OR generation IS NOT NULL)
-             RETURNING id, recipient_guid, envelope_id, kind, status, generation, occurrence, address_version",
+             RETURNING id, recipient_guid, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())

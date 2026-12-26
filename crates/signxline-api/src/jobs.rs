@@ -364,24 +364,9 @@ pub async fn prepare_job_within(
             Ok(())
         }
         // Retrying unchanged access cannot make a shared field safe.
-        Err(WriteError::Refused(ApiError::InvalidRequestParameter))
-            if fresh
-                .workflow
-                .as_ref()
-                .is_some_and(|w| w.visibility_enabled)
-                && let Some(source) = prepared
-                    .sender_values
-                    .iter()
-                    .find_map(|(_, _, docs)| docs.first()) =>
-        {
+        Err(WriteError::Refused(err @ ApiError::ValueOfOtherViewers { document_id })) => {
             discard_copies(state, &copies).await;
-            store_failed(
-                &target,
-                version,
-                &ApiError::InvalidRequestParameter,
-                *source,
-            )
-            .await
+            store_failed(&target, version, &err, document_id).await
         }
         Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
             discard_copies(state, &copies).await;

@@ -33,6 +33,8 @@ impl WorkflowTx for SqliteTx {
                 warned_at: r.try_get("warned_at")?,
                 address_version: r.try_get("address_version")?,
                 generation: r.try_get("generation")?,
+                reminder_generation: r.try_get("reminder_generation")?,
+                warning_generation: r.try_get("warning_generation")?,
             })
         })
         .transpose()
@@ -47,13 +49,16 @@ impl WorkflowTx for SqliteTx {
         if let Some(c) = cursor {
             let result = sqlx::query(
                 "INSERT INTO notice_cursor
-                    (envelope_id,recipient_guid,activated_at,next_index,warned_at,address_version,generation)
-                 SELECT id,?3,?4,?5,?6,?7,?8 FROM envelope
+                    (envelope_id,recipient_guid,activated_at,next_index,warned_at,address_version,generation,
+                     reminder_generation,warning_generation)
+                 SELECT id,?3,?4,?5,?6,?7,?8,?9,?10 FROM envelope
                  WHERE account_id=?1 AND id=?2 AND policy_version >= ?8
                  ON CONFLICT(envelope_id,recipient_guid) DO UPDATE SET
                     activated_at=excluded.activated_at, next_index=excluded.next_index,
                     warned_at=excluded.warned_at, address_version=excluded.address_version,
-                    generation=excluded.generation",
+                    generation=excluded.generation,
+                    reminder_generation=excluded.reminder_generation,
+                    warning_generation=excluded.warning_generation",
             )
             .bind(account.to_string())
             .bind(id.to_string())
@@ -63,6 +68,8 @@ impl WorkflowTx for SqliteTx {
             .bind(c.warned_at)
             .bind(c.address_version)
             .bind(c.generation)
+            .bind(c.reminder_generation)
+            .bind(c.warning_generation)
             .execute(&mut *self.tx)
             .await?;
             if result.rows_affected() != 1 {

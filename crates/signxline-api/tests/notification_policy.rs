@@ -4,7 +4,7 @@ use common::*;
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use time::Duration;
-on_both_databases! {neutral_input,default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,}
+on_both_databases! {inline_replaces,neutral_input,default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,}
 
 fn send() -> Value {
     json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}})
@@ -263,4 +263,48 @@ async fn neutral_input() {
         settings(&e, id, &t, Some(json!({}))).await["expirations"]["expireAfter"],
         "120"
     );
+}
+
+/// An object that sets something replaces a draft's settings, even if only with
+/// what is off. A placeholder changes nothing.
+async fn inline_replaces() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let mut body = send();
+    body["status"] = json!("created");
+    body["notification"] = json!({"reminders":{"reminderEnabled":true,"reminderDelay":2},"expirations":{"expireEnabled":true,"expireAfter":3}});
+    let id = e.create_envelope(&t, &body).await;
+    let put = async |b: Value| {
+        let op = ("Envelopes_PutEnvelope", Method::PUT);
+        let (status, v) = e.on_envelope(op, id, "", &t, Some(&b)).await;
+        assert_eq!(status, 200, "{v}");
+        let v = settings(&e, id, &t, None).await;
+        (
+            v["reminders"]["reminderEnabled"].clone(),
+            v["expirations"]["expireAfter"].clone(),
+        )
+    };
+    for nothing in [
+        json!(null),
+        json!({}),
+        json!("false"),
+        json!({"reminders":null}),
+        json!({"reminders":{"reminderDelay":""}}),
+    ] {
+        let kept = put(json!({"notification":nothing})).await;
+        assert_eq!(kept, (json!("true"), json!("3")));
+    }
+    let own = json!({"reminders":{"reminderEnabled":"false"},"expirations":{"expireEnabled":true,"expireAfter":3}});
+    let read = put(json!({"notification":own})).await;
+    assert_eq!(read, (json!("false"), json!("3")));
+    let off = json!({"reminders":{"reminderEnabled":"false","smartReminderEnabled":"false"}});
+    let read = put(json!({"notification":off})).await;
+    assert_eq!(read, (json!("false"), json!("120")));
+    put(json!({"status":"sent"})).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let far = (t0() + Duration::days(200)).unix_timestamp() * 1000;
+    let due = tx.scan_due(far, None, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].key.kind, "expiry");
+    assert_eq!(due[0].due_at, far - 80 * 86_400_000);
 }

@@ -319,6 +319,9 @@ pub struct MailRow {
     pub id: Uuid,
     pub to: MailTarget,
     pub notice: Option<NoticeStamp>,
+    /// An invitation that was queued close to the deadline names it, in place of
+    /// a warning of its own.
+    pub carries_warning: bool,
     pub kind: MailKind,
     pub status: MailStatus,
 }
@@ -816,6 +819,7 @@ pub(crate) fn mail_from_db(
         id: crate::time_text::id(id)?,
         to,
         notice: None,
+        carries_warning: false,
         kind: mail_kind_from_db(kind)?,
         status: MailStatus::from_db(status)?,
     })

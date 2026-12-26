@@ -122,7 +122,13 @@ pub struct NoticeCursor {
     pub next_index: i64,
     pub warned_at: Option<i64>,
     pub address_version: i64,
+    /// Of the settings this cursor follows.
     pub generation: i64,
+    /// Of the reminders in the outbox that still count.
+    pub reminder_generation: i64,
+    /// Of the warning in the outbox that still counts. None if there is none, or
+    /// an invitation carried it.
+    pub warning_generation: Option<i64>,
 }
 
 #[async_trait]

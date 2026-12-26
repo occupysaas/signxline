@@ -12,7 +12,7 @@ use signxline_core::EnvelopeId;
 use signxline_oauth::Clock;
 use time::Duration;
 
-on_both_databases! {clock_reversal,repeat_put,empty_notification,late_resend,zero_and_late,old_address,no_echo,one_shot,late_warning,correction_during_smtp,removed,deadline,challenge,rollback,backlog,}
+on_both_databases! {pending_warning,pending_reminder,held_invitation,clock_reversal,repeat_put,empty_notification,late_resend,zero_and_late,old_address,no_echo,one_shot,late_warning,correction_during_smtp,removed,deadline,challenge,rollback,backlog,}
 
 fn now(s: &Signing) -> i64 {
     (s.env.clock.now().unix_timestamp_nanos() / 1_000_000) as i64
@@ -377,4 +377,43 @@ async fn clock_reversal() {
         s.env.read_envelope(id).await.voided_reason.as_deref(),
         Some("Expired")
     );
+}
+
+fn settings(delay: i64, warning: i64) -> serde_json::Value {
+    json!({"reminders":{"reminderEnabled":true,"reminderDelay":delay,"reminderFrequency":0},"expirations":{"expireEnabled":true,"expireAfter":5,"expireWarn":warning}})
+}
+/// Other reminders don't take a warning back that is on its way.
+async fn pending_warning() {
+    let (mut s, id) = setup(1, 0, 1).await;
+    s.mails().await;
+    s.advance(Duration::days(4));
+    renew(&mut s).await;
+    fire(&s, 1).await;
+    let path = format!("/envelopes/{id}/notification");
+    s.rest(Method::PUT, &path, &settings(2, 1)).await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 1);
+    assert!(mails[0].text.contains("UTC"));
+}
+async fn pending_reminder() {
+    let (mut s, id) = setup(1, 0, 1).await;
+    s.mails().await;
+    s.advance(Duration::days(1));
+    renew(&mut s).await;
+    fire(&s, 1).await;
+    let path = format!("/envelopes/{id}/notification");
+    s.rest(Method::PUT, &path, &settings(1, 2)).await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 1);
+    assert!(mails[0].subject.contains("Reminder"));
+}
+/// Queued before the warning is due and delivered after: only the warning, which
+/// follows by itself, names the deadline.
+async fn held_invitation() {
+    let (s, _) = setup(1, 0, 1).await;
+    s.advance(Duration::days(4));
+    fire(&s, 1).await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 2);
+    assert_eq!(mails.iter().filter(|m| m.text.contains("UTC")).count(), 1);
 }

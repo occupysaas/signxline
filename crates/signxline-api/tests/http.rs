@@ -336,6 +336,7 @@ fn listed(e: &ApiError) {
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
+        | ApiError::ValueOfOtherViewers { .. }
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
@@ -423,6 +424,11 @@ async fn error_codes_listed() {
         (
             ApiError::EnvelopeHasDuplicateRecipients,
             "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
+            bad,
+        ),
+        (
+            ApiError::ValueOfOtherViewers { document_id: 4 },
+            "INVALID_REQUEST_PARAMETER",
             bad,
         ),
         (

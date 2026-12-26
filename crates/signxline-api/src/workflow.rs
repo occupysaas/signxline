@@ -90,34 +90,37 @@ pub fn parse_rule(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Read-only fields of our own answers are ignored, as unknown ones are.
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowInput {
     workflow_status: Option<String>,
-    #[serde(default)]
-    workflow_steps: Vec<StepInput>,
-    scheduled_sending: Option<Value>,
+    workflow_steps: Option<Vec<StepInput>>,
+    #[serde(default, deserialize_with = "crate::fields::asks")]
+    scheduled_sending: bool,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct StepInput {
     action: String,
     trigger_on_item: String,
     #[serde(default, deserialize_with = "crate::model::opt_str_or_num")]
     item_id: Option<String>,
     status: Option<String>,
-    delayed_routing: Option<Value>,
-    recipient_routing: Option<Value>,
+    #[serde(default, deserialize_with = "crate::fields::asks")]
+    delayed_routing: bool,
+    #[serde(default, deserialize_with = "crate::fields::asks")]
+    recipient_routing: bool,
 }
 
 impl StepInput {
     fn row(self) -> Result<StepRow, ApiError> {
-        if self.delayed_routing.is_some() {
+        if self.delayed_routing {
             return Err(ApiError::NotImplementedInThisRelease {
                 field: "delayedRouting",
             });
         }
-        if self.recipient_routing.is_some() {
+        if self.recipient_routing {
             return Err(ApiError::NotImplementedInThisRelease {
                 field: "recipientRouting",
             });
@@ -250,19 +253,20 @@ fn edit<T>(
     Ok(c)
 }
 pub fn replace_definition(f: &Fresh, input: WorkflowInput) -> Result<Change<Value>, ApiError> {
-    if input.scheduled_sending.is_some() {
+    if input.scheduled_sending {
         return Err(ApiError::NotImplementedInThisRelease {
             field: "scheduledSending",
         });
     }
     let paused = match input.workflow_status.as_deref() {
         Some("paused") => true,
-        None => false,
+        None | Some("pending") => false,
         _ => return Err(Invalid),
     };
     let mut steps = input
         .workflow_steps
         .into_iter()
+        .flatten()
         .map(StepInput::row)
         .collect::<Result<Vec<_>, _>>()?;
     if !paused && steps.is_empty() {
@@ -310,13 +314,12 @@ pub fn delete_step(f: &Fresh, id: &str) -> Result<Change<()>, ApiError> {
 }
 
 pub(crate) fn structure_frozen(f: &Fresh) -> bool {
-    present(f) && (f.envelope.sent_at.is_some() || scheduled(f))
+    present(f) && (f.envelope.sent_at.is_some() || armed(f))
 }
 
-fn scheduled(f: &Fresh) -> bool {
-    f.workflow
-        .as_ref()
-        .is_some_and(|p| p.definition.get("scheduledSending").is_some() || p.phase == "armed")
+/// Sent, but not dispatched yet. A draft with a schedule isn't.
+fn armed(f: &Fresh) -> bool {
+    f.workflow.as_ref().is_some_and(|p| p.phase == "armed")
 }
 
 pub(crate) fn check_edit<T>(f: &Fresh, c: &Change<T>) -> Result<(), ApiError> {
@@ -331,7 +334,7 @@ pub(crate) fn check_edit<T>(f: &Fresh, c: &Change<T>) -> Result<(), ApiError> {
     {
         return Err(ApiError::EnvelopeInvalidStatus);
     }
-    let armed = scheduled(f);
+    let armed = armed(f);
     let structure = !c.recipients_added.is_empty()
         || !c.recipients_removed.is_empty()
         || c.state.recipients.iter().any(|r| {

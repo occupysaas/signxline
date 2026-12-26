@@ -1719,6 +1719,7 @@ pub(crate) fn placement_access(
     let mut placed = Vec::new();
     let mut groups = BTreeMap::new();
     let mut dependencies = Vec::new();
+    let mut values = Vec::new();
     for t in tabs {
         if let Some(d) = t.document_id {
             placed.push((guid(t.recipient_id)?, document(d)?));
@@ -1729,7 +1730,7 @@ pub(crate) fn placement_access(
                 } else {
                     &t.props.field_documents
                 };
-                dependencies.extend(sources.iter().map(|&source| (source, d)));
+                values.extend(sources.iter().map(|&source| (source, d)));
             }
             if let Some(group) = t.parent_tab_id
                 && let Some(other) = groups.insert(group, d)
@@ -1751,7 +1752,7 @@ pub(crate) fn placement_access(
         .iter()
         .map(|&(r, d, v)| Ok((guid(r)?, document(d)?, v)))
         .collect::<Result<Vec<_>, ApiError>>()?;
-    placement_matrix(
+    let pairs = placement_matrix(
         &Placed {
             documents,
             recipients: &roles,
@@ -1765,7 +1766,24 @@ pub(crate) fn placement_access(
     .map_err(|e| match e {
         AccessError::Invalid => ApiError::InvalidRequestParameter,
         _ => ApiError::internal("visibility", &"unresolved placement"),
-    })
+    })?;
+    // Checked here, to name the document.
+    let allowed: BTreeMap<_, _> = pairs
+        .iter()
+        .map(|p| ((p.document_id, p.recipient_guid), p.allowed))
+        .collect();
+    for (source, document) in values {
+        let sees = |d, r| allowed.get(&(d, r)).copied();
+        if roles
+            .iter()
+            .any(|&(r, _)| sees(source, r) != sees(document, r))
+        {
+            return Err(ApiError::ValueOfOtherViewers {
+                document_id: source,
+            });
+        }
+    }
+    Ok(pairs)
 }
 
 #[cfg(test)]

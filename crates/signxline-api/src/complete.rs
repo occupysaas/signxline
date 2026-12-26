@@ -484,6 +484,7 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         .await?;
         tx.insert_mail(&MailRow {
             notice: None,
+            carries_warning: false,
             id,
             to,
             kind: MailKind::Completed,

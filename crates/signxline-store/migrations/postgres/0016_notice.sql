@@ -7,6 +7,8 @@ CREATE TABLE notice_cursor (
     warned_at BIGINT,
     address_version BIGINT NOT NULL CHECK (address_version > 0),
     generation BIGINT NOT NULL CHECK (generation > 0),
+    reminder_generation BIGINT NOT NULL CHECK (reminder_generation > 0),
+    warning_generation BIGINT CHECK (warning_generation > 0),
     PRIMARY KEY (envelope_id, recipient_guid),
     FOREIGN KEY (envelope_id, recipient_guid) REFERENCES recipient(envelope_id, recipient_id_guid) ON DELETE CASCADE
 );
@@ -18,3 +20,4 @@ ALTER TABLE email_outbox ADD COLUMN address_version BIGINT CHECK (
         AND occurrence IS NOT NULL AND address_version IS NOT NULL AND address_version > 0)
     OR (kind NOT IN ('reminder','warning') AND generation IS NULL AND occurrence IS NULL AND address_version IS NULL)
 );
+ALTER TABLE email_outbox ADD COLUMN carries_warning BOOLEAN NOT NULL DEFAULT false CHECK (NOT carries_warning OR kind = 'invitation');

@@ -2239,9 +2239,6 @@ pub(crate) async fn expire_locked(
     )
     .map_err(|_| ApiError::Internal)?;
     let change = Change::new(transition, ());
-    if target.is_caller() {
-        crate::workflow::check_edit(&fresh, &change)?;
-    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
     set_phase(&mut policy, &fresh.steps, &change.state)?;
@@ -2481,12 +2478,25 @@ pub(crate) async fn queue_mails(
         state: after,
         recipients: &now,
     };
-    let mut invitations = Vec::new();
+    let policy = tx
+        .workflow(account, envelope_id)
+        .await
+        .map_err(store_error)?
+        .filter(|policy| policy.notification.is_some());
+    // One time for both decisions: what the invitation says and whether a
+    // warning of its own follows.
+    let at = now_millis(&*target.state.oauth.clock);
+    let late = match &policy {
+        Some(policy) => crate::notices::in_warning_window(policy, at).map_err(store_error)?,
+        None => false,
+    };
+    let mut warned = Vec::new();
     for mail in mail::mails(old, new, resend) {
-        if mail.kind == mail::MailKind::Invitation
+        if late
+            && mail.kind == mail::MailKind::Invitation
             && let MailTo::Recipient(id) = mail.to
         {
-            invitations.push(id);
+            warned.push(id);
         }
         let to = match mail.to {
             MailTo::Sender => MailTarget::Sender(envelope_id),
@@ -2498,6 +2508,7 @@ pub(crate) async fn queue_mails(
         };
         let row = MailRow {
             notice: None,
+            carries_warning: late && mail.kind == mail::MailKind::Invitation,
             id: Uuid::new_v4(),
             to,
             kind: mail.kind,
@@ -2505,12 +2516,7 @@ pub(crate) async fn queue_mails(
         };
         enqueue_mail(tx, &row).await?;
     }
-    if let Some(policy) = tx
-        .workflow(account, envelope_id)
-        .await
-        .map_err(store_error)?
-        && policy.notification.is_some()
-    {
+    if let Some(policy) = policy {
         crate::notices::sync(
             tx,
             target,
@@ -2518,7 +2524,7 @@ pub(crate) async fn queue_mails(
             &rows,
             after,
             before.and_then(|f| f.workflow.as_ref()),
-            &invitations,
+            (&warned, at),
         )
         .await?;
     }

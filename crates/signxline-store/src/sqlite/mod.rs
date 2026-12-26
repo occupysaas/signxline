@@ -178,12 +178,6 @@ impl SqliteStore {
         Ok(SqliteStore { pool })
     }
 
-    async fn wait_for_lock(conn: &mut SqliteConnection, wait: Duration) -> Result<(), StoreError> {
-        let sql = format!("PRAGMA busy_timeout = {}", wait.as_millis());
-        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(conn).await?;
-        Ok(())
-    }
-
     async fn migrate_on(
         conn: &mut SqliteConnection,
         migrations: &[Migration],
@@ -317,10 +311,12 @@ impl Store for SqliteStore {
         // SQLite's lock isn't fair: a second process that migrates can miss its
         // turn until the first has applied everything, which on a busy disk
         // takes longer than a write may wait.
-        let mut conn = self.pool.acquire().await?;
-        Self::wait_for_lock(&mut conn, MIGRATE_WAIT).await?;
+        // A connection of its own, so that the longer wait never gets into the pool.
+        let options = self.pool.connect_options();
+        let options = (*options).clone().busy_timeout(MIGRATE_WAIT);
+        let mut conn = SqliteConnection::connect_with(&options).await?;
         let done = Self::migrate_on(&mut conn, migrations).await;
-        Self::wait_for_lock(&mut conn, BUSY_WAIT).await?;
+        conn.close().await?;
         done
     }
 
@@ -3836,5 +3832,41 @@ impl Tx for SqliteTx {
     async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
         self.tx.rollback().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A migration waits longer for the lock than a write may. A cancelled one
+    /// leaves no such connection behind.
+    #[tokio::test]
+    async fn migrate_keeps_the_pools_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+        let store = SqliteStore::open(&url).await.unwrap();
+        // Polled a few times, then dropped in the middle.
+        for polls in 1..12 {
+            let mut run = Box::pin(store.migrate());
+            for _ in 0..polls {
+                tokio::select! {
+                    biased;
+                    _ = &mut run => break,
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        }
+        store.migrate().await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut conn = store.pool.acquire().await.unwrap();
+            let wait: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(wait, 5000);
+            held.push(conn);
+        }
     }
 }

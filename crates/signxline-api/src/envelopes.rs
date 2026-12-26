@@ -1572,8 +1572,10 @@ impl Update {
         let envelope_id_stamping = self
             .envelope_id_stamping
             .filter(|&new| new != fresh.prep.envelope_id_stamping);
+        let draft = row.status == EnvelopeStatus::Created;
+        let notice = self.notice.filter(|n| draft || !n.neutral);
         let mut fields = Vec::new();
-        if self.notice.is_some() {
+        if notice.is_some() {
             fields.push("notification");
         }
         if email_subject.is_some() {
@@ -1586,7 +1588,6 @@ impl Update {
             fields.push("envelopeIdStamping");
         }
 
-        let draft = row.status == EnvelopeStatus::Created;
         if self.expects_draft && !draft {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
@@ -1604,7 +1605,7 @@ impl Update {
             envelope_id: row.id.to_string(),
         };
         let mut change = Change::new(transition, summary);
-        change.notice = self.notice;
+        change.notice = notice;
         change.resend = self.action == Some(Action::Resend);
         if !fields.is_empty() {
             let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);

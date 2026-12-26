@@ -109,6 +109,11 @@ pub enum ApiError {
     },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
     EnvelopeHasDuplicateRecipients,
+    /// `INVALID_REQUEST_PARAMETER`: a form field of this document gave its value
+    /// to a tab in a document that other people see.
+    ValueOfOtherViewers {
+        document_id: u32,
+    },
     /// `DOCUMENT_DOES_NOT_EXIST`, with the caller's `documentId`.
     DocumentDoesNotExist {
         document_id: u32,
@@ -239,7 +244,9 @@ impl ApiError {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
-            ApiError::InvalidRequestParameter => "INVALID_REQUEST_PARAMETER",
+            ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
+                "INVALID_REQUEST_PARAMETER"
+            }
             ApiError::InvalidRecipientId { .. } => "INVALID_RECIPIENT_ID",
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
@@ -318,6 +325,7 @@ impl ApiError {
             | ApiError::EnvelopeInvalidStatus
             | ApiError::EnvelopeCannotVoidInvalidState
             | ApiError::InvalidRequestParameter
+            | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
             | ApiError::EnvelopeHasDuplicateRecipients
@@ -395,6 +403,10 @@ impl ApiError {
             ApiError::EnvelopeCannotVoidInvalidState => {
                 "Only a sent or delivered envelope can be voided.".to_owned()
             }
+            ApiError::ValueOfOtherViewers { document_id } => format!(
+                "A form field of document {document_id} fills a tab in a document with other \
+                 viewers."
+            ),
             ApiError::InvalidRequestParameter => {
                 "A request parameter is missing or not valid.".to_owned()
             }

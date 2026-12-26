@@ -11,7 +11,7 @@ use common::{
 use serde_json::{Value, json};
 
 use tower::ServiceExt;
-on_both_databases! {draft_source,mixed_versions,trashed,pdf_source,prepared_source,incomplete_draft,draft_patch,viewer_scope,eg040,}
+on_both_databases! {named_source,deleted_source,draft_source,mixed_versions,trashed,pdf_source,prepared_source,incomplete_draft,draft_patch,viewer_scope,eg040,}
 
 async fn draft() -> (common::Env, String, signxline_core::EnvelopeId) {
     let e = env_pdf().await;
@@ -483,4 +483,70 @@ async fn draft_source() {
         })
         .await;
     }
+}
+
+/// The error that a failed preparation stores names the document whose value is
+/// in the way, not the first one that gave a value.
+async fn named_source() {
+    use common::pdf::{Doc, text_field};
+    use signxline_api::jobs::{PREPARE_KIND, prepare_job};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let form = |id, label| {
+        let bytes = Doc::new(vec![Page::with_text("Form")])
+            .field(text_field(label, 1, [300., 600., 400., 620.], Some("x")))
+            .build();
+        let mut doc = inline_doc(id, &bytes);
+        doc["transformPdfFields"] = json!("true");
+        doc
+    };
+    let tab = |label| json!({"documentId":"3","pageNumber":"1","xPosition":"10","yPosition":"10","tabLabel":label});
+    let mut who = person(1, 1);
+    who["tabs"] = json!({"textTabs":[tab("A"),tab("B")]});
+    who["excludedDocuments"] = json!([2]);
+    let body = json!({"status":"created","emailSubject":"Forms","enforceSignerVisibility":true,
+        "documents":[form(1,"A"),form(2,"B"),inline_doc(3,&pdf(&[Page::with_text("Public")]))],
+        "recipients":{"signers":[who]}});
+    let id = e.create_envelope(&token, &body).await;
+    prepare_job(&e.api, &e.faults.enqueued(PREPARE_KIND)[0].1.payload)
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prep.preparation_error,
+        Some(("INVALID_REQUEST_PARAMETER".to_owned(), 2))
+    );
+}
+
+/// A prepared draft can lose the document that gave a value: the value goes too.
+async fn deleted_source() {
+    use signxline_api::jobs::{PREPARE_KIND, prepare_job};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &matched_form()).await;
+    prepare_job(&e.api, &e.faults.enqueued(PREPARE_KIND)[0].1.payload)
+        .await
+        .unwrap();
+    let got = e
+        .on_envelope(
+            ("Documents_DeleteDocuments", Method::DELETE),
+            id,
+            "/documents",
+            &token,
+            Some(&json!({"documents":[{"documentId":"1"}]})),
+        )
+        .await;
+    assert_eq!(got.0, 200, "{got:?}");
+    let mut tx = e.store.begin().await.unwrap();
+    let tabs = tx
+        .tabs(e.a.id, &e.admin_viewer(), id, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].value, "");
 }

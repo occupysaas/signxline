@@ -131,6 +131,8 @@ pub(crate) async fn cancel(
         .map_err(store_error)
 }
 
+/// `warned`: whose invitation, queued in this transaction at `at`, carries the
+/// warning.
 pub(crate) async fn sync(
     tx: &mut dyn Tx,
     t: &Target<'_>,
@@ -138,10 +140,10 @@ pub(crate) async fn sync(
     rows: &[RecipientRow],
     state: &EnvelopeState,
     previous: Option<&WorkflowRow>,
-    invitations: &[u32],
+    (warned, at): (&[u32], time::OffsetDateTime),
 ) -> Result<(), ApiError> {
     let p = Policy::read(w).map_err(store_error)?;
-    let now = millis(t.state.oauth.clock.now());
+    let now = millis(at);
     let prior = previous
         .filter(|w| w.notification.is_some())
         .map(Policy::read)
@@ -163,8 +165,7 @@ pub(crate) async fn sync(
             continue;
         }
         let version = i64::from(r.link_version);
-        let combined =
-            invitations.contains(&r.recipient_id) && p.warning_at().is_some_and(|at| at <= now);
+        let combined = warned.contains(&r.recipient_id);
         if !combined
             && old
                 .as_ref()
@@ -176,15 +177,21 @@ pub(crate) async fn sync(
         let mut anchor = now;
         let mut warned_at = combined.then_some(now);
         let mut next_index = i64::from(p.delay == Some(0));
+        let generation = w.generation.try_into().map_err(|_| ApiError::Internal)?;
+        // What is in the outbox still counts while its own settings are the same.
+        let mut reminder_generation = generation;
+        let mut warning_generation = None;
         if let Some(c) = old {
             if c.address_version == version {
                 anchor = c.activated_at;
                 if let Some(previous) = &prior {
-                    if previous.warning_at() == p.warning_at() {
-                        warned_at = warned_at.or(c.warned_at);
+                    if previous.warning_at() == p.warning_at() && !combined {
+                        warned_at = c.warned_at;
+                        warning_generation = c.warning_generation;
                     }
                     if previous.delay == p.delay && previous.frequency == p.frequency {
                         next_index = c.next_index;
+                        reminder_generation = c.reminder_generation;
                     }
                 }
             }
@@ -195,7 +202,9 @@ pub(crate) async fn sync(
             next_index,
             warned_at,
             address_version: version,
-            generation: w.generation.try_into().map_err(|_| ApiError::Internal)?,
+            generation,
+            reminder_generation,
+            warning_generation,
         };
         p.skip_through(&mut c, now);
         schedule(tx, w, r, c, &p, now).await?;
@@ -247,12 +256,14 @@ async fn schedule(
     {
         // The warning takes the place of all overdue reminders.
         let mut stamp = NoticeStamp {
-            generation: c.generation,
+            generation: c.reminder_generation,
             occurrence: index,
             address_version: c.address_version,
         };
         if kind == NoticeKind::Warning {
             c.warned_at = Some(now);
+            c.warning_generation = Some(c.generation);
+            stamp.generation = c.generation;
         }
         p.skip_through(&mut c, now);
         if kind == NoticeKind::Reminder {
@@ -288,6 +299,7 @@ async fn queue_notice(
             to: MailTarget::Recipient(r.recipient_id_guid),
             kind,
             notice: Some(notice),
+            carries_warning: false,
             status: MailStatus::Queued,
         },
     )
@@ -321,14 +333,13 @@ pub async fn notice_applies(
     else {
         return Ok(false);
     };
-    Ok(c.generation == n.generation
-        && n.generation >= p.generation
-        && c.address_version == n.address_version
+    Ok(c.address_version == n.address_version
         && match mail.kind {
             MailKind::Reminder => {
                 // An overdue timer will queue the latest occurrence instead.
                 let now = millis(now);
-                next_notice(&c, &p, now).is_none_or(|(_, at, _)| at > now)
+                c.reminder_generation == n.generation
+                    && next_notice(&c, &p, now).is_none_or(|(_, at, _)| at > now)
                     && p.delay.is_some()
                     && n.occurrence == c.next_index - 1
                     && c.warned_at.is_none_or(|at| {
@@ -339,7 +350,9 @@ pub async fn notice_applies(
                         .is_some_and(|due| due > at)
                     })
             }
-            MailKind::Warning => p.warning_at().is_some() && c.warned_at.is_some(),
+            MailKind::Warning => {
+                p.warning_at().is_some() && c.warning_generation == Some(n.generation)
+            }
             _ => false,
         })
 }
@@ -364,6 +377,9 @@ pub struct NotificationInput {
     use_account_defaults: Option<bool>,
     reminders: Option<Reminders>,
     expirations: Option<Expirations>,
+    /// It sets fields, but only to what asks for nothing.
+    #[serde(skip)]
+    pub(crate) neutral: bool,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,9 +390,9 @@ struct Reminders {
     reminder_delay: Option<String>,
     #[serde(default, deserialize_with = "opt_str_or_num")]
     reminder_frequency: Option<String>,
-    #[serde(default, deserialize_with = "crate::fields::present")]
+    #[serde(default, deserialize_with = "crate::fields::asks")]
     smart_reminder_enabled: bool,
-    #[serde(default, deserialize_with = "crate::fields::present")]
+    #[serde(default, deserialize_with = "crate::fields::asks")]
     maximum_reminder_count: bool,
 }
 #[derive(Debug, Default, Deserialize)]
@@ -400,10 +416,14 @@ pub(crate) struct EffectiveNotification {
     warning: u16,
     explicit: bool,
     legacy: bool,
+    #[serde(skip)]
+    pub(crate) neutral: bool,
 }
 
 fn days(s: Option<String>) -> Result<u16, ApiError> {
-    let Some(s) = s else { return Ok(0) };
+    let Some(s) = s.filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
     s.parse()
         .ok()
         .filter(|n| *n <= 3650)
@@ -428,6 +448,7 @@ pub(crate) fn resolve_notification(
     let mut result = EffectiveNotification {
         defaults,
         lifetime: default,
+        neutral: input.neutral,
         ..Default::default()
     };
     if defaults {
@@ -623,14 +644,12 @@ pub(crate) async fn put_notification(
     )
 }
 
-pub fn invitation_expiry(
+/// Whether a warning is due, so that an invitation carries it.
+pub(crate) fn in_warning_window(
     w: &WorkflowRow,
     now: time::OffsetDateTime,
-) -> Result<Option<i64>, StoreError> {
-    if w.notification.is_none() {
-        return Ok(None);
-    }
-    let p = Policy::read(w)?;
-    Ok(p.expiry
-        .filter(|_| p.warning_at().is_some_and(|at| at <= millis(now))))
+) -> Result<bool, StoreError> {
+    Ok(Policy::read(w)?
+        .warning_at()
+        .is_some_and(|at| at <= millis(now)))
 }

@@ -129,27 +129,39 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 
 // ------------------------------------------------------------- requests
 
+/// `notification` in an envelope's body. A placeholder (`null`, `false`, `{}`
+/// and the like) is as good as absent. An object that sets something, if only to
+/// false, is kept, and marked when it asks for nothing: a draft takes it, while
+/// on a sent envelope it must not stand in the way of a resend or a void.
 fn optional_notification<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::notices::NotificationInput>, D::Error> {
-    fn requested(v: &serde_json::Value) -> Result<bool, serde_json::Error> {
-        if let Some(object) = v.as_object() {
-            for field in object.values() {
-                if requested(field)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+    use serde_json::Value;
+    fn any(v: &Value, leaf: fn(&Value) -> bool) -> bool {
+        match v {
+            Value::Object(o) => o.values().any(|v| any(v, leaf)),
+            v => leaf(v),
         }
-        crate::fields::asks(v)
     }
-    let value = serde_json::Value::deserialize(d)?;
-    if !requested(&value).map_err(serde::de::Error::custom)? {
+    let sets = |v: &Value| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    let value = Value::deserialize(d)?;
+    let asks = any(&value, |v| crate::fields::asks(v).unwrap_or(true));
+    if !asks && !(value.is_object() && any(&value, sets)) {
         return Ok(None);
     }
-    serde_json::from_value(value)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    match serde_json::from_value::<crate::notices::NotificationInput>(value) {
+        Ok(mut input) => {
+            input.neutral = !asks;
+            Ok(Some(input))
+        }
+        Err(_) if !asks => Ok(None),
+        Err(e) => Err(serde::de::Error::custom(e)),
+    }
 }
 
 /// The body of `POST /envelopes` (the contract's `envelopeDefinition`): the

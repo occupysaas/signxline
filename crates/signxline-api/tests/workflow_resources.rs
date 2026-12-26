@@ -6,7 +6,7 @@ use signxline_api::{
     workflow::*,
     write::{Fresh, Retry, Target, Writer, write_envelope},
 };
-on_both_databases! {definition_round_trip,dangling_subset,freeze_structure,plain_policy,}
+on_both_databases! {read_back,scheduled_draft,definition_round_trip,dangling_subset,freeze_structure,plain_policy,}
 fn step(n: u32) -> StepInput {
     serde_json::from_value(json!({"itemId":n,"action":"pause_before","triggerOnItem":"routing_order","status":"pending"})).unwrap()
 }
@@ -191,4 +191,89 @@ async fn definition_round_trip() {
         "RESOURCE_NOT_FOUND"
     );
     assert_eq!(f.policy().unwrap().unwrap().notification.unwrap(), settings);
+}
+
+/// Clients send back what they read, read-only fields and nulls included.
+async fn read_back() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let body = json!({"status":"created","recipients":{"signers":[person(1,1),person(2,2)]}});
+    let id = e.create_envelope(&token, &body).await;
+    let w = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
+    let t = Target::new(&e.api, &w, id, None);
+    write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2)))
+        .await
+        .unwrap();
+    let before = Fresh::load(&t).await.unwrap();
+    let read = read_definition(&before).unwrap();
+    let mut sent = read.clone();
+    sent["scheduledSending"] = json!(null);
+    sent["resumeDate"] = json!("");
+    sent["currentWorkflowStepId"] = json!("x");
+    sent["workflowSteps"][0]["triggeredDate"] = json!("");
+    sent["workflowSteps"][0]["delayedRouting"] = json!({});
+    write_envelope(&t, Retry::Fresh, |f| {
+        replace_definition(f, serde_json::from_value(sent.clone()).unwrap())
+    })
+    .await
+    .unwrap();
+    let after = Fresh::load(&t).await.unwrap();
+    assert_eq!(read_definition(&after).unwrap(), read);
+    sent["workflowSteps"][0]["delayedRouting"] = json!({"rules":[{"delay":"1:00:00"}]});
+    let input = serde_json::from_value(sent).unwrap();
+    assert_eq!(
+        replace_definition(&after, input).err().unwrap().code(),
+        "NOT_IMPLEMENTED_IN_THIS_RELEASE"
+    );
+}
+
+/// A planned date alone locks nothing. Being sent does.
+async fn scheduled_draft() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let body = json!({"status":"created","recipients":{"signers":[person(1,1)]},"notification":{"useAccountDefaults":true}});
+    let id = e.create_envelope(&token, &body).await;
+    let mut row = {
+        let mut tx = e.store.begin().await.unwrap();
+        tx.workflow(e.a.id, id).await.unwrap().unwrap()
+    };
+    for (phase, code) in [("draft", ""), ("armed", "WORKFLOW_UPDATE_NOT_ALLOWED")] {
+        row.generation += 1;
+        row.phase = phase.into();
+        row.definition = json!({"version":1,"scheduledSending":{}});
+        if phase == "armed" {
+            row.armed_at = Some(1);
+            row.manual_hold = true;
+        }
+        let old = e.read_envelope(id).await;
+        let mut new = old.clone();
+        if phase == "armed" {
+            new.status = signxline_core::envelope::EnvelopeStatus::Sent;
+            new.sent_at = Some(t0());
+        }
+        let mut tx = e.store.begin().await.unwrap();
+        let viewer = e.admin_viewer();
+        assert!(
+            tx.update_with_policy(e.a.id, &viewer, &new, old.version, Some(&row))
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let got = e
+            .on_envelope(
+                ("Recipients_PostRecipients", Method::POST),
+                id,
+                "/recipients",
+                &token,
+                Some(&json!({"signers":[person(5,1)]})),
+            )
+            .await;
+        if code.is_empty() {
+            assert!(got.0.is_success(), "{got:?}");
+            let mut tx = e.store.begin().await.unwrap();
+            row = tx.workflow(e.a.id, id).await.unwrap().unwrap();
+        } else {
+            assert_eq!(got.1["errorCode"], code, "{got:?}");
+        }
+    }
 }
