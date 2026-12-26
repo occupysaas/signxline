@@ -449,18 +449,19 @@ impl<'a> Seen<'a> {
     }
 }
 
-/// What the fuzz target `json` checks: `canonical` twice gives the same as
-/// once, and what is JSON stays JSON, and nothing else becomes it.
+/// What the fuzz target `json` checks: what is JSON stays JSON, and nothing else
+/// becomes it. For JSON, `canonical` twice gives the same as once, and no object
+/// has a name twice.
 #[cfg(any(fuzzing, test))]
 pub fn fuzz(bytes: &[u8], body: ContractType) {
     let is_json = |text: &[u8]| serde_json::from_slice::<serde::de::IgnoredAny>(text).is_ok();
     match canonical(bytes, body) {
         Ok(once) => {
             assert_eq!(is_json(bytes), is_json(&once));
-            let twice = canonical(&once, body);
-            assert!(twice.is_ok_and(|twice| twice == once));
-            // What isn't JSON can break off after a name that is there twice.
+            // No reader takes anything else.
             if is_json(&once) {
+                let twice = canonical(&once, body);
+                assert!(twice.is_ok_and(|twice| twice == once));
                 let _ = serde_json::from_slice::<NoNameTwice>(&once);
             }
         }
