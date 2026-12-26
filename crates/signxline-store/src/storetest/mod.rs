@@ -61,11 +61,13 @@ const CASES: &[(&str, Case)] = cases![
     rollback_discards,
     migrate_is_idempotent,
     refuses_newer_schema,
+    works_with_a_newer_schema_that_allows_it,
     edited_migration_refused,
     missing_migration_refused,
     skipped_migration_refused,
     checksum_ignores_crlf,
     concurrent_migrate_is_safe,
+    concurrent_versions_never_mix,
     init_instance_once,
     enqueue_in_tx_visible_after_commit,
     rolled_back_job_never_runs,
@@ -493,6 +495,50 @@ async fn refuses_newer_schema(store: Arc<dyn Store>) {
             "{result:?}"
         );
     }
+}
+
+async fn works_with_a_newer_schema_that_allows_it(store: Arc<dyn Store>) {
+    let mut newer = list(&store, &[2, 3, 4]);
+    newer[2].sql = "-- oldest-server: 0002\nCREATE TABLE t_3 (x INTEGER);";
+    newer[3].sql = "-- oldest-server: 0003\nCREATE TABLE t_4 (x INTEGER);";
+    let known = |n| list(&store, &[2, 3][..n]);
+    store.migrate_with(&newer[..3]).await.unwrap();
+    let ahead = SchemaState::Ahead { db: 3, binary: 2 };
+    assert_eq!(store.check_schema(&known(1)).await.unwrap(), ahead);
+    // An older `migrate` has nothing to do.
+    assert_eq!(store.migrate_with(&known(1)).await.unwrap(), 0);
+    let refused = |result: Result<SchemaState, StoreError>, db| match result {
+        Err(StoreError::SchemaTooNew { db: found, .. }) => assert_eq!(found, db),
+        other => panic!("{other:?}"),
+    };
+    refused(store.check_schema(&known(0)).await, 3);
+    // What it knows has to be what ran.
+    let mut edited = known(1);
+    edited[1].sql = "CREATE TABLE t_2 (y INTEGER);";
+    assert_eq!(
+        mismatch(store.check_schema(&edited).await),
+        (2, MismatchReason::Changed)
+    );
+    // The strictest of the newer ones counts.
+    store.migrate_with(&newer).await.unwrap();
+    refused(store.check_schema(&known(1)).await, 4);
+}
+
+/// Two versions with a different migration 2 migrate at once: one of them wins,
+/// and the other one applies nothing on top of it.
+async fn concurrent_versions_never_mix(store: Arc<dyn Store>) {
+    store.migrate_with(&list(&store, &[])).await.unwrap();
+    let a = list(&store, &[2, 3]);
+    let mut b = list(&store, &[2, 3, 4]);
+    b[1].sql = "CREATE TABLE other (x INTEGER);";
+    let (done_a, done_b) = tokio::join!(store.migrate_with(&a), store.migrate_with(&b));
+    assert!(done_a.is_ok() != done_b.is_ok(), "{done_a:?} {done_b:?}");
+    let winner = if done_a.is_ok() { &a } else { &b };
+    let version = winner.last().unwrap().version;
+    assert_eq!(
+        store.check_schema(winner).await.unwrap(),
+        SchemaState::Current { version }
+    );
 }
 
 async fn edited_migration_refused(store: Arc<dyn Store>) {

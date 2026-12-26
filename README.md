@@ -165,7 +165,7 @@ yet, run `docker compose down -v`, delete `secrets` and start again: on a real
 installation the same steps destroy the documents, the database and the key.
 
 The `curl` command waits up to five minutes and then answers
-`{"blobs":"ok","store":"ok"}`. Add an account and a
+`{"blobs":"ok","schema":"ok","store":"ok"}`. Add an account and a
 user, whose password is the one in `secrets/admin_password`:
 
 ```bash
@@ -435,6 +435,15 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
+- **Upgrades.** Back up the database and the blobs. Run the new version's
+  `signxline migrate` once, then replace the servers one after the other. Old
+  servers go on working meanwhile, and may restart, unless the changelog says
+  that all of them must be stopped. Then stop them before `migrate`, those with
+  the role `worker` too. One that is too old for the new schema doesn't start. If it
+  still runs, `/readyz` answers `503` with `"schema": "error"`, but its workers
+  go on. If the changelog doesn't say otherwise, you can also go back to the
+  version before without restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
+  don't start on a newer schema.
 
 ## Checking a completed envelope
 

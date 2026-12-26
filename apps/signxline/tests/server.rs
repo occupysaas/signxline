@@ -52,7 +52,7 @@ async fn readyz_ok() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"store":"ok","blobs":"ok"})
+        serde_json::json!({"store":"ok","blobs":"ok","schema":"ok"})
     );
 }
 
@@ -68,8 +68,34 @@ async fn readyz_reports_blob_failure() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"store":"ok","blobs":"error"})
+        serde_json::json!({"store":"ok","blobs":"error","schema":"ok"})
     );
+}
+
+/// A newer version migrates the database while this server runs.
+#[tokio::test]
+async fn readyz_follows_a_newer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let store = app.store.clone();
+    let http = router(app, &common::render_setup());
+    let mut list = store.migrations().to_vec();
+    let latest = list.last().unwrap().version;
+    for (step, oldest, expected) in [
+        (1, latest.to_string(), StatusCode::OK),
+        (2, "this".into(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let sql = format!("-- oldest-server: {oldest}\nCREATE TABLE new_{step} (x INTEGER);");
+        list.push(signxline_store::Migration {
+            version: latest + step,
+            name: ["", "a", "b"][step as usize],
+            sql: Box::leak(sql.into_boxed_str()),
+        });
+        store.migrate_with(&list).await.unwrap();
+        let (status, body, _) = get(http.clone(), "/readyz", None).await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(body.contains(r#""schema":"error""#), step == 2, "{body}");
+    }
 }
 
 /// The OAuth routes are merged into the API router: served on an OAuth host

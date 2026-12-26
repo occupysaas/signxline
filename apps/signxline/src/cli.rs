@@ -422,7 +422,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .check_schema(app.store.migrations())
                     .await
                     .map_err(Failure::other)?;
-                if let signxline_store::SchemaState::Current { version } = state {
+                if let signxline_store::SchemaState::Current { version }
+                | signxline_store::SchemaState::Ahead { db: version, .. } = state
+                {
                     println!("migrate: the database schema is at version {version}");
                 }
                 Ok(())
