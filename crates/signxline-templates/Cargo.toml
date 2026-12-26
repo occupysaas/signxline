@@ -1,0 +1,24 @@
+[package]
+name = "signxline-templates"
+description = "signxline contract templates, variables and signing spots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+icu_segmenter = "2.4"
+krilla.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signxline-core.workspace = true
+signxline-fonts.workspace = true
+spdx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+unicode-bidi.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+signxline-pdf.workspace = true

@@ -9,8 +9,27 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Added
+
+- **A template format of our own,** `.sxl.json`: contracts as text with blanks, lists,
+  tables and places to sign. A library turns a template into a PDF (tagged,
+  PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
+  [guide](docs/template-format/README.md) has an example to try. There is no page or
+  API for it yet.
+
 ### Changed
 
+- The signing page asks for a field with its `tooltip`, if it has one, and no longer
+  with the `tabLabel`, which is often a name for programs.
+- If a signer's name or address doesn't fit its field, the refusal of the send names
+  the field.
+- Certificates of completion now list disclosure details in plain text,
+  say which IP address opened and which signed, mark continued lines and
+  leave space above signatures. They use US Letter when every document
+  page is Letter and A4 otherwise.
+- The release workflow moves floating image tags only after the GitHub release exists.
+- Render worker abort logs distinguish reported allocation failures and stack
+  overflows. If the runtime gives no recognized diagnostic, the cause is unknown.
 - A webhook that asks for signatures is no longer sent unsigned if the account has
   no key. The attempt fails and is tried again for about a day, so a key that is
   added in time still gets the message delivered. A receiver that is set to a

@@ -8,6 +8,7 @@ on:
       - apps/signxline/**
       - crates/**
       - tests/validators/**
+      - docs/template-format/**
       - examples/seed-oauth.yaml
       - Cargo.toml
       - Cargo.lock
@@ -46,3 +47,5 @@ jobs:
       - run: node_modules/.bin/playwright install --with-deps chromium
         working-directory: apps/signing-ui
       - run: make test-validators
+      - name: Templates as PDF/A
+        run: tests/validators/templates.sh

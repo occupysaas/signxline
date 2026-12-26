@@ -33,6 +33,17 @@ use skrifa::raw::{FileRef, TableProvider};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 
+const ITALICS: [[&[u8]; 2]; 2] = [
+    [
+        include_bytes!("../fonts/LiberationSans-Italic.ttf"),
+        include_bytes!("../fonts/LiberationSans-BoldItalic.ttf"),
+    ],
+    [
+        include_bytes!("../fonts/LiberationSerif-Italic.ttf"),
+        include_bytes!("../fonts/LiberationSerif-BoldItalic.ttf"),
+    ],
+];
+
 /// Regular and bold, by [`Class`]. `fonts/README.md` says where they are from.
 const BUNDLED: [[&[u8]; 2]; 3] = [
     [
@@ -552,6 +563,7 @@ pub struct Fonts {
     files: Vec<Arc<File>>,
     /// How many of them new text may use; the kept ones come after them.
     current: usize,
+    italics: [[FontId; 2]; 2],
 }
 
 /// Leaves out the bytes.
@@ -569,7 +581,16 @@ impl Fonts {
     /// `extra`, in the order of their names. Files that aren't named as fonts
     /// are left out. The fonts stay in memory.
     pub fn load(extra: Option<&Path>) -> Result<Fonts, FontError> {
+        let italics = ITALICS.map(|pair| {
+            pair.map(|bytes| File::new(Arc::new(bytes)).expect("the bundled fonts are sound"))
+        });
         let mut fonts = Fonts {
+            italics: italics.each_ref().map(|pair| {
+                pair.each_ref().map(|file| FontId {
+                    sha256: file.sha256,
+                    index: 0,
+                })
+            }),
             files: Vec::new(),
             current: 0,
         };
@@ -583,6 +604,10 @@ impl Fonts {
             }
         }
         fonts.current = fonts.files.len();
+        // Keep template faces out of the fallback chain for existing tabs.
+        for face in italics.into_iter().flatten() {
+            fonts.add(face);
+        }
         Ok(fonts)
     }
 
@@ -627,6 +652,20 @@ impl Fonts {
             .flat_map(|file| file.ids())
             .partition(|(_, is_bold)| *is_bold == bold);
         chain.extend(wanted.into_iter().chain(others).map(|(font, _)| font));
+        chain
+    }
+
+    /// Choose the template face, keeping upright fallbacks for missing scripts.
+    pub fn styled(&self, name: &str, bold: bool, italic: bool) -> Vec<FontId> {
+        let name = if name.eq_ignore_ascii_case("serif") {
+            "TimesNewRoman"
+        } else {
+            name
+        };
+        let mut chain = self.chain(name, bold);
+        if italic && let Some(pair) = self.italics.get(Class::of(name) as usize) {
+            chain[0] = pair[usize::from(bold)];
+        }
         chain
     }
 

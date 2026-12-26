@@ -1,0 +1,314 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq)]
+pub struct Template {
+    pub(crate) data: Document,
+    pub(crate) json: Vec<u8>,
+}
+
+impl Template {
+    /// Write the checked document, including optional metadata and explicit null attributes.
+    pub fn to_json(&self) -> Vec<u8> {
+        self.json.clone()
+    }
+
+    pub fn title(&self) -> &str {
+        &self.data.title
+    }
+
+    pub fn language(&self) -> &str {
+        &self.data.language
+    }
+
+    pub fn page(&self) -> &Page {
+        &self.data.page
+    }
+
+    pub fn roles(&self) -> &[Role] {
+        &self.data.roles
+    }
+
+    pub fn variables(&self) -> &[Variable] {
+        &self.data.variables
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.data.notice.as_deref()
+    }
+
+    pub fn sources(&self) -> &[Source] {
+        &self.data.sources
+    }
+
+    pub fn footer(&self) -> &Footer {
+        &self.data.footer
+    }
+
+    pub fn body(&self) -> &[Block] {
+        &self.data.body.content
+    }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+pub(crate) struct Document {
+    pub title: String,
+    pub language: String,
+    pub page: Page,
+    pub roles: Vec<Role>,
+    pub variables: Vec<Variable>,
+    pub notice: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<Source>,
+    #[serde(default)]
+    pub footer: Footer,
+    pub body: Body,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+pub(crate) struct Body {
+    pub content: Vec<Block>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn margin() -> f64 {
+    72.
+}
+
+fn size() -> f64 {
+    11.
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub size: PageSize,
+    #[serde(default = "margin")]
+    pub margin: f64,
+    #[serde(default)]
+    pub font: Font,
+    #[serde(default = "size")]
+    pub font_size: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PageSize {
+    Letter,
+    A4,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+#[derive(Default)]
+pub enum Font {
+    #[default]
+    Serif,
+    Sans,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Footer {
+    #[serde(default = "yes")]
+    pub page_numbers: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Source {
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    pub licence: String,
+    pub changes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Variable {
+    pub id: String,
+    pub label: String,
+    pub help: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: VariableType,
+    #[serde(default = "yes")]
+    pub required: bool,
+    pub default: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VariableType {
+    Text,
+    Multiline,
+    Date,
+    Number,
+    Choice,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+#[serde(bound(deserialize = "I: Deserialize<'de>"))]
+pub enum Block<I = Inline> {
+    Heading {
+        attrs: Heading,
+        content: Vec<I>,
+    },
+    Paragraph {
+        #[serde(default)]
+        attrs: Paragraph,
+        #[serde(default)]
+        content: Vec<I>,
+    },
+    BulletList {
+        content: Vec<Block<I>>,
+    },
+    OrderedList {
+        #[serde(default)]
+        attrs: Ordered,
+        content: Vec<Block<I>>,
+    },
+    ListItem {
+        content: Vec<Block<I>>,
+    },
+    Table {
+        content: Vec<Block<I>>,
+    },
+    TableRow {
+        content: Vec<Block<I>>,
+    },
+    TableHeader {
+        #[serde(default)]
+        attrs: Cell,
+        content: Vec<Block<I>>,
+    },
+    TableCell {
+        #[serde(default)]
+        attrs: Cell,
+        content: Vec<Block<I>>,
+    },
+    KeepTogether {
+        content: Vec<Block<I>>,
+    },
+    PageBreak,
+    HorizontalRule,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heading {
+    pub level: u8,
+    pub text_align: Option<Align>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Paragraph {
+    pub text_align: Option<Align>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Ordered {
+    pub start: Option<u16>,
+    #[serde(rename = "type")]
+    pub style: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Cell {
+    pub colwidth: Option<[u32; 1]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum Inline {
+    Text {
+        text: String,
+        #[serde(default)]
+        marks: Marks,
+    },
+    HardBreak,
+    Variable {
+        attrs: Reference,
+        #[serde(default)]
+        marks: Marks,
+    },
+    Spot {
+        attrs: Spot,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reference {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum Mark {
+    Bold,
+    Italic,
+    Underline,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spot {
+    pub id: String,
+    pub role: String,
+    pub kind: SpotKind,
+    pub label: Option<String>,
+    pub required: Option<bool>,
+    pub width: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SpotKind {
+    Sign,
+    Initial,
+    Date,
+    Name,
+    Title,
+    Company,
+    Email,
+    Text,
+    Checkbox,
+}
+
+pub type Marks = Vec<Mark>;
+impl Default for Footer {
+    fn default() -> Self {
+        Self { page_numbers: true }
+    }
+}
+
+impl Spot {
+    pub fn is_required(&self) -> bool {
+        self.required.unwrap_or(self.kind != SpotKind::Checkbox)
+    }
+}

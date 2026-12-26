@@ -1,6 +1,6 @@
 name: Release, publish
 # The last part of release.yml, after the approval: the image, then the tag and
-# the GitHub release. It is a file of its own so that both jobs together can be
+# the GitHub release. It is a file of its own so that all jobs together can be
 # kept to one version at a time. It publishes what that run built and tested.
 on:
   workflow_call:
@@ -30,6 +30,8 @@ jobs:
       # For the attestation.
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     env:
       IMAGE: ghcr.io/occupysaas/signxline
     steps:
@@ -53,8 +55,6 @@ jobs:
           # Nothing is written before this: it fails if the tag is on another commit.
           names=$(scripts/release-tags.sh "$VERSION" "$GITHUB_SHA")
           echo "$names"
-          tags=()
-          for tag in $(sed -n 's/^image_tags=//p' <<<"$names"); do tags+=(--tag "$IMAGE:$tag"); done
           sources=()
           for arch in amd64 arm64; do
             digest=$(tar -xOf "image-$arch.tar" index.json | jq -er '.manifests[0].digest')
@@ -62,7 +62,7 @@ jobs:
             skopeo copy --all --preserve-digests "oci-archive:image-$arch.tar" "docker://$IMAGE@$digest"
             sources+=("$IMAGE@$digest")
           done
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$VERSION"
           digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
@@ -106,6 +106,15 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           tag=v$VERSION
+          # Repeated after it had worked: GitHub's answer got lost. The files must be these.
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            scripts/release-tags.sh "$VERSION" "$GITHUB_SHA"
+            mkdir published
+            gh release download "$tag" --dir published
+            diff -r dist published
+            echo "$tag is published already, with these files"
+            exit 0
+          fi
           {
             scripts/check-release.sh --notes "$VERSION"
             echo
@@ -118,3 +127,28 @@ jobs:
           flags+=("--latest=$(sed -n 's/^latest=//p' <<<"$names")")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$tag" "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS
+
+  promote-image:
+    needs: [publish-image, publish-release]
+    if: inputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/occupysaas/signxline
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Move floating tags to the published index
+        env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ needs.publish-image.outputs.digest }}
+        run: scripts/release-tags.sh "$VERSION" "$GITHUB_SHA" "$IMAGE@$DIGEST"

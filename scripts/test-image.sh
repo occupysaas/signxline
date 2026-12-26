@@ -476,11 +476,10 @@ for line in open(sys.argv[1], errors="replace"):
 PY
 case $(cat "$tmp/stopped") in
 "a render worker passed its CPU-time limit" | "a render worker passed its wall-clock limit" | \
-	"a render worker aborted (its memory limit, or a stack overflow)") ok "its log says so: $(cat "$tmp/stopped")" ;;
+	"a render worker aborted (allocation failed)") ok "its log says so: $(cat "$tmp/stopped")" ;;
 *) bad "its log says so" "it says '$(cat "$tmp/stopped")'" ;;
 esac
-# An abort can be a stack overflow too. The same file with less drawing in it has
-# the same depth, so if that one passes, it was the memory.
+# A smaller drawing should still work.
 create small
 same "the same PDF with less in it is accepted" "$status" 201
 create plain
@@ -508,7 +507,7 @@ background+=($!)
 # It runs in Gotenberg's own image both times, so the first run shows that the
 # second one could have reached the listener.
 # shellcheck disable=SC2016
-probe='timeout 30 bash -c "exec 3<>/dev/tcp/$1/$2 && printf \"GET / HTTP/1.0\r\n\r\n\" >&3 && grep -o reached <&3" || echo "no way"'
+probe='timeout 30 bash -c "exec 3<>/dev/tcp/$1/$2 || exit 42; exec 2>/dev/null; printf \"GET / HTTP/1.0\r\n\r\n\" >&3 && grep -o reached <&3" || case $? in 124|137) echo timeout ;; 42) echo "no way" ;; *) echo error ;; esac'
 listening=$SECONDS
 while true; do
 	reached=$(docker run --rm --network "$name-normal" --entrypoint bash "$converter" \
@@ -521,7 +520,13 @@ while true; do
 done
 if [ "$reached" = reached ]; then
 	ok "a container on a normal network reaches a listener outside"
-	same "Gotenberg doesn't" "$(docker exec "$gotenberg" bash -c "$probe" probe "$gateway" "$port" 2>/dev/null)" "no way"
+	result=$(docker exec -e LC_ALL=C "$gotenberg" bash -c "$probe" probe "$gateway" "$port" 2>"$tmp/isolated.log")
+	# "Connection refused" would mean that it got there, and other errors say nothing.
+	if [ "$result" = "no way" ] && ! grep -qE 'Network is unreachable|No route to host' "$tmp/isolated.log"; then
+		result="another error: $(cat "$tmp/isolated.log")"
+	fi
+	if [ "$result" = timeout ]; then timed_out "Gotenberg outbound probe" "no answer in 30 seconds"; fi
+	same "Gotenberg doesn't" "$result" "no way"
 else
 	bad "a container on a normal network reaches a listener outside" \
 		"so nothing is shown about Gotenberg; $(cat "$tmp/probe.log" "$tmp/listener.log")"

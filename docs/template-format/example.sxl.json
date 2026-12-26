@@ -1,0 +1,198 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Mutual confidentiality agreement",
+  "language": "en-US",
+  "page": {
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "a",
+      "name": "A"
+    },
+    {
+      "id": "b",
+      "name": "B"
+    }
+  ],
+  "variables": [
+    {
+      "id": "a",
+      "label": "Company A",
+      "type": "text"
+    },
+    {
+      "id": "b",
+      "label": "Company B",
+      "type": "text"
+    }
+  ],
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Mutual confidentiality agreement"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "a"
+            }
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "b"
+            }
+          },
+          {
+            "type": "text",
+            "text": " want to test a shared delivery route. We agree to these terms from the date of the last signature."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Each of us may share route maps, costs and customer lists for the test. We will use these details only to plan and run the test."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "We will keep these details private. We may show them to staff who need them for the test and have agreed to keep them private."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "This promise does not cover facts already public, facts we knew before the test or work we do independently. If the law requires disclosure, we will share only what it requires."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Either of us may end the test by written notice. We will then delete the shared files within ten days. Our promise of privacy lasts for two years after the test ends."
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "For "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "a"
+                }
+              },
+              {
+                "type": "hardBreak"
+              },
+              {
+                "type": "text",
+                "text": "Signature  "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "a_sign",
+                  "role": "a",
+                  "kind": "sign"
+                }
+              },
+              {
+                "type": "text",
+                "text": "     Date  "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "a_date",
+                  "role": "a",
+                  "kind": "date"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "For "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "b"
+                }
+              },
+              {
+                "type": "hardBreak"
+              },
+              {
+                "type": "text",
+                "text": "Signature  "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "b_sign",
+                  "role": "b",
+                  "kind": "sign"
+                }
+              },
+              {
+                "type": "text",
+                "text": "     Date  "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "b_date",
+                  "role": "b",
+                  "kind": "date"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
