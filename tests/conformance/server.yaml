@@ -19,3 +19,10 @@ hosts:
   rest: [demo.docusign.net]
 convert:
   gotenberg_url: http://gotenberg:3000
+signing:
+  url: https://sign.example.test
+email:
+  driver: log
+  dir: /data/mail
+completion:
+  font_dir: /usr/share/fonts/signxline

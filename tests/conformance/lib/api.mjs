@@ -16,18 +16,18 @@ export const BASE_PATH = `https://${REST}/restapi`;
 const SEND = `
 let text = "";
 for await (const part of process.stdin) text += part;
-const { url, ...options } = JSON.parse(text);
+const { url, binary, ...options } = JSON.parse(text);
 const answer = await fetch(url, { redirect: "error", ...options });
-console.log(JSON.stringify({ status: answer.status, body: await answer.text() }));`;
+console.log(JSON.stringify({ status: answer.status, body: binary && answer.ok ? Buffer.from(await answer.arrayBuffer()).toString("base64") : await answer.text() }));`;
 
 async function send(container, request) {
   const args = ["exec", "-i", container, "node", "--input-type=module", "-e", SEND];
-  const { stdout } = await run("docker", args, { input: JSON.stringify(request) });
+  const { stdout } = await run("docker", args, { input: JSON.stringify(request), timeout: 300_000 });
   const { status, body } = JSON.parse(stdout.toString());
   if (status < 200 || status > 299) {
     throw new Error(`${request.method} ${request.url}: ${status} ${body}`);
   }
-  return JSON.parse(body);
+  return request.binary ? body : JSON.parse(body);
 }
 
 // Signs in with the JWT grant, as the run's own user. `app` is app.json and
@@ -47,12 +47,17 @@ export async function connect(container, app, key) {
   });
   keep(token);
 
-  const call = (method, path, body) =>
+  const call = (method, path, body, binary = false) =>
     send(container, {
-      method,
+      method, binary,
       url: `${BASE_PATH}/v2.1/accounts/${app.account}${path}`,
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: body && JSON.stringify(body),
     });
-  return { token, get: (path) => call("GET", path), post: (path, body) => call("POST", path, body) };
+  return {
+    token,
+    file: (path) => call("GET", path, undefined, true),
+    get: (path) => call("GET", path),
+    post: (path, body) => call("POST", path, body),
+  };
 }

@@ -39,6 +39,7 @@ repository = "https://github.com/docusign/code-examples-csharp"
 commit = "523695c846123b74ba4deefbef1715c5022414ff"
 # The test project's; the launcher itself names 8.4.0.
 sdk = "DocuSign.eSign.dll 8.5.0"
+tests = ["1 EmbeddedSigningCeremony_CorrectInputParameters_ReturnsEnvelopeIdAndRedirectUrl", "2 SigningViaEmail_CorrectInputParameters_ReturnEnvelopeId", "10 SetEnvelopeTabValue_CorrectInputParameters_ReturnsEnvelopeIdAndRedirectURL"]
 added = []
 
 [images]

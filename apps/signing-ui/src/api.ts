@@ -120,16 +120,18 @@ export interface Content {
  * token, a code or a value.
  */
 export class ApiError extends Error {
-  override name = "ApiError";
-  code: string;
-  redirect?: string;
+  // The constructor assigns every field. Type-only declarations keep the
+  // compiler from bundling a second implementation of property definition.
+  declare code: string;
+  declare redirect?: string;
   /** With `missing_values`: which. */
-  fields?: string[];
+  declare fields?: string[];
   /** With `behind`: the number of the save that was faster. */
-  seq?: number;
+  declare seq?: number;
 
   constructor(code: string, more: { redirect?: string; fields?: string[]; seq?: number } = {}) {
     super(code);
+    this.name = "ApiError";
     this.code = code;
     this.redirect = more.redirect;
     this.fields = more.fields;

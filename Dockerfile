@@ -12,7 +12,14 @@
 # `--build-arg LICENCES=required`, which fails if one is missing, as
 # .github/workflows/release.yml does it.
 
-# --- The signing app: no stage yet. It comes with Plan 1.8, Task 11.
+# --- The signing app
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS page
+WORKDIR /page
+COPY apps/signing-ui/package.json apps/signing-ui/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY apps/signing-ui/index.html apps/signing-ui/tsconfig.json apps/signing-ui/vite.config.ts ./
+COPY apps/signing-ui/src ./src
+RUN npm run build
 
 # --- The server
 FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.98.0-slim-trixie@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS server
@@ -38,6 +45,7 @@ RUN set -eu; \
 		> /usr/local/cargo/config.toml; \
 	echo "$target" > /target
 COPY . .
+COPY --from=page /page/dist apps/signing-ui/dist
 # Only what cargo downloads is cached. A cached target folder would be shared by
 # every checkout, as they all lie in /src here, and cargo goes by the files'
 # times: an older checkout would silently get another one's program.
@@ -68,14 +76,33 @@ store:
 blobs:
   kind: disk
   path: /data/blobs
+completion:
+  font_dir: /usr/share/fonts/signxline
 EOF
+
+# --- Fonts for what the program's own can't write
+FROM --platform=$BUILDPLATFORM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS fonts
+RUN set -eu; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends fonts-noto-core fonts-noto-cjk; \
+	mkdir -p /image/usr/share/fonts/signxline /image/usr/share/doc; \
+	cd /usr/share/fonts; \
+	for script in Arabic Armenian Bengali Devanagari Ethiopic Georgian Gujarati Gurmukhi Kannada Khmer Lao \
+		Malayalam Myanmar Sinhala Tamil Telugu Thai; do \
+		cp "truetype/noto/NotoSans$script-Regular.ttf" "truetype/noto/NotoSans$script-Bold.ttf" /image/usr/share/fonts/signxline/; \
+	done; \
+	cp opentype/noto/NotoSansCJK-Regular.ttc opentype/noto/NotoSansCJK-Bold.ttc /image/usr/share/fonts/signxline/; \
+	for package in fonts-noto-core fonts-noto-cjk; do \
+		mkdir "/image/usr/share/doc/$package"; \
+		cp "/usr/share/doc/$package/copyright" "/image/usr/share/doc/$package/"; \
+	done
 
 # --- The image
 FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 LABEL org.opencontainers.image.title="signxline" \
 	org.opencontainers.image.source="https://github.com/occupysaas/signxline" \
 	org.opencontainers.image.licenses="Apache-2.0"
-# The fonts for sealed documents join these files with Plan 1.8, Task 12.
+COPY --from=fonts /image/ /
 COPY --from=server /image/ /
 USER 10001:10001
 WORKDIR /data

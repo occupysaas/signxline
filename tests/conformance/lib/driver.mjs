@@ -2,17 +2,17 @@
 
 import { BASE_PATH } from "./api.mjs";
 import { run } from "./command.mjs";
-import { answerOf, linksOf, PEOPLE } from "./scenarios.mjs";
+import { answerOf, linksOf, PEOPLE, RETURN } from "./scenarios.mjs";
 import { keep, keepLink } from "./secrets.mjs";
 
 // Gives the function that runs the driver of `container` for one scenario. `log`
-// gets all that was said, and `writeLog` removes the secrets from it. Those that
+// omits downloads, and `writeLog` removes the secrets from it. Those that
 // only turn up here are kept for that.
-export function driverOf(container, scenario, { account, token, log, timeout = 120_000 }) {
+export function driverOf(container, scenario, { account, token, log, timeout = 300_000 }) {
   return async (input) => {
-    const page = { account, basePath: BASE_PATH, returnUrl: "http://localhost:3000/ds-return" };
+    const page = { account, basePath: BASE_PATH, returnUrl: RETURN };
     const all = { ...page, ...PEOPLE, ...input };
-    log(`driver ${scenario} ${JSON.stringify(all)}`);
+    log(`driver ${scenario}`);
     if (input.accessCode) {
       keep(input.accessCode);
     }
@@ -22,7 +22,8 @@ export function driverOf(container, scenario, { account, token, log, timeout = 1
     const hear = ({ stdout, stderr }) => {
       // First, so that no log and no error can be without them.
       linksOf(stdout.toString()).forEach(keepLink);
-      log(`${stdout}${stderr}`);
+      // A document can be many megabytes. Never keep it or a signing URL.
+      if (scenario !== 8) log(`${stdout}${stderr}`.replace(/https:\/\/sign\.example\.test\/[^"\s]+/g, "[removed]"));
     };
     let ended;
     try {

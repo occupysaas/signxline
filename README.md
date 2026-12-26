@@ -13,7 +13,7 @@ endorsed by, or derived from DocuSign, Inc.
 
 ## A look at signing
 
-**Signing works on `main`.** These pictures show the real server with a
+These pictures show the real server with a
 made-up contract.
 
 ![A contract on the signing page, on a computer and on a phone. A box is ticked, a phone number and the date are filled in, and it is signed "Jordan Rivera".](docs/images/signing.png)
@@ -27,10 +27,9 @@ A signature can be drawn, typed or uploaded.
 
 ## Status
 
-Early development. The first preview,
-[v0.1.0-rc.1](https://github.com/occupysaas/signxline/releases/tag/v0.1.0-rc.1),
-can create and send envelopes through the API. To sign one, build from
-`main`. The preview has no signing page.
+Early development. The
+[releases](https://github.com/occupysaas/signxline/releases) are previews.
+Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
 
 - Plan 1.0 (spikes) is complete; see `spikes/` and the
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
@@ -149,7 +148,7 @@ mkdir -m 700 secrets && (
 chmod a+r compose.config.yaml
 docker compose up -d
 curl --cacert secrets/ca.crt --fail --retry 150 --retry-delay 2 --retry-all-errors \
-  --retry-max-time 300 --max-time 10 https://localhost:8443/readyz
+  --retry-max-time 300 --max-time 10 "https://localhost:${SIGNXLINE_PORT:-8443}/readyz"
 ```
 
 If one of these commands failed the first time, and only while there is no data
@@ -177,6 +176,9 @@ docker compose run --rm -T server user create --email admin@example.test --name 
   the name in `hosts` in `examples/compose.config.yaml`, and change `ports` in
   `examples/compose.yaml`: SDKs are told `https://` and the name, without a
   port, so clients must reach the server on port 443.
+- For another port on this machine set `SIGNXLINE_PORT`, and the same port in
+  `signing.url` in `examples/compose.config.yaml`: signing works only at that
+  address, and the links in the emails hold it.
 - `docker compose down` stops everything and keeps the data. With `-v` it
   deletes the database and the documents too.
 - With Podman: `export BUILDAH_FORMAT=docker
@@ -333,7 +335,10 @@ it.
   shipped that way), has no outlines to draw, or is larger than 128 MiB, or with
   more than 512 MiB of them. Every process keeps all of these files in memory, so
   put only the fonts there that you need. Coloured and picture glyphs, such as
-  emoji, aren't used. All processes of a deployment need the same folder.
+  emoji, aren't used. All processes of a deployment need the same folder. The
+  image has Noto fonts for Chinese, Japanese, Korean, Arabic, Indic and more
+  scripts in `/usr/share/fonts/signxline`: a configuration of your own must name
+  that folder.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

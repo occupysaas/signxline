@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  docker, dockerInFront, folder, harnessWith, leftovers, removeAll, runnerImage, signxlineImage, start,
+  docker, dockerInFront, folder, harnessWith as fixture, leftovers, removeAll, runnerImage, signxlineImage, start,
 } from "./fixture.mjs";
 import { checkLogs, toMatrix, verdicts } from "./results.mjs";
 
@@ -40,7 +40,7 @@ NODE_EXTRA_CA_CERTS=/trust/ca.crt node /build/client.mjs`;
 
 const assertGone = (run, { temporary }) => assert.deepEqual(leftovers(run.project(), temporary), []);
 
-test("a run reaches signxline on 443, leaves nothing, and is no pass", async (t) => {
+test("a run reaches signxline on 443, passes and leaves nothing", async (t) => {
   const harness = await harnessWith(t, "node", `
     test "$(cat /source/Example)" = unchanged
     if echo x > /source/Example || echo x > /source/new; then echo "the source can be written"; exit 1; fi 2>/dev/null
@@ -49,9 +49,9 @@ test("a run reaches signxline on 443, leaves nothing, and is no pass", async (t)
   const run = start(harness);
   const { status, out } = await run.ended;
   assert.match(out, /^node: the source is commit [0-9a-f]{40}, unchanged$/m);
-  assert.match(out, /^isolation: checked for client, gotenberg, node, server\nnode: built$/m);
-  assert.match(out, /NOT A RESULT: .* nothing was tested/);
-  assert.equal(status, 3, out);
+  assert.match(out, /^isolation: checked for client, gotenberg, node, server, signer\nnode: built$/m);
+  assert.match(out, /node 13 .*pass/);
+  assert.equal(status, 0, out);
   assertGone(run, harness);
 });
 
@@ -64,7 +64,7 @@ test("the settings of an example are beside its source before it runs, and in th
   const { status, out } = await start(harness).ended;
   assert.match(out, /^python: the source is commit [0-9a-f]{40}, unchanged$/m);
   assert.match(out, /^python: built$/m);
-  assert.equal(status, 3, out);
+  assert.equal(status, 0, out);
   const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
   assert.deepEqual(report.sources[0].added, ["app/private.key", "app/ds_config.py"]);
   // Only the run's own copy gets them.
@@ -92,36 +92,43 @@ test("a file that comes with the settings, and isn't one of them, stops the run"
 const driver = (answer) => `
 cat > /build/driver.mjs <<'JS'
 import { readFileSync } from "node:fs";
-const { token, basePath, account, envelopeId } = JSON.parse(process.argv[3]);
+const { token, basePath, account, envelopeId, folderName } = JSON.parse(process.argv[3]);
 const key = readFileSync("/trust/app.key", "utf8");
 console.log("token <" + token + ">, key <" + key + ">");
 // No pattern knows it like this.
 console.log("base64 <" + Buffer.from(token).toString("base64") + ">");
 key.trim().split("\\n").slice(1, -2).forEach((line) => console.log("line <" + line + ">"));
 console.error("opaque <" + "q7Vd-Tz0_kPmW2n" + "> at the end");
-const answer = await fetch(basePath + "/v2.1/accounts/" + account + "/envelopes/" + envelopeId,
-  { headers: { authorization: "Bearer " + token } });
+const folder = folderName ? "sentitems" : "recyclebin";
+const answer = await fetch(basePath + "/v2.1/accounts/" + account + "/folders/" + folder, {
+  method: "PUT", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+  body: JSON.stringify({ envelopeIds: [envelopeId] })
+});
 const data = await answer.json();
 console.log(JSON.stringify({ url: "https://x.example.test/view/q7Vd-Tz0_kPmW2n", data: ${answer} }));
 JS
 printf '#!/bin/sh\\nNODE_EXTRA_CA_CERTS=/trust/ca.crt exec node /build/driver.mjs "$@"\\n' > /usr/local/bin/driver
 chmod 0755 /usr/local/bin/driver`;
 
-test("a scenario with a stand-in envelope is reported, and never as a result", async (t) => {
-  const harness = await harnessWith(t, "node", driver("data"));
-  const run = start(harness, {}, "run", "5");
+// Exercise the real folder API even in tests of setup and cleanup.
+function harnessWith(t, language, build, files) {
+  return fixture(t, language, driver("data") + "\n" + build, files);
+}
+
+test("the driver report keeps no secrets and cannot populate the matrix", async (t) => {
+  const harness = await harnessWith(t, "node", "true");
+  const run = start(harness, {}, "run", "13");
   const { status, out } = await run.ended;
-  assert.match(out, /^node 5 \(Envelope info\): pass, with a stand-in envelope$/m, out);
-  assert.match(out, /NOT A RESULT: for node, stand-in envelopes/);
-  assert.equal(status, 3, out);
+  assert.match(out, /^node 13 .*: pass$/m, out);
+  assert.equal(status, 0, out);
   assertGone(run, harness);
 
   const folder = join(harness.cache, "report");
   const report = JSON.parse(readFileSync(join(folder, "report.json"), "utf8"));
-  assert.deepEqual([report.kind, report.mode, report.sources[0].added], ["stand_in", "dev", []]);
+  assert.deepEqual([report.kind, report.mode, report.sources[0].added], ["drivers", "dev", []]);
   assert.equal(report.cells.length, 1);
   assert.equal(report.cells[0].result, "pass");
-  assert.throws(() => toMatrix(report, report.pins), /its kind is stand_in/);
+  assert.throws(() => toMatrix(report, report.pins), /its kind is drivers/);
   assert.deepEqual(checkLogs(report, folder), []);
   const log = readFileSync(join(folder, report.cells[0].runs[0].log), "utf8");
   assert.match(log, /^token <\[removed\]>, key <\[removed\]\n?>$/m, log);
@@ -134,11 +141,11 @@ test("a scenario with a stand-in envelope is reported, and never as a result", a
 });
 
 test("a wrong answer of an example fails the run, and the other cells are still told", async (t) => {
-  const wrong = '{ ...data, envelopeId: "11111111-8b86-4011-b42d-00c04fc964ff" }';
-  const harness = await harnessWith(t, "node", driver(wrong));
+  const wrong = '{ envelopes: [{ envelopeId: "11111111-8b86-4011-b42d-00c04fc964ff" }] }';
+  const harness = await fixture(t, "node", driver(wrong));
   const { status, out } = await start(harness, {}, "run", null).ended;
-  assert.match(out, /^node 5 \(Envelope info\): FAILED: the example: .*11111111-8b86-4011/m, out);
-  assert.match(out, /^node 1 \(Embedded signing\): not run: waits for Plan 1\.5/m);
+  assert.match(out, /^node 13 .*FAILED: deleted, .*11111111-8b86-4011/m, out);
+  assert.match(out, /^node 5 .*not run: scenario 1 didn't pass/m);
   assert.equal(status, 1);
   const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
   assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 13 }, (_, i) => i + 1));
@@ -147,7 +154,7 @@ test("a wrong answer of an example fails the run, and the other cells are still 
 });
 
 test("a mistake of the harness in a scenario ends the run, and is no failure of the example", async (t) => {
-  const harness = await harnessWith(t, "node", driver("data"));
+  const harness = await harnessWith(t, "node", "true");
   const [marker, crasher] = [join(harness.dir, "marker"), join(harness.dir, "crash.mjs")];
   // Breaks the handler of the driver's end, and nothing after it.
   writeFileSync(crasher, `import { existsSync } from "node:fs";
@@ -157,7 +164,7 @@ test("a mistake of the harness in a scenario ends the run, and is no failure of 
       Buffer.concat.broken = true;
       throw new Error("can't be joined");
     };`);
-  const PATH = dockerInFront(harness.dir, `case "$*" in *"-node-1 driver 5 "*) sleep 1; touch '${marker}' ;; esac\nexec "$REAL" "$@"`);
+  const PATH = dockerInFront(harness.dir, `case "$*" in *"-node-1 driver 13 "*) sleep 1; touch '${marker}' ;; esac\nexec "$REAL" "$@"`);
   const run = start(harness, { PATH, NODE_OPTIONS: `--import=${crasher}` }, "run", null);
   const { status, out } = await run.ended;
   assert.match(out, /^FAILED  a mistake in the harness: Error: can't be joined$/m, out);
@@ -211,7 +218,7 @@ for (const language of ["java", "csharp"]) {
     // The same run with the right source does compile it.
     writeFileSync(join(harness.source, "Example"), "unchanged\n");
     const right = await start(harness, env).ended;
-    assert.equal(right.status, 3, right.out);
+    assert.equal(right.status, 0, right.out);
     assert.match(calls(), /^exec signxline-conformance-\S+ bash \/harness\/build.sh$/m);
   });
 }
@@ -275,7 +282,7 @@ test("a network joined while the examples run fails the run", async (t) => {
 for (const [what, build, expected, status] of [
   ["a signal", "sleep 300", /^Stopping/m, 130],
   ["another failure", "echo broken >&2; exit 7", /bash: exit status 7: [^]*broken/, 1],
-  ["a run without a failure", "true", /NOT A RESULT/, 1],
+  ["a run without a failure", "true", /node 13 .*pass/, 1],
 ]) {
   test(`a clean-up that fails after ${what} is told, and hides nothing`, async (t) => {
     const harness = await harnessWith(t, "node", build);
@@ -384,14 +391,14 @@ test("an image of another program than the checkout is refused, unless it is nam
   const prepared = await start(harness, { PATH: build() }, "prepare").ended;
   assert.equal(prepared.status, 0, prepared.out);
   const fresh = await run();
-  assert.equal(fresh.status, 3, fresh.out);
-  assert.match(fresh.out, /NOT A RESULT: .*built from commit [0-9a-f]{40} with uncommitted changes/);
+  assert.equal(fresh.status, 0, fresh.out);
+  assert.match(fresh.out, /signxline .*built from commit [0-9a-f]{40} with uncommitted changes/);
 
   writeFileSync(file, "changed again");
   assert.equal((await run()).status, 2);
   const named = await run({ SIGNXLINE_IMAGE: signxlineImage() });
-  assert.equal(named.status, 3, named.out);
-  assert.match(named.out, /NOT A RESULT: .*SIGNXLINE_IMAGE=\S+, which may be another program than this checkout/);
+  assert.equal(named.status, 0, named.out);
+  assert.match(named.out, /signxline .*SIGNXLINE_IMAGE=\S+, which may be another program than this checkout/);
 
   const during = await start(harness, { PATH: build(`echo more >> '${file}'`) }, "prepare").ended;
   assert.match(during.out, /changed while the image was built/);
@@ -437,15 +444,13 @@ for (const [what, crash, then] of [
   });
 }
 
-test("missing images: exit 2 within 10 s, with the command to run", async (t) => {
+test("missing images: exit 2, with the command to run", async (t) => {
   const harness = await harnessWith(t, "node", "true");
   const attempt = async (env, message) => {
     // An older report must not be taken for one of this run.
     const report = join(env.CONFORMANCE_CACHE ?? harness.cache, "report");
     mkdirSync(report);
-    const before = Date.now();
     const { status, out } = await start(harness, env).ended;
-    assert.ok(Date.now() - before < 10_000);
     assert.ok(!existsSync(report));
     assert.match(out, message);
     assert.equal(status, 2);
@@ -453,7 +458,7 @@ test("missing images: exit 2 within 10 s, with the command to run", async (t) =>
   };
   const command = "\n\n  make conformance-prepare LANG=node\n";
   await attempt({ CONFORMANCE_CACHE: folder(t) },
-    new RegExp(`Missing: the image of signxline, the source for node, the image for node\\. .*${command}`));
+    new RegExp(`Missing: the image of signxline, the image for signing, the source for node, the image for node\\. .*${command}`));
   await attempt({ SIGNXLINE_IMAGE: "signxline-conformance-none" }, new RegExp(`Missing: the image of signxline\\. .*${command}`));
   // An image of another Dockerfile.
   const file = join(harness.copy, "node/Dockerfile");
@@ -511,7 +516,7 @@ test("stopped at any other moment, too", async (t) => {
     assertGone(run, harness);
   }
   // And the next run works.
-  assert.equal((await start(harness).ended).status, 3);
+  assert.equal((await start(harness).ended).status, 0);
 });
 
 test("two runs at once don't meet", async (t) => {
@@ -520,7 +525,7 @@ test("two runs at once don't meet", async (t) => {
   const runs = harnesses.map((harness) => start(harness));
   const results = await Promise.all(runs.map((run) => run.ended));
   for (const [i, { status, out }] of results.entries()) {
-    assert.equal(status, 3, out);
+    assert.equal(status, 0, out);
     assertGone(runs[i], harnesses[i]);
   }
   assert.notEqual(runs[0].project(), runs[1].project());

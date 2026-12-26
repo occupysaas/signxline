@@ -19,3 +19,4 @@ tests/conformance/.cache/
 /examples/secrets/
 # Written by scripts/notices.mjs, for the image.
 /licences/
+apps/signing-ui/page-modules.json

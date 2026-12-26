@@ -43,7 +43,8 @@ function project(t, options = ISOLATED) {
   const server = () =>
     container(
       "server", "--network", `${name}_examples`, "--network-alias", "account-d.docusign.com",
-      "--network-alias", "demo.docusign.net", "--sysctl", "net.ipv4.ip_unprivileged_port_start=443",
+      "--network-alias", "demo.docusign.net", "--network-alias", "sign.example.test",
+      "--sysctl", "net.ipv4.ip_unprivileged_port_start=443",
       runnerImage(), "node", ...listen,
     );
   const idle = (service, ...args) => container(service, ...args, runnerImage(), "sleep", "300");

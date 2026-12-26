@@ -490,7 +490,12 @@ Third-party material
    FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
    OTHER DEALINGS IN THE FONT SOFTWARE.
 
-14. Completion and evidence
+14. Signing page
+
+   The server embeds Vue, its runtime dependencies and helpers from Vite
+   and @vitejs/plugin-vue (MIT). See THIRD-PARTY.txt for licence texts.
+
+15. Completion and evidence
 
    The server uses krilla and skrifa for PDF and font handling, harfrust
    for shaping, unicode-bidi and unicode-segmentation for layout, and

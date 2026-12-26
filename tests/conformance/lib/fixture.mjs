@@ -149,6 +149,11 @@ export async function harnessWith(t, language, build, files = {}) {
   for (const name of ["run.mjs", "lib", "compose.yaml", "compose.podman.yaml", "server.yaml", "pins.toml"]) {
     cpSync(join(harness, name), join(copy, name), { recursive: true });
   }
+  // No browser in these isolation tests. A failed invocation must fail its cell.
+  mkdirSync(join(copy, "signer"));
+  writeFileSync(join(copy, "signer/Dockerfile"), `FROM ${RUNNER}\n`);
+  for (const file of ["package.json", "package-lock.json"]) writeFileSync(join(copy, "signer", file), "{}");
+  writeFileSync(join(copy, "signer/sign.mjs"), "process.exit(1)");
   writeFileSync(join(copy, language, "Dockerfile"), `FROM ${RUNNER}\n`);
   writeFileSync(join(copy, language, "build.sh"), `set -eu\n${build}\n`);
 
@@ -171,6 +176,7 @@ export async function harnessWith(t, language, build, files = {}) {
   checkout(root);
   const prepared = {
     server: signxlineImage(),
+    signer: { image: runnerImage(), from: await recipeOf(join(copy, "signer/Dockerfile"), "{}{}") },
     checkout: await readCheckout(root),
     runners: { [language]: { image: runnerImage(), from: await recipeOf(join(copy, language, "Dockerfile"), commit) } },
   };
@@ -182,8 +188,8 @@ export async function harnessWith(t, language, build, files = {}) {
 }
 
 // Starts a run, or another command. `ended` gives its status and output, `until` waits for a text in it.
-// Scenario 1 isn't run yet, so such a run starts everything and tests nothing; `null` asks for all of them.
-export function start({ copy, cache, temporary, language }, env = {}, command = "run", scenario = "1") {
+// Scenario 13 runs without a browser. `null` asks for all of them.
+export function start({ copy, cache, temporary, language }, env = {}, command = "run", scenario = "13") {
   const args = [command, "--lang", language, ...(command === "run" && scenario ? ["--scenario", scenario] : [])];
   const child = spawn(process.execPath, [join(copy, "run.mjs"), ...args], {
     env: { ...process.env, SIGNXLINE_IMAGE: "", CONFORMANCE_CACHE: cache, TMPDIR: temporary, ...env },

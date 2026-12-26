@@ -9,6 +9,65 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+## [0.1.0-rc.2]
+
+The second preview. **Envelopes can now be signed from start to finish**: a
+recipient opens the link in an email or in your app and signs in the browser.
+Then the documents are sealed and can be downloaded. It is for trying out, not
+for production.
+
+### Added
+
+- **Signing.** A signing page for computers and phones. Signers agree to sign
+  electronically, fill in their fields and draw, type or upload a signature.
+  What they enter is saved, so they can go on later. They can also decline.
+  Access codes work.
+- **Embedded signing.** Recipient views open the signing page from your own app
+  and lead back to it with the result.
+- **Email.** Invitations, and links to the finished documents that work for 90
+  days, sent over SMTP to the sender and to recipients who sign by email. Your own
+  app gives the documents to those who sign in it. The example for Docker writes
+  the emails to files until you set up a mail server.
+- **Completed envelopes.** Every document is sealed with a digital signature,
+  and a certificate of completion records who signed and when. Download one
+  document, all of them as one PDF, or a zip archive.
+- **Seals.** signxline makes its own certificates, or uses yours. A timestamp
+  authority can be added.
+- **Fonts.** The image has Noto fonts, so that names in Chinese, Japanese, Korean,
+  Arabic, Indic and other scripts can be written into the documents.
+
+### Changed
+
+- **A server needs new settings.** `signing.url` says where recipients sign, and
+  outside `dev` mode there must be an `email` section. Without them the server
+  doesn't start. If you use your own configuration with the image, also set
+  `completion.font_dir` to `/usr/share/fonts/signxline`. The examples show all
+  three.
+- The database gets three migrations. Make a backup of the database, the
+  documents and the master key first. The only way back to rc.1 is that backup.
+- **Envelopes sent with rc.1 get no invitation by themselves.** Send it with
+  `PUT .../envelopes/{envelopeId}?resend_envelope=true` and the body `{}`.
+- Set `seal.public_url` before the first envelope is completed if others should be
+  able to fetch signxline's certificate and its list of revoked ones. The address
+  is written into the certificate and isn't changed later. The
+  [README](https://github.com/occupysaas/signxline/blob/main/README.md#operations-notes)
+  says more.
+
+### Known limits
+
+- PDF readers can call the signer unknown or not trusted, as signxline's own
+  authority isn't in their lists. A certificate from an authority that they trust
+  can change that.
+- The wording of the disclosure and of the certificate hasn't had its review yet.
+- Sending or finishing very large envelopes can run out of time
+  ([#83](https://github.com/occupysaas/signxline/issues/83)).
+- The signing page hasn't been tried by hand with VoiceOver and TalkBack
+  ([#76](https://github.com/occupysaas/signxline/issues/76)).
+- Templates, bulk send, signing groups, SMS and a web interface for senders don't
+  exist yet. The
+  [list of differences](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md)
+  says what else differs from DocuSign.
+
 ## [0.1.0-rc.1]
 
 signxline is a server that programs written for the DocuSign eSignature REST

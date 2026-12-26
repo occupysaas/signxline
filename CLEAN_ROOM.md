@@ -141,6 +141,23 @@ it, copyleft must not pass its terms on to signxline's users either:
   dynamically are allowed when signxline does not ship a copy of them
   (for example WebKitGTK and GTK, which a Linux package depends on).
 
+### Test-only exception
+
+The following packages in `tests/conformance/csharp/packages.lock` are
+allowed only in the local C# conformance test image.
+
+- FluentAssertions 8.4.0 uses the Xceed licence, free only for
+  non-commercial use.
+- Microsoft.Data.SqlClient.SNI.runtime, Microsoft.VisualStudio.Debugger.Contracts
+  and Microsoft.DiaSymReader use Microsoft software licence terms, as do
+  the older `System.*`, `runtime.*` and `Microsoft.*` packages under the
+  .NET Library licence.
+- Docusign.IAM.SDK 1.0.0-beta.8 names no licence in its package.
+
+Anyone running the suite must check their right to use these packages.
+Never distribute them, the image or its build cache. Keep them out of
+releases and out of the dependencies of `make test` and product builds.
+
 ### Approved licences
 
 The maintainer has approved these licences under the rule above:

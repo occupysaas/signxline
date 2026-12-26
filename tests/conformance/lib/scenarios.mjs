@@ -5,7 +5,9 @@
 // request (`api.mjs`).
 
 import { isDeepStrictEqual } from "node:util";
-import { USES } from "./results.mjs";
+import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { keep, keepLink } from "./secrets.mjs";
 
 // What the examples' pages would get from the person.
 export const PEOPLE = {
@@ -13,20 +15,7 @@ export const PEOPLE = {
   copy: { email: "copy@example.test", name: "Conformance Copy" },
 };
 
-// The plans that these need and that aren't built yet (spec, section 8). They
-// are not run, whatever else they would show.
-export const WAITS = {
-  1: "waits for Plan 1.5 (signing) and Plan 1.6 (sealed files)",
-  2: "waits for Plan 1.5 (signing) and Plan 1.6 (sealed files)",
-  3: "waits for Plan 1.4b (tabs)",
-  8: "waits for Plan 1.6 (downloads)",
-  9: "waits for Plan 1.4b (tabs) and Plan 1.5 (signing)",
-  10: "waits for Plan 1.4b (tabs), Plan 1.5 (signing) and Plan 1.6 (sealed files)",
-  11: "waits for Plan 1.5 (signing) and Plan 1.6 (sealed files)",
-};
-
-// --- Stand-in envelopes, until the examples' own can be used
-
+// Scenario 13 needs a fresh, unsigned envelope.
 // A page with one line of text.
 function plainPdf(text) {
   const content = `BT /F1 18 Tf 72 720 Td (${text}) Tj ET`;
@@ -51,24 +40,7 @@ const pdf = (documentId, name) => ({
   documentId, name, fileExtension: "pdf", documentBase64: Buffer.from(plainPdf(name)).toString("base64"),
 });
 const signer = { ...PEOPLE.signer, recipientId: "1", routingOrder: "1" };
-const copy = { ...PEOPLE.copy, recipientId: "2", routingOrder: "2" };
 const SALARY = { name: "salary", value: "123000", required: "false", show: "true" };
-
-// By the scenario whose envelope each stands in for. The IDs of the second one
-// are not in the order of the documents.
-const STAND_INS = {
-  1: { documents: [pdf("3", "Lorem Ipsum")], recipients: { signers: [{ ...signer, clientUserId: "1000" }] } },
-  2: {
-    documents: [pdf("2", "Order acknowledgement"), pdf("1", "Battle Plan"), pdf("3", "Lorem Ipsum")],
-    recipients: { signers: [signer], carbonCopies: [copy] },
-  },
-  10: {
-    documents: [pdf("1", "Salary")],
-    recipients: { signers: [{ ...signer, clientUserId: "1000" }] },
-    customFields: { textCustomFields: [SALARY] },
-  },
-  13: { documents: [pdf("1", "Lorem Ipsum")], recipients: { signers: [signer] } },
-};
 
 // --- The checks
 
@@ -95,13 +67,13 @@ const CHECKS = {
     const { data } = await call({});
     await both(data, () => api.get(lastDay()), (who, { envelopes }) => {
       const found = (envelopes ?? []).filter((envelope) => envelope.envelopeId === envelopeId);
-      same(`${who}: the envelope in the list`, found.map(({ status }) => status), ["sent"]);
+      same(`${who}: the envelope in the list`, found.map(({ status }) => status), ["completed"]);
     });
   },
   5: async ({ call, api, envelopeId }) => {
     const { data } = await call({ envelopeId });
     await both(data, () => api.get(`/envelopes/${envelopeId}`), (who, envelope) =>
-      same(who, pick(["envelopeId", "status"])(envelope), { envelopeId, status: "sent" }),
+      same(who, pick(["envelopeId", "status"])(envelope), { envelopeId, status: "completed" }),
     );
   },
   6: async ({ call, api, envelopeId, made }) => {
@@ -117,7 +89,12 @@ const CHECKS = {
     const { data } = await call({ envelopeId });
     await both(data, () => api.get(`/envelopes/${envelopeId}/documents`), (who, documents) => {
       same(`${who}: the envelope`, documents.envelopeId, envelopeId);
-      const names = pick(["documentId", "name"]);
+      // C#'s example shows the certificate under a name of its own.
+      const shown = "Certificate of completion";
+      const names = ({ documentId, name }) => ({
+        documentId,
+        name: who === "the example" && documentId === "certificate" && name === shown ? "certificate.pdf" : name,
+      });
       same(`${who}: the documents`, (documents.envelopeDocuments ?? []).map(names), made.documents.map(names));
     });
   },
@@ -153,13 +130,128 @@ const CHECKS = {
   },
 };
 
-// Runs a scenario that waits for nothing, with an envelope made here. Throws if
-// anything isn't as it must be.
-export async function runWithStandIn(scenario, call, api) {
-  const standIn = STAND_INS[USES[scenario] ?? scenario];
-  const made = { emailSubject: `Stand-in for scenario ${scenario}`, status: "sent", ...standIn };
-  const { envelopeId } = await api.post("/envelopes", made);
-  await CHECKS[scenario]({ call, api, envelopeId, made });
+export const RETURN = "http://localhost:3000/ds-return";
+const formValues = data => data.recipientFormData.flatMap(person =>
+  person.formData.map(({ name, value }) => ({ name, value })));
+const isSalary = value => /^\$? ?123,?000(\.00( USD)?)?$/.test(value ?? "");
+
+async function signed(number, call, api, browser) {
+  const embedded = number === 1 || number === 10;
+  const since = embedded ? null : await browser("snapshot");
+  const codes = {};
+  if (number === 11) {
+    codes.accessCode = "7" + randomBytes(7).toString("hex");
+    codes.wrongCode = "wrong-" + codes.accessCode;
+    keep(codes.accessCode, codes.wrongCode);
+  }
+  const answer = await call(codes.accessCode ? { accessCode: codes.accessCode } : {});
+  const { envelopeId } = answer;
+  if (!envelopeId) throw new Error("missing envelope ID");
+  const path = `/envelopes/${envelopeId}`;
+  const url = embedded ? answer.url : await browser("invitation", { since, to: signer.email });
+  const prefix = embedded ? "signing/view" : "s";
+  const origin = "https://sign.example.test/";
+  if (typeof url !== "string" || !url.startsWith(origin + prefix + "/") ||
+      !/^[A-Za-z0-9_-]{43}$/.test(url.slice((origin + prefix + "/").length))) {
+    throw new Error("missing or unexpected signing address");
+  }
+  keepLink(url);
+  const expect = { name: signer.name, returnUrl: embedded ? RETURN : undefined, salary: number === 10 };
+  const { finished, seen } = await browser("sign", { url, ...codes, expect });
+  same("finished", finished, true);
+  if (!embedded) same("the invitation", (await browser("invitation", { since, to: signer.email })) === url, true);
+  const { signers } = await api.get(path + "/recipients");
+  same("finished signer", signers.map(pick(["email", "status"])), [{ email: signer.email, status: "completed" }]);
+  const end = Date.now() + 300_000;
+  while ((await api.get(path)).status !== "completed") {
+    if (Date.now() >= end) throw new Error("envelope not completed after five minutes");
+    await sleep(500);
+  }
+  const made = { envelopeId };
+  if (number === 10) {
+    same("salary shown", isSalary(seen.salary) ? SALARY.value : seen.salary, SALARY.value);
+    const form = await api.get(path + "/form_data");
+    same("signed form", form.envelopeId, envelopeId);
+    made.values = formValues(form);
+    same("salary stored", made.values.filter(({ name }) => name.toLowerCase() === "salary")
+      .map(({ value }) => isSalary(value) ? SALARY.value : value), [SALARY.value]);
+  }
+  if (number === 2) {
+    made.documents = (await api.get(path + "/documents")).envelopeDocuments;
+    checkDocuments(made.documents.slice(0, 3));
+    same("certificate", made.documents.slice(3).map(pick(["documentId", "name"])),
+      [{ documentId: "certificate", name: "certificate.pdf" }]);
+    made.recipients = { signers: [signer], carbonCopies: [{ ...PEOPLE.copy, recipientId: "2", routingOrder: "2" }] };
+  }
+  return made;
+}
+
+function checkDocuments(docs) {
+  same("document IDs", docs.map(d => d.documentId).sort(), ["1", "2", "3"]);
+  for (const [i, pattern] of [/order|acknowledg/i, /battle|trafalgar/i, /lorem/i].entries()) {
+    same(`document ${i + 1} name`, pattern.test(docs[i].name), true);
+  }
+}
+
+const compact = text => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+function checkContent(docs, pages) {
+  for (const [i, pattern] of [/order|acknowledg/, /trafalgar|nelson/, /loremipsum/].entries()) {
+    same(`document ${docs[i].documentId} text`, pattern.test(compact(pages[docs[i].documentId].join(""))), true);
+  }
+}
+
+async function download(call, api, { envelopeId, documents }, inspect) {
+  const path = `/envelopes/${envelopeId}`;
+  if ((await api.get(path)).status !== "completed") throw new Error("envelope not completed");
+  const docs = documents.slice(0, 3);
+  const single = docs[2].documentId;
+  const menu = ["combined", "archive"].map(documentId => ({ documentId, name: documentId, type: "content" }));
+  const files = {};
+  for (const documentId of [single, "combined", "certificate", "archive"]) {
+    const { data } = await call({ envelopeId, documentId, documents: [...menu, ...documents] });
+    files[documentId] = await api.file(path + "/documents/" + documentId);
+    same(`example bytes for ${documentId}`, data.base64 === files[documentId], true);
+  }
+  same("different files", new Set(Object.values(files)).size, 4);
+  for (const { documentId } of docs.slice(0, 2)) files[documentId] = await api.file(path + "/documents/" + documentId);
+  const pages = await inspect("inspect", { files });
+  checkContent(docs, pages);
+  same("combined pages", pages.combined.map(compact), docs.flatMap(d => pages[d.documentId]).map(compact));
+  same("certificate envelope", compact(pages.certificate.join("")).includes(compact(envelopeId)), true);
+  same("archive names", pages.archive.map(item => item.name),
+    documents.map(d => /\.pdf$/i.test(d.name) ? d.name : d.name + ".pdf"));
+  documents.forEach(({ documentId }, i) => same("archive file", pages.archive[i].base64 === files[documentId], true));
+}
+
+export async function runScenario(number, call, api, made, browser) {
+  if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser);
+  if (number === 3) {
+    // An unsigned envelope may still be sending mail during the next example.
+    const { envelopeId } = await call({ signer: { ...PEOPLE.signer, email: "binary@example.test" } });
+    const path = `/envelopes/${envelopeId}/documents`;
+    const docs = (await api.get(path)).envelopeDocuments;
+    checkDocuments(docs);
+    const files = {};
+    for (const { documentId } of docs) files[documentId] = await api.file(path + "/" + documentId);
+    return checkContent(docs, await browser("inspect", { files }));
+  }
+  if (number === 8) return download(call, api, made, browser);
+  if (number === 9) {
+    const { envelopeId, values } = made;
+    const { data } = await call({ envelopeId });
+    return both(data, () => api.get(`/envelopes/${envelopeId}/form_data`),
+      (who, form) => {
+        same(who, form.envelopeId, envelopeId);
+        same(who, formValues(form), values);
+      });
+  }
+  if (number === 13) {
+    made = await api.post("/envelopes", {
+      emailSubject: "Delete and restore", status: "sent", documents: [pdf("1", "Lorem Ipsum")],
+      recipients: { signers: [{ ...signer, email: "restore@example.test" }] },
+    });
+  }
+  await CHECKS[number]({ call, api, envelopeId: made.envelopeId, made });
 }
 
 // What a driver answered: the last line it printed. `status` is how it ended.

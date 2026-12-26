@@ -3129,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-api"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-certificate"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "krilla",
  "signxline-core",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-connect"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3202,7 +3202,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-convert"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-fonts"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "harfrust",
  "icu_properties",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-oauth"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "flate2",
  "hayro",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-seal"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aws-lc-rs",
  "cms",
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-store"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "object_store",

@@ -219,6 +219,8 @@ store: { url: "sqlite:///data/signxline.db?mode=rwc" }
 blobs: { kind: disk, path: /data/blobs }
 crypto: { master_key_file: /etc/signxline/master_key }
 hosts: { oauth: [localhost], rest: [localhost] }
+signing: { url: "https://localhost:8443" }
+email: { driver: log, dir: /data/mail }
 YAML
 chmod a+r "$tmp"/alone/*
 with_config=(-v "$tmp/alone:/etc/signxline:ro,z")
@@ -257,13 +259,15 @@ cp -r "$root/examples" "$tmp/tree/examples"
 rm -rf "$tmp/tree/examples/secrets"
 SIGNXLINE_PORT=$(free_port)
 export SIGNXLINE_PORT
-# Only the port differs from what is written there.
+# As the README says for another port.
+sed "s|^  url: https://localhost:8443$|  url: https://localhost:$SIGNXLINE_PORT|" \
+	"$root/examples/compose.config.yaml" >"$tmp/tree/examples/compose.config.yaml"
+grep -q "url: https://localhost:$SIGNXLINE_PORT" "$tmp/tree/examples/compose.config.yaml" || stop "the example has signing.url"
 awk '/^<!-- end of what scripts\/test-image.sh runs/ { on = 0 }
 	on && /^```$/ { block = 0 }
 	on && block { print }
 	on && /^```bash$/ { block = 1 }
-	/^<!-- scripts\/test-image.sh runs/ { on = 1 }' "$root/README.md" \
-	| sed "s|https://localhost:8443/|https://localhost:$SIGNXLINE_PORT/|" >"$tmp/readme.sh"
+	/^<!-- scripts\/test-image.sh runs/ { on = 1 }' "$root/README.md" >"$tmp/readme.sh"
 grep -q 'compose up' "$tmp/readme.sh" || stop "the README has the commands"
 # shellcheck disable=SC2016
 echo 'echo "account=$account"' >>"$tmp/readme.sh"
@@ -358,13 +362,28 @@ api() {
 	status=$(curl -sS --cacert "$secrets/ca.crt" --max-time 300 -o "$tmp/answer.json" -w '%{http_code}' "$@") || code=$?
 	[ "$code" -ne 28 ] || timed_out "the server answers" "nothing after 5 minutes"
 }
+# The HTML starts the app. Its script exchanges the made-up link for
+# unknown_link and displays the corresponding message.
+fake=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+api "$base/s/$fake"
+same "the signing page opens" "$status" 200
+asset=$(sed -n 's|.*src="\(/signing/assets/[a-zA-Z0-9_.-]*\.js\)".*|\1|p' "$tmp/answer.json")
+[ -n "$asset" ] || stop "the signing page names its script"
+api "$base$asset"
+same "the signing script loads" "$status" 200
+grep -qF 'This link doesn' "$tmp/answer.json" || stop "the signing script explains an invalid link"
+api "$base/signing/api/sessions" -H "Origin: $base" -H 'X-Signxline-Signing: 1' \
+	-H 'Content-Type: application/json' -d "{\"kind\":\"link\",\"token\":\"$fake\"}"
+same "the made-up link does not work" "$status" 404
+grep -qF unknown_link "$tmp/answer.json" || stop "the signing API reports an unknown link"
+
 api "$base/oauth/token" --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
 	--data-urlencode "assertion=$assertion"
 token=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["access_token"])' "$tmp/answer.json" 2>/dev/null) \
 	|| stop "a program gets a token" "$status $(cat "$tmp/answer.json" 2>&1)"
 ok "a program gets a token"
 
-# Writes the requests plain.json, html.json, hostile.json and small.json.
+# Writes the requests plain.json, html.json, chinese.json, hostile.json and small.json.
 python3 - "$tmp" <<'PY'
 import base64, json, sys, zlib
 def pdf(content, filters):
@@ -378,22 +397,21 @@ def pdf(content, filters):
     xref = len(out)
     out += b"xref\n0 5\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
     return out + b"trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % xref
-# 2 GiB of drawing, packed twice into a few KB: no limit on the size of the
-# file or of one decoding step catches it.
-def drawing(mebibytes):
-    packer, chunk = zlib.compressobj(9), b"0 0 m 612 792 l S\n" * 58254
-    packed = b"".join(packer.compress(chunk) for _ in range(mebibytes)) + packer.flush()
-    return pdf(zlib.compress(packed, 9), b"/Filter[/FlateDecode/FlateDecode]")
-def request(name, extension, content):
+# A few KB that decode to a few MB, which no limit on sizes catches, but every line
+# of it fills the whole page.
+def drawing(lines):
+    return pdf(zlib.compress(b"0 0 612 792 re f\n" * lines, 9), b"/Filter/FlateDecode")
+def request(name, extension, content, signer="A Signer"):
     return {"emailSubject": name, "status": "sent",
             "documents": [{"documentId": "1", "name": name, "fileExtension": extension,
                            "documentBase64": base64.b64encode(content).decode()}],
             "recipients": {"signers": [{"recipientId": "1", "routingOrder": "1",
-                                        "name": "A Signer", "email": "signer@example.test"}]}}
+                                        "name": signer, "email": "signer@example.test"}]}}
 for name, body in {"plain": request("plain", "pdf", pdf(b"0 0 m 100 100 l S", b"")),
+                   "chinese": request("chinese", "pdf", pdf(b"0 0 m 100 100 l S", b""), "李"),
                    "html": request("html", "html", b"<p>Hello</p>"),
-                   "hostile": request("hostile", "pdf", drawing(2048)),
-                   "small": request("small", "pdf", drawing(1))}.items():
+                   "hostile": request("hostile", "pdf", drawing(500000)),
+                   "small": request("small", "pdf", drawing(10))}.items():
     json.dump(body, open(f"{sys.argv[1]}/{name}.json", "w"))
 PY
 # create <request>: sets `status` and `envelope`. The request has an ID of its own
@@ -409,6 +427,9 @@ create plain
 same "an envelope can be sent" "$status" 201
 same "it is a row in that PostgreSQL" \
 	"$(sql "SELECT count(*) FROM envelope WHERE id::text = '$envelope'")" 1
+# A send tries out the finished files, and is refused if a name can't be written.
+create chinese
+same "a name in Chinese can be written" "$status" 201
 create html
 same "Gotenberg converts a document for it" "$status" 201
 

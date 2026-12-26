@@ -1,0 +1,121 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, existsSync } from "node:fs";
+import { chromium } from "playwright-core";
+import { snapshot, waitForInvitation } from "./mail.mjs";
+
+function trust() {
+  for (const path of [".pki", ".local/share/pki"]) {
+    const dir = `${process.env.HOME}/${path}/nssdb`;
+    if (existsSync(dir + "/cert9.db")) continue;
+    mkdirSync(dir, { recursive: true });
+    const cert = (...args) => execFileSync("certutil", ["-d", "sql:" + dir, ...args]);
+    cert("-N", "--empty-password");
+    cert("-A", "-n", "conformance", "-t", "C,,", "-i", "/trust/ca.crt");
+  }
+}
+
+export async function sign({ url, accessCode, wrongCode, values = {}, expect }) {
+  trust();
+  const browser = await chromium.launch({ timeout: 300_000 });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(300_000);
+    const button = name => page.getByRole("button", { name, exact: true });
+    if (expect.returnUrl) {
+      await page.route(new URL(expect.returnUrl).origin + "/**", route => route.fulfill({ contentType: "text/html", body: "Returned" }));
+    }
+    await page.goto(url);
+    if (accessCode) {
+      const submit = async value => {
+        await page.getByLabel("Access code", { exact: true }).fill(value);
+        await button("Continue").click();
+      };
+      await submit(wrongCode);
+      await page.getByRole("alert").filter({ hasText: "isn’t right" }).waitFor();
+      await submit(accessCode);
+    }
+    await button("I agree").click();
+    await button("Continue").click();
+    const empty = page.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
+    await empty.first().waitFor();
+    const seen = {};
+    if (expect.salary) {
+      // The examples call the field "Salary", and Java's "salary".
+      const fields = await page.getByLabel(/^salary, /i).evaluateAll(found => found.map(f => f.value ?? f.textContent));
+      if (fields.length !== 1) throw new Error("salary not shown");
+      seen.salary = fields[0].trim();
+    }
+    for (const [label, value] of Object.entries(values)) await page.getByLabel(label).fill(value);
+    const adopted = new Set();
+    for (let left = await empty.count(); left > 0; left = await empty.count()) {
+      const field = empty.first();
+      const kind = (await field.getAttribute("aria-label")).split(" ")[0];
+      await field.click();
+      if (!adopted.has(kind)) {
+        await page.getByLabel("Your name").fill(expect.name);
+        await button("Adopt").click();
+        adopted.add(kind);
+      }
+      // A second click on a signed field would open the dialog to change it.
+      const end = Date.now() + 300_000;
+      while (await empty.count() >= left) {
+        if (Date.now() >= end) throw new Error("a field stays empty");
+        await page.waitForTimeout(50);
+      }
+    }
+    await button("Finish").click();
+    if (expect.returnUrl) {
+      // Some examples add a `state` of their own to the address.
+      await page.waitForURL((at) => at.origin + at.pathname === expect.returnUrl
+        && at.searchParams.getAll("event").join() === "signing_complete");
+    } else {
+      await page.getByRole("heading", { name: "There’s nothing left to do" }).waitFor();
+    }
+    return { finished: true, seen };
+  } finally {
+    await browser.close();
+  }
+}
+
+async function inspect({ files }) {
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const { unzipSync } = await import("fflate");
+  const results = {};
+  for (const [id, base64] of Object.entries(files)) {
+    const data = Uint8Array.from(Buffer.from(base64, "base64"));
+    if (id === "archive") {
+      const names = [];
+      const parts = unzipSync(data, { filter: entry => (names.push(entry.name), true) });
+      results.archive = names.map(name => ({ name, base64: Buffer.from(parts[name]).toString("base64") }));
+      continue;
+    }
+    const task = getDocument({ data, verbosity: 0, isEvalSupported: false });
+    const pdf = await task.promise;
+    const pages = [];
+    for (let n = 1; n <= pdf.numPages; n++) {
+      const text = await (await pdf.getPage(n)).getTextContent();
+      pages.push(text.items.map(item => item.str).join(" "));
+    }
+    results[id] = pages;
+    await task.destroy();
+  }
+  return results;
+}
+
+// Neither browser diagnostics nor the input (links and codes) go to a log.
+const mail = "/data/mail";
+const actions = {
+  snapshot: () => snapshot(mail),
+  invitation: ({ since, to }) => waitForInvitation(mail, since, to),
+  sign, inspect,
+};
+try {
+  let input = "";
+  for await (const part of process.stdin) input += part;
+  const request = JSON.parse(input);
+  console.log(JSON.stringify(await actions[request.action](request)));
+} catch (error) {
+  const safe = ["two invitations for the signer", "no invitation for the signer", "salary not shown"];
+  console.log(JSON.stringify({ error: safe.includes(error.message) ? error.message : "signer operation failed" }));
+  process.exitCode = 1;
+}

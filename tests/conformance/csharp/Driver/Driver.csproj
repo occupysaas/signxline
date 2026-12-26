@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="/source/launcher-csharp/launcher-csharp.csproj" />
+    <Compile Include="/source/DSHelper.cs" />
+    <Compile Include="/source/launcher-csharp.Tests/TestConfig/TestConfig.cs" />
+    <Compile Include="/source/launcher-csharp.Tests/JwtLoginMethodUnitTest.cs" />
+    <Compile Include="/source/launcher-csharp.Tests/eSignatureUnitTests/EmbeddedSigningCeremonyUnitTests.cs" />
+    <Compile Include="/source/launcher-csharp.Tests/eSignatureUnitTests/SigningViaEmailUnitTests.cs" />
+    <Compile Include="/source/launcher-csharp.Tests/eSignatureUnitTests/SetEnvelopeTabValueUnitTests.cs" />
+    <PackageReference Include="DocuSign.eSign.dll" Version="[8.5.0]" />
+    <PackageReference Include="FluentAssertions" Version="[8.4.0]" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.utility" Version="2.9.3" />
+  </ItemGroup>
+</Project>

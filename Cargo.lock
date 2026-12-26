@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "signxline"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3777,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-api"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-apitool"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "clap",
  "serde",
@@ -3836,7 +3836,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-certificate"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "krilla",
  "lopdf",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-connect"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3879,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-convert"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3917,7 +3917,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-fonts"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "harfrust",
  "icu_properties",
@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-mail"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3954,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-oauth"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "flate2",
  "hayro",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-seal"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-signing"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -4068,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-store"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "argon2",
  "async-trait",
