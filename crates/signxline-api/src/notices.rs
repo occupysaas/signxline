@@ -514,7 +514,11 @@ pub(crate) fn start_clocks(
 ) -> Result<(), ApiError> {
     let settings = match input {
         Some(input) => input,
-        None => effective(policy.as_ref(), t.state.config.default_expiry_days, false)?,
+        None => effective(
+            policy.as_ref(),
+            t.state.config.default_expiry_days,
+            policy.as_ref().is_some_and(|w| w.armed_at.is_some()),
+        )?,
     };
     let w = policy.get_or_insert_with(|| new_policy(t));
     let mut value = json!(settings);

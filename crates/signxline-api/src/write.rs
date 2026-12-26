@@ -483,7 +483,7 @@ fn validate_steps(
     Ok(())
 }
 
-fn route_plan(steps: &[StepRow], rows: &[RecipientRow]) -> RoutePlan {
+pub(crate) fn route_plan(steps: &[StepRow], rows: &[RecipientRow]) -> RoutePlan {
     let mut plan = RoutePlan::default();
     for step in steps {
         let order = step.routing_order;
@@ -973,6 +973,7 @@ pub enum SessionChange {
 /// What a write does to an envelope. One without events writes nothing: the
 /// envelope keeps its version.
 pub struct Change<T> {
+    pub(crate) definition: Option<crate::workflow::Edit>,
     pub(crate) notice: Option<crate::notices::EffectiveNotification>,
     pub(crate) access: Option<Vec<crate::visibility::AccessPair>>,
     /// The effects in order, each with the envelope's status after it.
@@ -1100,6 +1101,7 @@ impl<T> Change<T> {
         let status = state.status;
         Change {
             access: None,
+            definition: None,
             events: effects.into_iter().map(|e| (e, status)).collect(),
             several: false,
             state,
@@ -1130,6 +1132,7 @@ impl<T> Change<T> {
         Change {
             notice: self.notice,
             access: self.access,
+            definition: self.definition,
             events: self.events,
             several: self.several,
             state: self.state,
@@ -1317,6 +1320,7 @@ impl<T> Change<T> {
         }
         if self.notice.is_some()
             || self.access.is_some()
+            || self.definition.is_some()
             || self.email_subject.is_some()
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
@@ -1433,7 +1437,7 @@ impl<T> Change<T> {
 
     /// Whether anything of the envelope's documents, custom fields, tabs or
     /// preparation is written.
-    fn writes_items(&self) -> bool {
+    pub(crate) fn writes_items(&self) -> bool {
         !self.documents.is_empty()
             || !self.custom_fields.is_empty()
             || !self.tabs.is_empty()
@@ -1775,6 +1779,9 @@ where
     if !change.authorized(target, &fresh) {
         return Err(ApiError::internal("write", &"change outside writer authority").into());
     }
+    if target.is_caller() {
+        crate::workflow::check_edit(&fresh, &change)?;
+    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     // Spec §9.2: only a caller's change of a draft, one that stays a draft,
@@ -1846,6 +1853,11 @@ where
         crate::notices::start_clocks(target, &mut policy, change.notice, envelope.sent_at)?;
     }
     let mut steps = fresh.steps.clone();
+    if let Some(edit) = &change.definition {
+        steps.clone_from(&edit.steps);
+        let p = policy.get_or_insert_with(|| crate::notices::new_policy(target));
+        p.definition = json!({"version":1,"initialPause":edit.paused});
+    }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
         if sending {
@@ -2227,6 +2239,9 @@ pub(crate) async fn expire_locked(
     )
     .map_err(|_| ApiError::Internal)?;
     let change = Change::new(transition, ());
+    if target.is_caller() {
+        crate::workflow::check_edit(&fresh, &change)?;
+    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
     set_phase(&mut policy, &fresh.steps, &change.state)?;

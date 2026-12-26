@@ -280,3 +280,10 @@ pub fn expiry_at(expires_at: Option<i64>, state: &EnvelopeState, now: i64) -> Ex
         Some(_) => Expiry::Live,
     }
 }
+
+/// Relative to entry, or fixed independently of the preceding actors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayRule {
+    Duration(time::Duration),
+    Instant(OffsetDateTime),
+}

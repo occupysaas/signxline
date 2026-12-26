@@ -1431,6 +1431,9 @@ fn add(
     now: OffsetDateTime,
     tabs_of: &mut TabsOf<'_>,
 ) -> Result<Change<RecipientsResponse<RecipientItem>>, ApiError> {
+    if crate::workflow::structure_frozen(fresh) {
+        return Err(ApiError::WorkflowUpdateNotAllowed);
+    }
     fresh.check_open()?;
     let mut change = fresh.unchanged();
     let mut outcomes = Vec::with_capacity(items.len());
@@ -1517,9 +1520,17 @@ fn update_holder(
     Ok(match decide(item, fresh) {
         Ok(Decided::Add(row)) => Some((row.recipient_id, added_takes(change, row, now))),
         Ok(Decided::Change(row, own)) => {
+            if crate::workflow::structure_frozen(fresh)
+                && (own.routing_order.is_some_and(|n| n != row.routing_order)
+                    || row.status == RecipientStatus::Delivered)
+            {
+                return Err(ApiError::WorkflowUpdateNotAllowed);
+            }
             let action = Action::ChangeRecipient {
                 recipient_id: row.recipient_id,
-                routing_order: own.routing_order,
+                routing_order: own
+                    .routing_order
+                    .filter(|order| *order != row.routing_order),
             };
             match step(&change.state, &action, now)? {
                 Ok(next) => Some((row.recipient_id, takes_tabs(&next.state, row.recipient_id))),
@@ -1553,7 +1564,9 @@ fn update_one(
         Ok(Decided::Change(row, own)) => {
             let action = Action::ChangeRecipient {
                 recipient_id: row.recipient_id,
-                routing_order: own.routing_order,
+                routing_order: own
+                    .routing_order
+                    .filter(|order| *order != row.routing_order),
             };
             match step(&change.state, &action, now)? {
                 Ok(next) => match tabs.ok_or_else(tabs_missing)? {
@@ -1610,6 +1623,9 @@ fn remove(
     fresh: &Fresh,
     now: OffsetDateTime,
 ) -> Result<Change<RecipientsResponse<RecipientItem>>, ApiError> {
+    if crate::workflow::structure_frozen(fresh) {
+        return Err(ApiError::WorkflowUpdateNotAllowed);
+    }
     fresh.check_open()?;
     let mut change = fresh.unchanged();
     let mut all = Vec::with_capacity(items.len());
@@ -1642,6 +1658,9 @@ fn remove_one(
     fresh: &Fresh,
     now: OffsetDateTime,
 ) -> Result<Change<RecipientsResponse>, ApiError> {
+    if crate::workflow::structure_frozen(fresh) {
+        return Err(ApiError::WorkflowUpdateNotAllowed);
+    }
     fresh.check_open()?;
     let recipient_id = checked_id(raw)?;
     let Ok(row) = known(fresh, recipient_id) else {

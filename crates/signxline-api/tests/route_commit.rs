@@ -363,7 +363,7 @@ async fn armed_edit() {
             Some(&json!({"emailSubject":"updated"})),
         )
         .await;
-    assert!(got.0.is_success(), "{got:?}");
+    assert_eq!(got.1["errorCode"], "WORKFLOW_UPDATE_NOT_ALLOWED");
     let mut tx = e.store.begin().await.unwrap();
     assert_eq!(
         tx.workflow_at(e.a.id, id, None)
