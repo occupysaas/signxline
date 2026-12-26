@@ -261,16 +261,16 @@ pub(crate) fn definition(d: &EnvelopeDefinition) -> Result<Option<Vec<(u32, u32)
 pub(crate) async fn initialize(
     tx: &mut dyn Tx,
     target: &Target<'_>,
-    row: &signxline_store::EnvelopeRow,
+    policy: &WorkflowRow,
     documents: &[DocumentRow],
     people: &[RecipientRow],
     excluded: &[(u32, u32)],
 ) -> Result<(), ApiError> {
     let tabs = tx
         .tabs(
-            row.account_id,
+            policy.account_id,
             &target.viewer(),
-            row.id,
+            policy.envelope_id,
             &Default::default(),
         )
         .await
@@ -282,33 +282,9 @@ pub(crate) async fn initialize(
         &tabs,
         excluded,
         &[],
-        row.sent_at.is_none(),
+        policy.released_at.is_none(),
     )?;
-    let policy = WorkflowRow {
-        account_id: row.account_id,
-        envelope_id: row.id,
-        generation: 1,
-        definition: json!({"version":1}),
-        phase: if row.sent_at.is_some() {
-            "routing"
-        } else {
-            "draft"
-        }
-        .into(),
-        current_step_id: None,
-        manual_hold: false,
-        schedule_ready: false,
-        armed_at: None,
-        send_due: None,
-        released_at: row
-            .sent_at
-            .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64),
-        expires_at: None,
-        notification: None,
-        visibility_enabled: true,
-        failure_code: None,
-    };
-    tx.start_visibility(&policy, &pairs)
+    tx.start_visibility(policy, &pairs)
         .await
         .map_err(store_error)
 }

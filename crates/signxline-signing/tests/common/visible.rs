@@ -62,7 +62,7 @@ pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::Enve
     let row = WorkflowRow {
         account_id: e.a.id,
         envelope_id: id,
-        generation: 1,
+        generation: 2,
         definition: json!({"version":1}),
         phase: "draft".into(),
         current_step_id: None,
@@ -83,15 +83,14 @@ pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::Enve
     draft.status = signxline_core::envelope::EnvelopeStatus::Created;
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.update_envelope_if_version(e.a.id, &e.admin_viewer(), &draft, sent.version)
+        tx.update_with_policy(e.a.id, &e.admin_viewer(), &draft, sent.version, Some(&row))
             .await
             .unwrap()
     );
-    tx.put_workflow(&row).await.unwrap();
     tx.replace_access(
         e.a.id,
         id,
-        1,
+        2,
         &recipients
             .iter()
             .flat_map(|r| {
@@ -114,7 +113,7 @@ pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::Enve
             &sent,
             sent.version + 1,
             Some(&WorkflowRow {
-                generation: 2,
+                generation: 3,
                 phase: "routing".into(),
                 released_at: Some(1),
                 ..row

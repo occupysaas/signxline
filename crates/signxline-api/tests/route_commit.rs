@@ -59,9 +59,7 @@ async fn parallel_skip() {
             }),
         )
         .await;
-    seed(&e,r#"UPDATE envelope SET policy_version=1;
-        INSERT INTO workflow(envelope_id,generation,definition,phase,manual_hold,schedule_ready,visibility_enabled,released_at)
-        SELECT id,1,'{"version":1}','routing',false,false,false,1 FROM envelope;
+    seed(&e,r#"
         INSERT INTO workflow_step(envelope_id,step_id,routing_order,rule,status,triggered_at,completed_at)
         SELECT id,'first',1,'{"version":1,"skippedRecipientId":1}','released',1,1 FROM envelope;
         UPDATE recipient SET status='created' WHERE recipient_id=1;"#).await;
@@ -180,7 +178,14 @@ async fn plain_send() {
     assert_eq!(mails.len(), 1);
     assert_eq!(mails[0].kind, MailKind::Invitation);
     let mut tx = e.store.begin().await.unwrap();
-    assert!(tx.workflow(e.a.id, id).await.unwrap().is_none());
+    assert!(
+        tx.workflow(e.a.id, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .is_some()
+    );
     tx.rollback().await.unwrap();
     let events = drain(&e)
         .await
@@ -418,82 +423,80 @@ async fn waiting_expiry() {
 async fn failed_controls() {
     for admin in [false, true] {
         apart(async {
-        let e = env().await;
-        let sender = e.token_a(&e.sender_a).await;
-        let body = json!({
-            "status":"sent",
-            "documents":[inline_doc(1,&pdf::letter_hello())],
-            "recipients":{"signers":[person(1,1)]},
-            "eventNotification":{
-                "url":"https://own.example.test/",
-                "events":["envelope-voided"],
-                "eventData":{"version":"restv2.1"}
-            }
-        });
-        let id = e.create_envelope(&sender, &body).await;
-        seed(&e,r#"UPDATE envelope SET policy_version=1;
-INSERT INTO workflow(envelope_id,generation,definition,phase,manual_hold,schedule_ready,visibility_enabled,released_at,failure_code)
-SELECT id,1,'{"version":1}','routing',false,false,false,1,'failed' FROM envelope;"#).await;
-        let token = if admin {
-            e.token_a(&e.admin_a).await
-        } else {
-            sender
-        };
-        for suffix in [
-            "",
-            "/recipients",
-            "/documents",
-            "/documents/1",
-            "/audit_events",
-        ] {
-            let path = account_path(e.a.id, &format!("/envelopes/{id}{suffix}"));
-            let (status, _, _) = e
-                .send(REST_HOST, Method::GET, &path, Some(&token), None)
-                .await;
-            assert!(status.is_success(), "{suffix} {status}");
-        }
-        let got = e
-            .on_envelope(
-                ("Envelopes_PutEnvelope", Method::PUT),
-                id,
-                "?resend_envelope=true",
-                &token,
-                Some(&json!({})),
-            )
-            .await;
-        assert_eq!(got.1["errorCode"], "ENVELOPE_INVALID_STATUS", "{got:?}");
-        let got = e
-            .on_envelope(
-                ("Envelopes_PutEnvelope", Method::PUT),
-                id,
+            let e = env().await;
+            let sender = e.token_a(&e.sender_a).await;
+            let body = json!({
+                "status":"sent",
+                "documents":[inline_doc(1,&pdf::letter_hello())],
+                "recipients":{"signers":[person(1,1)]},
+                "eventNotification":{
+                    "url":"https://own.example.test/",
+                    "events":["envelope-voided"],
+                    "eventData":{"version":"restv2.1"}
+                }
+            });
+            let id = e.create_envelope(&sender, &body).await;
+            seed(&e, "UPDATE workflow SET failure_code='failed';").await;
+            let token = if admin {
+                e.token_a(&e.admin_a).await
+            } else {
+                sender
+            };
+            for suffix in [
                 "",
-                &token,
-                Some(&json!({"status":"voided","voidedReason":"Cancelled"})),
-            )
-            .await;
-        assert!(got.0.is_success(), "{got:?}");
-        assert_eq!(
-            e.read_envelope(id).await.voided_reason.as_deref(),
-            Some("Cancelled")
-        );
-        assert_eq!(drain(&e).await.len(), 1);
-        for folder in ["recyclebin", "sentitems"] {
-            let path = account_path(e.a.id, &format!("/folders/{folder}"));
-            let (status, _, bytes) = e
-                .send(
-                    REST_HOST,
-                    Method::PUT,
-                    &path,
-                    Some(&token),
-                    Some(&json!({"envelopeIds":[id.to_string()]})),
+                "/recipients",
+                "/documents",
+                "/documents/1",
+                "/audit_events",
+            ] {
+                let path = account_path(e.a.id, &format!("/envelopes/{id}{suffix}"));
+                let (status, _, _) = e
+                    .send(REST_HOST, Method::GET, &path, Some(&token), None)
+                    .await;
+                assert!(status.is_success(), "{suffix} {status}");
+            }
+            let got = e
+                .on_envelope(
+                    ("Envelopes_PutEnvelope", Method::PUT),
+                    id,
+                    "?resend_envelope=true",
+                    &token,
+                    Some(&json!({})),
                 )
                 .await;
-            assert!(
-                status.is_success(),
-                "{status} {}",
-                String::from_utf8_lossy(&bytes)
+            assert_eq!(got.1["errorCode"], "ENVELOPE_INVALID_STATUS", "{got:?}");
+            let got = e
+                .on_envelope(
+                    ("Envelopes_PutEnvelope", Method::PUT),
+                    id,
+                    "",
+                    &token,
+                    Some(&json!({"status":"voided","voidedReason":"Cancelled"})),
+                )
+                .await;
+            assert!(got.0.is_success(), "{got:?}");
+            assert_eq!(
+                e.read_envelope(id).await.voided_reason.as_deref(),
+                Some("Cancelled")
             );
-        }
+            assert_eq!(drain(&e).await.len(), 1);
+            for folder in ["recyclebin", "sentitems"] {
+                let path = account_path(e.a.id, &format!("/folders/{folder}"));
+                let (status, _, bytes) = e
+                    .send(
+                        REST_HOST,
+                        Method::PUT,
+                        &path,
+                        Some(&token),
+                        Some(&json!({"envelopeIds":[id.to_string()]})),
+                    )
+                    .await;
+                assert!(
+                    status.is_success(),
+                    "{status} {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
         })
         .await;
     }

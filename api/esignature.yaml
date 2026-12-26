@@ -18928,7 +18928,7 @@ paths:
           schema:
             $ref: '#/definitions/errorDetails'
       x-source:
-        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/getnotificationsettings/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
@@ -18957,7 +18957,7 @@ paths:
           schema:
             $ref: '#/definitions/errorDetails'
       x-source:
-        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/updatenotificationsettings/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

@@ -1057,6 +1057,7 @@ pub struct Faults {
     pub deliveries: AtomicUsize,
     /// Calls of `lock_connect_config`.
     pub config_locks: AtomicUsize,
+    pub envelope_locks: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
     /// Every job enqueued through the REST state's store, in order, with the
@@ -1097,6 +1098,7 @@ impl Faults {
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
             config_locks: AtomicUsize::new(0),
+            envelope_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
@@ -1406,6 +1408,7 @@ macro_rules! fault_signing_tx {
 
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name)=="lock_envelope"{ self.faults.envelope_locks.fetch_add(1,Ordering::SeqCst); }
                     if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }

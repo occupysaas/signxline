@@ -973,6 +973,7 @@ pub enum SessionChange {
 /// What a write does to an envelope. One without events writes nothing: the
 /// envelope keeps its version.
 pub struct Change<T> {
+    pub(crate) notice: Option<crate::notices::EffectiveNotification>,
     pub(crate) access: Option<Vec<crate::visibility::AccessPair>>,
     /// The effects in order, each with the envelope's status after it.
     pub events: Vec<(Effect, EnvelopeStatus)>,
@@ -1118,6 +1119,7 @@ impl<T> Change<T> {
             tab_edits: TabEdits::default(),
             store_error: None,
             signing: None,
+            notice: None,
             resend: false,
             value,
         }
@@ -1126,6 +1128,7 @@ impl<T> Change<T> {
     /// The same change with another value.
     pub fn with<U>(self, value: U) -> Change<U> {
         Change {
+            notice: self.notice,
             access: self.access,
             events: self.events,
             several: self.several,
@@ -1312,7 +1315,8 @@ impl<T> Change<T> {
         if target.is_caller() {
             return self.signing.is_none();
         }
-        if self.access.is_some()
+        if self.notice.is_some()
+            || self.access.is_some()
             || self.email_subject.is_some()
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
@@ -1837,6 +1841,10 @@ where
             p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
         }
     }
+    let reset = sending || change.notice.is_some();
+    if reset {
+        crate::notices::start_clocks(target, &mut policy, change.notice, envelope.sent_at)?;
+    }
     let mut steps = fresh.steps.clone();
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
@@ -1879,6 +1887,8 @@ where
         && (!envelope.status.is_open() || change.state.all_acted())
     {
         crate::timers::cancel_expiry(&mut *tx, p).await?;
+    } else if reset && let Some(p) = &policy {
+        crate::timers::set_expiry(&mut *tx, p, p.expires_at).await?;
     }
     if steps != fresh.steps {
         let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
@@ -2084,6 +2094,14 @@ where
         &connect_events,
     )
     .await?;
+    if reset
+        && policy
+            .as_ref()
+            .and_then(|p| p.expires_at)
+            .is_some_and(|at| at <= millis(target.now))
+    {
+        crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?;
+    }
     tx.commit()
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;

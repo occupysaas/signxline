@@ -34,6 +34,9 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- Newly sent envelopes expire after 120 days by default. Set
+  `api.default_expiry_days` to 1–3650 days to change the default or 0 to
+  turn it off. Envelopes sent before the upgrade keep no deadline.
 - A send checks up to four documents of its envelope at the same time, as far as
   `render.send_workers` allows, and no longer keeps the uploads in memory while it
   waits.

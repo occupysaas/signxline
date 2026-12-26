@@ -162,6 +162,11 @@ pub async fn create_envelope(
         Some(input) => input.into_settings(state.connect.allow_private_targets)?,
         None => None,
     };
+    let notice = definition
+        .notification
+        .take()
+        .map(|v| crate::notices::resolve_notification(v, state.config.default_expiry_days))
+        .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
     let checked = check_definition(definition, &*state.converter)?;
     let envelope_id = EnvelopeId::new();
@@ -196,6 +201,7 @@ pub async fn create_envelope(
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
+        notice,
         visibility,
         deadline: None,
         envelope_id,
@@ -489,6 +495,7 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    notice: Option<crate::notices::EffectiveNotification>,
     visibility: Option<Vec<(u32, u32)>>,
     deadline: Option<Instant>,
     /// Its new ID, which its tab rows name already.
@@ -1209,16 +1216,35 @@ async fn write_rows(
     if let Some(settings) = &new.notification {
         connect::store_notification(tx, target, settings).await?;
     }
-    if let Some(excluded) = &new.visibility {
-        crate::visibility::initialize(
-            tx,
-            target,
-            &rows.envelope,
-            &rows.documents,
-            &rows.recipients,
-            excluded,
-        )
-        .await?;
+    let mut policy = None;
+    if new.notice.is_some() || rows.envelope.sent_at.is_some() {
+        crate::notices::start_clocks(target, &mut policy, new.notice, rows.envelope.sent_at)?;
+    }
+    if new.visibility.is_some() {
+        policy
+            .get_or_insert_with(|| crate::notices::new_policy(target))
+            .visibility_enabled = true;
+    }
+    if let Some(mut w) = policy {
+        if let Some(sent) = &new.sent {
+            crate::write::set_phase(&mut w, &[], &sent.state)?;
+        }
+        if let Some(excluded) = &new.visibility {
+            crate::visibility::initialize(
+                tx,
+                target,
+                &w,
+                &rows.documents,
+                &rows.recipients,
+                excluded,
+            )
+            .await?;
+        } else {
+            tx.put_workflow(&w).await.map_err(store_error)?;
+        }
+        if w.expires_at.is_some() && w.phase != "sealing" {
+            crate::timers::set_expiry(tx, &w, w.expires_at).await?;
+        }
     }
     Ok(taken)
 }
@@ -1439,7 +1465,7 @@ pub async fn put_envelope(
     let body = Body::new(&raw, EnvelopeUpdate::CONTRACT)?;
     let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let update = check_update(&query, body.parse()?)?;
+    let update = check_update(&query, body.parse()?, state.config.default_expiry_days)?;
     drop(body);
 
     let writer = caller.writer();
@@ -1477,6 +1503,7 @@ pub(crate) async fn optional_json_body(mut req: Request) -> Result<Bytes, ApiErr
 /// What an update asks for, checked as far as it can be without the
 /// envelope.
 struct Update {
+    notice: Option<crate::notices::EffectiveNotification>,
     /// `status` `sent` or `voided`, or a resend.
     action: Option<Action>,
     /// `status` `created`: nothing changes, but the envelope must be a draft.
@@ -1491,7 +1518,11 @@ struct Update {
 /// anything else is `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is
 /// the empty one, so that the core decides, in its order, which error a void
 /// gets.
-fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, ApiError> {
+fn check_update(
+    query: &UpdateQuery,
+    body: EnvelopeUpdate,
+    default: u16,
+) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -1513,6 +1544,10 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
         (Some(_), _) => return Err(ApiError::InvalidRequestParameter),
     };
     Ok(Update {
+        notice: body
+            .notification
+            .map(|v| crate::notices::resolve_notification(v, default))
+            .transpose()?,
         action,
         expects_draft: status.is_some_and(|s| s == "created"),
         email_subject: body.email_subject,
@@ -1539,6 +1574,9 @@ impl Update {
             .envelope_id_stamping
             .filter(|&new| new != fresh.prep.envelope_id_stamping);
         let mut fields = Vec::new();
+        if self.notice.is_some() {
+            fields.push("notification");
+        }
         if email_subject.is_some() {
             fields.push("emailSubject");
         }
@@ -1567,6 +1605,7 @@ impl Update {
             envelope_id: row.id.to_string(),
         };
         let mut change = Change::new(transition, summary);
+        change.notice = self.notice;
         change.resend = self.action == Some(Action::Resend);
         if !fields.is_empty() {
             let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);

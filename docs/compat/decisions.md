@@ -246,7 +246,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     change; they have operations of their own.
   - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
-  - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
+  - **Ignored and logged:** `brandId`, `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
     create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
     documents (a create and a draft's `PUT` store it, D-0149). The log names the field, never its value, once per account
@@ -2773,6 +2773,20 @@ Queue retries cannot guarantee exactly-once SMTP delivery.
 
 An unowned deadline closes access and records one workflow failure. Only
 the sender sees its code in `workflow.workflowStatus` on an envelope read.
+
+## D-0252 Notification settings and expiry
+
+The envelope notification references give 120 days from first send. Use
+`api.default_expiry_days` for all accounts (0 disables the default). Snapshot
+it on send, including for older drafts. Envelopes sent before upgrade keep
+no deadline. An enabled override requires 1–3650 days. A warning must be
+shorter than the lifetime. Zero suppresses it. Expiry voids with “Expired”.
+
+Days are 86,400 seconds. Reminder delay and frequency are 0–3650 days from
+activation and between reminders respectively. Zero delay counts the invitation
+and zero frequency stops after one occurrence. Replacing settings preserves
+activation times and skips elapsed reminders. This supersedes D-0005 for
+`notification` only.
 
 ## D-0257 Document visibility
 

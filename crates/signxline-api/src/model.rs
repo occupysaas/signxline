@@ -136,6 +136,7 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    pub notification: Option<crate::notices::NotificationInput>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub enforce_signer_visibility: Option<bool>,
     /// `created` (the default) or `sent`, in any case (D-0181).
@@ -259,6 +260,7 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
+    pub notification: Option<crate::notices::NotificationInput>,
     /// `created`, `sent` or `voided`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,

@@ -98,8 +98,7 @@ pub(crate) struct BulkSendRequest {}
 impl RequestBody for BulkSendRequest {
     const CONTRACT: ContractType = ContractType::BulkSendRequest;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct EnvelopeNotificationRequest {}
+pub(crate) type EnvelopeNotificationRequest = crate::notices::NotificationInput;
 impl RequestBody for EnvelopeNotificationRequest {
     const CONTRACT: ContractType = ContractType::EnvelopeNotificationRequest;
 }

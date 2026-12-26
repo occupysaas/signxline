@@ -139,12 +139,11 @@ pub const SIGNER_ONLY: usize = 2;
 /// create and `PUT …/documents` also refuse such an `envelopeDocuments`,
 /// documents beside `documents` that would be left out; an update refuses it
 /// whatever its value ([`REFUSED_ON_UPDATE`]).
-pub const ASKED_TOP: [&str; 5] = [
+pub const ASKED_TOP: [&str; 4] = [
     "anySigner",
     "enforceSignerVisibility",
     "signingLocation",
     "workflow",
-    "notification",
 ];
 
 /// The fields of one item of `documents` refused only when their value asks
@@ -303,7 +302,6 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
         probe.enforce_signer_visibility,
         probe.signing_location,
         probe.workflow,
-        probe.notification,
     ];
     if let Some(field) = first(refused, REFUSED_ON_UPDATE).or_else(|| first(asked, ASKED_TOP)) {
         return Err(ApiError::NotImplementedInThisRelease { field });
@@ -364,12 +362,12 @@ pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static 
         probe.enforce_signer_visibility,
         probe.signing_location,
         probe.workflow,
-        probe.notification,
     ];
     if let Some(field) = first(top, REFUSED_TOP)
         .or_else(|| first([probe.recipients], ["recipients"]))
         .or_else(|| first([probe.envelope_documents], ["envelopeDocuments"]))
         .or_else(|| first(asked, ASKED_TOP))
+        .or_else(|| probe.notification.then_some("notification"))
         .or_else(|| asked_on_documents(probe.documents.as_deref()))
         .or_else(|| later_on_documents(probe.documents.as_deref()))
     {
@@ -391,6 +389,8 @@ pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentsProbe {
+    #[serde(default, deserialize_with = "asks")]
+    notification: bool,
     #[serde(default, deserialize_with = "asks")]
     envelope_documents: bool,
     #[serde(default, deserialize_with = "asks")]
@@ -415,8 +415,6 @@ struct DocumentsProbe {
     recipients: bool,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "asks")]
-    notification: bool,
     #[serde(default)]
     custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
@@ -458,8 +456,6 @@ struct UpdateProbe {
     document_base64: bool,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "asks")]
-    notification: bool,
     #[serde(default)]
     custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
@@ -662,8 +658,6 @@ struct DefinitionProbe {
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "asks")]
-    notification: bool,
     #[serde(default)]
     custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
@@ -867,7 +861,6 @@ impl DefinitionProbe {
                     self.enforce_signer_visibility,
                     self.signing_location,
                     self.workflow,
-                    self.notification,
                 ];
                 first(top, ASKED_TOP)
             })
@@ -1293,7 +1286,7 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
         _ => {
             return match operation.operation_id() {
                 id if id.starts_with("BulkSendV2") => Some(Feature::Bulk),
-                id if id.starts_with("Notification") => Some(Feature::Notice),
+                id if id.starts_with("NotificationDefaults") => Some(Feature::Notice),
                 id if id.starts_with("EnvelopeWorkflow") => Some(Feature::Workflow),
                 _ => None,
             };
@@ -1589,12 +1582,11 @@ mod tests {
 
     // The fields refused only when their value asks for something, written
     // out here so that a slip in the lists of the module shows.
-    const TOP: [&str; 5] = [
+    const TOP: [&str; 4] = [
         "anySigner",
         "enforceSignerVisibility",
         "signingLocation",
         "workflow",
-        "notification",
     ];
     const ON_DOCUMENT: [&str; 5] = [
         "docGenFormFields",
@@ -1748,7 +1740,7 @@ mod tests {
             .chain(on_recipient.map(|f| ("signers", f)))
             .filter(|(_, f)| !matches!(*f, "enforceSignerVisibility" | "excludedDocuments"))
             .collect();
-        assert_eq!(order.len(), 22);
+        assert_eq!(order.len(), 21);
         for (i, &(_, expected)) in order.iter().enumerate() {
             let mut body = json!({});
             let (mut documents, mut signers) = (Vec::new(), Vec::new());

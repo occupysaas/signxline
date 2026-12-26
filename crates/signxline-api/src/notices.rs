@@ -323,3 +323,267 @@ pub async fn notice_applies(
             _ => false,
         })
 }
+
+use crate::{
+    envelopes::{PathParams, path_envelope_id},
+    guard::Caller,
+    json::ApiJson,
+    model::{opt_str_or_bool, opt_str_or_num},
+    state::ApiState,
+    write::{Change, Retry, audit_effect, write_envelope},
+};
+use axum::{Json, extract::State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationInput {
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    use_account_defaults: Option<bool>,
+    reminders: Option<Reminders>,
+    expirations: Option<Expirations>,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reminders {
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    reminder_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    reminder_delay: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    reminder_frequency: Option<String>,
+    #[serde(default, deserialize_with = "crate::fields::present")]
+    smart_reminder_enabled: bool,
+    #[serde(default, deserialize_with = "crate::fields::present")]
+    maximum_reminder_count: bool,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Expirations {
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    expire_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    expire_after: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    expire_warn: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(crate) struct EffectiveNotification {
+    defaults: bool,
+    delay: Option<u16>,
+    frequency: u16,
+    lifetime: u16,
+    warning: u16,
+    explicit: bool,
+    legacy: bool,
+}
+
+fn days(s: Option<String>) -> Result<u16, ApiError> {
+    let Some(s) = s else { return Ok(0) };
+    s.parse()
+        .ok()
+        .filter(|n| *n <= 3650)
+        .ok_or(ApiError::InvalidRequestParameter)
+}
+
+pub(crate) fn resolve_notification(
+    input: NotificationInput,
+    default: u16,
+) -> Result<EffectiveNotification, ApiError> {
+    let r = input.reminders.unwrap_or_default();
+    let e = input.expirations.unwrap_or_default();
+    for (asked, field) in [
+        (r.smart_reminder_enabled, "smartReminderEnabled"),
+        (r.maximum_reminder_count, "maximumReminderCount"),
+    ] {
+        if asked {
+            return Err(ApiError::NotImplementedInThisRelease { field });
+        }
+    }
+    let defaults = input.use_account_defaults.unwrap_or(false);
+    let mut result = EffectiveNotification {
+        defaults,
+        lifetime: default,
+        ..Default::default()
+    };
+    if defaults {
+        return Ok(result);
+    }
+    let delay = days(r.reminder_delay)?;
+    let frequency = days(r.reminder_frequency)?;
+    if r.reminder_enabled.unwrap_or(false) {
+        result.delay = Some(delay);
+        result.frequency = frequency;
+    }
+    if e.expire_enabled.unwrap_or(false) {
+        result.explicit = true;
+        result.lifetime = days(e.expire_after)?;
+        result.warning = days(e.expire_warn)?;
+        if result.warning >= result.lifetime {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+    }
+    Ok(result)
+}
+
+impl EffectiveNotification {
+    fn response(self) -> Json<Value> {
+        Json(json!({
+            "useAccountDefaults": self.defaults.to_string(),
+            "reminders": {
+                "reminderEnabled": self.delay.is_some().to_string(),
+                "reminderDelay": self.delay.unwrap_or_default().to_string(),
+                "reminderFrequency": self.frequency.to_string()
+            },
+            "expirations": {
+                "expireEnabled": (self.lifetime != 0).to_string(),
+                "expireAfter": self.lifetime.to_string(),
+                "expireWarn": self.warning.to_string()
+            }
+        }))
+    }
+}
+
+fn effective(
+    w: Option<&WorkflowRow>,
+    default: u16,
+    sent: bool,
+) -> Result<EffectiveNotification, ApiError> {
+    let mut settings: EffectiveNotification = w
+        .and_then(|w| w.notification.clone())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ApiError::Internal)?
+        .unwrap_or_default();
+    if !sent && !settings.explicit {
+        settings.lifetime = default;
+    }
+    Ok(settings)
+}
+
+pub(crate) fn new_policy(t: &Target<'_>) -> WorkflowRow {
+    WorkflowRow {
+        account_id: t.account().id,
+        envelope_id: t.envelope_id,
+        generation: 1,
+        definition: json!({"version":1}),
+        phase: "draft".into(),
+        current_step_id: None,
+        manual_hold: false,
+        schedule_ready: false,
+        armed_at: None,
+        send_due: None,
+        released_at: None,
+        expires_at: None,
+        notification: None,
+        visibility_enabled: false,
+        failure_code: None,
+    }
+}
+
+/// Drafts inherit the installation setting until the first send.
+pub(crate) fn start_clocks(
+    t: &Target<'_>,
+    policy: &mut Option<WorkflowRow>,
+    input: Option<EffectiveNotification>,
+    sent: Option<time::OffsetDateTime>,
+) -> Result<(), ApiError> {
+    let settings = match input {
+        Some(input) => input,
+        None => effective(policy.as_ref(), t.state.config.default_expiry_days, false)?,
+    };
+    let w = policy.get_or_insert_with(|| new_policy(t));
+    let mut value = json!(settings);
+    value["version"] = json!(1);
+    value["generation"] = json!(w.generation);
+    w.notification = Some(value);
+    w.released_at = sent.map(millis);
+    w.expires_at = w
+        .released_at
+        .filter(|_| settings.lifetime != 0)
+        .map(|at| at + i64::from(settings.lifetime) * DAY);
+    Ok(())
+}
+
+pub(crate) async fn get_notification(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_envelope_id(&params)?;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let row = tx
+        .get_envelope(caller.account.id, id, &caller.viewer)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let w = tx
+        .workflow(caller.account.id, id)
+        .await
+        .map_err(store_error)?;
+    Ok(effective(
+        w.as_ref(),
+        state.config.default_expiry_days,
+        row.sent_at.is_some(),
+    )?
+    .response())
+}
+
+pub(crate) async fn put_notification(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<NotificationInput>,
+) -> Result<Json<Value>, ApiError> {
+    use signxline_core::envelope::{EnvelopeStatus, Folder, Transition};
+    let id = path_envelope_id(&params)?;
+    let writer = caller.writer();
+    let target = Target::new(&state, &writer, id, None);
+    let settings = resolve_notification(input, state.config.default_expiry_days)?;
+    Ok(
+        write_envelope(&target, Retry::Fresh, |fresh: &crate::write::Fresh| {
+            let row = &fresh.envelope;
+            let state = fresh.state();
+            if row.folder == Folder::RecycleBin
+                || (row.status != EnvelopeStatus::Created
+                    && (!row.status.is_open() || state.all_acted()))
+            {
+                return Err(ApiError::EnvelopeInvalidStatus);
+            }
+            let mut selected = settings;
+            // A grandfathered send never acquires a deadline.
+            if row.sent_at.is_some()
+                && fresh
+                    .workflow
+                    .as_ref()
+                    .and_then(|w| w.notification.as_ref())
+                    .is_none_or(|v| v["legacy"] == true)
+            {
+                if selected.explicit {
+                    return Err(ApiError::EnvelopeInvalidStatus);
+                }
+                selected.legacy = true;
+                selected.lifetime = 0;
+                selected.warning = 0;
+            }
+            let mut change = Change::new(
+                Transition {
+                    state,
+                    effects: vec![],
+                },
+                selected.response(),
+            );
+            change.notice = Some(selected);
+            change.events.push((
+                audit_effect("notification_updated", Default::default()),
+                row.status,
+            ));
+            Ok(change)
+        })
+        .await?,
+    )
+}

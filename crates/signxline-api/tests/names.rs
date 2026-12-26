@@ -218,6 +218,11 @@ fn refused_fields_in_any_case() {
         &json!({"recipients": null}),
         "recipients",
     );
+    assert_refused(
+        check_documents_fields,
+        &json!({"notification":{"useAccountDefaults":true}}),
+        "notification",
+    );
     for field in ASKED_TOP {
         for check in [check_update_fields, check_documents_fields] {
             assert_refused(check, &json!({ field: "x" }), field);

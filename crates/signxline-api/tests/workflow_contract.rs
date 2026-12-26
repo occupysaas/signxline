@@ -13,7 +13,6 @@ async fn refuses_every_entry() {
     let token = e.token_a(&e.sender_a).await;
     let path = account_path(e.a.id, "/envelopes");
     for body in [
-        json!({"NOTIFICATION":{"useAccountDefaults":"true"}}),
         json!({"workflow":{"scheduledSending":{"rules":[{}]}}}),
         json!({"recipients":{"inPersonSigners":null}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
@@ -185,16 +184,6 @@ async fn refuses_every_entry() {
             "/bulk_send_lists/{bulkSendListId}/test",
         ),
         (
-            "Notification_GetEnvelopesEnvelopeIdNotification",
-            Method::GET,
-            "/envelopes/{envelopeId}/notification",
-        ),
-        (
-            "Notification_PutEnvelopesEnvelopeIdNotification",
-            Method::PUT,
-            "/envelopes/{envelopeId}/notification",
-        ),
-        (
             "EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition",
             Method::GET,
             "/envelopes/{envelopeId}/workflow",
@@ -363,9 +352,11 @@ async fn delete_echo(fields: bool) {
 }
 
 #[test]
-fn active_visibility_operations() {
+fn active_operations() {
     use signxline_api::{fields::refused_feature, routes::Operation::*};
     for op in [
+        NotificationGetEnvelopesEnvelopeIdNotification,
+        NotificationPutEnvelopesEnvelopeIdNotification,
         RecipientsGetRecipientDocumentVisibility,
         RecipientsPutRecipientDocumentVisibility,
         RecipientsPutRecipientsDocumentVisibility,

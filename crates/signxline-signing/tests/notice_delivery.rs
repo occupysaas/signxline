@@ -24,34 +24,13 @@ async fn setup(delay: i64, frequency: i64, warning: i64) -> (Signing, EnvelopeId
     let page = pdf::Page::empty([0., 0., 612., 792.]);
     let body = json!({
         "status":"sent","emailSubject":"The lease",
+        "notification":{"reminders":{"reminderEnabled":true,"reminderDelay":delay,"reminderFrequency":frequency},"expirations":{"expireEnabled":true,"expireAfter":5,"expireWarn":warning}},
         "documents":[{"documentId":"1","name":"lease.pdf","documentBase64":STANDARD.encode(pdf::pdf(&[page]))}],
         "recipients":{"signers":[signer(1,1),embedded,signer(3,2)],"carbonCopies":[signer(4,1)]}
     });
     let made = s.rest(Method::POST, "/envelopes", &body).await;
     let id = made["envelopeId"].as_str().unwrap().parse().unwrap();
     s.mails().await;
-    let mut tx = s.env.store.begin().await.unwrap();
-    let w = signxline_store::WorkflowRow {
-        account_id: s.env.a.id,
-        envelope_id: id,
-        generation: 1,
-        definition: json!({"version":1}),
-        phase: "routing".into(),
-        current_step_id: None,
-        manual_hold: false,
-        schedule_ready: false,
-        armed_at: None,
-        send_due: None,
-        released_at: Some(now(&s)),
-        expires_at: Some(now(&s) + 5 * 86_400_000),
-        notification: Some(
-            json!({"version":1,"generation":1,"delay":delay,"frequency":frequency,"warning":warning}),
-        ),
-        visibility_enabled: false,
-        failure_code: None,
-    };
-    tx.put_workflow(&w).await.unwrap();
-    tx.commit().await.unwrap();
     resend(&s, id).await;
     (s, id)
 }

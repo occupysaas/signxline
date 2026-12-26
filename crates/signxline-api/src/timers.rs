@@ -194,9 +194,10 @@ pub async fn expire_if_due(
     crate::write::expire_locked(tx, &target, policy).await
 }
 
-pub(crate) async fn cancel_expiry(
+pub(crate) async fn set_expiry(
     tx: &mut dyn Tx,
     p: &signxline_store::WorkflowRow,
+    deadline: Option<i64>,
 ) -> Result<(), ApiError> {
     let key = DueKey {
         account: p.account_id,
@@ -204,7 +205,9 @@ pub(crate) async fn cancel_expiry(
         kind: "expiry".into(),
         subject: "envelope".into(),
     };
-    replace_due(tx, &key, None).await.map_err(store_error)?;
+    replace_due(tx, &key, deadline.map(|at| (at, 0)))
+        .await
+        .map_err(store_error)?;
     Ok(())
 }
 
@@ -217,12 +220,12 @@ pub async fn require_live<'a>(
     at: &signxline_store::RecipientAt,
 ) -> Result<Box<dyn Tx + 'a>, crate::write::WriteError> {
     use crate::write::WriteError;
-    // Nothing to wait for the lock for.
+    // The session check also rejects expired grants. Lock only to settle a due deadline.
     if tx
         .workflow(at.account, at.envelope)
         .await
         .map_err(store_error)?
-        .is_none()
+        .is_none_or(|w| w.failure_code.is_none() && w.expires_at.is_none_or(|at| at > now(state)))
     {
         return Ok(tx);
     }
@@ -245,4 +248,11 @@ pub async fn require_live<'a>(
             Ok(state.store.begin().await.map_err(store_error)?)
         }
     }
+}
+
+pub(crate) async fn cancel_expiry(
+    tx: &mut dyn Tx,
+    p: &signxline_store::WorkflowRow,
+) -> Result<(), ApiError> {
+    set_expiry(tx, p, None).await
 }

@@ -741,11 +741,18 @@ async fn a4_image_from_stored_sizes() {
     let token = e.token_a(&e.sender_a).await;
     let id = sent(&e, &token, &pdf(&[Page::empty(A4)])).await;
     assert_eq!(pages_of(&e, id).await.len(), 1);
+    let locks = || {
+        e.faults
+            .envelope_locks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = locks();
     e.renderer.clear();
     let got = image(&e, &token, id, "1", "").await;
     assert_eq!(assert_png(&got), (777, 1099));
     let got = image(&e, &token, id, "1", "?max_width=960").await;
     assert_eq!(assert_png(&got), (960, 1358));
+    assert_eq!(locks(), before);
     let requests = e.renderer.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {

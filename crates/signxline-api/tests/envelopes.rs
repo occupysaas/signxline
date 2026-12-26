@@ -2082,7 +2082,7 @@ async fn update_refused_and_ignored_fields() {
     }
     let body = json!({"notification": {"useAccountDefaults": "true"}, "somethingNew": 1});
     let got = update(&e, &token, id, "?advanced_update=true", &body).await;
-    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    assert_updated(&got, id);
     let got = update(
         &e,
         &token,
@@ -2103,7 +2103,7 @@ async fn update_refused_and_ignored_fields() {
         assert_updated(&got, id);
     }
     let row = read_envelope(&e, id).await;
-    assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
+    assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 2));
 }
 
 /// A `workflow` that asks for something is refused, and nothing is sent; an

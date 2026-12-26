@@ -7,7 +7,7 @@ use serde_json::json;
 use signxline_connect::Attempt;
 use signxline_connect::{Client, ConnectConfig, Deliverer, Lease, sign::signature};
 use signxline_core::{SecretPurpose, connect::UserFilter};
-use signxline_store::{CONNECT_DELIVER_KIND, ConnectConfigRow, HmacKeyRow, WorkflowRow};
+use signxline_store::{CONNECT_DELIVER_KIND, ConnectConfigRow, HmacKeyRow};
 use std::time::Duration;
 use uuid::Uuid;
 on_both_databases! {restricted_retry,older_event,}
@@ -23,24 +23,12 @@ async fn exercise(initially: bool) {
     let token = e.token_a(&e.sender_a).await;
     let id=e.create_envelope(&token,&json!({"status":"sent","emailSubject":"PRIVATE","documents":[inline_doc(1,&pdf(100))],"recipients":{"signers":[person(1,1)]}})).await;
     let mut tx = e.store.begin().await.unwrap();
-    let row = WorkflowRow {
-        account_id: e.a.id,
-        envelope_id: id,
-        generation: 1,
-        definition: json!({"version":1}),
-        phase: "routing".into(),
-        current_step_id: None,
-        manual_hold: false,
-        schedule_ready: false,
-        armed_at: None,
-        send_due: None,
-        released_at: Some(1),
-        expires_at: None,
-        notification: None,
-        visibility_enabled: initially,
-        failure_code: None,
-    };
-    tx.put_workflow(&row).await.unwrap();
+    if initially {
+        let mut row = tx.workflow(e.a.id, id).await.unwrap().unwrap();
+        row.generation += 1;
+        row.visibility_enabled = true;
+        tx.put_workflow(&row).await.unwrap();
+    }
     let url = |path: &str| format!("https://receiver.example.test{path}");
     let mut settings = json!({"url":url("/first"),"events":["envelope-voided"],"include_data":["tabs","documents"],"include_documents":true,"include_certificate":true,"include_void_reason":true,"include_hmac":true,"requires_acknowledgement":true});
     let cfg = ConnectConfigRow {

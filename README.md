@@ -251,6 +251,10 @@ it.
 - **Database password.** `store.password_file` names a file with the password
   for a PostgreSQL `store.url` that has none. So it is in no configuration file
   and no environment variable.
+- **Envelope expiry.** New sends expire after 120 days by default. Set
+  `api.default_expiry_days` to 1–3650 days or 0 to disable the default.
+  Senders can override it with `notification.expirations`. Changes to the
+  installation setting leave sent envelopes alone.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored

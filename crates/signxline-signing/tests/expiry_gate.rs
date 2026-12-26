@@ -250,27 +250,6 @@ async fn download_revoked() {
                 .body["step"],
             "own_copy"
         );
-        let mut tx = s.env.store.begin().await.unwrap();
-        tx.put_workflow(&signxline_store::WorkflowRow {
-            account_id: s.env.a.id,
-            envelope_id: id,
-            generation: 1,
-            definition: json!({"version":1}),
-            phase: "routing".into(),
-            current_step_id: None,
-            manual_hold: false,
-            schedule_ready: false,
-            armed_at: None,
-            send_due: None,
-            released_at: Some(1),
-            expires_at: None,
-            notification: None,
-            visibility_enabled: false,
-            failure_code: None,
-        })
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
         policy(&s, id, failed).await;
         for path in [
             "/signing/api/download/files/own-copy",

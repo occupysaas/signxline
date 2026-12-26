@@ -1538,12 +1538,12 @@ fn case(op: Operation) -> Case {
         Operation::NotificationGetEnvelopesEnvelopeIdNotification => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/notification",
-            Kind::Refused,
+            Envelope,
         ),
         Operation::NotificationPutEnvelopesEnvelopeIdNotification => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/notification",
-            Kind::Refused,
+            Envelope,
         )
         .body(|_| json!({})),
         Operation::RecipientsGetRecipientDocumentVisibility => Case::new(

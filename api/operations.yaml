@@ -243,11 +243,11 @@
 - operationId: Notification_GetEnvelopesEnvelopeIdNotification
   method: get
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/notification
-  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/getnotificationsettings/
 - operationId: Notification_PutEnvelopesEnvelopeIdNotification
   method: put
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/notification
-  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/updatenotificationsettings/
 - operationId: Recipients_GetRecipientDocumentVisibility
   method: get
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility

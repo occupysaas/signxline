@@ -125,7 +125,11 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 
 ## Workflow inputs and client evidence
 
-Active notification, workflow, hosted signing and bulk send
+Create and draft updates accept `notification`. GET and PUT on the envelope’s
+`/notification` resource read and replace reminders and expiry (D-0252).
+Smart reminders and maximum reminder counts remain unsupported.
+
+Active workflow, hosted signing and bulk send
 options return `NOT_IMPLEMENTED_IN_THIS_RELEASE`, including the reserved custom
 field name `mailingListId`. The same applies to their dedicated operations,
 notification defaults, batch listing, rename and actions. Reads refuse
