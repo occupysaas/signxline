@@ -59,8 +59,8 @@ cleanup() {
 		(cd "$tmp/tree/examples" && docker compose --profile setup down -v --remove-orphans -t 1) \
 			>"$tmp/down.log" 2>&1 || cat "$tmp/down.log" >&2
 	fi
-	docker rm -f -v "$name-alone" "$name-outside" >/dev/null 2>&1
-	docker volume rm "$name-alone" >/dev/null 2>&1
+	docker rm -f -v "$name-alone" "$name-notes" "$name-outside" >/dev/null 2>&1
+	docker volume rm "$name-alone" "$name-notes" >/dev/null 2>&1
 	docker network rm "$name-outside" "$name-normal" >/dev/null 2>&1
 	if [ -n "$built" ]; then docker rmi "$built" >/dev/null 2>&1; fi
 	for group in "${background[@]}"; do kill -- "-$group" 2>/dev/null; done
@@ -250,6 +250,25 @@ same "nothing but /data can be written" \
 	"$(inside "$name-alone" 'for d in / /etc /usr/local/bin /data; do touch $d/x 2>/dev/null && echo $d; done; rm -f /data/x')" \
 	/data
 docker rm -f "$name-alone" >/dev/null
+
+echo "== The commands in the notes of a release"
+
+mkdir "$tmp/notes"
+port=$(free_port)
+# The first block, with this image, and names and a port of its own.
+awk '/^```$/ && on { exit } on { print } /^```sh$/ { on = 1 }' "$root/.github/release-docker.md" \
+	| sed "s|^image=.*|image=$image|; s|signxline-data|$name-notes|; s|--name signxline |--name $name-notes |
+		s|127.0.0.1:8443:|127.0.0.1:$port:|; s|localhost:8443|localhost:$port|" >"$tmp/notes.sh"
+grep -q "^image=$image$" "$tmp/notes.sh" || stop "the notes have the commands"
+if (cd "$tmp/notes" && bash "$tmp/notes.sh") >"$tmp/notes.log" 2>&1; then
+	ok "they start a server"
+	same "and its signing page opens" "$(curl -sS --max-time 300 -o /dev/null -w '%{http_code}' \
+		--cacert "$tmp/notes/signxline/config/ca.crt" "https://localhost:$port/s/$(printf 'a%.0s' {1..43})")" 200
+else
+	bad "they start a server" "$(docker logs --tail 5 "$name-notes" 2>&1; tail -c 600 "$tmp/notes.log")"
+fi
+docker rm -f "$name-notes" >/dev/null 2>&1 || true
+docker volume rm "$name-notes" >/dev/null 2>&1 || true
 
 echo "== The README's commands"
 

@@ -4,7 +4,8 @@
 The image is for linux/amd64 and linux/arm64. This tries it on one machine, with
 SQLite and documents in a volume. The certificate is a throwaway one for
 `localhost`. The outer folder keeps other users of the machine away from the keys;
-the container's user must be able to read the inner one.
+the container's user must be able to read the inner one. Emails are only written to
+files in the volume.
 
 ```sh
 (
@@ -24,6 +25,9 @@ store: { url: "sqlite:///data/signxline.db?mode=rwc" }
 blobs: { kind: disk, path: /data/blobs }
 crypto: { master_key_file: /etc/signxline/master_key }
 hosts: { oauth: [localhost], rest: [localhost] }
+signing: { url: "https://localhost:8443" }
+email: { driver: log, dir: /data/mail }
+completion: { font_dir: /usr/share/fonts/signxline }
 YAML
 chmod 444 master_key tls.key tls.crt ca.crt config.yaml
 docker run --rm -v "$PWD:/etc/signxline:ro" -v signxline-data:/data "$image" migrate
