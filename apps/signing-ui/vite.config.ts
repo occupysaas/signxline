@@ -51,6 +51,8 @@ export default defineConfig({
   // The page is at /s/<token>, /signing/view/<token> and /signing/s/<id>, and its
   // files are at /signing/assets/.
   base: "/signing/",
+  // Vite would copy whatever lies in a folder "public" into the server.
+  publicDir: false,
   build: {
     outDir: "dist",
     target: "safari15",

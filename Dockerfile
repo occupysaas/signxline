@@ -17,7 +17,8 @@ FROM --platform=$BUILDPLATFORM docker.io/library/node:26-slim@sha256:0266f6c9d93
 WORKDIR /page
 COPY apps/signing-ui/package.json apps/signing-ui/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
-COPY apps/signing-ui ./
+COPY apps/signing-ui/index.html apps/signing-ui/tsconfig.json apps/signing-ui/vite.config.ts ./
+COPY apps/signing-ui/src ./src
 RUN npm run build
 
 # --- The server
