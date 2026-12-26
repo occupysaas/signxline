@@ -102,7 +102,7 @@ async fn refuses_every_entry() {
             "Envelopes_PutEnvelope",
             Method::PUT,
             "",
-            json!({"workflow":{"workflowSteps":[{"delayedRouting":{"rules":[{}]}}]}}),
+            json!({"workflow":{"workflowSteps":[{"recipientRouting":{"rules":{"a":1}}}]}}),
         ),
         (
             "Recipients_PostRecipients",
@@ -181,21 +181,6 @@ async fn refuses_every_entry() {
             "BulkSendV2Test_PostBulkSendTestRequest",
             Method::POST,
             "/bulk_send_lists/{bulkSendListId}/test",
-        ),
-        (
-            "EnvelopeWorkflowDelayedRouting_GetEnvelopeDelayedRoutingDefinition",
-            Method::GET,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
-        ),
-        (
-            "EnvelopeWorkflowDelayedRouting_PutEnvelopeDelayedRoutingDefinition",
-            Method::PUT,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
-        ),
-        (
-            "EnvelopeWorkflowDelayedRouting_DeleteEnvelopeDelayedRoutingDefinition",
-            Method::DELETE,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
         ),
         (
             "NotificationDefaults_GetNotificationDefaults",

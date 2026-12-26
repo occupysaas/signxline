@@ -1873,6 +1873,8 @@ where
     {
         crate::timers::set_dispatch(&mut *tx, p).await?;
     }
+    let before = crate::workflow::countdown(fresh.workflow.as_ref(), &fresh.steps);
+    crate::timers::set_delay(&mut *tx, before, policy.as_ref(), &steps).await?;
     if steps != fresh.steps {
         let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
         tx.save_steps(account, envelope_id, generation, &steps)
@@ -2126,6 +2128,9 @@ pub(crate) fn advance_steps(
             _ => return Err(ApiError::EnvelopeInvalidStatus),
         };
         step.triggered_at.get_or_insert(millis(now));
+        if next == GateState::Waiting {
+            step.resume_at = crate::workflow::due(step, now)?;
+        }
         if next != GateState::Waiting {
             step.completed_at = Some(millis(now));
         }
@@ -2139,6 +2144,7 @@ pub(crate) fn advance_steps(
                         "reason".into(),
                         match next {
                             GateState::Waiting => "order_reached",
+                            GateState::Released if step.resume_at.is_some() => "delay_over",
                             GateState::Released => "resumed",
                             _ => "no_actor",
                         }
@@ -2264,6 +2270,8 @@ async fn apply_locked(
         crate::timers::cancel_expiry(tx, &policy).await?;
     }
     crate::timers::set_dispatch(tx, &policy).await?;
+    let before = crate::workflow::countdown(fresh.workflow.as_ref(), &fresh.steps);
+    crate::timers::set_delay(tx, before, Some(&policy), &steps).await?;
     if steps != fresh.steps {
         tx.save_steps(account, id, policy.generation, &steps)
             .await
@@ -2350,6 +2358,38 @@ pub(crate) async fn dispatch_due(
     )
     .await
 }
+
+/// The delay of the current step is over: `tx` holds the envelope's lock and has
+/// consumed the timer `row`.
+pub(crate) async fn release_due(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    policy: WorkflowRow,
+    row: &signxline_store::DueRow,
+) -> Result<(), ApiError> {
+    let fresh = Fresh::read(tx, target).await?;
+    let sender = fresh.envelope.sender_user_id;
+    if !still_member(tx, target.account().id, sender).await? {
+        // It would go out in the sender's name. The order stays closed until
+        // they are back, or somebody voids the envelope.
+        let next = millis(target.now) + BLOCKED_RETRY_MS;
+        crate::timers::replace_due(tx, &row.key, Some((next, row.occurrence + 1)))
+            .await
+            .map_err(store_error)?;
+        if row.occurrence > 0 {
+            return Ok(());
+        }
+        let details = BTreeMap::from([("reason".to_owned(), "sender_inactive".to_owned())]);
+        let event = audit_effect("workflow_blocked", details);
+        return append_audit(tx, target, vec![(event, fresh.envelope.status)]).await;
+    }
+    let next = signxline_core::workflow::resume(&fresh.state(), target.now)
+        .map_err(|_| ApiError::Internal)?;
+    apply_locked(tx, target, &fresh, policy, Change::new(next, ())).await
+}
+
+/// How often an order looks for its sender again.
+const BLOCKED_RETRY_MS: i64 = 3_600_000;
 
 pub(crate) async fn commit_route(
     tx: &mut dyn Tx,

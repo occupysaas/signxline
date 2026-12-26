@@ -23,7 +23,7 @@ async fn dangling_subset() {
         .unwrap()
         .unwrap()
         .notification;
-    let created = write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2)))
+    let created = write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2), t0()))
         .await
         .unwrap();
     let key = created["workflowStepId"].as_str().unwrap();
@@ -40,7 +40,7 @@ async fn dangling_subset() {
     let f = Fresh::load(&t).await.unwrap();
     assert_eq!(f.recipients[1].routing_order, 2);
     assert_eq!(get_step(&f, key).unwrap(), created);
-    let changed = write_envelope(&t, Retry::Fresh, |f| put_step(f, key, step(1)))
+    let changed = write_envelope(&t, Retry::Fresh, |f| put_step(f, key, step(1), t0()))
         .await
         .unwrap();
     assert_eq!(changed["workflowStepId"], key);
@@ -62,7 +62,7 @@ async fn freeze_structure() {
     let id=e.create_envelope(&token,&json!({"status":"created","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1),second]}})).await;
     let w = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
     let t = Target::new(&e.api, &w, id, None);
-    write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2)))
+    write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2), t0()))
         .await
         .unwrap();
     let sent = e
@@ -172,11 +172,11 @@ async fn definition_round_trip() {
     let settings = f.policy().unwrap().unwrap().notification.unwrap();
     assert_eq!(read_definition(&f).unwrap(), first);
     assert_eq!(
-        create_step(&f, step(1)).err().unwrap().code(),
+        create_step(&f, step(1), t0()).err().unwrap().code(),
         "INVALID_REQUEST_PARAMETER"
     );
     assert_eq!(
-        create_step(&f, step(2)).err().unwrap().code(),
+        create_step(&f, step(2), t0()).err().unwrap().code(),
         "INVALID_REQUEST_PARAMETER"
     );
     assert_eq!(
@@ -202,7 +202,7 @@ async fn read_back() {
     let id = e.create_envelope(&token, &body).await;
     let w = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
     let t = Target::new(&e.api, &w, id, None);
-    write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2)))
+    write_envelope(&t, Retry::Fresh, |f| create_step(f, step(2), t0()))
         .await
         .unwrap();
     let before = Fresh::load(&t).await.unwrap();
@@ -222,12 +222,11 @@ async fn read_back() {
     assert_eq!(read_definition(&after).unwrap(), read);
     sent["workflowSteps"][0]["delayedRouting"] = json!({"rules":[{"delay":"1:00:00"}]});
     let input = serde_json::from_value(sent).unwrap();
+    let c = replace_definition(&after, input, t0()).unwrap();
+    let step = &c.value["workflowSteps"][0];
     assert_eq!(
-        replace_definition(&after, input, t0())
-            .err()
-            .unwrap()
-            .code(),
-        "NOT_IMPLEMENTED_IN_THIS_RELEASE"
+        step["delayedRouting"],
+        json!({"rules":[{"delay":"1:00:00"}],"status":"pending"})
     );
 }
 

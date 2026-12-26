@@ -1477,9 +1477,11 @@ fn pause_step(order: u32) -> Value {
         "action": "pause_before",
         "triggerOnItem": "routing_order",
         "itemId": order.to_string(),
+        "delayedRouting": schedule(),
     })
 }
 
+/// The rule of a planned send, or of a delay.
 fn schedule() -> Value {
     json!({"rules": [{"delay": "1:00:00"}]})
 }
@@ -1659,20 +1661,23 @@ fn case(op: Operation) -> Case {
         Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
-            Kind::Refused,
-        ),
+            Envelope,
+        )
+        .on(workflow_definition),
         Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
-            Kind::Refused,
+            Envelope,
         )
-        .body(|_| json!({})),
+        .on(workflow_definition)
+        .body(|_| schedule()),
         Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition => {
             Case::new(
                 Method::DELETE,
                 "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
-                Kind::Refused,
+                Envelope,
             )
+            .on(workflow_definition)
         }
         Operation::NotificationDefaultsGetNotificationDefaults => Case::new(
             Method::GET,
@@ -1969,7 +1974,7 @@ const STEP: &str = "{workflowStepId}";
 
 /// The ID of the first workflow step of the envelope `envelope`, read as
 /// [`signer_tabs`] reads, so that every refusal names a step that exists. `1`
-/// if it has none, for the operations that aren't built yet.
+/// if it has none.
 async fn first_step(e: &Env, envelope: &str) -> String {
     let id: EnvelopeId = envelope.parse().expect("an envelope ID");
     let mut tx = e._app.store.begin().await.unwrap();

@@ -555,9 +555,8 @@ impl<'de> Deserialize<'de> for LaterWorkflow {
             return Ok(Self(Some("bulkListId")));
         }
         let steps = value.get("workflowSteps").and_then(|v| v.as_array());
-        let found = ["delayedRouting", "recipientRouting"]
-            .into_iter()
-            .find(|key| steps.is_some_and(|s| s.iter().any(|s| has(s, *key))));
+        let asks = steps.is_some_and(|s| s.iter().any(|s| has(s, "recipientRouting")));
+        let found = asks.then_some("recipientRouting");
         Ok(Self(found))
     }
 }
@@ -1321,7 +1320,7 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
     };
     match field {
         "notification" => Some(Feature::Notice),
-        "workflow" | "delayedRouting" | "recipientRouting" => Some(Feature::Workflow),
+        "workflow" | "recipientRouting" => Some(Feature::Workflow),
         "inPersonSigners" => Some(Feature::Host),
         "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
             Some(Feature::Visibility)
@@ -1742,10 +1741,6 @@ mod tests {
             (
                 json!({"scheduledSending": {"bulkListId": "x"}}),
                 "bulkListId",
-            ),
-            (
-                json!({"workflowSteps": [{}, {"delayedRouting": {"rules": [{}]}}]}),
-                "delayedRouting",
             ),
             (
                 json!({"workflowSteps": [{"recipientRouting": {"rules": {}}}]}),

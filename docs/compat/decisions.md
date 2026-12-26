@@ -2811,7 +2811,7 @@ and the sender gets a mail. The documentation we read doesn't cover this.
 
 `bulkListId` is refused.
 
-## D-0254 Pauses
+## D-0254 Pauses and delays
 
 An initial pause marks the envelope as sent and fires `envelope-sent`, but
 nobody is reached, copies included, and no deadline runs until it ends. The
@@ -2831,6 +2831,19 @@ needs a new send. The documentation we read doesn't say what happens to
 
 The next recipients are invited in the sender's name. If the sender's user is
 disabled or has left the account, a pause can't be ended until they are back. An
+admin can void the envelope.
+
+A step with `delayedRouting` waits for the clock instead, and a request can't
+end it. Its one rule is written as in D-0253, but a date needs a time and a time
+zone, and may have passed: then the order opens as soon as it is reached. A
+delay counts from the last action of the order before, or from the dispatch for
+the first order. The envelope's deadline runs on, and wins if both end at once.
+
+While the envelope is out, PUT of a step or of its delay changes a step that is
+still to come, and PUT of a running delay starts it again from now. DELETE of a
+delay leaves a pause. It is refused once the delay runs, as are changes of a
+step that was reached. If the sender's user is disabled or has left the account
+when a delay ends, the order stays closed. We look again every hour, and an
 admin can void the envelope.
 
 `workflowStatus`, IDs, dates and progress in a request are ignored where a client

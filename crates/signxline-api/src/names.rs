@@ -122,8 +122,7 @@ pub(crate) type WorkflowStep = crate::workflow::StepInput;
 impl RequestBody for WorkflowStep {
     const CONTRACT: ContractType = ContractType::WorkflowStep;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct DelayedRouting {}
+pub(crate) type DelayedRouting = crate::workflow::DelayInput;
 impl RequestBody for DelayedRouting {
     const CONTRACT: ContractType = ContractType::DelayedRouting;
 }

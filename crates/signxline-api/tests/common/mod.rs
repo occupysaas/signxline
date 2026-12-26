@@ -168,6 +168,8 @@ pub async fn on_postgres(test: impl Future<Output = ()>) {
 /// PostgreSQL in a schema of its own.
 #[allow(dead_code)]
 pub async fn apart(case: impl Future<Output = ()>) {
+    // On the heap: in a test build a case can fill a thread's stack.
+    let case = Box::pin(case);
     if POSTGRES.try_with(|_| ()).is_ok() {
         Box::pin(on_postgres(case)).await;
     } else {

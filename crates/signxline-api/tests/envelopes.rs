@@ -2116,7 +2116,7 @@ async fn update_with_a_workflow_refused() {
     for (steps, code) in [
         (json!([{}]), "INVALID_REQUEST_BODY"),
         (
-            json!([{"delayedRouting": {"rules": [{"delay": "1:00:00"}]}}]),
+            json!([{"recipientRouting": {"rules": {"a": 1}}}]),
             "NOT_IMPLEMENTED_IN_THIS_RELEASE",
         ),
     ] {

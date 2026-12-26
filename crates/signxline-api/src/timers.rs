@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 pub const DUE_KIND: &str = "workflow_due";
 const DISPATCH: &str = "dispatch";
+const DELAY: &str = "delay";
 pub const REPAIR_KIND: &str = "workflow_repair";
 
 async fn enqueue(tx: &mut dyn Tx, row: &DueRow) -> Result<(), StoreError> {
@@ -159,8 +160,23 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         }
         if k.kind == DISPATCH && policy.phase == "armed" && policy.send_due == Some(current.due_at)
         {
-            crate::write::dispatch_due(&mut *tx, &target, policy).await?;
+            Box::pin(crate::write::dispatch_due(&mut *tx, &target, policy)).await?;
             return tx.commit().await.map_err(store_error);
+        }
+        if k.kind == DELAY {
+            let steps = tx
+                .load_steps(k.account, k.envelope)
+                .await
+                .map_err(store_error)?;
+            if crate::workflow::countdown(Some(&policy), &steps)
+                .is_some_and(|(_, at)| at <= current.due_at)
+            {
+                Box::pin(crate::write::release_due(
+                    &mut *tx, &target, policy, &current,
+                ))
+                .await?;
+                return tx.commit().await.map_err(store_error);
+            }
         }
         // No enabled transition owns this deadline. Keep the gate closed.
         let code = "WORKFLOW_INVALID_TIMER";
@@ -350,6 +366,33 @@ pub(crate) async fn set_dispatch(
         .send_due
         .filter(|_| p.phase == "armed" && !p.schedule_ready);
     replace_due(tx, &key, due.map(|at| (at, 0)))
+        .await
+        .map_err(store_error)?;
+    Ok(())
+}
+
+/// The timer of the step that a change leaves waiting for the clock. A change
+/// beside it leaves the timer alone.
+pub(crate) async fn set_delay(
+    tx: &mut dyn Tx,
+    before: Option<(&signxline_store::StepRow, i64)>,
+    p: Option<&signxline_store::WorkflowRow>,
+    steps: &[signxline_store::StepRow],
+) -> Result<(), ApiError> {
+    let of = |found: Option<(&signxline_store::StepRow, i64)>| {
+        found.map(|(s, at)| (s.step_id.clone(), at))
+    };
+    let next = of(crate::workflow::countdown(p, steps));
+    let Some(p) = p.filter(|_| of(before) != next) else {
+        return Ok(());
+    };
+    let key = DueKey {
+        account: p.account_id,
+        envelope: p.envelope_id,
+        kind: DELAY.into(),
+        subject: "envelope".into(),
+    };
+    replace_due(tx, &key, next.map(|(_, at)| (at, 0)))
         .await
         .map_err(store_error)?;
     Ok(())

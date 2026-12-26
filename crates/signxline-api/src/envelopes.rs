@@ -1281,6 +1281,7 @@ async fn write_rows(
         if w.send_due.is_some() {
             crate::timers::set_dispatch(tx, &w).await?;
         }
+        crate::timers::set_delay(tx, None, Some(&w), steps).await?;
         if w.expires_at.is_some() && w.phase != "sealing" {
             crate::timers::set_expiry(tx, &w, w.expires_at).await?;
         }

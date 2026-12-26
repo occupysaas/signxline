@@ -5,9 +5,10 @@ use common::rest::{on_both_databases, on_postgres};
 use common::{Answer, Browser, Signing, signer, signing};
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
+use signxline_oauth::Clock;
 use signxline_store::UserStatus;
 
-on_both_databases! {pause_and_resume, disabled_at_finish, declined_before_the_pause, scheduled, scheduled_without_sender,}
+on_both_databases! {pause_and_resume, disabled_at_finish, declined_before_the_pause, scheduled, scheduled_without_sender, delayed,}
 
 async fn call(s: &Signing, b: &Browser, path: &str, body: Option<Value>) -> Answer {
     let method = if body.is_some() {
@@ -24,13 +25,17 @@ async fn paused(s: &Signing) -> EnvelopeId {
     send(s, json!({ "workflowSteps": [step] })).await
 }
 async fn send(s: &Signing, workflow: Value) -> EnvelopeId {
+    send_to(s, &[1, 2], workflow).await
+}
+/// One signer at each of the routing orders `orders`.
+async fn send_to(s: &Signing, orders: &[u32], workflow: Value) -> EnvelopeId {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let pages = [common::rest::pdf::Page::empty([0., 0., 612., 792.])];
-    let signers = [1, 2].map(|n| {
-        let mut one = signer(n, n);
+    let signers = orders.iter().zip(1..).map(|(&order, n)| {
+        let mut one = signer(n, order);
         one["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]});
         one
-    });
+    }).collect::<Vec<_>>();
     let body = json!({
         "status":"sent", "emailSubject":"Paused",
         "documents":[{"documentId":"1","name":"a.pdf","documentBase64":STANDARD.encode(common::rest::pdf::pdf(&pages))}],
@@ -151,12 +156,12 @@ async fn declined_before_the_pause() {
     assert_eq!(read["workflowStatus"], "completed");
 }
 
-async fn due(s: &Signing) {
+async fn due(s: &Signing, kind: &str) {
     s.env.clock.advance(time::Duration::hours(1));
     let mut tx = s.env.store.begin().await.unwrap();
     let all = tx.scan_due(i64::MAX, None, 9).await.unwrap();
     drop(tx);
-    let row = all.iter().find(|d| d.key.kind == "dispatch").unwrap();
+    let row = all.iter().find(|d| d.key.kind == kind).unwrap();
     signxline_api::timers::run_due(&s.env.api, row)
         .await
         .unwrap();
@@ -168,7 +173,7 @@ async fn scheduled() {
     let rule = json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}});
     let id = send(&s, rule).await;
     assert!(s.mails().await.is_empty());
-    due(&s).await;
+    due(&s, "dispatch").await;
     for _ in 0..2 {
         let one = begin(&s).await;
         assert_eq!(finish(&s, &one).await.body["step"], "done");
@@ -193,10 +198,43 @@ async fn scheduled_without_sender() {
     user.status = UserStatus::Disabled;
     tx.upsert_user(&user).await.unwrap();
     tx.commit().await.unwrap();
-    due(&s).await;
+    due(&s, "dispatch").await;
     let mails = s.mails().await;
     assert_eq!(mails.len(), 1);
     assert_eq!(mails[0].to, user.email);
     assert_eq!(mails[0].subject, "Not sent: Paused");
     assert!(!mails[0].text.contains("/signing/"));
+}
+
+/// Scenario eg036, with two people before the delay: it counts from the last of
+/// them.
+async fn delayed() {
+    let s = signing().await;
+    let step = json!({"action":"pause_before","triggerOnItem":"routing_order","itemId":"2",
+        "delayedRouting":{"rules":[{"delay":"0.01:00:00"}]}});
+    let id = send_to(&s, &[1, 1, 2], json!({ "workflowSteps": [step] })).await;
+    let mut mails = s.mails().await;
+    assert_eq!(mails.len(), 2);
+    let last = common::token_in(&mails.remove(1));
+    let first = common::token_in(&mails.remove(0));
+    for (n, link) in [first, last].iter().enumerate() {
+        let b = s.enter("link", link).await;
+        assert_eq!(
+            call(&s, &b, "/continue", Some(json!({}))).await.body["step"],
+            "fields"
+        );
+        let c = call(&s, &b, "/content", None).await.body;
+        s.env.clock.advance(time::Duration::minutes(5));
+        assert_eq!(finish(&s, &(b, c)).await.body["step"], "done");
+        let mut tx = s.env.store.begin().await.unwrap();
+        let steps = tx.load_steps(s.env.a.id, id).await.unwrap();
+        let hour = s.env.clock.now() + time::Duration::hours(1);
+        let want = (n == 1).then_some(hour.unix_timestamp() * 1000);
+        assert_eq!(steps[0].resume_at, want);
+    }
+    assert!(s.mails().await.is_empty());
+    due(&s, "delay").await;
+    let third = begin(&s).await;
+    assert_eq!(finish(&s, &third).await.body["step"], "done");
+    assert_eq!(s.count(id, "completed").await, 3);
 }

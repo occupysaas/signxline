@@ -122,24 +122,61 @@ struct RuleInput {
 }
 
 impl ScheduleInput {
-    /// Its one rule as it is stored: a delay as given, a date in UTC.
     fn rule(self, now: OffsetDateTime) -> Result<Value, ApiError> {
         if self.bulk_list_id {
             return Err(ApiError::NotImplementedInThisRelease {
                 field: "bulkListId",
             });
         }
-        let [rule] =
-            <[RuleInput; 1]>::try_from(self.rules.unwrap_or_default()).map_err(|_| Invalid)?;
-        let given = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let (delay, date) = (given(rule.delay), given(rule.resume_date));
-        Ok(
-            match parse_rule(delay.as_deref(), date.as_deref(), now, true)? {
-                DelayRule::Duration(_) => json!({"delay":delay}),
-                DelayRule::Instant(at) => json!({"resumeDate":utc(at)?}),
-            },
-        )
+        one_rule(self.rules, now, true)
     }
+}
+
+/// How long a routing order waits, with the same read-only fields.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelayInput {
+    rules: Option<Vec<RuleInput>>,
+}
+
+/// The one rule of `rules` as it is stored: a delay as given, a date in UTC.
+fn one_rule(
+    rules: Option<Vec<RuleInput>>,
+    now: OffsetDateTime,
+    schedule: bool,
+) -> Result<Value, ApiError> {
+    let [rule] = <[RuleInput; 1]>::try_from(rules.unwrap_or_default()).map_err(|_| Invalid)?;
+    let given = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let (delay, date) = (given(rule.delay), given(rule.resume_date));
+    Ok(
+        match parse_rule(delay.as_deref(), date.as_deref(), now, schedule)? {
+            DelayRule::Duration(_) => json!({"delay":delay}),
+            DelayRule::Instant(at) => json!({"resumeDate":utc(at)?}),
+        },
+    )
+}
+
+fn delay(s: &StepRow) -> Option<&Value> {
+    s.rule.get("delay")
+}
+
+/// When the delay of a step that is reached now is over. A date may have passed.
+pub(crate) fn due(s: &StepRow, now: OffsetDateTime) -> Result<Option<i64>, ApiError> {
+    delay(s).map(|rule| end(rule, now, false)).transpose()
+}
+
+/// The step that waits for the clock, and when it is over.
+pub(crate) fn countdown<'a>(
+    p: Option<&WorkflowRow>,
+    steps: &'a [StepRow],
+) -> Option<(&'a StepRow, i64)> {
+    let id = p
+        .filter(|p| p.phase == "waiting")?
+        .current_step_id
+        .as_ref()?;
+    let s = steps.iter().find(|s| s.step_id == *id)?;
+    delay(s)?;
+    Some((s, s.resume_at?))
 }
 
 fn utc(at: OffsetDateTime) -> Result<String, ApiError> {
@@ -152,13 +189,12 @@ fn schedule(p: &WorkflowRow) -> Option<&Value> {
 
 /// Checked again whenever its clock starts: a planned date may have passed.
 fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
-    let rule = parse_rule(
-        rule["delay"].as_str(),
-        rule["resumeDate"].as_str(),
-        now,
-        true,
-    )?;
-    Ok(millis(match rule {
+    end(rule, now, true)
+}
+
+fn end(rule: &Value, now: OffsetDateTime, schedule: bool) -> Result<i64, ApiError> {
+    let (delay, date) = (rule["delay"].as_str(), rule["resumeDate"].as_str());
+    Ok(millis(match parse_rule(delay, date, now, schedule)? {
         DelayRule::Duration(span) => now + span,
         DelayRule::Instant(at) => at,
     }))
@@ -172,19 +208,14 @@ pub struct StepInput {
     #[serde(default, deserialize_with = "crate::model::opt_str_or_num")]
     item_id: Option<String>,
     status: Option<String>,
-    #[serde(default, deserialize_with = "crate::fields::asks")]
-    delayed_routing: bool,
+    #[serde(default, deserialize_with = "crate::model::unless_empty")]
+    delayed_routing: Option<DelayInput>,
     #[serde(default, deserialize_with = "crate::fields::asks")]
     recipient_routing: bool,
 }
 
 impl StepInput {
-    fn row(self) -> Result<StepRow, ApiError> {
-        if self.delayed_routing {
-            return Err(ApiError::NotImplementedInThisRelease {
-                field: "delayedRouting",
-            });
-        }
+    fn row(self, now: OffsetDateTime) -> Result<StepRow, ApiError> {
         if self.recipient_routing {
             return Err(ApiError::NotImplementedInThisRelease {
                 field: "recipientRouting",
@@ -196,10 +227,14 @@ impl StepInput {
         {
             return Err(Invalid);
         }
+        let mut rule = json!({"version":1});
+        if let Some(delay) = self.delayed_routing {
+            rule["delay"] = one_rule(delay.rules, now, false)?;
+        }
         Ok(StepRow {
             step_id: uuid::Uuid::new_v4().to_string(),
             routing_order: digits(&self.item_id.ok_or(Invalid)?)?,
-            rule: json!({"version":1}),
+            rule,
             status: GateState::Pending,
             triggered_at: None,
             resume_at: None,
@@ -270,7 +305,10 @@ fn hold(f: &Fresh) -> Option<Hold> {
     let p = f.workflow.as_ref()?;
     match p.phase.as_str() {
         "armed" if p.manual_hold => Some(Hold::Initial),
-        "waiting" => p.current_step_id.clone().map(Hold::Order),
+        // The clock ends a delay.
+        "waiting" if countdown(Some(p), &f.steps).is_none() => {
+            p.current_step_id.clone().map(Hold::Order)
+        }
         _ => None,
     }
 }
@@ -339,13 +377,28 @@ fn step_value(s: &StepRow) -> Result<Value, ApiError> {
     for (key, at) in [
         ("triggeredDate", s.triggered_at),
         ("completedDate", s.completed_at),
-        ("resumeDate", s.resume_at),
     ] {
         if let Some(ms) = at {
             value[key] = instant(ms)?.into();
         }
     }
+    if delay(s).is_some() {
+        value["delayedRouting"] = delay_value(s)?;
+    }
     Ok(value)
+}
+
+fn delay_value(s: &StepRow) -> Result<Value, ApiError> {
+    let mut v = planned(delay(s).ok_or(Missing)?);
+    v["status"] = json!(match s.status {
+        GateState::Pending => "pending",
+        GateState::Waiting => "started",
+        GateState::Released | GateState::Skipped => "completed",
+    });
+    if let Some(ms) = s.resume_at {
+        v["resumeDate"] = instant(ms)?.into();
+    }
+    Ok(v)
 }
 
 fn definition(steps: &[StepRow], status: &str) -> Result<Value, ApiError> {
@@ -464,7 +517,7 @@ impl WorkflowInput {
             .workflow_steps
             .into_iter()
             .flatten()
-            .map(StepInput::row)
+            .map(|s| s.row(now))
             .collect::<Result<Vec<_>, _>>()?;
         if !paused && steps.is_empty() && schedule.is_none() {
             return Err(Invalid);
@@ -551,7 +604,7 @@ pub fn replace_definition(
     edit(f, new, value)
 }
 
-/// The schedule of a draft.
+/// A rule whose clock doesn't run yet.
 fn planned(rule: &Value) -> Value {
     let mut v = json!({"status":"pending","rules":[rule]});
     if let Some(at) = rule.get("resumeDate") {
@@ -570,26 +623,104 @@ pub fn delete_definition(f: &Fresh) -> Result<Change<()>, ApiError> {
     };
     edit(f, none, ())
 }
-pub fn create_step(f: &Fresh, input: StepInput) -> Result<Change<Value>, ApiError> {
+pub fn create_step(
+    f: &Fresh,
+    input: StepInput,
+    now: OffsetDateTime,
+) -> Result<Change<Value>, ApiError> {
     settled(f)?;
-    let s = input.row()?;
+    let s = input.row(now)?;
     let value = step_value(&s)?;
     let mut new = Edit::of(f);
     new.steps.push(s);
     edit(f, new, value)
 }
-pub fn put_step(f: &Fresh, id: &str, input: StepInput) -> Result<Change<Value>, ApiError> {
-    settled(f)?;
+/// In a draft, or while the step is still to come.
+pub fn put_step(
+    f: &Fresh,
+    id: &str,
+    input: StepInput,
+    now: OffsetDateTime,
+) -> Result<Change<Value>, ApiError> {
+    let new = StepRow {
+        step_id: id.into(),
+        ..input.row(now)?
+    };
+    with_step(f, id, |s| {
+        // The recipients of a sent envelope stay where they are.
+        if f.envelope.sent_at.is_some()
+            && (s.status != GateState::Pending || s.routing_order != new.routing_order)
+        {
+            return Err(Frozen);
+        }
+        *s = new.clone();
+        step_value(s)
+    })
+}
+
+/// `f`'s workflow with the step `id` changed by `change`.
+fn with_step<T>(
+    f: &Fresh,
+    id: &str,
+    change: impl FnOnce(&mut StepRow) -> Result<T, ApiError>,
+) -> Result<Change<T>, ApiError> {
     let mut new = Edit::of(f);
-    let s = new
-        .steps
-        .iter_mut()
-        .find(|s| s.step_id == id)
-        .ok_or(Missing)?;
-    *s = input.row()?;
-    s.step_id = id.into();
-    let value = step_value(s)?;
-    edit(f, new, value)
+    let s = new.steps.iter_mut().find(|s| s.step_id == id);
+    let s = s.ok_or(Missing)?;
+    settled(f)?;
+    let value = change(s)?;
+    if f.envelope.sent_at.is_none() {
+        return edit(f, new, value);
+    }
+    if !f.envelope.status.is_open() || f.failed() || f.envelope.folder == Folder::RecycleBin {
+        return Err(Frozen);
+    }
+    let mut c = f.unchanged().with(value);
+    c.definition = Some(new);
+    let details = std::collections::BTreeMap::from([("step_id".to_owned(), id.to_owned())]);
+    c.events
+        .push((audit_effect("workflow_update", details), f.envelope.status));
+    Ok(c)
+}
+
+pub fn get_delay(f: &Fresh, id: &str) -> Result<Value, ApiError> {
+    delay_value(f.steps.iter().find(|s| s.step_id == id).ok_or(Missing)?)
+}
+
+/// Sets the delay of a step that is still to come, or starts a running one
+/// again with another rule.
+pub fn put_delay(
+    f: &Fresh,
+    id: &str,
+    input: DelayInput,
+    now: OffsetDateTime,
+) -> Result<Change<Value>, ApiError> {
+    let rule = one_rule(input.rules, now, false)?;
+    with_step(f, id, |s| {
+        let runs = s.status == GateState::Waiting && delay(s).is_some();
+        if s.status != GateState::Pending && !runs {
+            return Err(Frozen);
+        }
+        s.rule["delay"] = rule;
+        if runs {
+            s.resume_at = due(s, now)?;
+        }
+        delay_value(s)
+    })
+}
+
+/// Before the step is reached. What is left is a pause that the sender ends.
+pub fn delete_delay(f: &Fresh, id: &str) -> Result<Change<()>, ApiError> {
+    get_delay(f, id)?;
+    with_step(f, id, |s| {
+        if s.status != GateState::Pending {
+            return Err(Frozen);
+        }
+        if let Some(rule) = s.rule.as_object_mut() {
+            rule.remove("delay");
+        }
+        Ok(())
+    })
 }
 /// Only a change of the whole definition takes a send back.
 fn settled(f: &Fresh) -> Result<(), ApiError> {
@@ -792,8 +923,8 @@ pub(crate) async fn post_workflow_step(
     params: PathParams,
     ApiJson(input): ApiJson<StepInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let step = change(&state, &caller, &params, |f, _| {
-        create_step(f, input.clone())
+    let step = change(&state, &caller, &params, |f, now| {
+        create_step(f, input.clone(), now)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(step)))
@@ -815,11 +946,43 @@ pub(crate) async fn put_workflow_step(
     ApiJson(input): ApiJson<StepInput>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_param(&params, STEP_ID_PARAM)?;
-    change(&state, &caller, &params, |f, _| {
-        put_step(f, id, input.clone())
+    change(&state, &caller, &params, |f, now| {
+        put_step(f, id, input.clone(), now)
     })
     .await
     .map(Json)
+}
+
+pub(crate) async fn get_delayed_routing(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    get_delay(&load(&state, &caller, &params).await?, id).map(Json)
+}
+
+pub(crate) async fn put_delayed_routing(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<DelayInput>,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    change(&state, &caller, &params, |f, now| {
+        put_delay(f, id, input.clone(), now)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn delete_delayed_routing(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<(), ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    change(&state, &caller, &params, |f, _| delete_delay(f, id)).await
 }
 
 pub(crate) async fn delete_workflow_step(
