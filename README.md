@@ -148,7 +148,7 @@ mkdir -m 700 secrets && (
 chmod a+r compose.config.yaml
 docker compose up -d
 curl --cacert secrets/ca.crt --fail --retry 150 --retry-delay 2 --retry-all-errors \
-  --retry-max-time 300 --max-time 10 https://localhost:8443/readyz
+  --retry-max-time 300 --max-time 10 "https://localhost:${SIGNXLINE_PORT:-8443}/readyz"
 ```
 
 If one of these commands failed the first time, and only while there is no data

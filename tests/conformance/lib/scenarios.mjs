@@ -133,7 +133,7 @@ const CHECKS = {
 export const RETURN = "http://localhost:3000/ds-return";
 const formValues = data => data.recipientFormData.flatMap(person =>
   person.formData.map(({ name, value }) => ({ name, value })));
-const isSalary = value => /^123000(00)?$/.test(value?.replace(/[^0-9]/g, ""));
+const isSalary = value => /^\$? ?123,?000(\.00( USD)?)?$/.test(value ?? "");
 
 async function signed(number, call, api, browser) {
   const embedded = number === 1 || number === 10;
@@ -169,11 +169,12 @@ async function signed(number, call, api, browser) {
   }
   const made = { envelopeId };
   if (number === 10) {
-    same("salary shown", isSalary(seen.salary), true);
+    same("salary shown", isSalary(seen.salary) ? SALARY.value : seen.salary, SALARY.value);
     const form = await api.get(path + "/form_data");
     same("signed form", form.envelopeId, envelopeId);
     made.values = formValues(form);
-    same("salary stored", made.values.filter(({ name }) => name.toLowerCase() === "salary").map(({ value }) => isSalary(value)), [true]);
+    same("salary stored", made.values.filter(({ name }) => name.toLowerCase() === "salary")
+      .map(({ value }) => isSalary(value) ? SALARY.value : value), [SALARY.value]);
   }
   if (number === 2) {
     made.documents = (await api.get(path + "/documents")).envelopeDocuments;
