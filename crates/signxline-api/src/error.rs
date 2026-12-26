@@ -2,7 +2,7 @@
 //! `{"errorCode": "<CODE>", "message": "<text>"}` as `application/json`,
 //! the contract's `errorDetails`. Each message is signxline's own fixed
 //! wording; the only request values it may hold are an ID the caller sent
-//! (`documentId`, `recipientId`, `fieldId`) or the path of a field in the
+//! (`documentId`, `recipientId`, `fieldId`, a programmatic `tabLabel`) or the path of a field in the
 //! request body, never a field's value.
 
 use std::fmt;
@@ -122,6 +122,11 @@ pub enum ApiError {
     PdfValidationFailed {
         document_id: u32,
     },
+    /// Send trial failed to place a server-supplied value.
+    FieldDoesNotFit {
+        document_id: u32,
+        label: signxline_core::Secret,
+    },
     /// `USER_AUTHENTICATION_FAILED`, `401` with this body: the account
     /// guard's refusal (Plan 1.2 §9), a token without `signature` (D-0131).
     UserAuthenticationFailed,
@@ -228,7 +233,9 @@ impl ApiError {
             ApiError::RecipientUpdateFailed => "RECIPIENT_UPDATE_FAILED",
             ApiError::NoDocumentReceived { .. } => "NO_DOCUMENT_RECEIVED",
             ApiError::UnableToLoadDocument { .. } => "UNABLE_TO_LOAD_DOCUMENT",
-            ApiError::PdfValidationFailed { .. } => "PDF_VALIDATION_FAILED",
+            ApiError::PdfValidationFailed { .. } | ApiError::FieldDoesNotFit { .. } => {
+                "PDF_VALIDATION_FAILED"
+            }
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
             ApiError::ResourceNotFound => "RESOURCE_NOT_FOUND",
@@ -281,6 +288,7 @@ impl ApiError {
             | ApiError::NoDocumentReceived { .. }
             | ApiError::UnableToLoadDocument { .. }
             | ApiError::PdfValidationFailed { .. }
+            | ApiError::FieldDoesNotFit { .. }
             | ApiError::InvalidRequestBody { .. }
             | ApiError::VoidedReasonRequired
             | ApiError::DuplicateDocumentId { .. }
@@ -347,6 +355,12 @@ impl ApiError {
             }
             ApiError::UnableToLoadDocument { document_id } => {
                 format!("Document {document_id} could not be loaded.")
+            }
+            ApiError::FieldDoesNotFit { document_id, label } => {
+                format!(
+                    "The value cannot be drawn in field {} of document {document_id}.",
+                    label.expose()
+                )
             }
             ApiError::PdfValidationFailed { document_id } => {
                 format!("Document {document_id} is not a valid PDF.")

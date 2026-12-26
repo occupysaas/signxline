@@ -3822,6 +3822,7 @@ dependencies = [
  "signxline-seal",
  "signxline-signing",
  "signxline-store",
+ "signxline-templates",
  "sqlx",
  "tempfile",
  "thiserror",

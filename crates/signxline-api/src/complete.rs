@@ -1484,7 +1484,24 @@ async fn run_trial(
                     TabType::EmailAddress => r.email.clone(),
                     _ => printed.clone(),
                 };
-                check(tab).map_err(|_| invalid(doc))?;
+                check(tab).map_err(|_| {
+                    // Only echo identifiers. Free-form labels may contain
+                    // private text, and the value itself is never returned.
+                    let id = tab.label.as_bytes();
+                    if id.len() <= 64
+                        && id.first().is_some_and(u8::is_ascii_lowercase)
+                        && id
+                            .iter()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+                    {
+                        ApiError::FieldDoesNotFit {
+                            document_id: doc,
+                            label: signxline_core::Secret(tab.label.clone()),
+                        }
+                    } else {
+                        invalid(doc)
+                    }
+                })?;
             }
             TabKind::Tab(TabType::List) => {
                 for item in &tab.props.list_items {

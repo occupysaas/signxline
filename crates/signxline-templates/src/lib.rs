@@ -9,6 +9,7 @@ mod parse;
 mod problem;
 mod read;
 mod schema;
+mod tabs;
 mod values;
 
 pub use draw::{PlacedSpot, Rendered, render, render_draft};
@@ -18,4 +19,5 @@ pub use model::*;
 pub use parse::parse;
 pub use problem::{Code, Problem, Problems};
 pub use schema::schema_check;
+pub use tabs::RoleId;
 pub use values::Values;

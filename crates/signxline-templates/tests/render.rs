@@ -269,7 +269,11 @@ fn mixed_spots_stay_clear() {
                 )
             }
             // A space may hang over the end of its line.
-            for g in glyphs[0].glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+            for g in glyphs[0]
+                .glyphs
+                .iter()
+                .filter(|g| !g.text.trim().is_empty())
+            {
                 let b = g.bounds;
                 assert!(b.x >= f.page.margin - 0.01 && b.x + b.width <= 612.01 - f.page.margin);
                 assert!(

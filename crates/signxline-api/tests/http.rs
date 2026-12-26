@@ -342,6 +342,7 @@ fn listed(e: &ApiError) {
         | ApiError::NoDocumentReceived { .. }
         | ApiError::UnableToLoadDocument { .. }
         | ApiError::PdfValidationFailed { .. }
+        | ApiError::FieldDoesNotFit { .. }
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
         | ApiError::ResourceNotFound

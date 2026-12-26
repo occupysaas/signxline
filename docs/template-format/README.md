@@ -14,6 +14,18 @@ Give the sender two blanks, one for each company. The example calls them
 {"a":"Copper Kite","b":"Fern Parcel"}
 ```
 
+Save the object above as `values.json`. From the repository root, run
+
+```sh
+cargo run -p signxline-templates --example render -- docs/template-format/example.sxl.json values.json out
+```
+
+The arguments are the template, the values file and the output directory.
+The program creates the directory if needed and overwrites `document.pdf`
+and `tabs.json` there. It uses the bundled fonts and the current UTC time.
+Upload the PDF as document `1`. For each role ID in `tabs.json`, use its
+object as the corresponding signer's `tabs` in the envelope request.
+
 Each company name appears twice. Each signer gets a signature and a date.
 Assign people to the two roles separately. A variable supplies contract
 text. A spot reserves room for a signer or for a value set at signing.
