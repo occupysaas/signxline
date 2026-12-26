@@ -30,6 +30,8 @@ jobs:
       # For the attestation.
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     env:
       IMAGE: ghcr.io/occupysaas/signxline
     steps:
@@ -104,6 +106,15 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           tag=v$VERSION
+          # Repeated after it had worked: GitHub's answer got lost. The files must be these.
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            scripts/release-tags.sh "$VERSION" "$GITHUB_SHA"
+            mkdir published
+            gh release download "$tag" --dir published
+            diff -r dist published
+            echo "$tag is published already, with these files"
+            exit 0
+          fi
           {
             scripts/check-release.sh --notes "$VERSION"
             echo
@@ -118,7 +129,7 @@ jobs:
           gh release create "$tag" "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS
 
   promote-image:
-    needs: publish-release
+    needs: [publish-image, publish-release]
     if: inputs.prerelease == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -139,4 +150,5 @@ jobs:
       - name: Move floating tags to the published index
         env:
           VERSION: ${{ inputs.version }}
-        run: scripts/release-tags.sh "$VERSION" "$GITHUB_SHA" "$IMAGE"
+          DIGEST: ${{ needs.publish-image.outputs.digest }}
+        run: scripts/release-tags.sh "$VERSION" "$GITHUB_SHA" "$IMAGE@$DIGEST"

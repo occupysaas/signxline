@@ -101,7 +101,8 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
   `release` again. If only GitHub had a problem, choose "Re-run failed jobs".
 - **`publish-image`:** choose "Re-run failed jobs". It pushes the same tested files.
 - **`publish-release`:** the versioned image is public already. The floating
-  names are unchanged. Choose "Re-run failed jobs".
+  names are unchanged. Choose "Re-run failed jobs". If the release is there
+  after all, the job compares its files and goes on.
   - If GitHub refuses to make the tag ("Resource not accessible by
     integration"), the workflow files of that commit may differ from those on
     `main`, which the workflow's own token may not tag. Make the tag by hand,
@@ -113,11 +114,18 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
     ```
 
 - **`promote-image`** can be re-run alone, even after a newer release.
-  It needs neither the build artifacts nor another release.
+  It needs neither the build artifacts nor another release. When the run is too
+  old for that, do it by hand, with the digest that the release's run shows:
+
+  ```bash
+  docker login ghcr.io
+  scripts/release-tags.sh 1.2.3 <commit> ghcr.io/occupysaas/signxline@sha256:<digest>
+  ```
+
 - **A bad release:** don't replace it or move its tag. Say so in its notes, and
   release a new version.
-- Files of a run are kept for as long as the repository's settings say (90 days by
-  default). After that a failed job can't be re-run; push again instead.
+- GitHub lets a run be repeated for 30 days, and keeps its files for as long as the
+  repository's settings say. After that, push again instead.
 
 ## What is published
 

@@ -507,7 +507,7 @@ background+=($!)
 # It runs in Gotenberg's own image both times, so the first run shows that the
 # second one could have reached the listener.
 # shellcheck disable=SC2016
-probe='timeout 30 bash -c "exec 3<>/dev/tcp/$1/$2 || exit 42; printf \"GET / HTTP/1.0\r\n\r\n\" >&3 && grep -o reached <&3" || case $? in 124|137) echo timeout ;; 42) echo "no way" ;; *) echo error ;; esac'
+probe='timeout 30 bash -c "exec 3<>/dev/tcp/$1/$2 || exit 42; exec 2>/dev/null; printf \"GET / HTTP/1.0\r\n\r\n\" >&3 && grep -o reached <&3" || case $? in 124|137) echo timeout ;; 42) echo "no way" ;; *) echo error ;; esac'
 listening=$SECONDS
 while true; do
 	reached=$(docker run --rm --network "$name-normal" --entrypoint bash "$converter" \
@@ -520,7 +520,11 @@ while true; do
 done
 if [ "$reached" = reached ]; then
 	ok "a container on a normal network reaches a listener outside"
-	result=$(docker exec "$gotenberg" bash -c "$probe" probe "$gateway" "$port" 2>/dev/null)
+	result=$(docker exec -e LC_ALL=C "$gotenberg" bash -c "$probe" probe "$gateway" "$port" 2>"$tmp/isolated.log")
+	# "Connection refused" would mean that it got there, and other errors say nothing.
+	if [ "$result" = "no way" ] && ! grep -qE 'Network is unreachable|No route to host' "$tmp/isolated.log"; then
+		result="another error: $(cat "$tmp/isolated.log")"
+	fi
 	if [ "$result" = timeout ]; then timed_out "Gotenberg outbound probe" "no answer in 30 seconds"; fi
 	same "Gotenberg doesn't" "$result" "no way"
 else
