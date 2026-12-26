@@ -531,7 +531,7 @@ pub(crate) fn start_clocks(
     t: &Target<'_>,
     policy: &mut Option<WorkflowRow>,
     input: Option<EffectiveNotification>,
-    sent: Option<time::OffsetDateTime>,
+    released: Option<i64>,
 ) -> Result<(), ApiError> {
     let settings = match input {
         Some(input) => input,
@@ -557,7 +557,7 @@ pub(crate) fn start_clocks(
         .unwrap_or(w.generation);
     value["generation"] = json!(generation);
     w.notification = Some(value);
-    w.released_at = sent.map(millis);
+    w.released_at = released;
     w.expires_at = w
         .released_at
         .filter(|_| settings.lifetime != 0)

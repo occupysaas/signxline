@@ -1,0 +1,148 @@
+//! Pauses between routing orders, with recipients who really sign.
+mod common;
+use axum::http::Method;
+use common::rest::{on_both_databases, on_postgres};
+use common::{Answer, Browser, Signing, signer, signing};
+use serde_json::{Value, json};
+use signxline_core::EnvelopeId;
+use signxline_store::UserStatus;
+
+on_both_databases! {pause_and_resume, disabled_at_finish, declined_before_the_pause,}
+
+async fn call(s: &Signing, b: &Browser, path: &str, body: Option<Value>) -> Answer {
+    let method = if body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let path = format!("/signing/api/sessions/{}{path}", b.id);
+    s.page(method, &path, Some(&b.cookie), body.as_ref()).await
+}
+/// Two signers, with a pause before the second.
+async fn paused(s: &Signing) -> EnvelopeId {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let pages = [common::rest::pdf::Page::empty([0., 0., 612., 792.])];
+    let signers = [1, 2].map(|n| {
+        let mut one = signer(n, n);
+        one["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]});
+        one
+    });
+    let body = json!({
+        "status":"sent", "emailSubject":"Paused",
+        "documents":[{"documentId":"1","name":"a.pdf","documentBase64":STANDARD.encode(common::rest::pdf::pdf(&pages))}],
+        "recipients":{"signers":signers},
+        "workflow":{"workflowSteps":[{"action":"pause_before","triggerOnItem":"routing_order","itemId":2}]}
+    });
+    let made = s.rest(Method::POST, "/envelopes", &body).await;
+    made["envelopeId"].as_str().unwrap().parse().unwrap()
+}
+async fn begin(s: &Signing) -> (Browser, Value) {
+    let b = s.enter("link", &s.invitation().await).await;
+    let step = call(s, &b, "/continue", Some(json!({}))).await;
+    assert_eq!(step.body["step"], "fields", "{step:?}");
+    let content = call(s, &b, "/content", None).await.body;
+    (b, content)
+}
+async fn finish(s: &Signing, (b, c): &(Browser, Value)) -> Answer {
+    let body = json!({"revision":c["revision"],"values":{}});
+    call(s, b, "/finish", Some(body)).await
+}
+async fn workflow(s: &Signing, id: EnvelopeId) -> Value {
+    s.rest(
+        Method::GET,
+        &format!("/envelopes/{id}/workflow"),
+        &json!({}),
+    )
+    .await
+}
+async fn resume(s: &Signing, id: EnvelopeId) -> (u16, Value) {
+    let path = format!("/envelopes/{id}?resend_envelope=true");
+    let path = common::rest::account_path(s.env.a.id, &path);
+    let body = json!({"workflow":{"workflowStatus":"in_progress"}});
+    let host = common::rest::REST_HOST;
+    let (status, _, bytes) = s
+        .env
+        .send(host, Method::PUT, &path, Some(&s.token), Some(&body))
+        .await;
+    (status.as_u16(), serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Scenarios eg032 and eg033.
+async fn pause_and_resume() {
+    let s = signing().await;
+    let id = paused(&s).await;
+    assert_eq!(workflow(&s, id).await["workflowStatus"], "in_progress");
+    assert_eq!(
+        resume(&s, id).await.1["errorCode"],
+        "WORKFLOW_UPDATE_NOT_ALLOWED"
+    );
+    let first = begin(&s).await;
+    assert_eq!(finish(&s, &first).await.body["step"], "done");
+    assert!(s.mails().await.is_empty());
+    let read = workflow(&s, id).await;
+    assert_eq!(read["workflowStatus"], "paused");
+    let step = &read["workflowSteps"][0];
+    assert_eq!(step["status"], "paused");
+    assert_eq!(read["currentWorkflowStepId"], step["workflowStepId"]);
+    assert!(step["triggeredDate"].is_string());
+    let (status, summary) = resume(&s, id).await;
+    assert_eq!(
+        (status, &summary["envelopeId"]),
+        (200, &json!(id.to_string()))
+    );
+    assert_eq!(resume(&s, id).await.0, 400);
+    let read = workflow(&s, id).await;
+    assert_eq!(read["workflowStatus"], "in_progress");
+    assert_eq!(read["workflowSteps"][0]["status"], "completed");
+    // Exactly one invitation.
+    let second = begin(&s).await;
+    assert_eq!(finish(&s, &second).await.body["step"], "done");
+    assert_eq!(s.count(id, "completed").await, 2);
+    assert_eq!(s.count(id, "workflow_release").await, 1);
+}
+
+/// What was signed counts, though the sender has left. Nobody else is invited.
+async fn disabled_at_finish() {
+    let s = signing().await;
+    let id = paused(&s).await;
+    let first = begin(&s).await;
+    let sender = s.env.read_envelope(id).await.sender_user_id;
+    // Another admin takes over.
+    let other = s.env.add_user("Other", "other@example.test").await;
+    s.env
+        .add_member(other.id, s.env.a.id, signxline_store::Role::Admin)
+        .await;
+    let token = s.env.token_a(&other).await;
+    for (status, want) in [(UserStatus::Disabled, 400), (UserStatus::Active, 200)] {
+        let mut tx = s.env.store.begin().await.unwrap();
+        let mut user = tx.get_user(sender).await.unwrap().unwrap();
+        user.status = status;
+        tx.upsert_user(&user).await.unwrap();
+        tx.commit().await.unwrap();
+        if want == 400 {
+            assert_eq!(finish(&s, &first).await.body["step"], "done");
+        }
+        let path = common::rest::account_path(s.env.a.id, &format!("/envelopes/{id}"));
+        let body = json!({"workflow":{"workflowStatus":"in_progress"}});
+        let host = common::rest::REST_HOST;
+        let got = s
+            .env
+            .send(host, Method::PUT, &path, Some(&token), Some(&body))
+            .await;
+        assert_eq!(got.0, want);
+        let done = s.recipients(id).await;
+        assert!(done.iter().any(|r| r.completed_at.is_some()));
+        assert_eq!(s.mails().await.len(), usize::from(want == 200));
+    }
+}
+
+async fn declined_before_the_pause() {
+    let s = signing().await;
+    let id = paused(&s).await;
+    let (b, _) = begin(&s).await;
+    let got = call(&s, &b, "/decline", Some(json!({"reason":"No"}))).await;
+    assert!(got.status.is_success(), "{got:?}");
+    assert_eq!(resume(&s, id).await.0, 400);
+    let read = workflow(&s, id).await;
+    assert_eq!(read["workflowStatus"], "completed");
+}

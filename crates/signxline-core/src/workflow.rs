@@ -19,6 +19,9 @@ pub enum RoutePhase {
     #[default]
     Routing,
     Waiting(u32),
+    /// Held before the dispatch: nobody is reached, copies included. A draft
+    /// has it when its send will be held.
+    Held,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -55,7 +58,7 @@ pub fn can_finalize(state: &EnvelopeState) -> bool {
 
 /// A hold has no current acting order. Copies below it can still go out.
 pub fn enter_order(state: &mut EnvelopeState, now: OffsetDateTime) {
-    if !state.status.is_open() {
+    if !state.status.is_open() || state.route_plan.phase == RoutePhase::Held {
         return;
     }
     let pending = next_order(state);
@@ -127,6 +130,43 @@ pub fn release_order(
     Ok(())
 }
 
+/// Ends the hold the envelope is in: its dispatch, or the gate it waits at. The
+/// next gate may hold it at once.
+pub fn resume(
+    old: &EnvelopeState,
+    now: OffsetDateTime,
+) -> Result<crate::envelope::Transition, TransitionError> {
+    let mut state = old.clone();
+    match state.route_plan.phase {
+        RoutePhase::Held if state.status.is_open() => {
+            state.route_plan.phase = RoutePhase::Routing;
+            enter_order(&mut state, now);
+        }
+        RoutePhase::Waiting(order) => release_order(&mut state, order, now)?,
+        _ => return Err(TransitionError::InvalidStatus),
+    }
+    let effects = crate::connect::net_events(old, &state)
+        .into_iter()
+        .map(|(event, recipient_id)| crate::envelope::Effect::Connect {
+            event,
+            recipient_id,
+        })
+        .collect();
+    Ok(crate::envelope::Transition { state, effects })
+}
+
+/// Takes back a send that was not dispatched. No other way leads back to a draft.
+pub fn reset_intent(state: &mut EnvelopeState) -> Result<(), TransitionError> {
+    if !state.status.is_open() || state.route_plan.phase != RoutePhase::Held {
+        return Err(TransitionError::InvalidStatus);
+    }
+    state.status = crate::envelope::EnvelopeStatus::Created;
+    state.folder = crate::envelope::Folder::Draft;
+    state.status_times.sent = None;
+    state.current_routing_order = None;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +186,35 @@ mod tests {
     }
     fn step(s: &mut EnvelopeState, a: Action) {
         *s = apply(s, &a, NOW).unwrap().state;
+    }
+    #[test]
+    fn held_before_dispatch() {
+        let mut s = draft(&[(CarbonCopy, 1), (Signer, 1), (Signer, 2)], &[1]);
+        assert!(resume(&s, NOW).is_err());
+        assert!(reset_intent(&mut s).is_err());
+        s.route_plan.phase = RoutePhase::Held;
+        assert!(resume(&s, NOW).is_err());
+        let before = s.clone();
+        step(&mut s, Action::Send);
+        assert_eq!(s.status, EnvelopeStatus::Sent);
+        assert_eq!(s.route_plan.phase, RoutePhase::Held);
+        assert!(s.recipients.iter().all(|r| r.status == Created));
+        assert!(apply(&s, &Action::Delivered { recipient_id: 2 }, NOW).is_err());
+        assert!(apply(&s, &Action::Finalize, NOW).is_err());
+        assert!(apply(&s, &Action::RemoveRecipient { recipient_id: 3 }, NOW).is_err());
+        let mut back = s.clone();
+        reset_intent(&mut back).unwrap();
+        assert_eq!(back, before);
+        // The first gate holds it again, and that is another hold.
+        s = resume(&s, NOW).unwrap().state;
+        assert_eq!(s.route_plan.phase, RoutePhase::Waiting(1));
+        assert!(reset_intent(&mut s).is_err());
+        let next = resume(&s, NOW).unwrap();
+        assert_eq!(next.effects.len(), 2);
+        s = next.state;
+        assert_eq!(s.current_routing_order, Some(1));
+        assert_eq!(s.recipients[2].status, Created);
+        assert!(resume(&s, NOW).is_err());
     }
     #[test]
     fn first_and_last_gate() {

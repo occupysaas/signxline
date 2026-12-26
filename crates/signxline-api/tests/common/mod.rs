@@ -420,8 +420,8 @@ impl Env {
             iss: ISS.to_owned(),
             sub: user.id,
             scope: scopes.join(" "),
-            iat: t0(),
-            exp: t0() + Duration::hours(1),
+            iat: self.clock.now(),
+            exp: self.clock.now() + Duration::hours(1),
             client_id: IntegrationKeyId::new(),
             jti: signxline_oauth::random::token().expose().to_owned(),
             accounts: vec![account],
@@ -1048,6 +1048,8 @@ pub struct Faults {
     /// How many of the next `update_envelope_if_version` calls lose: they
     /// answer `false`, writing nothing.
     pub lose_updates: AtomicUsize,
+    /// Whether the retry of a lost update waits, as at a method in `pause_at`.
+    pub pause_retry: AtomicBool,
     commit: Mutex<CommitMode>,
     /// Signalled once a held commit has committed.
     pub committed: Notify,
@@ -1114,6 +1116,7 @@ impl Faults {
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
+            pause_retry: AtomicBool::new(false),
             commit: Mutex::new(CommitMode::Pass),
             committed: Notify::new(),
             release: Notify::new(),
@@ -1213,6 +1216,7 @@ macro_rules! fault_store {
             }
 
             async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                self.faults.pause("begin").await;
                 self.faults.pause("begin").await;
                 let inner = self.inner.begin().await?;
                 Ok(Box::new(FaultTx {
@@ -1318,6 +1322,9 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
                     self.faults.lose_updates.store(left - 1, Ordering::SeqCst);
+                    if self.faults.pause_retry.swap(false, Ordering::SeqCst) {
+                        self.faults.pause_at.lock().unwrap().push("begin");
+                    }
                     return Ok(false);
                 }
                 self.inner

@@ -129,6 +129,31 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 
 // ------------------------------------------------------------- requests
 
+fn any_leaf(v: &serde_json::Value, leaf: fn(&serde_json::Value) -> bool) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.values().any(|v| any_leaf(v, leaf)),
+        v => leaf(v),
+    }
+}
+
+fn asks_leaf(v: &serde_json::Value) -> bool {
+    crate::fields::asks(v).unwrap_or(true)
+}
+
+/// `workflow` in an envelope's body. One that asks for nothing is as good as
+/// absent.
+fn optional_workflow<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::workflow::WorkflowInput>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    if !any_leaf(&value, asks_leaf) {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// `notification` in an envelope's body. A placeholder (`null`, `false`, `{}`
 /// and the like) is as good as absent. An object that sets something, if only to
 /// false, is kept, and marked when it asks for nothing: a draft takes it, while
@@ -136,22 +161,15 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 fn optional_notification<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::notices::NotificationInput>, D::Error> {
-    use serde_json::Value;
-    fn any(v: &Value, leaf: fn(&Value) -> bool) -> bool {
-        match v {
-            Value::Object(o) => o.values().any(|v| any(v, leaf)),
-            v => leaf(v),
-        }
-    }
-    let sets = |v: &Value| match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Array(a) => !a.is_empty(),
+    let value = serde_json::Value::deserialize(d)?;
+    let sets = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
         _ => true,
     };
-    let value = Value::deserialize(d)?;
-    let asks = any(&value, |v| crate::fields::asks(v).unwrap_or(true));
-    if !asks && !(value.is_object() && any(&value, sets)) {
+    let asks = any_leaf(&value, asks_leaf);
+    if !asks && !(value.is_object() && any_leaf(&value, sets)) {
         return Ok(None);
     }
     match serde_json::from_value::<crate::notices::NotificationInput>(value) {
@@ -171,6 +189,8 @@ fn optional_notification<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    #[serde(default, deserialize_with = "optional_workflow")]
+    pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
@@ -296,6 +316,8 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
+    #[serde(default, deserialize_with = "optional_workflow")]
+    pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,
     /// `created`, `sent` or `voided`, in any case (D-0181).
@@ -469,12 +491,6 @@ pub struct EnvelopeSummary {
     pub uri: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkflowFailure {
-    pub workflow_status: String,
-}
-
 /// The contract's `envelope`, the answer of `GET /envelopes/{envelopeId}`
 /// (spec §8.2). The current routing order is in `recipients`, where the
 /// contract declares it (`EnvelopeRecipients.currentRoutingOrder`).
@@ -482,7 +498,7 @@ pub struct WorkflowFailure {
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<WorkflowFailure>,
+    pub workflow: Option<serde_json::Value>,
     pub envelope_id: String,
     pub status: String,
     pub status_changed_date_time: String,

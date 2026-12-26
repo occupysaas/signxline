@@ -175,6 +175,30 @@ pub enum Gate {
     Expired,
 }
 
+/// Before a sender or an admin reads an envelope: a due expiry shows at once.
+pub(crate) async fn expire_for_read(
+    state: &ApiState,
+    caller: &crate::guard::Caller,
+    id: signxline_core::EnvelopeId,
+) -> Result<(), ApiError> {
+    let account = caller.account.id;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    if tx
+        .workflow(account, id)
+        .await
+        .map_err(store_error)?
+        .is_some_and(|p| p.expires_at.is_some())
+        && tx
+            .lock_envelope(account, &caller.viewer, id)
+            .await
+            .map_err(store_error)?
+        && expire_if_due(&mut *tx, state, account, id).await? == Gate::Expired
+    {
+        return tx.commit().await.map_err(store_error);
+    }
+    tx.rollback().await.map_err(store_error)
+}
+
 /// Call with the envelope locked. Commit Expired even when refusing the request.
 pub async fn expire_if_due(
     tx: &mut dyn Tx,

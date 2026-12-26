@@ -483,8 +483,15 @@ fn validate_steps(
     Ok(())
 }
 
-pub(crate) fn route_plan(steps: &[StepRow], rows: &[RecipientRow]) -> RoutePlan {
+pub(crate) fn route_plan(
+    policy: Option<&WorkflowRow>,
+    steps: &[StepRow],
+    rows: &[RecipientRow],
+) -> RoutePlan {
     let mut plan = RoutePlan::default();
+    if policy.is_some_and(crate::workflow::held) {
+        plan.phase = RoutePhase::Held;
+    }
     for step in steps {
         let order = step.routing_order;
         plan.gates.insert(order, step.status);
@@ -817,7 +824,7 @@ impl Fresh {
     pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
-            route_plan: route_plan(&self.steps, &self.recipients),
+            route_plan: route_plan(self.workflow.as_ref(), &self.steps, &self.recipients),
             status: row.status,
             folder: row.folder,
             deleted_at: row.deleted_at,
@@ -1026,6 +1033,8 @@ pub struct Change<T> {
     /// Whether everyone whose turn it is gets their invitation again. The
     /// state doesn't show it.
     pub(crate) resend: bool,
+    /// Whether the sender ends the hold the envelope is in.
+    pub(crate) resume: bool,
     /// What [`write_envelope`] returns once the change is committed.
     pub value: T,
 }
@@ -1123,6 +1132,7 @@ impl<T> Change<T> {
             signing: None,
             notice: None,
             resend: false,
+            resume: false,
             value,
         }
     }
@@ -1153,6 +1163,7 @@ impl<T> Change<T> {
             store_error: self.store_error,
             signing: self.signing,
             resend: self.resend,
+            resume: self.resume,
             value,
         }
     }
@@ -1334,6 +1345,7 @@ impl<T> Change<T> {
             || !self.pages.is_empty()
             || !self.tab_edits.is_empty()
             || self.resend
+            || self.resume
         {
             return false;
         }
@@ -1684,6 +1696,26 @@ where
     }
 }
 
+/// Whether `user` may still act for the account.
+async fn still_member(
+    tx: &mut dyn Tx,
+    account: signxline_core::AccountId,
+    user: signxline_core::UserId,
+) -> Result<bool, ApiError> {
+    let active = tx
+        .get_user(user)
+        .await
+        .map_err(store_error)?
+        .is_some_and(|u| u.status == signxline_store::UserStatus::Active);
+    Ok(active
+        && tx
+            .memberships_for_user(user)
+            .await
+            .map_err(store_error)?
+            .iter()
+            .any(|m| m.account_id == account))
+}
+
 async fn write_once<T, F>(
     target: &Target<'_>,
     version: Option<u64>,
@@ -1708,18 +1740,8 @@ where
         {
             return Err(WriteError::Lost);
         }
-        let active = tx
-            .get_user(viewer.user)
-            .await
-            .map_err(store_error)?
-            .is_some_and(|u| u.status == signxline_store::UserStatus::Active);
-        let member = tx
-            .memberships_for_user(viewer.user)
-            .await
-            .map_err(store_error)?
-            .iter()
-            .any(|m| m.account_id == account);
-        if !active || !member || millis(now_millis(&*target.state.oauth.clock)) < due.resume_at {
+        let active = still_member(&mut *tx, account, viewer.user).await?;
+        if !active || millis(now_millis(&*target.state.oauth.clock)) < due.resume_at {
             return Err(ApiError::EnvelopeInvalidStatus.into());
         }
     }
@@ -1782,13 +1804,16 @@ where
     if target.is_caller() {
         crate::workflow::check_edit(&fresh, &change)?;
     }
+    if change.resume && !still_member(&mut *tx, account, fresh.envelope.sender_user_id).await? {
+        // It goes out in the sender's name. The hold stays.
+        return Err(ApiError::WorkflowUpdateNotAllowed.into());
+    }
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     // Spec §9.2: only a caller's change of a draft, one that stays a draft,
     // clears or enqueues anything (module documentation).
     let clearing = target.is_caller()
         && !change.events.is_empty()
-        && fresh.envelope.status == EnvelopeStatus::Created
         && envelope.status == EnvelopeStatus::Created;
     let documents_change = change
         .documents
@@ -1816,7 +1841,7 @@ where
             .is_none_or(|job| job.release.is_none())
     {
         if envelope != fresh.envelope
-            || change.state.route_plan != route_plan(&fresh.steps, &fresh.recipients)
+            || change.state.route_plan != fresh.state().route_plan
             || prep.is_some()
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
@@ -1848,20 +1873,39 @@ where
             p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
         }
     }
-    let reset = sending || change.notice.is_some();
-    if reset {
-        crate::notices::start_clocks(target, &mut policy, change.notice, envelope.sent_at)?;
-    }
     let mut steps = fresh.steps.clone();
     if let Some(edit) = &change.definition {
         steps.clone_from(&edit.steps);
         let p = policy.get_or_insert_with(|| crate::notices::new_policy(target));
-        p.definition = json!({"version":1,"initialPause":edit.paused});
+        edit.store(p);
+    }
+    // A send that is held has no deadline yet: its clocks start with the
+    // dispatch.
+    let held = change.state.route_plan.phase == RoutePhase::Held;
+    let dispatched = !held && fresh.workflow.as_ref().is_some_and(crate::workflow::held);
+    let sent = envelope.sent_at.is_some();
+    let reset = sending || (sent && dispatched) || change.notice.is_some();
+    if reset {
+        let released = policy.as_ref().and_then(|p| p.released_at);
+        let base = if !sent || held {
+            None
+        } else if sending || dispatched {
+            Some(millis(target.now))
+        } else {
+            released.or(envelope.sent_at.map(millis))
+        };
+        crate::notices::start_clocks(target, &mut policy, change.notice, base)?;
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
-        if sending {
-            p.released_at = Some(millis(target.now));
+        if sending && held {
+            crate::workflow::arm(p, target.now);
+        }
+        if !sent {
+            crate::workflow::disarm(p);
+        }
+        if change.resume {
+            p.manual_hold = false;
         }
         route_events = advance_steps(&mut steps, &change.state, target.now)?;
         set_phase(p, &steps, &change.state)?;
@@ -1875,7 +1919,7 @@ where
     }) {
         return Err(ApiError::EnvelopeInvalidStatus.into());
     }
-    if change.state.route_plan != route_plan(&steps, &fresh.recipients) {
+    if change.state.route_plan != route_plan(policy.as_ref(), &steps, &fresh.recipients) {
         return Err(ApiError::EnvelopeInvalidStatus.into());
     }
     let won = tx
@@ -2013,6 +2057,7 @@ where
             .map_err(store_error)?;
     } else if enforced
         && (sending
+            || (envelope.sent_at.is_none() && fresh.envelope.sent_at.is_some())
             || change.writes_items()
             || !change.recipients_added.is_empty()
             || !change.recipients_removed.is_empty()
@@ -2120,7 +2165,7 @@ pub(crate) fn millis(now: OffsetDateTime) -> i64 {
     (now.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-fn advance_steps(
+pub(crate) fn advance_steps(
     steps: &mut [StepRow],
     after: &EnvelopeState,
     now: OffsetDateTime,
@@ -2196,7 +2241,9 @@ pub(crate) fn set_phase(
     let phase = if state.all_acted() {
         "sealing"
     } else if state.status.is_open() {
-        if let RoutePhase::Waiting(order) = state.route_plan.phase {
+        if state.route_plan.phase == RoutePhase::Held {
+            "armed"
+        } else if let RoutePhase::Waiting(order) = state.route_plan.phase {
             let step = steps
                 .iter()
                 .find(|s| s.routing_order == order && s.status == GateState::Waiting)

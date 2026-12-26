@@ -70,7 +70,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -168,6 +168,10 @@ pub async fn create_envelope(
         .map(|v| crate::notices::resolve_notification(v, state.config.default_expiry_days))
         .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
+    let workflow = match definition.workflow.take() {
+        Some(input) => Some(input.edit()?),
+        None => None,
+    };
     let checked = check_definition(definition, &*state.converter)?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
@@ -180,7 +184,11 @@ pub async fn create_envelope(
         .iter()
         .map(|r| RecipientState::new(r.recipient_id, r.kind, Some(r.routing_order)))
         .collect();
-    let draft = EnvelopeState::draft(!checked.documents.is_empty(), states);
+    let mut draft = EnvelopeState::draft(!checked.documents.is_empty(), states);
+    if let Some(edit) = &workflow {
+        crate::workflow::validate_graph(&edit.steps, &draft.recipients)?;
+        draft.route_plan = edit.plan(&[]);
+    }
     let sent = if checked.send {
         Some(apply(&draft, &Action::Send, now).map_err(transition_error)?)
     } else {
@@ -201,6 +209,7 @@ pub async fn create_envelope(
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
+        workflow,
         notice,
         visibility,
         deadline: None,
@@ -495,6 +504,7 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    workflow: Option<crate::workflow::Edit>,
     notice: Option<crate::notices::EffectiveNotification>,
     visibility: Option<Vec<(u32, u32)>>,
     deadline: Option<Instant>,
@@ -686,7 +696,13 @@ async fn commit_new(
         now: new.now,
         client_ip: new.client_ip.take(),
     };
-    let audit = audit_events(&target, &new, received, rows.preparation.as_ref())?;
+    let route = match (&mut new.workflow, &new.sent) {
+        (Some(edit), Some(sent)) => {
+            crate::write::advance_steps(&mut edit.steps, &sent.state, target.now)?
+        }
+        _ => Vec::new(),
+    };
+    let audit = audit_events(&target, &new, received, rows.preparation.as_ref(), route)?;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
@@ -1087,6 +1103,7 @@ fn audit_events(
     new: &NewEnvelope,
     received: &[Received],
     preparation: Option<&PreparationWrite>,
+    route: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
     let ids = |list: Vec<String>| list.join(",");
     let mut create = BTreeMap::new();
@@ -1115,6 +1132,7 @@ fn audit_events(
                 .map(|e| (e.clone(), sent.state.status)),
         );
     }
+    events.extend(route);
     audit_rows(target, None, events)
 }
 
@@ -1218,7 +1236,20 @@ async fn write_rows(
     }
     let mut policy = None;
     if new.notice.is_some() || rows.envelope.sent_at.is_some() {
-        crate::notices::start_clocks(target, &mut policy, new.notice, rows.envelope.sent_at)?;
+        let held = new.workflow.as_ref().is_some_and(|edit| edit.paused);
+        let released = rows.envelope.sent_at.filter(|_| !held);
+        let released = released.map(crate::write::millis);
+        crate::notices::start_clocks(target, &mut policy, new.notice, released)?;
+    }
+    let steps = new.workflow.as_ref().map_or(&[][..], |edit| &edit.steps);
+    if let Some(edit) = &new.workflow {
+        let w = policy.get_or_insert_with(|| crate::notices::new_policy(target));
+        edit.store(w);
+        if edit.paused
+            && let Some(at) = rows.envelope.sent_at
+        {
+            crate::workflow::arm(w, at);
+        }
     }
     if new.visibility.is_some() {
         policy
@@ -1227,7 +1258,7 @@ async fn write_rows(
     }
     if let Some(mut w) = policy {
         if let Some(sent) = &new.sent {
-            crate::write::set_phase(&mut w, &[], &sent.state)?;
+            crate::write::set_phase(&mut w, steps, &sent.state)?;
         }
         if let Some(excluded) = &new.visibility {
             crate::visibility::initialize(
@@ -1241,6 +1272,11 @@ async fn write_rows(
             .await?;
         } else {
             tx.put_workflow(&w).await.map_err(store_error)?;
+        }
+        if !steps.is_empty() {
+            tx.save_steps(account, envelope_id, w.generation, steps)
+                .await
+                .map_err(store_error)?;
         }
         if w.expires_at.is_some() && w.phase != "sealing" {
             crate::timers::set_expiry(tx, &w, w.expires_at).await?;
@@ -1268,40 +1304,35 @@ pub async fn get_envelope(
     let includes = Includes::parse(query.include.as_deref());
     let with_tabs = includes.recipients && includes_tabs(query.include.as_deref());
 
+    crate::timers::expire_for_read(&state, &caller, envelope_id).await?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let mut row = tx
+    let row = tx
         .get_envelope(caller.account.id, envelope_id, &caller.viewer)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    if row.status.is_open()
-        && tx
-            .workflow(caller.account.id, envelope_id)
-            .await
-            .map_err(store_error)?
-            .is_some_and(|p| p.expires_at.is_some())
-        && tx
-            .lock_envelope(caller.account.id, &caller.viewer, envelope_id)
-            .await
-            .map_err(store_error)?
-    {
-        crate::timers::expire_if_due(&mut *tx, &state, caller.account.id, envelope_id).await?;
-        tx.commit().await.map_err(store_error)?;
-        tx = state.store.begin().await.map_err(store_error)?;
-        row = tx
-            .get_envelope(caller.account.id, envelope_id, &caller.viewer)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    }
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
-    if row.sender_user_id == caller.viewer.user {
-        response.workflow = tx
-            .workflow(caller.account.id, envelope_id)
+    let policy = tx
+        .workflow(caller.account.id, envelope_id)
+        .await
+        .map_err(store_error)?;
+    if query.include.as_deref().is_some_and(|raw| {
+        raw.split(',')
+            .any(|v| v.trim().eq_ignore_ascii_case("workflow"))
+    }) {
+        let steps = tx
+            .load_steps(caller.account.id, envelope_id)
             .await
-            .map_err(store_error)?
-            .and_then(|p| p.failure_code)
-            .map(|workflow_status| crate::model::WorkflowFailure { workflow_status });
+            .map_err(store_error)?;
+        response.workflow = crate::workflow::read(&steps, policy.as_ref())?;
+    }
+    if row.sender_user_id == caller.viewer.user
+        && let Some(code) = policy.and_then(|p| p.failure_code)
+    {
+        let shown = response
+            .workflow
+            .get_or_insert_with(|| serde_json::json!({}));
+        shown["workflowStatus"] = serde_json::json!(code);
     }
     if with_tabs && let Some(recipients) = response.recipients.as_mut() {
         let rows = tx
@@ -1499,9 +1530,16 @@ pub(crate) async fn optional_json_body(mut req: Request) -> Result<Bytes, ApiErr
     }
 }
 
+enum WorkflowUpdate {
+    /// With the hold that the request found first.
+    Resume(OnceLock<crate::workflow::Hold>),
+    Define(crate::workflow::Edit),
+}
+
 /// What an update asks for, checked as far as it can be without the
 /// envelope.
 struct Update {
+    workflow: Option<WorkflowUpdate>,
     notice: Option<crate::notices::EffectiveNotification>,
     /// `status` `sent` or `voided`, or a resend.
     action: Option<Action>,
@@ -1533,6 +1571,16 @@ fn check_update(
         Some(_) => return Err(ApiError::InvalidRequestParameter),
     };
     let status = body.status.map(|s| s.to_ascii_lowercase());
+    let workflow = match body.workflow {
+        None => None,
+        Some(w) if w.resumes() && status.is_none() => Some(WorkflowUpdate::Resume(OnceLock::new())),
+        Some(w) => Some(WorkflowUpdate::Define(w.edit()?)),
+    };
+    if matches!(workflow, Some(WorkflowUpdate::Define(_)))
+        && (resend || status.as_deref() == Some("voided"))
+    {
+        return Err(ApiError::InvalidRequestParameter);
+    }
     let action = match (status.as_deref(), resend) {
         (None, false) | (Some("created"), false) => None,
         (None, true) => Some(Action::Resend),
@@ -1547,6 +1595,7 @@ fn check_update(
             .notification
             .map(|v| crate::notices::resolve_notification(v, default))
             .transpose()?,
+        workflow,
         action,
         expects_draft: status.is_some_and(|s| s == "created"),
         email_subject: body.email_subject,
@@ -1594,17 +1643,32 @@ impl Update {
         if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
-        let transition = match &self.action {
-            Some(action) => fresh.sender_action(action, now).map_err(transition_error)?,
-            None => Transition {
-                state: fresh.state(),
-                effects: Vec::new(),
-            },
-        };
         let summary = EnvelopeUpdateSummary {
             envelope_id: row.id.to_string(),
         };
-        let mut change = Change::new(transition, summary);
+        let mut change = match &self.workflow {
+            // With a resend this is one request, and one invitation.
+            Some(WorkflowUpdate::Resume(seen)) => {
+                return crate::workflow::resume_current(fresh, seen, now, summary);
+            }
+            Some(WorkflowUpdate::Define(edit)) => {
+                let mut change = crate::workflow::define(fresh, edit)?.with(summary);
+                if let Some(action) = &self.action {
+                    change.take(apply(&change.state, action, now).map_err(transition_error)?);
+                }
+                change
+            }
+            None => {
+                let transition = match &self.action {
+                    Some(action) => fresh.sender_action(action, now).map_err(transition_error)?,
+                    None => Transition {
+                        state: fresh.state(),
+                        effects: Vec::new(),
+                    },
+                };
+                Change::new(transition, summary)
+            }
+        };
         change.notice = notice;
         change.resend = self.action == Some(Action::Resend);
         if !fields.is_empty() {

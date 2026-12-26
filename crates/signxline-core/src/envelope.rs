@@ -434,7 +434,8 @@ fn apply_inner(
         return Err(TransitionError::InvalidStatus);
     }
     if state.status.is_open()
-        && !state.route_plan.gates.is_empty()
+        && (!state.route_plan.gates.is_empty()
+            || state.route_plan.phase == crate::workflow::RoutePhase::Held)
         && matches!(
             action,
             Action::AddRecipient(_)
@@ -588,6 +589,9 @@ fn send(
             order_text(state.current_routing_order),
         )],
     ));
+    if state.route_plan.phase == crate::workflow::RoutePhase::Held {
+        effects.push(audit("workflow_arm", []));
+    }
     Ok(())
 }
 

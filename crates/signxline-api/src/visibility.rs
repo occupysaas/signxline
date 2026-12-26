@@ -157,8 +157,6 @@ pub(crate) async fn freeze(
         _ => store_error(e).into(),
     })?;
     policy.generation += 1;
-    policy.phase = "routing".into();
-    policy.released_at = Some((target.now.unix_timestamp_nanos() / 1_000_000) as i64);
     Ok(policy)
 }
 
@@ -292,7 +290,7 @@ pub(crate) async fn initialize(
         &tabs,
         excluded,
         &[],
-        policy.released_at.is_none(),
+        policy.phase == "draft",
     )?;
     tx.start_visibility(policy, &pairs)
         .await

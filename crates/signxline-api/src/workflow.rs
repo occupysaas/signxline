@@ -1,20 +1,26 @@
 //! Workflow resources share the envelope's optimistic write and audit.
 use crate::{
+    envelopes::{PathParams, path_envelope_id, path_param},
     error::ApiError,
-    write::{Change, Fresh, audit_effect, route_plan},
+    guard::Caller,
+    json::ApiJson,
+    state::ApiState,
+    write::{Change, Fresh, Retry, Target, audit_effect, millis, route_plan, write_envelope},
 };
 use ApiError::{
     InvalidRequestParameter as Invalid, ResourceNotFound as Missing,
     WorkflowUpdateNotAllowed as Frozen,
 };
+use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use signxline_core::workflow::DelayRule;
 use signxline_core::{
     envelope::{EnvelopeStatus, Folder, RecipientState, RecipientStatus},
-    workflow::GateState,
+    workflow::{GateState, RoutePhase, RoutePlan},
 };
-use signxline_store::StepRow;
+use signxline_store::{RecipientRow, StepRow, WorkflowRow};
+use std::sync::{Arc, OnceLock};
 use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 fn digits(s: &str) -> Result<u32, ApiError> {
@@ -89,8 +95,8 @@ pub fn parse_rule(
     }
 }
 
-#[derive(Deserialize)]
 /// Read-only fields of our own answers are ignored, as unknown ones are.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowInput {
     workflow_status: Option<String>,
@@ -99,7 +105,7 @@ pub struct WorkflowInput {
     scheduled_sending: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepInput {
     action: String,
@@ -159,16 +165,90 @@ pub(crate) fn validate_graph(steps: &[StepRow], actors: &[RecipientState]) -> Re
     Ok(())
 }
 
+fn initial_pause(p: &WorkflowRow) -> bool {
+    p.definition["initialPause"] == true
+}
+
 fn initial(f: &Fresh) -> bool {
-    f.workflow
-        .as_ref()
-        .is_some_and(|p| p.definition["initialPause"] == true)
+    f.workflow.as_ref().is_some_and(initial_pause)
+}
+
+/// Whether nobody is reached yet though the envelope is sent, or nobody will be
+/// when this draft is.
+pub(crate) fn held(p: &WorkflowRow) -> bool {
+    p.released_at.is_none() && (p.armed_at.is_some() || initial_pause(p))
+}
+
+/// A send that is not dispatched yet.
+pub(crate) fn arm(p: &mut WorkflowRow, now: OffsetDateTime) {
+    p.armed_at = Some(millis(now));
+    p.manual_hold = initial_pause(p);
+}
+
+pub(crate) fn disarm(p: &mut WorkflowRow) {
+    p.phase = "draft".into();
+    p.armed_at = None;
+    p.send_due = None;
+    p.released_at = None;
+    p.expires_at = None;
+    p.manual_hold = false;
+    p.schedule_ready = false;
+}
+
+/// A hold that the sender can end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    Initial,
+    Order(String),
+}
+
+fn hold(f: &Fresh) -> Option<Hold> {
+    let p = f.workflow.as_ref()?;
+    match p.phase.as_str() {
+        "armed" if p.manual_hold => Some(Hold::Initial),
+        "waiting" => p.current_step_id.clone().map(Hold::Order),
+        _ => None,
+    }
+}
+
+/// Ends the current hold. `seen` has the one that the first try of this request
+/// found: a retry must not end the next one.
+pub(crate) fn resume_current<T>(
+    f: &Fresh,
+    seen: &OnceLock<Hold>,
+    now: OffsetDateTime,
+    value: T,
+) -> Result<Change<T>, ApiError> {
+    let current = hold(f).ok_or(Frozen)?;
+    let initial = current == Hold::Initial;
+    if *seen.get_or_init(|| current.clone()) != current || f.failed() {
+        return Err(Frozen);
+    }
+    let next = signxline_core::workflow::resume(&f.state(), now).map_err(|_| Frozen)?;
+    let mut c = Change::new(next, value);
+    c.resume = true;
+    // The end of a step is audited where its row is written.
+    if initial {
+        c.events.insert(
+            0,
+            (
+                audit_effect("workflow_dispatch", Default::default()),
+                f.envelope.status,
+            ),
+        );
+    }
+    Ok(c)
 }
 pub(crate) fn present(f: &Fresh) -> bool {
-    !f.steps.is_empty()
-        || initial(f)
-        || f.workflow.as_ref().is_some_and(|p| {
-            p.manual_hold || p.send_due.is_some() || p.definition.get("scheduledSending").is_some()
+    exists(&f.steps, f.workflow.as_ref())
+}
+fn exists(steps: &[StepRow], policy: Option<&WorkflowRow>) -> bool {
+    !steps.is_empty()
+        || policy.is_some_and(|p| {
+            initial_pause(p)
+                || p.manual_hold
+                || p.send_due.is_some()
+                || p.definition.get("scheduledSending").is_some()
         })
 }
 
@@ -201,29 +281,38 @@ fn definition(steps: &[StepRow], status: &str) -> Result<Value, ApiError> {
     Ok(json!({"workflowStatus":status,"workflowSteps":values}))
 }
 pub fn read_definition(f: &Fresh) -> Result<Value, ApiError> {
-    if !present(f) {
-        return Err(Missing);
+    read(&f.steps, f.workflow.as_ref())?.ok_or(Missing)
+}
+
+/// None without a workflow.
+pub(crate) fn read(
+    steps: &[StepRow],
+    policy: Option<&WorkflowRow>,
+) -> Result<Option<Value>, ApiError> {
+    if !exists(steps, policy) {
+        return Ok(None);
     }
-    let p = f.workflow.as_ref().ok_or(ApiError::Internal)?;
+    let p = policy.ok_or(ApiError::Internal)?;
     let status = match p.phase.as_str() {
-        "draft" if initial(f) => "paused",
+        "draft" if initial_pause(p) => "paused",
         "draft" => "pending",
         "waiting" => "paused",
         _ if p.manual_hold => "paused",
         "completed" | "voided" | "declined" => "completed",
         _ => "in_progress",
     };
-    let mut v = definition(&f.steps, status)?;
+    let mut v = definition(steps, status)?;
     if let Some(id) = &p.current_step_id {
         v["currentWorkflowStepId"] = json!(id)
     }
-    Ok(v)
+    Ok(Some(v))
 }
 
 pub fn get_step(f: &Fresh, id: &str) -> Result<Value, ApiError> {
     step_value(f.steps.iter().find(|s| s.step_id == id).ok_or(Missing)?)
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Edit {
     pub steps: Vec<StepRow>,
     pub paused: bool,
@@ -235,55 +324,117 @@ fn edit<T>(
     paused: bool,
     value: T,
 ) -> Result<Change<T>, ApiError> {
-    if f.envelope.status != EnvelopeStatus::Created
+    let mut c = f.unchanged().with(value);
+    if armed(f) {
+        signxline_core::workflow::reset_intent(&mut c.state).map_err(|_| Frozen)?;
+        c.events.push((
+            audit_effect("workflow_cancel", Default::default()),
+            c.state.status,
+        ));
+    } else if f.envelope.status != EnvelopeStatus::Created
         || f.envelope.folder == Folder::RecycleBin
         || f.envelope.sent_at.is_some()
     {
         return Err(Frozen);
     }
     steps.sort_by_key(|s| s.routing_order);
-    let mut c = f.unchanged().with(value);
     validate_graph(&steps, &c.state.recipients)?;
-    c.state.route_plan = route_plan(&steps, &f.recipients);
-    c.definition = Some(Edit { steps, paused });
+    let edit = Edit { steps, paused };
+    c.state.route_plan = edit.plan(&f.recipients);
+    c.definition = Some(edit);
     c.events.push((
         audit_effect("workflow_update", Default::default()),
-        f.envelope.status,
+        c.state.status,
     ));
     Ok(c)
 }
-pub fn replace_definition(f: &Fresh, input: WorkflowInput) -> Result<Change<Value>, ApiError> {
-    if input.scheduled_sending {
-        return Err(ApiError::NotImplementedInThisRelease {
-            field: "scheduledSending",
-        });
+impl WorkflowInput {
+    /// Whether it asks to end a hold rather than to describe a workflow.
+    pub(crate) fn resumes(&self) -> bool {
+        self.workflow_status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("in_progress"))
+            && self.workflow_steps.as_ref().is_none_or(Vec::is_empty)
+            && !self.scheduled_sending
     }
-    let paused = match input.workflow_status.as_deref() {
-        Some("paused") => true,
-        None | Some("pending") => false,
-        _ => return Err(Invalid),
-    };
-    let mut steps = input
-        .workflow_steps
-        .into_iter()
-        .flatten()
-        .map(StepInput::row)
-        .collect::<Result<Vec<_>, _>>()?;
-    if !paused && steps.is_empty() {
-        return Err(Invalid);
+
+    /// The workflow of a draft, checked as far as it can be without the
+    /// recipients.
+    pub(crate) fn edit(self) -> Result<Edit, ApiError> {
+        if self.scheduled_sending {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "scheduledSending",
+            });
+        }
+        let status = self.workflow_status.map(|s| s.trim().to_ascii_lowercase());
+        let paused = match status.as_deref() {
+            Some("paused") => true,
+            None | Some("" | "pending") => false,
+            _ => return Err(Invalid),
+        };
+        let mut steps = self
+            .workflow_steps
+            .into_iter()
+            .flatten()
+            .map(StepInput::row)
+            .collect::<Result<Vec<_>, _>>()?;
+        if !paused && steps.is_empty() {
+            return Err(Invalid);
+        }
+        steps.sort_by_key(|s| s.routing_order);
+        Ok(Edit { steps, paused })
     }
-    for s in &mut steps {
-        if let Some(old) = f
-            .steps
-            .iter()
-            .find(|old| old.routing_order == s.routing_order)
-        {
-            s.step_id.clone_from(&old.step_id)
+}
+
+impl Edit {
+    /// In the envelope's policy. The steps have rows of their own.
+    pub(crate) fn store(&self, p: &mut WorkflowRow) {
+        p.definition = json!({"version":1,"initialPause":self.paused});
+    }
+
+    pub(crate) fn plan(&self, recipients: &[RecipientRow]) -> RoutePlan {
+        let mut plan = route_plan(None, &self.steps, recipients);
+        if self.paused {
+            plan.phase = RoutePhase::Held;
+        }
+        plan
+    }
+
+    /// Steps at the same order keep their IDs.
+    fn keep_ids(&mut self, f: &Fresh) {
+        for s in &mut self.steps {
+            if let Some(old) = f
+                .steps
+                .iter()
+                .find(|old| old.routing_order == s.routing_order)
+            {
+                s.step_id.clone_from(&old.step_id)
+            }
         }
     }
-    steps.sort_by_key(|s| s.routing_order);
-    let value = definition(&steps, if paused { "paused" } else { "pending" })?;
-    edit(f, steps, paused, value)
+}
+
+/// The workflow of an envelope update on a draft, which the same request may
+/// send.
+pub(crate) fn define(f: &Fresh, input: &Edit) -> Result<Change<()>, ApiError> {
+    let mut new = input.clone();
+    new.keep_ids(f);
+    if armed(f) {
+        return Err(Frozen);
+    }
+    edit(f, new.steps, new.paused, ())
+}
+
+/// Replaces the whole definition. Before the dispatch this takes the send back.
+pub fn replace_definition(f: &Fresh, input: WorkflowInput) -> Result<Change<Value>, ApiError> {
+    if input.resumes() && f.envelope.sent_at.is_some() {
+        return Err(Frozen);
+    }
+    let mut new = input.edit()?;
+    new.keep_ids(f);
+    let status = if new.paused { "paused" } else { "pending" };
+    let value = definition(&new.steps, status)?;
+    edit(f, new.steps, new.paused, value)
 }
 pub fn delete_definition(f: &Fresh) -> Result<Change<()>, ApiError> {
     if !present(f) {
@@ -292,6 +443,7 @@ pub fn delete_definition(f: &Fresh) -> Result<Change<()>, ApiError> {
     edit(f, vec![], false, ())
 }
 pub fn create_step(f: &Fresh, input: StepInput) -> Result<Change<Value>, ApiError> {
+    settled(f)?;
     let s = input.row()?;
     let value = step_value(&s)?;
     let mut steps = f.steps.clone();
@@ -299,6 +451,7 @@ pub fn create_step(f: &Fresh, input: StepInput) -> Result<Change<Value>, ApiErro
     edit(f, steps, initial(f), value)
 }
 pub fn put_step(f: &Fresh, id: &str, input: StepInput) -> Result<Change<Value>, ApiError> {
+    settled(f)?;
     let mut steps = f.steps.clone();
     let s = steps.iter_mut().find(|s| s.step_id == id).ok_or(Missing)?;
     *s = input.row()?;
@@ -306,7 +459,12 @@ pub fn put_step(f: &Fresh, id: &str, input: StepInput) -> Result<Change<Value>, 
     let value = step_value(s)?;
     edit(f, steps, initial(f), value)
 }
+/// Only a change of the whole definition takes a send back.
+fn settled(f: &Fresh) -> Result<(), ApiError> {
+    if armed(f) { Err(Frozen) } else { Ok(()) }
+}
 pub fn delete_step(f: &Fresh, id: &str) -> Result<Change<()>, ApiError> {
+    settled(f)?;
     let mut steps = f.steps.clone();
     let i = steps.iter().position(|s| s.step_id == id).ok_or(Missing)?;
     steps.remove(i);
@@ -367,6 +525,101 @@ pub(crate) fn check_edit<T>(f: &Fresh, c: &Change<T>) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+const STEP_ID_PARAM: &str = "workflowStepId";
+
+async fn load(state: &ApiState, caller: &Caller, params: &PathParams) -> Result<Fresh, ApiError> {
+    let id = path_envelope_id(params)?;
+    crate::timers::expire_for_read(state, caller, id).await?;
+    let writer = caller.writer();
+    Fresh::load(&Target::new(state, &writer, id, None)).await
+}
+
+async fn change<T, F>(
+    state: &ApiState,
+    caller: &Caller,
+    params: &PathParams,
+    f: F,
+) -> Result<T, ApiError>
+where
+    T: Send,
+    F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
+{
+    let id = path_envelope_id(params)?;
+    let writer = caller.writer();
+    let target = Target::new(state, &writer, id, None);
+    Ok(write_envelope(&target, Retry::Fresh, f).await?)
+}
+
+pub(crate) async fn get_workflow(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    read_definition(&load(&state, &caller, &params).await?).map(Json)
+}
+
+pub(crate) async fn put_workflow(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<WorkflowInput>,
+) -> Result<Json<Value>, ApiError> {
+    change(&state, &caller, &params, |f| {
+        replace_definition(f, input.clone())
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn delete_workflow(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<(), ApiError> {
+    change(&state, &caller, &params, delete_definition).await
+}
+
+pub(crate) async fn post_workflow_step(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<StepInput>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let step = change(&state, &caller, &params, |f| create_step(f, input.clone())).await?;
+    Ok((StatusCode::CREATED, Json(step)))
+}
+
+pub(crate) async fn get_workflow_step(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    get_step(&load(&state, &caller, &params).await?, id).map(Json)
+}
+
+pub(crate) async fn put_workflow_step(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<StepInput>,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    change(&state, &caller, &params, |f| put_step(f, id, input.clone()))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn delete_workflow_step(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<(), ApiError> {
+    let id = path_param(&params, STEP_ID_PARAM)?;
+    change(&state, &caller, &params, |f| delete_step(f, id)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2788,6 +2788,32 @@ and zero frequency stops after one occurrence. Replacing settings preserves
 activation times and skips elapsed reminders. This supersedes D-0005 for
 `notification` only.
 
+## D-0254 Pauses
+
+An initial pause marks the envelope as sent and fires `envelope-sent`, but
+nobody is reached, copies included, and no deadline runs until it ends. The
+deadline runs through every pause before a routing order.
+
+Per `how-to/unpause-workflow`, the envelope PUT ends a pause. With
+`resend_envelope=true` it still sends one invitation per newly active recipient.
+A request ends only the pause it found first: with two pauses in a row, the
+loser of a race gets `WORKFLOW_UPDATE_NOT_ALLOWED`. A later request ends the
+next one, so clients should read the workflow first. The workflow PUT describes
+a workflow and never ends a pause.
+
+Before the dispatch the envelope is locked. PUT or DELETE of the whole workflow
+takes the send back: the envelope is a draft again, without a sent date, and
+needs a new send. The documentation we read doesn't say what happens to
+`envelope-sent`; we fire it again with the new send.
+
+The next recipients are invited in the sender's name. If the sender's user is
+disabled or has left the account, a pause can't be ended until they are back. An
+admin can void the envelope.
+
+`workflowStatus`, IDs, dates and progress in a request are ignored where a client
+may be sending back what it read, except for the values that ask for a pause or
+its end.
+
 ## D-0257 Document visibility
 
 All local accounts can enable signer visibility when creating an envelope.

@@ -301,9 +301,12 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
         probe.any_signer,
         probe.enforce_signer_visibility,
         probe.signing_location,
-        probe.workflow,
+        false,
     ];
-    if let Some(field) = first(refused, REFUSED_ON_UPDATE).or_else(|| first(asked, ASKED_TOP)) {
+    if let Some(field) = first(refused, REFUSED_ON_UPDATE)
+        .or_else(|| first(asked, ASKED_TOP))
+        .or(probe.workflow.0)
+    {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(all(
@@ -446,8 +449,8 @@ struct UpdateProbe {
     enforce_signer_visibility: bool,
     #[serde(default, deserialize_with = "asks_unless_online")]
     signing_location: bool,
-    #[serde(default, deserialize_with = "asks")]
-    workflow: bool,
+    #[serde(default)]
+    workflow: LaterWorkflow,
     #[serde(default, deserialize_with = "present")]
     recipients: bool,
     #[serde(default, deserialize_with = "present")]
@@ -534,6 +537,26 @@ fn present_unless_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<boo
 /// Whether the value asks for something ([`Asks`]).
 pub(crate) fn asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     deserializer.deserialize_any(Asks { neutral: None })
+}
+
+/// The first part of a workflow that asks for something not built yet. A wrong
+/// shape is for the reader of the body.
+#[derive(Default)]
+struct LaterWorkflow(Option<&'static str>);
+
+impl<'de> Deserialize<'de> for LaterWorkflow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let has = |v: &serde_json::Value, key| v.get(key).is_some_and(|v| asks(v).unwrap_or(true));
+        if has(&value, "scheduledSending") {
+            return Ok(Self(Some("scheduledSending")));
+        }
+        let steps = value.get("workflowSteps").and_then(|v| v.as_array());
+        let found = ["delayedRouting", "recipientRouting"]
+            .into_iter()
+            .find(|key| steps.is_some_and(|s| s.iter().any(|s| has(s, *key))));
+        Ok(Self(found))
+    }
 }
 
 /// As [`asks`], for `deliveryMethod`: `email` asks for nothing.
@@ -642,8 +665,8 @@ struct DefinitionProbe {
     enforce_signer_visibility: bool,
     #[serde(default, deserialize_with = "asks_unless_online")]
     signing_location: bool,
-    #[serde(default, deserialize_with = "asks")]
-    workflow: bool,
+    #[serde(default)]
+    workflow: LaterWorkflow,
     #[serde(default)]
     documents: Option<Vec<DocumentItem>>,
     #[serde(default, deserialize_with = "present")]
@@ -860,10 +883,11 @@ impl DefinitionProbe {
                     self.any_signer,
                     self.enforce_signer_visibility,
                     self.signing_location,
-                    self.workflow,
+                    false,
                 ];
                 first(top, ASKED_TOP)
             })
+            .or(self.workflow.0)
             .or_else(|| asked_on_documents(self.documents.as_deref()))
             .or_else(|| recipients?.asked())
     }
@@ -1242,9 +1266,6 @@ pub(crate) fn check_query(
                 .any(|v| v.trim().eq_ignore_ascii_case(word))
         };
         let field = match operation {
-            EnvelopesGetEnvelope if key.eq_ignore_ascii_case("include") && contains("workflow") => {
-                "workflow"
-            }
             EnvelopesGetEnvelopes
                 if key.eq_ignore_ascii_case("folder_ids") && contains("expiring_soon") =>
             {
@@ -1297,7 +1318,9 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
     };
     match field {
         "notification" => Some(Feature::Notice),
-        "workflow" => Some(Feature::Workflow),
+        "workflow" | "scheduledSending" | "delayedRouting" | "recipientRouting" => {
+            Some(Feature::Workflow)
+        }
         "inPersonSigners" => Some(Feature::Host),
         "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
             Some(Feature::Visibility)
@@ -1636,10 +1659,13 @@ mod tests {
         ];
         for field in TOP {
             let body = json!({ field: value });
-            if field != "enforceSignerVisibility" {
+            // A create and an update read a workflow.
+            if !matches!(field, "enforceSignerVisibility" | "workflow") {
                 out.push((field, check(body.clone()).err()));
             }
-            out.push((field, check_update(body.clone()).err()));
+            if field != "workflow" {
+                out.push((field, check_update(body.clone()).err()));
+            }
             out.push((field, check_documents(body).err()));
         }
         for field in ON_DOCUMENT {
@@ -1707,6 +1733,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn later_parts_of_a_workflow_are_named() {
+        for (workflow, field) in [
+            (
+                json!({"scheduledSending": {"rules": []}}),
+                "scheduledSending",
+            ),
+            (
+                json!({"workflowSteps": [{}, {"delayedRouting": {"rules": [{}]}}]}),
+                "delayedRouting",
+            ),
+            (
+                json!({"workflowSteps": [{"recipientRouting": {"rules": {}}}]}),
+                "recipientRouting",
+            ),
+        ] {
+            let body = json!({ "workflow": workflow });
+            assert_eq!(check(body.clone()).unwrap_err(), refused(field));
+            assert_eq!(check_update(body).unwrap_err(), refused(field));
+        }
+        for workflow in [
+            json!(null),
+            json!("x"),
+            json!({"scheduledSending": null, "workflowSteps": [{"delayedRouting": {}}]}),
+        ] {
+            let body = json!({ "workflow": workflow });
+            assert!(check(body.clone()).is_ok());
+            assert!(check_update(body).is_ok());
+        }
+    }
+
     /// A neutral word passes in its own field and in no other.
     #[test]
     fn neutral_words_hold_for_their_own_field() {
@@ -1738,9 +1795,14 @@ mod tests {
         let order: Vec<_> = top
             .chain(on_document)
             .chain(on_recipient.map(|f| ("signers", f)))
-            .filter(|(_, f)| !matches!(*f, "enforceSignerVisibility" | "excludedDocuments"))
+            .filter(|(_, f)| {
+                !matches!(
+                    *f,
+                    "enforceSignerVisibility" | "excludedDocuments" | "workflow"
+                )
+            })
             .collect();
-        assert_eq!(order.len(), 21);
+        assert_eq!(order.len(), 20);
         for (i, &(_, expected)) in order.iter().enumerate() {
             let mut body = json!({});
             let (mut documents, mut signers) = (Vec::new(), Vec::new());

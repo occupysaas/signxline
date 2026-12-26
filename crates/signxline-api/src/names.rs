@@ -110,8 +110,7 @@ pub(crate) struct DocumentVisibilityList {
 impl RequestBody for DocumentVisibilityList {
     const CONTRACT: ContractType = ContractType::DocumentVisibilityList;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct Workflow {}
+pub(crate) type Workflow = crate::workflow::WorkflowInput;
 impl RequestBody for Workflow {
     const CONTRACT: ContractType = ContractType::Workflow;
 }
@@ -120,8 +119,7 @@ pub(crate) struct ScheduledSending {}
 impl RequestBody for ScheduledSending {
     const CONTRACT: ContractType = ContractType::ScheduledSending;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct WorkflowStep {}
+pub(crate) type WorkflowStep = crate::workflow::StepInput;
 impl RequestBody for WorkflowStep {
     const CONTRACT: ContractType = ContractType::WorkflowStep;
 }

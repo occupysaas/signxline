@@ -32,7 +32,6 @@ async fn refuses_every_entry() {
         .create_envelope(&token, &json!({"status":"created","emailSubject":"Draft"}))
         .await;
     for (op, rest) in [
-        ("Envelopes_GetEnvelope", "?include=recipients,WoRkFlOw"),
         (
             "Documents_GetDocuments",
             "/documents?documents_by_userid=true",
@@ -102,8 +101,8 @@ async fn refuses_every_entry() {
         (
             "Envelopes_PutEnvelope",
             Method::PUT,
-            "?resend_envelope=true",
-            json!({"workflow":{"workflowStatus":"in_progress"}}),
+            "",
+            json!({"workflow":{"workflowSteps":[{"delayedRouting":{"rules":[{}]}}]}}),
         ),
         (
             "Recipients_PostRecipients",
@@ -184,21 +183,6 @@ async fn refuses_every_entry() {
             "/bulk_send_lists/{bulkSendListId}/test",
         ),
         (
-            "EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition",
-            Method::GET,
-            "/envelopes/{envelopeId}/workflow",
-        ),
-        (
-            "EnvelopeWorkflowDefinitionV2_PutEnvelopeWorkflowDefinition",
-            Method::PUT,
-            "/envelopes/{envelopeId}/workflow",
-        ),
-        (
-            "EnvelopeWorkflowDefinitionV2_DeleteEnvelopeWorkflowDefinition",
-            Method::DELETE,
-            "/envelopes/{envelopeId}/workflow",
-        ),
-        (
             "EnvelopeWorkflowScheduledSending_GetEnvelopeScheduledSendingDefinition",
             Method::GET,
             "/envelopes/{envelopeId}/workflow/scheduledSending",
@@ -212,26 +196,6 @@ async fn refuses_every_entry() {
             "EnvelopeWorkflowScheduledSending_DeleteEnvelopeScheduledSendingDefinition",
             Method::DELETE,
             "/envelopes/{envelopeId}/workflow/scheduledSending",
-        ),
-        (
-            "EnvelopeWorkflowStep_PostEnvelopeWorkflowStepDefinition",
-            Method::POST,
-            "/envelopes/{envelopeId}/workflow/steps",
-        ),
-        (
-            "EnvelopeWorkflowStep_GetEnvelopeWorkflowStepDefinition",
-            Method::GET,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
-        ),
-        (
-            "EnvelopeWorkflowStep_PutEnvelopeWorkflowStepDefinition",
-            Method::PUT,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
-        ),
-        (
-            "EnvelopeWorkflowStep_DeleteEnvelopeWorkflowStepDefinition",
-            Method::DELETE,
-            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
         ),
         (
             "EnvelopeWorkflowDelayedRouting_GetEnvelopeDelayedRoutingDefinition",
