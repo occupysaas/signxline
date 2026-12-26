@@ -85,7 +85,7 @@ async fn readyz_follows_a_newer_schema() {
         (1, latest.to_string(), StatusCode::OK),
         (2, "this".into(), StatusCode::SERVICE_UNAVAILABLE),
     ] {
-        let sql = format!("-- oldest-server: {oldest}\nCREATE TABLE new_{step} (x INTEGER);");
+        let sql = format!("-- oldest-server: {oldest:0>4}\nCREATE TABLE new_{step} (x INTEGER);");
         list.push(signxline_store::Migration {
             version: latest + step,
             name: ["", "a", "b"][step as usize],
