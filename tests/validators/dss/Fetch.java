@@ -29,13 +29,16 @@ public final class Fetch {
         }
     }
 
-    /** Asks again, up to 6 times in all, while the server is busy: Maven Central limits requests per address. */
+    /**
+     * Asks again, up to 8 times in all within about 4 minutes, after any answer but 200. Maven Central limits requests per address, and has
+     * said 404 for a file it has. The lock file names only files that exist.
+     */
     private static HttpResponse<byte[]> get(HttpClient client, URI uri) throws Exception {
         for (int wait = 2; ; wait *= 2) {
             HttpResponse<byte[]> answer =
                     client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofByteArray());
             int status = answer.statusCode();
-            if (status != 429 && status < 500 || wait > 32) {
+            if (status == 200 || wait > 128) {
                 return answer;
             }
             System.err.println(uri + ": status " + status + ", again in " + wait + " s");
