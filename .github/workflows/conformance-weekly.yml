@@ -1,0 +1,59 @@
+name: Weekly conformance
+on:
+  schedule:
+    - cron: "23 5 * * 2"
+
+permissions:
+  contents: read
+
+jobs:
+  examples:
+    uses: ./.github/workflows/conformance.yml
+
+  issue:
+    needs: examples
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: cells-*
+          path: results
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, existsSync } from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          function validate(cells) {
+            if (!Array.isArray(cells) || cells.length > 13) throw Error("invalid list");
+            for (const c of cells) {
+              if (Object.keys(c).sort().join() !== "language,result,scenario" ||
+                  !["node","python","java","csharp"].includes(c.language) ||
+                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 13 ||
+                  !["pass","fail","not_run"].includes(c.result)) throw Error("invalid cell");
+            }
+          }
+
+          const lines = ["Weekly conformance failed in run " + process.env.GITHUB_RUN_ID, ""];
+          for (const language of ["node","python","java","csharp"]) {
+            const file = "results/cells-" + language + "/cells.json";
+            const cells = existsSync(file) ? JSON.parse(readFileSync(file)) : [];
+            validate(cells);
+            if (cells.some(c => c.language !== language)) throw Error("wrong language");
+            if (new Set(cells.map(c => c.scenario)).size !== 13) lines.push("- " + language + " incomplete");
+            for (const c of cells) {
+              if (c.result !== "pass") lines.push("- " + language + " " + c.scenario + " " + c.result);
+            }
+          }
+          const gh = (...args) => execFileSync("gh", ["issue", ...args, "--repo", process.env.GITHUB_REPOSITORY], {encoding:"utf8"});
+          const title = "Weekly conformance failure";
+          const issues = JSON.parse(gh("list", "--author", "app/github-actions", "--limit", "1000", "--json", "number,title"));
+          const issue = issues.find(i => i.title === title);
+          const args = issue ? ["edit", String(issue.number)] : ["create", "--title", title];
+          gh(...args, "--body", lines.join("\n"));
+          NODE

@@ -1,4 +1,4 @@
-// No scenario runs yet (Tasks 7 to 12), so every report here is made up.
+// Synthetic reports let us vary one cell at a time.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -316,11 +316,10 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   assert.throws(() => check(report(["node"]), { languages: ["ruby"], matrix, pins }), /no such language/);
 });
 
-test("the matrix of this repository holds no result yet", () => {
-  assert.match(matrixText, /<!-- conformance:begin -->\nNo full run has been made yet[^|]*<!-- conformance:end -->/);
+test("CI compares all 13 Node cells with the repository matrix", () => {
   assert.deepEqual(check(report(["node"]), { languages: ["node"], matrix: matrixText, pins }), {
     problems: [],
-    compared: 0,
+    compared: 13,
   });
 });
 

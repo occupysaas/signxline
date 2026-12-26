@@ -1,0 +1,44 @@
+// CI hands off only report.json. run.mjs writes it through writeReport
+// with the run's secrets. Check again for links and credentials before upload.
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { check, checkLogs, redact, verdicts } from "./results.mjs";
+
+const read = file => JSON.parse(readFileSync(file, "utf8"));
+
+export function joinReports(reports) {
+  const first = reports[0];
+  for (const report of reports) {
+    assert.equal(report.mode, "dev");
+    assert.equal(report.kind, "partial");
+    assert.equal(report.image, first.image);
+    assert.deepEqual(report.pins, first.pins);
+  }
+  return { ...first, sources: reports.flatMap(r => r.sources), cells: reports.flatMap(r => r.cells) };
+}
+
+if (import.meta.main) {
+  const [command, ...languages] = process.argv.slice(2);
+  if (command === "compare") {
+    const report = joinReports(languages.map(lang => read(`reports/report-${lang}/report.json`)));
+    const { problems, compared } = check(report, { languages });
+    assert.deepEqual(problems, []);
+    assert.equal(compared, 13 * languages.length);
+    assert.ok(verdicts(report).every(cell => cell.result === "pass"));
+    console.log("Compared", compared, "cells");
+  } else {
+    const folder = "tests/conformance/.cache/report";
+    const report = read(folder + "/report.json");
+    assert.deepEqual(checkLogs(report, folder), []);
+    JSON.stringify(report, (_, value) => {
+      if (typeof value === "string") assert.ok(redact(value) === value, "unredacted report");
+      return value;
+    });
+    if (command === "weekly") {
+      report.kind = "weekly";
+      const cells = verdicts(report, report.pins).map(({ scenario, language, result }) => ({ scenario, language, result }));
+      writeFileSync("cells.json", JSON.stringify(cells));
+    }
+    writeFileSync("report.json", JSON.stringify(report));
+  }
+}

@@ -99,14 +99,15 @@ export async function checkNetworks(project) {
 
 // Tries to connect to signxline's port 443 at the address $1, then to each
 // address and port up to `--`, all at once, and looks up the names after it. It
+// waits 10 s for those outside, as a closed way often doesn't answer at all. It
 // needs only bash and what Debian and Ubuntu always have, so it runs in every
 // image of a run.
 const QUESTIONS = `
-can() { timeout 300 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null && echo yes || echo no; }
+can() { timeout "\${3:-300}" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null && echo yes || echo no; }
 echo "inside $(can "$1" 443)"
 shift
 while [ "$1" != -- ]; do
-  echo "to $1 $2 $(can "$1" "$2")" &
+  echo "to $1 $2 $(can "$1" "$2" 10)" &
   shift 2
 done
 wait
@@ -156,7 +157,12 @@ export async function probeAgainst(project, servers, control) {
     throw new Error("signxline doesn't run");
   }
   for (const addresses of servers) {
-    if ((await ask(control, "127.0.0.1", addresses, [])).reached.length === 0) {
+    // Again if it was only slow: that must not fail a run.
+    let reached = [];
+    for (let i = 0; i < 3 && reached.length === 0; i++) {
+      ({ reached } = await ask(control, "127.0.0.1", addresses, []));
+    }
+    if (reached.length === 0) {
       const tried = addresses.map(({ address }) => address).join(", ");
       throw new Error(
         `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}\n` +

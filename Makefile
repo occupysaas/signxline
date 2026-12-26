@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz conformance conformance-prepare conformance-test conformance-matrix \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz conformance conformance-prepare conformance-test conformance-selftest conformance-matrix \
 	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-size signing-ui-e2e signing-ui-speed signing-ui-deny
@@ -155,6 +155,9 @@ conformance:
 REPORT = $(or $(CONFORMANCE_CACHE),tests/conformance/.cache)/report/report.json
 conformance-matrix:
 	node tests/conformance/lib/results.mjs matrix $(REPORT)
+
+conformance-selftest:
+	node tests/conformance/selftest.mjs
 
 conformance-test:
 	node --test tests/conformance/lib/*.test.mjs
