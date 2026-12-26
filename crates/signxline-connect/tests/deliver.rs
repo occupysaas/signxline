@@ -727,7 +727,7 @@ async fn messages_are_signed_with_every_key() {
     logs_assert(|lines: &[&str]| {
         match lines
             .iter()
-            .filter(|l| l.contains("wait until it has one"))
+            .filter(|l| l.contains("nothing is sent to it until"))
             .count()
         {
             1 => Ok(()),
@@ -747,6 +747,22 @@ async fn messages_are_signed_with_every_key() {
         let expected = signature(key.as_bytes(), &got[0].body);
         assert_eq!(header(0, name), Some(expected.as_str()));
     }
+}
+
+/// Also if there is no second attempt: rather not at all than unsigned.
+#[tokio::test]
+async fn one_attempt_without_a_key_sends_nothing() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let once = Settings {
+        include_hmac: true,
+        requires_acknowledgement: false,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&once).await;
+    let id = e.one(target).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(r.connections(), 0);
 }
 
 /// A store whose `n`th `begin` from now fails, once.

@@ -92,7 +92,7 @@ table above. For fields checked by value, null, false, blank text, the text
 | Signing fields (D-0157, D-0158) | Signatures and initials default to required. Other editable fields start optional and unlocked even when filled. Names, recipient email, signing date and notes are read-only. First and last names use outer words, with no surname for one word. Placed tabs start `active`, become `signed` even if skipped at finish or `declined` on decline. Radio groups have no status. |
 | Files (D-0161 to D-0168) | The signer and PDF see fields moved back onto the page at an edge. API positions stay as sent. Text that cannot fit at six points or lacks glyphs can block finish. The server seals each file at PAdES B-B or B-T with a timestamp authority. Trust defaults to an instance authority. The English certificate uses UTC and appears as `summary`. ZIP has no JSON summary. Merging drops alternative layers, page labels, tags and output intents. The audit hash in the PDF ends at completion, before file hashes and downloads. Mail links require a tap and any access code, expire on address change and carry no attachments. |
 | Connect delivery (D-0170 to D-0178) | Recipient events precede envelope events. `requiresAcknowledgement=false` gives one attempt. Envelope notifications spell it `requireAcknowledgment`. Otherwise retries are the default. Events over three days old stop on the next failure. The default 25 MiB cap can set `data.documentsOmitted` then `data.summaryOmitted`. Summaries over 2 MiB after dropping tabs are unavailable. |
-| Connect signatures | `includeHMAC` without a key, or with one that can't be read, fails the attempt, which is tried again. Nothing is sent unsigned. POST alone returns the full new secret. GET returns four-character prefixes, oldest first. IDs start at 1 and shift after deletion. |
+| Connect signatures | `includeHMAC` without a key, or with one that can't be read, fails the attempt, which is tried again if the receiver allows it (D-0178). Nothing is sent unsigned. POST alone returns the full new secret. GET returns four-character prefixes, oldest first. IDs start at 1 and shift after deletion. |
 
 ## DocuSign's example programs
 
@@ -102,7 +102,7 @@ below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:683f041ba2416c5bbd2dca60905933a4e75fe3ddc785ba24493e594e943fdf21`, in dev mode.
+From a full run of the image `sha256:a173e73b56307602257f38753abc707985864092878d432e5300374b0361049c`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |

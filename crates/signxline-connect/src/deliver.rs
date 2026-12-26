@@ -458,7 +458,7 @@ impl Deliverer {
                 account = %delivery.account_id,
                 target = ?delivery.target,
                 "a Connect receiver asks for HMAC signatures, but the account has no key; \
-                 its messages wait until it has one"
+                 nothing is sent to it until there is one"
             );
         }
     }

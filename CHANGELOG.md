@@ -12,7 +12,9 @@ The desktop app has versions and releases of its own.
 ### Changed
 
 - A webhook that asks for signatures is no longer sent unsigned if the account has
-  no key. The message waits and is tried again, for about a day.
+  no key. The attempt fails and is tried again for about a day, so a key that is
+  added in time still gets the message delivered. A receiver that is set to a
+  single attempt doesn't get it.
 
 ## [0.1.0-rc.2]
 
