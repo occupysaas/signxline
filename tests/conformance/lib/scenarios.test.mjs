@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answerOf, runWithStandIn, WAITS } from "./scenarios.mjs";
+import { answerOf, runScenario } from "./scenarios.mjs";
 
 const ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
 const OTHER = "11111111-8b86-4011-b42d-00c04fc964ff";
@@ -11,8 +11,8 @@ const OTHER = "11111111-8b86-4011-b42d-00c04fc964ff";
 // Stands in for signxline and for an example that works. `api` answers from the
 // one envelope that was made, and `call` gives what `api` gives.
 function world() {
-  let made;
-  const state = { folder: "sentitems", status: "sent" };
+  let made = structuredClone(expected);
+  const state = { folder: "sentitems", status: "completed" };
   const envelope = () => ({ envelopeId: ID, status: state.status });
   const answers = {
     [`/envelopes/${ID}`]: envelope,
@@ -33,6 +33,7 @@ function world() {
   const post = async (path, body) => {
     assert.equal(path, "/envelopes");
     made = body;
+    state.status = body.status;
     return { envelopeId: ID };
   };
   const reads = { 4: "/envelopes?from_date=x", 5: "", 6: "/recipients", 7: "/documents", 12: "/custom_fields" };
@@ -48,15 +49,18 @@ function world() {
 
 const RUN = [4, 5, 6, 7, 12, 13];
 
-test("each scenario is checked, or waits for a plan", () => {
-  const all = [...RUN, ...Object.keys(WAITS).map(Number)].sort((a, b) => a - b);
-  assert.deepEqual(all, Array.from({ length: 13 }, (_, i) => i + 1));
-});
+const expected = {
+  envelopeId: ID,
+  documents: [{ documentId: "2", name: "Order" }, { documentId: "1", name: "Plan" }],
+  recipients: { signers: [{ email: "one" }], carbonCopies: [{ email: "two" }] },
+  customFields: { textCustomFields: [{ name: "salary", value: "123000", required: "false", show: "true" }] },
+};
+const check = (number, call, api) => runScenario(number, call, api, expected);
 
 for (const scenario of RUN) {
   test(`scenario ${scenario} passes with the right answers`, async () => {
     const { api, call } = world();
-    await runWithStandIn(scenario, call(scenario), api);
+    await check(scenario, call(scenario), api);
   });
 }
 
@@ -70,7 +74,7 @@ const WRONG = {
   },
   5: {
     "another envelope": (data) => (data.envelopeId = OTHER),
-    "another status": (data) => (data.status = "completed"),
+    "another status": (data) => (data.status = "sent"),
   },
   6: {
     "no carbon copy": (data) => delete data.carbonCopies,
@@ -98,7 +102,7 @@ for (const [scenario, changes] of Object.entries(WRONG)) {
         change(answer.data);
         return answer;
       };
-      await assert.rejects(runWithStandIn(number, wrongly, example.api), /^Error: the example/);
+      await assert.rejects(check(number, wrongly, example.api), /^Error: the example/);
 
       const plain = world();
       let called = false;
@@ -114,7 +118,7 @@ for (const [scenario, changes] of Object.entries(WRONG)) {
         }
         return answer;
       };
-      await assert.rejects(runWithStandIn(number, call, { ...plain.api, get }), /^Error: a plain request/);
+      await assert.rejects(check(number, call, { ...plain.api, get }), /^Error: a plain request/);
     });
   }
 }
@@ -133,7 +137,7 @@ test("a wrong answer is told, also if the plain request would fail later", async
       return answer;
     };
     const get = () => new Promise((_, reject) => setTimeout(() => reject(new Error("too late")), 20));
-    await assert.rejects(runWithStandIn(number, wrongly, { ...api, get }), /^Error: the example/);
+    await assert.rejects(check(number, wrongly, { ...api, get }), /^Error: the example/);
   }
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.deepEqual(lost, []);
@@ -146,7 +150,7 @@ test("scenario 13 fails if an envelope isn't where it must be, or isn't voided",
       const answer = await call(13)(input);
       return change(state, input, answer) ?? answer;
     };
-    return runWithStandIn(13, wrongly, api);
+    return check(13, wrongly, api);
   };
   await assert.rejects(attempt((state) => void (state.folder = "sentitems")), /after the example deleted it/);
   await assert.rejects(attempt((state) => void (state.status = "sent")), /after the example deleted it/);
@@ -167,4 +171,85 @@ test("the last line of a driver is its answer", () => {
   }
   assert.throws(() => answerOf('{"error":"no way","data":{}}', 1), /the example failed: no way/);
   assert.throws(() => answerOf('{"data":{"a":1}}', 1), /ended with status 1/);
+});
+
+test("a download cannot start before completion", async () => {
+  await assert.rejects(runScenario(8, assert.fail, { get: async () => ({ status: "sent" }) }, { envelopeId: ID }), /not completed/);
+});
+
+const documents = ["Order acknowledgement", "Battle Plan", "Lorem Ipsum", "certificate.pdf"].map((name, i) =>
+  ({ name, documentId: ["2", "1", "3", "certificate"][i] }));
+const form = { envelopeId: ID, recipientFormData: [{ formData: [{ name: "Salary", value: "$123,000" }] }] };
+const file = async path => Buffer.from(path.split("/").at(-1)).toString("base64");
+
+for (const number of [1, 2, 10, 11]) {
+  test(`scenario ${number} signs its own envelope and checks the signer`, async () => {
+    const embedded = [1, 10].includes(number);
+    const url = "https://sign.example.test/" + (embedded ? "signing/view/" : "s/") + "a".repeat(43);
+    const person = { email: "signer@example.test", status: "completed" };
+    const api = { get: async path => {
+      assert.ok(path.startsWith("/envelopes/" + ID));
+      if (path.endsWith("/recipients")) return { signers: [person] };
+      if (path.endsWith("/documents")) return { envelopeDocuments: documents };
+      if (path.endsWith("/form_data")) return form;
+      return { status: "completed" };
+    } };
+    let input;
+    const call = async args => {
+      input = args;
+      return { envelopeId: ID, url: embedded ? url : undefined };
+    };
+    const actions = [];
+    const browser = async (action, args) => {
+      actions.push(action);
+      if (action === "snapshot") return ["old.eml"];
+      if (action === "invitation") {
+        assert.deepEqual(args, { since: ["old.eml"], to: person.email });
+        return url;
+      }
+      assert.equal(args.url, url);
+      assert.equal(Boolean(args.expect.returnUrl), embedded);
+      if (number === 11) {
+        assert.ok(input.accessCode);
+        assert.equal(args.accessCode, input.accessCode);
+        assert.notEqual(args.wrongCode, input.accessCode);
+      }
+      return { finished: true, seen: { salary: "123000" } };
+    };
+    const run = () => runScenario(number, call, api, undefined, browser);
+    const made = await run();
+    assert.equal(made.envelopeId, ID);
+    assert.deepEqual(actions, embedded ? ["sign"] : ["snapshot", "invitation", "sign", "invitation"]);
+    if (number === 10) {
+      await runScenario(9, async args => {
+        assert.deepEqual(args, { envelopeId: ID });
+        return { data: form };
+      }, api, made, assert.fail);
+      const other = { envelopeId: ID, recipientFormData: [{ formData: [] }] };
+      await assert.rejects(runScenario(9, async () => ({ data: other }), api, made), /the example/);
+    }
+    person.status = "delivered";
+    await assert.rejects(run(), /finished signer/);
+  });
+}
+
+test("binary documents and completed downloads have the expected pages and archive entries", async () => {
+  const api = { file, get: async () => ({ status: "completed", envelopeDocuments: documents.slice(0, 3) }) };
+  const pages = { 2: ["Order"], 1: ["Trafalgar"], 3: ["Lorem ipsum"], certificate: [ID],
+    combined: ["Order", "Trafalgar", "Lorem ipsum"] };
+  pages.archive = await Promise.all(documents.map(async d => ({
+    name: d.name.replace(/(\.pdf)?$/, ".pdf"), base64: await file(d.documentId),
+  })));
+  const inspect = async () => pages;
+  const binary = () => runScenario(3, async () => ({ envelopeId: ID }), api, undefined, inspect);
+  const download = () => runScenario(8, async ({ documentId }) => ({ data: { base64: await file(documentId) } }),
+    api, { envelopeId: ID, documents }, inspect);
+  await binary();
+  await download();
+  pages.archive.push(pages.archive[0]);
+  await assert.rejects(download(), /archive names/);
+  pages.combined.pop();
+  await assert.rejects(download(), /combined pages/);
+  pages[1] = pages[3];
+  await assert.rejects(binary(), /document 1 text/);
 });

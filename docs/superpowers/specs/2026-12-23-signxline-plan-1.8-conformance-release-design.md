@@ -151,7 +151,7 @@ those that use it are **not run**, never passed.
   count. There must be exactly one. After signing, the API must show that
   recipient of that envelope as finished, or the cell fails.
 - The browser uses a fresh profile each time. In both cases the harness then
-  waits up to 60 seconds for the status `completed`, because sealing comes after
+  waits up to five minutes (changed from 60 seconds on 2026-12-25 to end a hang without testing speed) for the status `completed`, because sealing comes after
   the signature (Plan 1.6 spec §4.1). Only then does it download anything.
 - **Levels.** 1, 2, 10 and 11 run in every language against two servers: one
   with the test timestamp authority and one without.

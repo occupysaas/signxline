@@ -17,3 +17,4 @@ apps/signing-ui/dist-sample
 apps/signing-ui/e2e
 apps/signing-ui/node_modules
 **/target
+apps/signing-ui/page-modules.json

@@ -69,6 +69,21 @@ services:
       - ${RUN_DIR}/trust/ca.crt:/trust/ca.crt:ro,z
     networks: [examples]
 
+  signer:
+    <<: *limits
+    init: true
+    entrypoint: [sleep, infinity]
+    networks: [examples]
+    depends_on: [server]
+    image: ${RUN_SIGNER_IMAGE}
+    user: "10001:10001"
+    working_dir: /browser
+    volumes:
+      - ${RUN_DIR}/trust/ca.crt:/trust/ca.crt:ro,z
+      - ./signer/sign.mjs:/browser/sign.mjs:ro,z
+      - ./lib/mail.mjs:/browser/mail.mjs:ro,z
+      - data:/data:ro
+
   # Converts documents to PDF. Never on the examples' network.
   gotenberg:
     <<: *limits

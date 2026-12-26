@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { writeFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { folder } from "./fixture.mjs";
+import { snapshot, waitForInvitation } from "./mail.mjs";
+
+const to = "signer@example.test";
+const url = "https://sign.example.test/s/abcdefghijk";
+const mail = (link, who = to) => `To: Person <${who}>\r\nContent-Type: multipart/alternative; boundary="abc"\r\n\r\n--abc\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${link}\r\n--abc--\r\n`;
+
+test("only the finished new invitation for this address counts", async (t) => {
+  const dir = folder(t);
+  const put = (name, text) => writeFileSync(join(dir, name), text);
+  put("old.eml", mail(url));
+  const since = await snapshot(dir);
+  put("other.eml", mail(url, "other@example.test"));
+  put("done.eml", mail(url.replace("/s/", "/signing/d/")));
+  put("new.part", mail(url + "wrong"));
+  let waited = false;
+  const result = await waitForInvitation(dir, since, to, async () => {
+    assert.equal(waited, false);
+    waited = true;
+    put("new.part", mail(url.replace("abc", "ab=\r\nc")));
+    renameSync(join(dir, "new.part"), join(dir, "new.eml"));
+  });
+  assert.equal(result, url);
+  assert.ok(waited);
+  put("extra.eml", mail(url));
+  await assert.rejects(waitForInvitation(dir, since, to), /two invitations/);
+});

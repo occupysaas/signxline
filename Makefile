@@ -316,7 +316,11 @@ $(SIGNING_UI_SAMPLE): $(SIGNING_UI_NPM) $(SIGNING_UI_SOURCES) \
 		$(shell find $(SIGNING_UI)/e2e/sample ! -name '*.test.ts')
 	cd $(SIGNING_UI) && npm run build:sample
 
-signing-ui: $(SIGNING_UI_PAGE)
+$(SIGNING_UI)/page-modules.json: $(SIGNING_UI_PAGE)
+	test -f $@ || (cd $(SIGNING_UI) && npm run build)
+	touch $@
+
+signing-ui: $(SIGNING_UI)/page-modules.json
 
 signing-ui-lint: $(SIGNING_UI_NPM)
 	cd $(SIGNING_UI) && npm run check

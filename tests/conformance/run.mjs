@@ -14,12 +14,8 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. An envelope that the examples can't make or sign yet is replaced by one
-// that the harness makes. Such a result is marked and is no pass of the matrix.
-//
-// Exit status: 0 if every cell that was asked for passed, 1 if one failed or the
-// run was stopped by a check or couldn't remove what it made, 2 if it could not
-// start, 3 if none failed but one was not run or had a stand-in envelope.
+// cache. These driver-only runs cannot populate the release matrix.
+// Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -36,8 +32,8 @@ import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "
 import { driverOf } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { keySecrets, kindOf, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
-import { runWithStandIn, WAITS } from "./lib/scenarios.mjs";
+import { keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -130,7 +126,15 @@ async function build(name, { context, files = [], args = [] }) {
   }
 }
 
+const signerFolder = join(here, "signer");
+async function signerRecipe() {
+  const lock = join(signerFolder, "package-lock.json");
+  if (!existsSync(lock)) throw new CannotStart("Run npm install --package-lock-only --ignore-scripts in tests/conformance/signer first.");
+  return recipeOf(dockerfileOf("signer"), await readFile(lock, "utf8") + await readFile(join(signerFolder, "package.json"), "utf8"));
+}
+
 async function prepare(languages) {
+  const fromSigner = await signerRecipe();
   const pins = await readPins();
   await needDocker();
   for (const language of languages) {
@@ -155,6 +159,8 @@ async function prepare(languages) {
       await run("docker", ["pull", image], { timeout: 1_800_000 });
     }
   }
+  const filesSigner = ["Dockerfile", "package.json", "package-lock.json"].map(name => join(signerFolder, name));
+  prepared.signer = { image: await build("signxline-conformance-signer", { files: filesSigner }), from: fromSigner };
   for (const language of languages.filter(hasRunner)) {
     console.log(`${language}: building the image with its dependencies`);
     const from = await recipeOf(dockerfileOf(language), pins.sources[language].commit);
@@ -185,6 +191,7 @@ async function findImages(languages, pins) {
   };
   const images = {
     server: await find("of signxline", process.env.SIGNXLINE_IMAGE || prepared.server),
+    signer: await find("for signing", prepared.signer?.from === await signerRecipe() && prepared.signer.image),
     gotenberg: await find("of Gotenberg", pins.images.gotenberg),
     client: await find("for the harness's own requests", pins.images.node),
     runners: {},
@@ -415,8 +422,9 @@ async function needClosedNetworks(project, services) {
 }
 
 // One cell of the report, and the text of its log if it was run.
-async function runCell(project, scenario, language, app, api) {
-  const why = hasRunner(language) ? WAITS[scenario] : "its examples have no image to run in yet";
+async function runCell(project, scenario, language, app, api, envelopes) {
+  const why = !hasRunner(language) ? "its examples have no image to run in yet"
+    : USES[scenario] && !envelopes.has(USES[scenario]) ? `scenario ${USES[scenario]} didn't pass` : "";
   if (why) {
     return { cell: { scenario, language, result: "not_run", reason: why, runs: [] } };
   }
@@ -427,7 +435,23 @@ async function runCell(project, scenario, language, app, api) {
   let result = "pass";
   let reason = "";
   try {
-    await runWithStandIn(scenario, call, api);
+    const browser = async (action, input) => {
+      const args = ["exec", "-i", `${project}-signer-1`, "node", "sign.mjs"];
+      const { status, stdout } = await run("docker", args, {
+        input: JSON.stringify({ action, ...input }), timeout: 600_000, check: false,
+      });
+      // Never include a browser diagnostic or a malformed response in the log.
+      let answer;
+      try {
+        answer = JSON.parse(stdout.toString().trim().split("\n").at(-1));
+      } catch {
+        throw new Error(`no signer answer during ${action}`);
+      }
+      if (status !== 0) throw new Error(`${action}: ${answer.error ?? "signer failed"}`);
+      return answer;
+    };
+    const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser);
+    if (made) envelopes.set(scenario, made);
     log("Every check passed.");
   } catch (error) {
     // None of these says anything about the example.
@@ -463,17 +487,15 @@ function tell(found, languages, program) {
   const shown = { pass: "pass", fail: "FAILED", not_run: "not run" };
   const all = verdicts(found, found.pins);
   for (const [i, { scenario, language, result, reason }] of all.entries()) {
-    const more = result === "pass" ? ", with a stand-in envelope" : `: ${found.cells[i].reason || reason}`;
+    const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
     console.log(hide(`${language} ${scenario} (${SCENARIOS[scenario - 1]}): ${shown[result]}${more}`));
   }
   console.log(`report: ${join(report, "report.json")}`);
   if (all.some(({ result }) => result === "fail")) {
     return 1;
   }
-  const why = all.some(({ result }) => result === "pass")
-    ? "stand-in envelopes took the place of those that the examples will make"
-    : "nothing was tested";
-  console.error(`NOT A RESULT: for ${languages.join(", ")}, ${why}. signxline: ${program}`);
+  if (all.every(cell => cell.result === "pass")) return 0;
+  console.error(`Incomplete driver run for ${languages.join(", ")}. signxline: ${program}`);
   return 3;
 }
 
@@ -507,6 +529,7 @@ async function runScenarios(languages, scenario) {
       RUN_DIR: dir,
       RUN_SERVER_IMAGE: images.server,
       RUN_GOTENBERG_IMAGE: images.gotenberg,
+      RUN_SIGNER_IMAGE: images.signer,
       RUN_CLIENT_IMAGE: images.client,
     };
     for (const language of runners) {
@@ -516,7 +539,7 @@ async function runScenarios(languages, scenario) {
       service = await podmanSocket(dir);
       env.DOCKER_HOST = service.host;
     }
-    const services = ["client", "gotenberg", "server", ...runners].sort();
+    const services = ["client", "gotenberg", "server", "signer", ...runners].sort();
     const up = ["up", "-d", "--wait", "--wait-timeout", "120", ...services];
     await run("docker", [...composeArgs(project, podman, runners), ...up], { env, timeout: 180_000 });
 
@@ -541,8 +564,13 @@ async function runScenarios(languages, scenario) {
     const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
     const cells = [];
     for (const language of languages) {
-      for (const number of scenario ? [Number(scenario)] : SCENARIOS.map((_, i) => i + 1)) {
-        cells.push(await runCell(project, number, language, app, api));
+      const envelopes = new Map();
+      const order = scenario ? [USES[scenario], Number(scenario)].filter(Boolean) : [1, 2, 3, 4, 5, 6, 7, 8, 10, 9, 11, 12, 13];
+      for (const number of order) {
+        const done = await runCell(project, number, language, app, api, envelopes);
+        // The verdicts come at the end. This shows how far it is.
+        console.log(`  ${language} ${number}: done, ${done.cell.runs[0]?.seconds ?? 0} s`);
+        cells.push(done);
       }
     }
 
@@ -552,12 +580,13 @@ async function runScenarios(languages, scenario) {
     if (crashed) {
       throw new Error("stopped");
     }
+    cells.sort((a, b) => languages.indexOf(a.cell.language) - languages.indexOf(b.cell.language) || a.cell.scenario - b.cell.scenario);
     const found = {
       pins,
       sources,
       image: images.server,
       mode: "dev", // As in server.yaml.
-      kind: kindOf({ languages, scenario, named: Boolean(process.env.SIGNXLINE_IMAGE), standIn: true }),
+      kind: "drivers",
       cells: cells.map(({ cell }) => cell),
     };
     await keepReport(found, cells);

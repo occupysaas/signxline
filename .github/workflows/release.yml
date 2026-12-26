@@ -88,6 +88,10 @@ jobs:
       - run: rustup show
       - run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - run: cargo fetch --locked
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: make signing-ui
       - run: node scripts/notices.mjs licences
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

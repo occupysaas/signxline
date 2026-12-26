@@ -3,20 +3,20 @@
 //   node scripts/notices.mjs <folder>
 //
 // Writes into the folder what comes with each archive and image of a release:
-// THIRD-PARTY.txt for the Rust packages, and RUST-STANDARD-LIBRARY.html for
+// THIRD-PARTY.txt for Rust and npm packages, and RUST-STANDARD-LIBRARY.html for
 // Rust's standard library. It uses the functions of the desktop app's list
 // (apps/desktop/release/notices.mjs).
 //
-// Needs cargo-about and the downloaded crates (`cargo fetch --locked`). Exit code
+// Needs `make signing-ui`, cargo-about and the downloaded crates (`cargo fetch --locked`). Exit code
 // 0, or 1 with one line per problem, and then there is neither file.
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { attempt, isMain, report } from "../apps/desktop/release/lib/cli.mjs";
 import {
-  checkText, makeNotices, readRustVersion, readStandardLibrary, readText, run, runCargoAbout, rustPackages,
+  checkText, npmPackages, makeNotices, readRustVersion, readStandardLibrary, readText, run, runCargoAbout, rustPackages,
 } from "../apps/desktop/release/notices.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../", import.meta.url));
@@ -47,6 +47,8 @@ once.
 The source code of each package is public, at this address with the
 name and the version from below:
 https://crates.io/crates/<name>/<version>
+For the signing page’s npm packages:
+https://www.npmjs.com/package/<name>/v/<version>
 
 The program also contains the standard library of Rust ${rustVersion}.
 Its notices are in the file RUST-STANDARD-LIBRARY.html beside this one.
@@ -80,6 +82,24 @@ export function checkContractNotice(notice, contract) {
   }
 }
 
+export function signingPackages(problems, root = join(REPOSITORY, "apps/signing-ui")) {
+  let modules;
+  try {
+    modules = JSON.parse(readFileSync(join(root, "page-modules.json"), "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("The signing page module list is missing. Run `make signing-ui` first.");
+    throw error;
+  }
+  // These modules have no files of their own. Read their providers’ notices.
+  // Unknown virtual modules still stop the release.
+  const helpers = new Map([
+    ["\0plugin-vue:export-helper", "node_modules/@vitejs/plugin-vue/package.json"],
+    ["\0vite/preload-helper.js", "node_modules/vite/package.json"],
+  ]);
+  const files = Array.isArray(modules) ? modules.map(id => helpers.get(id) ?? id) : modules;
+  return npmPackages(problems, files, root);
+}
+
 function main(args) {
   if (args.length !== 1 || args[0].startsWith("-")) {
     console.error("usage: node scripts/notices.mjs <folder>");
@@ -89,6 +109,8 @@ function main(args) {
   rmSync(notices, { force: true });
   rmSync(standard, { force: true });
   const problems = [];
+  const npm = attempt(problems, "signing page", () => signingPackages(problems));
+  if (problems.length) return report(problems);
   const rustc = (...how) => run(process.env.RUSTC || "rustc", how, REPOSITORY);
   const packages = attempt(problems, "cargo about", () => {
     const table = { table: COPIED_TEXTS, folder: COPIED, leftOut: LEFT_OUT };
@@ -108,9 +130,9 @@ function main(args) {
   );
   if (problems.length === 0) {
     mkdirSync(args[0], { recursive: true });
-    writeFileSync(notices, makeNotices({ licence, rustVersion, packages, introduction: introduce(rustVersion) }));
+    writeFileSync(notices, makeNotices({ licence, rustVersion, packages: [...packages, ...npm], introduction: introduce(rustVersion) }));
     writeFileSync(standard, library);
-    console.log(`licence texts written: ${packages.length} crates`);
+    console.log(`licence texts written: ${packages.length} crates and ${npm.length} npm packages`);
   }
   return report(problems);
 }

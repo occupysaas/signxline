@@ -76,6 +76,7 @@ export async function checkNetworks(project) {
   for (const { name, service, running, mode, ports, networks } of await containers(project)) {
     const names = Object.keys(networks);
     let ok = ports.length === 0;
+    if (service === "signer") ok &&= names.length === 1 && names[0] === `${project}_examples`;
     if (mode === "none") {
       ok &&= names.every((network) => network === "none");
     } else {

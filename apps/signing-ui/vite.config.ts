@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 
 import vue from "@vitejs/plugin-vue";
@@ -25,8 +25,29 @@ function gzip(): Plugin {
   };
 }
 
+// Keep the licence input outside the files embedded in the server.
+function listModules(): Plugin {
+  let root = "";
+  return {
+    name: "list-modules",
+    apply: "build",
+    configResolved(config) {
+      if (config.build.outDir === "dist") root = config.root;
+    },
+    generateBundle() {
+      if (!root) return; // The sample page builds elsewhere.
+      const names = [...this.getModuleIds()].map((id) =>
+        // A virtual module has no file, so its name stays as it is.
+        id.startsWith("\0") ? id : relative(root, id.replace(/\?.*$/s, "")).split(sep).join("/"),
+      );
+      const text = JSON.stringify([...new Set(names)].sort(), null, 2);
+      writeFileSync(join(root, "page-modules.json"), `${text}\n`);
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [vue(), gzip()],
+  plugins: [vue(), listModules(), gzip()],
   // The page is at /s/<token>, /signing/view/<token> and /signing/s/<id>, and its
   // files are at /signing/assets/.
   base: "/signing/",
