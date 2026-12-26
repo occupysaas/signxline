@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       run: ${{ steps.paths.outputs.run }}
+      harness: ${{ steps.tests.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +45,16 @@ jobs:
             exit 0
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.paths.outputs.run && !inputs.image-artifact
+        with:
+          node-version: 26
+      - id: tests
+        if: steps.paths.outputs.run && !inputs.image-artifact
+        working-directory: tests/conformance/lib
+        run: |
+          matrix=$(node harness-ci.mjs *.test.mjs)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   licences:
     needs: select
@@ -103,6 +114,60 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/dss-image
+
+  harness:
+    needs: [select, server, validator]
+    if: needs.select.outputs.harness && !inputs.image-artifact && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.harness) }}
+    name: Harness (${{ matrix.name }})
+    env:
+      SIGNXLINE_IMAGE: conformance-server:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: matrix.server
+        with:
+          name: server
+      - if: matrix.server
+        run: docker load -i server.tar
+      # runnerImage pulls Node. The miniature checkouts also use the real converter.
+      - if: matrix.server && matrix.name != 'network'
+        working-directory: tests/conformance
+        run: |
+          image=$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { parsePins } from "./lib/pins.mjs";
+            console.log(parsePins(readFileSync("pins.toml", "utf8")).images.gotenberg);')
+          docker pull "$image"
+      - uses: ./.github/actions/dss-image
+        if: matrix.language
+      - if: matrix.language
+        env:
+          LANGUAGE: ${{ matrix.language }}
+        run: make conformance-prepare LANG="$LANGUAGE"
+      - env:
+          FILES: ${{ join(matrix.files, ' ') }}
+        working-directory: tests/conformance/lib
+        run: |
+          read -ra files <<< "$FILES"
+          test "${#files[@]}" -gt 0
+          status=0
+          for file in "${files[@]}"; do
+            echo "::group::$file"
+            node --test --test-isolation=none --test-reporter=tap -- "./$file" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   examples:
     needs: [select, server, validator]

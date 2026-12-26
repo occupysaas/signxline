@@ -83,6 +83,42 @@ expect annotated-tag-elsewhere 1 "" "is on another commit, $one" 0.1.0 "$two"
 tags v0.1.0 v0.1.1 v0.2.0
 expect again-later 0 "$(is false 0.1.0)" "" 0.1.0 "$one"
 
+# Fake the registry. Only the multi-platform digest may be re-tagged.
+fake=sha256:$(printf '%064d' 1)
+docker() {
+	case "$*" in
+	"buildx imagetools inspect example:0.1.0 --format "*) echo "{\"digest\":\"$fake\"}" ;;
+	"buildx imagetools create "*) echo "$*" >> "$tmp/writes" ;;
+	*) return 1 ;;
+	esac
+}
+export -f docker
+export tmp fake
+promote() { "$script" 0.1.0 "$one" "example@${1:-$fake}"; }
+: > "$tmp/writes"
+promote
+[ ! -s "$tmp/writes" ]
+tags v0.1.0 v0.2.0
+promote
+[ "$(cat "$tmp/writes")" = "buildx imagetools create --tag example:0.1 example@$fake" ]
+tags v0.1.0
+: > "$tmp/writes"
+promote
+[ "$(cat "$tmp/writes")" = "buildx imagetools create --tag example:0.1 --tag example:latest example@$fake" ]
+tags v0.1.0-rc.1
+: > "$tmp/writes"
+"$script" 0.1.0-rc.1 "$one" "example@$fake"
+tags
+if promote 2>"$tmp/error"; then exit 1; fi
+grep -q 'Missing published tag' "$tmp/error"
+# The version's name holds another image by now, or no digest is given.
+tags v0.1.0
+if promote "sha256:$(printf '%064d' 2)" 2>"$tmp/error"; then exit 1; fi
+grep -q 'not the published' "$tmp/error"
+if "$script" 0.1.0 "$one" example 2>"$tmp/error"; then exit 1; fi
+grep -q usage "$tmp/error"
+[ ! -s "$tmp/writes" ]
+
 expect no-version 2 "" "is not a version" 0.1 "$one"
 expect no-commit 2 "" "is not a commit" 0.1.0 main
 expect no-arguments 2 "" "usage:"
