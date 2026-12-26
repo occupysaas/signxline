@@ -449,34 +449,80 @@ impl<'a> Seen<'a> {
     }
 }
 
-/// What the fuzz target `json` checks: `canonical` twice gives the same as
-/// once, and what is JSON stays JSON, and nothing else becomes it.
-#[cfg(fuzzing)]
+/// What the fuzz target `json` checks: what is JSON stays JSON, and nothing else
+/// becomes it. For JSON, `canonical` twice gives the same as once, and no object
+/// has a name twice.
+#[cfg(any(fuzzing, test))]
 pub fn fuzz(bytes: &[u8], body: ContractType) {
     let is_json = |text: &[u8]| serde_json::from_slice::<serde::de::IgnoredAny>(text).is_ok();
     match canonical(bytes, body) {
         Ok(once) => {
             assert_eq!(is_json(bytes), is_json(&once));
-            let twice = canonical(&once, body);
-            assert!(twice.is_ok_and(|twice| twice == once));
-            // A map drops nothing: no name is there twice.
-            if let Ok(map) = serde_json::from_slice::<serde_json::Value>(&once) {
-                let names = |json: &[u8]| {
-                    let mut names = 0;
-                    let mut at = 0;
-                    while let Some(&byte) = json.get(at) {
-                        names += usize::from(byte == b':');
-                        at = match byte {
-                            b'"' => string_end(json, at).unwrap_or(json.len()),
-                            _ => at + 1,
-                        };
-                    }
-                    names
-                };
-                assert_eq!(names(map.to_string().as_bytes()), names(&once));
+            // No reader takes anything else.
+            if is_json(&once) {
+                let twice = canonical(&once, body);
+                assert!(twice.is_ok_and(|twice| twice == once));
+                let _ = serde_json::from_slice::<NoNameTwice>(&once);
             }
         }
         Err(Refused { read }) => assert!(!is_json(&read)),
+    }
+}
+
+/// Reads any JSON and panics when an object has a name twice. Not with
+/// `serde_json::Value`: to it, a few names of serde_json's own mean something
+/// else (`$serde_json::private::RawValue`).
+#[cfg(any(fuzzing, test))]
+struct NoNameTwice;
+
+#[cfg(any(fuzzing, test))]
+impl<'de> serde::Deserialize<'de> for NoNameTwice {
+    fn deserialize<D: serde::Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        struct Any;
+        impl<'de> serde::de::Visitor<'de> for Any {
+            type Value = NoNameTwice;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E>(self) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<NoNameTwice, E> {
+                Ok(NoNameTwice)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut list: A,
+            ) -> Result<NoNameTwice, A::Error> {
+                while list.next_element::<NoNameTwice>()?.is_some() {}
+                Ok(NoNameTwice)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut object: A,
+            ) -> Result<NoNameTwice, A::Error> {
+                let mut names = std::collections::HashSet::new();
+                while let Some(name) = object.next_key::<String>()? {
+                    assert!(names.insert(name), "a name is there twice");
+                    object.next_value::<NoNameTwice>()?;
+                }
+                Ok(NoNameTwice)
+            }
+        }
+        json.deserialize_any(Any)
     }
 }
 
@@ -873,6 +919,25 @@ mod tests {
     }
 
     /// Leaving a repeat out never makes JSON of what is none.
+    #[test]
+    fn the_fuzzers_check() {
+        let of = <EnvelopeDefinition as RequestBody>::CONTRACT;
+        for json in [
+            r#"{"$serde_json::private::RawValue":"1"}"#,
+            r#"{"$serde_json::private::RawValue":"{"}"#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"{"emailBlurb":"a","emailBlurb"b"#,
+            r#"[{"a":1,"A":2.5,"b":[null,true,-1,"x"]},{"a":{}}]"#,
+        ] {
+            super::fuzz(json.as_bytes(), of);
+        }
+        let twice = |json| {
+            std::panic::catch_unwind(|| serde_json::from_str::<super::NoNameTwice>(json).is_ok())
+        };
+        assert!(twice(r#"[{"a":1},{"a":1,"b":{"a":1}}]"#).is_ok());
+        assert!(twice(r#"[{"a":1,"\u0061":1}]"#).is_err());
+    }
+
     #[test]
     fn no_json_stays_no_json() {
         for body in [
