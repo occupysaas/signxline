@@ -263,13 +263,11 @@ export SIGNXLINE_PORT
 sed "s|^  url: https://localhost:8443$|  url: https://localhost:$SIGNXLINE_PORT|" \
 	"$root/examples/compose.config.yaml" >"$tmp/tree/examples/compose.config.yaml"
 grep -q "url: https://localhost:$SIGNXLINE_PORT" "$tmp/tree/examples/compose.config.yaml" || stop "the example has signing.url"
-# Only the port differs from what is written there.
 awk '/^<!-- end of what scripts\/test-image.sh runs/ { on = 0 }
 	on && /^```$/ { block = 0 }
 	on && block { print }
 	on && /^```bash$/ { block = 1 }
-	/^<!-- scripts\/test-image.sh runs/ { on = 1 }' "$root/README.md" \
-	| sed "s|https://localhost:8443/|https://localhost:$SIGNXLINE_PORT/|" >"$tmp/readme.sh"
+	/^<!-- scripts\/test-image.sh runs/ { on = 1 }' "$root/README.md" >"$tmp/readme.sh"
 grep -q 'compose up' "$tmp/readme.sh" || stop "the README has the commands"
 # shellcheck disable=SC2016
 echo 'echo "account=$account"' >>"$tmp/readme.sh"
