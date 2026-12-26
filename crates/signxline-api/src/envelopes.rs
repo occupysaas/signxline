@@ -1811,6 +1811,8 @@ async fn send_once(
             return Err(err.into());
         }
     };
+    // Their files are stored, and the send may wait long for its trial.
+    drop((work, prepared));
 
     // Preparation may take long: the envelope is sent now, not when the
     // request came in.

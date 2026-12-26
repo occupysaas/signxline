@@ -829,8 +829,10 @@ pub(crate) async fn unsealed(
 }
 
 /// Poll at most one file per send slot. Each make and verify queues separately
-/// in the pool. No task outlives the request. On failure only earlier files
-/// can still change the refusal, so drop everything after it immediately.
+/// in the pool. All run in the task of the request and end with it, but for
+/// collecting the fonts of a file, which takes no time to speak of. On failure
+/// only earlier files can still change the refusal, so drop everything after it
+/// immediately.
 async fn trial_documents<T, E>(
     mut jobs: impl Iterator<Item = impl Future<Output = Result<T, E>>>,
     width: usize,

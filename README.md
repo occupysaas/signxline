@@ -275,9 +275,10 @@ it.
   page request, each 1 to 600 seconds. A page request that finds no free
   slot within `image_wall_secs` gets `503`. Before accepting a send the
   server tries completion with the longest values. Documents share the
-  send slots with other requests. The process reserves up to 1 GiB for
-  trials, including 256 MiB per additional document in flight, so even
-  with more slots one trial runs at most four documents at once. The
+  send slots with other requests. The trials of a process share a budget of
+  1 GiB, estimated from the sizes of the documents and fields and 256 MiB for
+  each additional document in flight. So even with more slots one trial
+  runs at most four documents at once. The
   certificate and combined files follow in order. The trial adds 50 ms
   per page (up to 100 s) to the send deadline. Waiting for memory and
   slots counts towards that deadline. A timeout returns `503`. A process of role
