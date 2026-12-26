@@ -777,15 +777,9 @@ test("without a report, the command says that a full run comes first", (t) => {
   assert.ok(planned({ CONFORMANCE_CACHE: "" }).includes("matrix tests/conformance/.cache/report/report.json"));
 });
 
-test("driver-only reports require the source driver and cannot update the matrix", () => {
+test("a driver-only report cannot bypass the suites and levels", () => {
   const made = report(LANGUAGES, { kind: "drivers" });
-  for (const item of made.cells) {
-    item.runs = [{ ...item.runs.at(-1), level: null }];
-  }
-  assert.ok(verdicts(made, pins).every(c => c.result === "pass"));
-  assert.throws(() => toMatrix(made, pins), /its kind is drivers/);
-  find(made, 10, "node").runs[0].result = "fail";
-  assert.equal(verdict(made, 10).result, "fail");
-  assert.equal(verdict(made, 9).result, "not_run");
-  assert.equal(verdict(made, 12).result, "not_run");
+  for (const item of made.cells) item.runs = [{ ...item.runs.at(-1), level: null }];
+  assert.equal(verdict(made, 1).result, "fail");
+  assert.equal(verdict(made, 5).result, "not_run");
 });

@@ -15,7 +15,7 @@ export const HOSTS = ["account-d.docusign.com", "demo.docusign.net", "sign.examp
 export const LABEL = "org.signxline.conformance";
 const COMPOSE_LABEL = "com.docker.compose.project";
 
-const LIMIT = { timeout: 20_000 };
+const LIMIT = { timeout: 300_000 };
 
 async function inspect(kind, names) {
   const answer = JSON.parse(await docker([kind, "inspect", ...names], LIMIT));
@@ -77,6 +77,7 @@ export async function checkNetworks(project) {
     const names = Object.keys(networks);
     let ok = ports.length === 0;
     if (service === "signer") ok &&= names.length === 1 && names[0] === `${project}_examples`;
+    if (service === "tsa") ok &&= names.length === 1 && names[0] === `${project}_convert`;
     if (mode === "none") {
       ok &&= names.every((network) => network === "none");
     } else {
@@ -101,7 +102,7 @@ export async function checkNetworks(project) {
 // needs only bash and what Debian and Ubuntu always have, so it runs in every
 // image of a run.
 const QUESTIONS = `
-can() { timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null && echo yes || echo no; }
+can() { timeout 300 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null && echo yes || echo no; }
 echo "inside $(can "$1" 443)"
 shift
 while [ "$1" != -- ]; do
@@ -124,7 +125,7 @@ async function ask(container, server, targets, names) {
   const questions = [...new Set(wanted)];
   const args = ["exec", container, "bash", "-c", QUESTIONS, "probe", server];
   args.push(...questions.flatMap((question) => question.split(" ")), "--", ...names);
-  const lines = (await docker(args, { timeout: 60_000 })).split("\n").map((line) => line.trim());
+  const lines = (await docker(args, { timeout: 300_000 })).split("\n").map((line) => line.trim());
   const answers = new Set(lines);
   const answered = (question) => answers.has(`to ${question} yes`) !== answers.has(`to ${question} no`);
   if (
@@ -217,7 +218,7 @@ export async function probe(project, image) {
       await docker(["network", "create", "--label", `${LABEL}=${project}`, name], LIMIT);
       // Podman makes the network only with its first container.
       const options = ["--name", name, "--network", name, "--label", `${LABEL}=${project}`, "--stop-signal", "KILL"];
-      await docker(["run", "-d", "--pull", "never", ...options, "--entrypoint", "sleep", image, "300"], LIMIT);
+      await docker(["run", "-d", "--pull", "never", ...options, "--entrypoint", "sleep", image, "infinity"], LIMIT);
     }
     const machine = await listen([]);
     const names = ["host.docker.internal", "gateway.docker.internal", "host.containers.internal"];

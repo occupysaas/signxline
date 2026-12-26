@@ -149,7 +149,7 @@ conformance-prepare:
 	$(CONFORMANCE) prepare $(CONFORMANCE_ARGS)
 
 conformance:
-	$(CONFORMANCE) run $(CONFORMANCE_ARGS)
+	$(CONFORMANCE) run $(CONFORMANCE_ARGS) $(if $(JOBS),--jobs $(JOBS))
 
 # Writes the table of docs/compat/matrix.md from the report of a full run.
 REPORT = $(or $(CONFORMANCE_CACHE),tests/conformance/.cache)/report/report.json

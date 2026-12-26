@@ -21,7 +21,7 @@ app() { python -c 'import json, sys; print(json.load(open("/trust/app.json"))[sy
 CLIENT_ID="$(app integrationKey)"
 USER_ID="$(app user)"
 export CLIENT_ID USER_ID
-export SIGNER_EMAIL=signer@example.test SIGNER_NAME='Conformance Signer'
+export SIGNER_EMAIL=suite@example.test SIGNER_NAME='Conformance Signer'
 
 # The tests name their files from the root of the repository. They are written for
 # Python's own unittest, which tells its results to an object.

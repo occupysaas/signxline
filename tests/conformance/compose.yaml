@@ -84,6 +84,19 @@ services:
       - ./lib/mail.mjs:/browser/mail.mjs:ro,z
       - data:/data:ro
 
+  tsa:
+    <<: *limits
+    image: ${RUN_SIGNER_IMAGE}
+    profiles: [timestamp]
+    networks: [convert]
+    read_only: true
+    tmpfs: [/tmp]
+    working_dir: /tsa
+    entrypoint: [node, /service.mjs]
+    volumes:
+      - ${RUN_DIR}/tsa:/tsa:ro,z
+      - ./lib/tsa.mjs:/service.mjs:ro,z
+
   # Converts documents to PDF. Never on the examples' network.
   gotenberg:
     <<: *limits

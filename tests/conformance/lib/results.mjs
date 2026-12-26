@@ -6,10 +6,13 @@
 // The report is JSON, with the logs of its runs beside it:
 //
 //   {"pins": <parsePins>, "sources": [{"language", "commit", "added": [file]}],
-//    "image": "sha256:…", "mode": "dev", "kind": "full|partial|weekly|drivers|stand_in",
+//    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
 //    "cells": [{"scenario", "language", "result": "pass|fail|not_run", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
 //        "result": "pass|fail|not_run", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
+//
+// Sealed driver runs also record both validators and the informational
+// verapdf verdict (pass, fail or unavailable).
 //
 // No log is written for two runs. `writeLog` and `writeReport` are given the
 // secrets of the run, which `redact` then describes.
@@ -143,7 +146,7 @@ function judge(report, scenario, language, pins) {
   if (runs.every((run) => run?.result === "not_run")) {
     return cell.result === "fail" ? answer("fail", "the report says that it failed") : answer("not_run", "nothing was run");
   }
-  const needed = report.kind === "drivers" ? [{ part: "driver", level: null }] : required(scenario);
+  const needed = required(scenario);
   for (const need of needed) {
     const found = runs.filter((run) => run?.part === need.part && run?.level === need.level);
     if (found.length !== 1) {

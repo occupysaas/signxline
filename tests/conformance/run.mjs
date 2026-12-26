@@ -3,7 +3,8 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 13>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 13>] [--jobs <1 to 4>]
+//   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
 // round. The Makefile has a target for each. Works with Docker, and with Podman
@@ -14,13 +15,13 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. These driver-only runs cannot populate the release matrix.
+// cache. Only a full run of the pins can populate the release matrix.
 // Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { constants, tmpdir } from "node:os";
+import { constants, freemem, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -32,8 +33,9 @@ import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "
 import { driverOf } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
-import { runScenario } from "./lib/scenarios.mjs";
+import { kindOf, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { checkSeal, orderOf, prepareValidators, runParts, suiteTests } from "./lib/sealed.mjs";
+import { RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -66,7 +68,7 @@ async function readPrepared() {
 // at any time, by a second checkout for example; an ID can't.
 async function imageId(name) {
   const args = ["image", "inspect", "-f", "{{.Id}}", name];
-  const { status, stdout } = await engine(run("docker", args, { check: false, timeout: 5000 }));
+  const { status, stdout } = await engine(run("docker", args, { check: false, timeout: 300_000 }));
   return status === 0 ? stdout.toString().trim() : null;
 }
 
@@ -80,11 +82,11 @@ async function engine(answer) {
 }
 
 async function needDocker() {
-  await engine(docker(["ps", "-q"], { timeout: 5000 }));
+  await engine(docker(["ps", "-q"], { timeout: 300_000 }));
   if (await engine(isPodman())) {
     // Podman refuses this command as root, and on another machine. `podman
     // info` says it too, but can take many seconds.
-    const { status, stderr } = await engine(run("podman", ["unshare", "true"], { check: false, timeout: 5000 }));
+    const { status, stderr } = await engine(run("podman", ["unshare", "true"], { check: false, timeout: 300_000 }));
     if (status !== 0) {
       throw new CannotStart(
         "Podman without root is needed, on this machine, or Docker. " +
@@ -96,7 +98,7 @@ async function needDocker() {
   }
   // An older one takes the setting that cuts a network off from this machine,
   // shows it, and ignores it.
-  const version = await run("docker", ["version", "-f", "{{.Server.Version}}"], { check: false, timeout: 5000 })
+  const version = await run("docker", ["version", "-f", "{{.Server.Version}}"], { check: false, timeout: 300_000 })
     .then(({ stdout }) => stdout.toString().trim(), () => "");
   if (!(Number(version.match(/^(\d+)\.\d/)?.[1]) >= 28)) {
     throw new CannotStart(`Docker 28 or later is needed. This one says: ${version || "nothing"}`);
@@ -159,6 +161,7 @@ async function prepare(languages) {
       await run("docker", ["pull", image], { timeout: 1_800_000 });
     }
   }
+  await prepareValidators();
   const filesSigner = ["Dockerfile", "package.json", "package-lock.json"].map(name => join(signerFolder, name));
   prepared.signer = { image: await build("signxline-conformance-signer", { files: filesSigner }), from: fromSigner };
   for (const language of languages.filter(hasRunner)) {
@@ -275,7 +278,7 @@ async function addOwn({ language, added }, pin, dir) {
 // The run's own certificate, keys and accounts. `server` is for signxline alone,
 // `trust` for the examples. The authority's key stays in the container that made
 // it and is gone with it.
-async function makeSecrets(project, image, dir) {
+async function makeSecrets(project, image, dir, timestamp, prod) {
   const server = join(dir, "server");
   const trust = join(dir, "trust");
   await mkdir(server);
@@ -315,7 +318,14 @@ async function makeSecrets(project, image, dir) {
     consents: [{ user, key, scopes }],
   };
   await writeFile(join(server, "seed.json"), JSON.stringify(seed));
-  await copyFile(join(here, "server.yaml"), join(server, "config.yaml"));
+  let config = await readFile(join(here, "server.yaml"), "utf8");
+  if (prod) config = config.replace("mode: dev", "mode: prod");
+  if (timestamp) {
+    await run("sh", [join(here, "lib/tsa.sh"), dir]);
+    keep(...keySecrets(await readFile(join(dir, "tsa/key"), "utf8")));
+    config += "  tsa_url: http://tsa:8080\n  tsa_ca_file: /run/conformance/tsa.pem\n";
+  }
+  await writeFile(join(server, "config.yaml"), config);
   await writeFile(join(trust, "app.key"), app.privateKey);
   await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, integrationKey: key }));
   // The containers' users are others than the one who runs this. The folder
@@ -337,13 +347,14 @@ async function podmanSocket(dir) {
         "the whole path may have 107 bytes. Set TMPDIR to a shorter one.",
     );
   }
-  const stop = keepRunning("podman", ["system", "service", "--time", "0", `unix://${socket}`]);
-  for (let i = 0; i < 100 && !existsSync(socket); i++) {
+  const { stop, ended } = keepRunning("podman", ["system", "service", "--time", "0", `unix://${socket}`]);
+  const deadline = Date.now() + 300_000;
+  while (!existsSync(socket) && !ended() && !signalled && Date.now() < deadline) {
     await sleep(100);
   }
   if (!existsSync(socket)) {
     stop();
-    throw new CannotStart("Podman's service (`podman system service`) has no socket after 10 s");
+    throw new CannotStart("Podman's service (`podman system service`) has no socket");
   }
   return { host: `unix://${socket}`, stop };
 }
@@ -421,24 +432,23 @@ async function needClosedNetworks(project, services) {
   }
 }
 
-// One cell of the report, and the text of its log if it was run.
-async function runCell(project, scenario, language, app, api, envelopes) {
-  const why = !hasRunner(language) ? "its examples have no image to run in yet"
-    : USES[scenario] && !envelopes.has(USES[scenario]) ? `scenario ${USES[scenario]} didn't pass` : "";
-  if (why) {
-    return { cell: { scenario, language, result: "not_run", reason: why, runs: [] } };
-  }
+// One required part of a cell. Only a fully checked envelope can feed
+// another scenario.
+async function runPart({ project, dir, language, app, api, prod, pin }, scenario, { part, level }, envelopes) {
+  const returnUrl = prod ? "https://return.example.test/ds-return" : RETURN;
+  const container = project + "-" + language + "-1";
+  const entry = { part, level, tests: [], log: `logs/${scenario}-${language}-${part}${level ? "-" + level : ""}.txt` };
   const lines = [];
   const log = (line) => lines.push(line.trimEnd());
   const start = Date.now();
-  const call = driverOf(`${project}-${language}-1`, scenario, { account: app.account, token: api.token, log });
+  const call = driverOf(container, scenario, { returnUrl, account: app.account, token: api.token, log });
   let result = "pass";
   let reason = "";
   try {
     const browser = async (action, input) => {
       const args = ["exec", "-i", `${project}-signer-1`, "node", "sign.mjs"];
       const { status, stdout } = await run("docker", args, {
-        input: JSON.stringify({ action, ...input }), timeout: 600_000, check: false,
+        input: JSON.stringify({ action, ...input }), timeout: 300_000, check: false,
       });
       // Never include a browser diagnostic or a malformed response in the log.
       let answer;
@@ -450,29 +460,41 @@ async function runCell(project, scenario, language, app, api, envelopes) {
       if (status !== 0) throw new Error(`${action}: ${answer.error ?? "signer failed"}`);
       return answer;
     };
-    const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser);
-    if (made) envelopes.set(scenario, made);
+    if (part === "suite") {
+      const env = prod ? ["-e", "APP_URL=" + new URL(returnUrl).origin] : [];
+      const args = ["exec", ...env, container, "suite", String(scenario)];
+      const { stdout, status } = await run("docker", args, { check: false });
+      entry.tests = suiteTests(stdout, status);
+      log(entry.tests.join("\n"));
+      if (JSON.stringify([...entry.tests].sort()) !== JSON.stringify([...pin.tests[scenario]].sort())) {
+        throw new Error("suite didn't run exactly the pinned tests");
+      }
+    } else {
+      const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser, returnUrl);
+      if (level) Object.assign(entry, await checkSeal(project, dir, api, made.envelopeId, level, log));
+      if (made) envelopes.set(scenario, made);
+    }
     log("Every check passed.");
   } catch (error) {
     // None of these says anything about the example.
     if (signalled || crashed || isMistake(error)) {
       throw error;
     }
+    if (error.verapdf) entry.verapdf = error.verapdf;
     result = "fail";
     reason = error.message;
     log(`FAILED  ${reason}`);
   }
-  const seconds = (Date.now() - start) / 1000;
-  const entry = { part: "driver", level: null, result, seconds, tests: [], log: `logs/${scenario}-${language}-driver.txt` };
-  return { cell: { scenario, language, result, reason, runs: [entry] }, text: `${lines.join("\n")}\n` };
+  Object.assign(entry, { result, seconds: (Date.now() - start) / 1000 });
+  return { entry, reason, text: lines.join("\n") + "\n" };
 }
 
 // Writes the report and its logs, whole or not at all.
 async function keepReport(found, cells) {
   const folder = await mkdtemp(join(cache, "report-"));
   try {
-    for (const { cell, text } of cells.filter(({ text }) => text)) {
-      writeLog(folder, cell.runs[0].log, text, secrets());
+    for (const { entry, text } of cells.flatMap(item => item.logs)) {
+      writeLog(folder, entry.log, text, secrets());
     }
     writeReport(folder, found, secrets());
     await rm(report, { recursive: true, force: true });
@@ -494,12 +516,15 @@ function tell(found, languages, program) {
   if (all.some(({ result }) => result === "fail")) {
     return 1;
   }
-  if (all.every(cell => cell.result === "pass")) return 0;
-  console.error(`Incomplete driver run for ${languages.join(", ")}. signxline: ${program}`);
+  if (all.every(cell => cell.result === "pass")) {
+    console.log(`${all.length} of ${all.length} cells passed (${found.kind}, ${found.mode}).`);
+    return 0;
+  }
+  console.error(`Incomplete run for ${languages.join(", ")}. signxline: ${program}`);
   return 3;
 }
 
-async function runScenarios(languages, scenario) {
+async function runScenarios({ languages, scenario, jobs, prod }) {
   // First of all: no older one may pass for the report of this run.
   await rm(report, { recursive: true, force: true });
   if (process.platform !== "linux") {
@@ -507,22 +532,57 @@ async function runScenarios(languages, scenario) {
   }
   const pins = await readPins();
   const images = await findImages(languages, pins);
+  const order = orderOf(scenario, prod);
+  const cells = languages.flatMap(language => order.map(number => ({
+    cell: { language, scenario: number, result: "pass", reason: "", runs: [] }, logs: [],
+  })));
+  const sources = [];
+  const queue = [...languages];
+  const total = cells.reduce((sum, { cell }) => sum + required(cell.scenario).length, 0);
+  let finished = 0;
+  function progress(name) {
+    console.log(`[${++finished}/${total}] ${name}`);
+  }
+  async function worker() {
+    while (queue.length && !signalled && !crashed) {
+      const language = queue.shift();
+      const own = cells.filter(item => item.cell.language === language);
+      const signed = own.filter(({ cell }) => required(cell.scenario).some(run => run.level));
+      // Separate projects give each language and level its own DNS aliases,
+      // account, mail folder and keys. Keep only one level in memory at once.
+      if (signed.length) await serverRun(language, images, pins, signed, prod, "B-B", progress);
+      if (signalled || crashed) throw new Error("stopped");
+      sources.push(await serverRun(language, images, pins, own, prod, signed.length ? "B-T" : null, progress));
+    }
+  }
+  const ended = await Promise.allSettled(Array.from({ length: Math.min(jobs, languages.length) }, worker));
+  const failed = ended.find(item => item.status === "rejected");
+  if (failed) throw failed.reason;
+  if (signalled || crashed) throw new Error("stopped");
+  cells.sort((a, b) => languages.indexOf(a.cell.language) - languages.indexOf(b.cell.language) || a.cell.scenario - b.cell.scenario);
+  sources.sort((a, b) => languages.indexOf(a.language) - languages.indexOf(b.language));
+  const found = {
+    pins, sources, image: images.server, mode: prod ? "prod" : "dev",
+    kind: kindOf({ languages, scenario, named: process.env.SIGNXLINE_IMAGE }),
+    cells: cells.map(({ cell }) => cell),
+  };
+  await keepReport(found, cells);
+  return tell(found, languages, images.program);
+}
+
+async function serverRun(language, images, pins, cells, prod, level, progress) {
+  const timestamp = level === "B-T";
+  const pin = pins.sources[language];
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
   // Only its owner can enter it.
   const dir = await mkdtemp(join(tmpdir(), `${project}-`));
   let service;
   try {
     console.log(`run ${project}, signxline ${images.server}, ${images.program}`);
-    const sources = [];
-    for (const language of languages) {
-      sources.push(await checkedCopy(language, pins.sources[language], dir));
-    }
-    await makeSecrets(project, images.server, dir);
-    for (const source of sources) {
-      await addOwn(source, pins.sources[source.language], dir);
-    }
-
-    const runners = sources.map(({ language }) => language).filter((language) => images.runners[language]);
+    const source = await checkedCopy(language, pin, dir);
+    await makeSecrets(project, images.server, dir, timestamp, prod);
+    await addOwn(source, pin, dir);
+    const runners = images.runners[language] ? [language] : [];
     const podman = await isPodman();
     const env = {
       ...process.env,
@@ -539,9 +599,11 @@ async function runScenarios(languages, scenario) {
       service = await podmanSocket(dir);
       env.DOCKER_HOST = service.host;
     }
-    const services = ["client", "gotenberg", "server", "signer", ...runners].sort();
-    const up = ["up", "-d", "--wait", "--wait-timeout", "120", ...services];
-    await run("docker", [...composeArgs(project, podman, runners), ...up], { env, timeout: 180_000 });
+    const services = ["client", "gotenberg", "server", "signer", ...runners];
+    if (timestamp) services.push("tsa");
+    const profiles = timestamp ? [...runners, "timestamp"] : runners;
+    const up = ["up", "-d", "--wait", "--wait-timeout", "300", ...services.sort()];
+    await run("docker", [...composeArgs(project, podman, profiles), ...up], { env, timeout: 300_000 });
 
     // From here on foreign code could run. Nothing does before both checks pass.
     await needClosedNetworks(project, services);
@@ -554,25 +616,16 @@ async function runScenarios(languages, scenario) {
     for (const language of runners) {
       // Compiles /source into /build, for the languages that need it.
       if (existsSync(join(here, language, "build.sh"))) {
-        await run("docker", ["exec", `${project}-${language}-1`, "bash", "/harness/build.sh"], { timeout: 600_000 });
+        await run("docker", ["exec", `${project}-${language}-1`, "bash", "/harness/build.sh"], { timeout: 300_000 });
         console.log(`${language}: built`);
       }
     }
 
-    // One after the other.
+    await needClosedNetworks(project, services);
     const app = JSON.parse(await readFile(join(dir, "trust/app.json"), "utf8"));
     const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
-    const cells = [];
-    for (const language of languages) {
-      const envelopes = new Map();
-      const order = scenario ? [USES[scenario], Number(scenario)].filter(Boolean) : [1, 2, 3, 4, 5, 6, 7, 8, 10, 9, 11, 12, 13];
-      for (const number of order) {
-        const done = await runCell(project, number, language, app, api, envelopes);
-        // The verdicts come at the end. This shows how far it is.
-        console.log(`  ${language} ${number}: done, ${done.cell.runs[0]?.seconds ?? 0} s`);
-        cells.push(done);
-      }
-    }
+    const context = { project, dir, language, app, api, prod, pin };
+    await runParts(cells, level, runners.length ? runPart.bind(null, context) : null, progress);
 
     // Once more, before any result is told: a container could have been given
     // another network in the meantime.
@@ -580,17 +633,7 @@ async function runScenarios(languages, scenario) {
     if (crashed) {
       throw new Error("stopped");
     }
-    cells.sort((a, b) => languages.indexOf(a.cell.language) - languages.indexOf(b.cell.language) || a.cell.scenario - b.cell.scenario);
-    const found = {
-      pins,
-      sources,
-      image: images.server,
-      mode: "dev", // As in server.yaml.
-      kind: "drivers",
-      cells: cells.map(({ cell }) => cell),
-    };
-    await keepReport(found, cells);
-    return tell(found, languages, images.program);
+    return source;
   } finally {
     await cleanUp(project, dir, service);
   }
@@ -608,7 +651,7 @@ const asMistake = (error) => hide(`FAILED  a mistake in the harness: ${error?.st
 // Never throws, as that would hide why the run ended. It tells what it couldn't
 // remove, and the run is then no success, whatever else it was.
 async function cleanUp(project, dir, service) {
-  cleaning = true;
+  if (signalled || crashed) cleaning = true;
   resume();
   const errors = [];
   await sweep(project).catch(() => {});
@@ -672,12 +715,12 @@ for (const stream of [process.stdout, process.stderr]) {
 function parse(args) {
   const { values, positionals } = parseArgs({
     args,
-    options: { lang: { type: "string" }, scenario: { type: "string" } },
+    options: { jobs: { type: "string" }, prod: { type: "boolean" }, lang: { type: "string" }, scenario: { type: "string" } },
     allowPositionals: true,
   });
   const [command, ...rest] = positionals;
-  if (!["prepare", "run"].includes(command) || rest.length > 0 || (command === "prepare" && values.scenario)) {
-    throw new Error("usage: node run.mjs prepare|run [--lang <language>] [--scenario <number>]");
+  if (!["prepare", "run"].includes(command) || rest.length > 0 || (command === "prepare" && (values.scenario || values.prod || values.jobs))) {
+    throw new Error("usage: node run.mjs prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
   }
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
@@ -685,7 +728,13 @@ function parse(args) {
   if (values.scenario !== undefined && !/^([1-9]|1[0-3])$/.test(values.scenario)) {
     throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 13`);
   }
-  return { command, languages: values.lang ? [values.lang] : LANGUAGES, scenario: values.scenario };
+  if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
+  if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");
+  const languages = values.prod ? ["node"] : values.lang ? [values.lang] : LANGUAGES;
+  // Reserve space for four browsers, converters, JVMs and the host.
+  const available = process.availableMemory?.() ?? freemem();
+  const jobs = Number(values.jobs ?? (available >= 16 * 1024 ** 3 ? 4 : 1));
+  return { command, languages, scenario: values.scenario, jobs, prod: values.prod };
 }
 
 // Files are for the containers' users too, whatever the umask is.
@@ -713,7 +762,7 @@ try {
         delete process.env[name];
       }
     }
-    process.exitCode = await runScenarios(what.languages, what.scenario);
+    process.exitCode = await runScenarios(what);
   }
 } catch (error) {
   if (!signalled && !crashed) {

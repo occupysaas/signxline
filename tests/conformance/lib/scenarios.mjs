@@ -135,7 +135,7 @@ const formValues = data => data.recipientFormData.flatMap(person =>
   person.formData.map(({ name, value }) => ({ name, value })));
 const salary = fields => fields.some(({ value }) => /^123000(00)?$/.test(value?.replace(/[^0-9]/g, "")));
 
-async function signed(number, call, api, browser) {
+async function signed(number, call, api, browser, returnUrl) {
   const embedded = number === 1 || number === 10;
   const since = embedded ? null : await browser("snapshot");
   const codes = {};
@@ -156,7 +156,7 @@ async function signed(number, call, api, browser) {
     throw new Error("missing or unexpected signing address");
   }
   keepLink(url);
-  const expect = { name: signer.name, returnUrl: embedded ? RETURN : undefined, salary: number === 10 };
+  const expect = { name: signer.name, returnUrl: embedded ? returnUrl : undefined, salary: number === 10 };
   const { finished, seen } = await browser("sign", { url, ...codes, expect });
   same("finished", finished, true);
   if (!embedded) same("the invitation", (await browser("invitation", { since, to: signer.email })) === url, true);
@@ -222,8 +222,8 @@ async function download(call, api, { envelopeId, documents }, inspect) {
   documents.forEach(({ documentId }, i) => same("archive file", pages.archive[i].base64 === files[documentId], true));
 }
 
-export async function runScenario(number, call, api, made, browser) {
-  if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser);
+export async function runScenario(number, call, api, made, browser, returnUrl = RETURN) {
+  if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser, returnUrl);
   if (number === 3) {
     // An unsigned envelope may still be sending mail during the next example.
     const { envelopeId } = await call({ signer: { ...PEOPLE.signer, email: "binary@example.test" } });

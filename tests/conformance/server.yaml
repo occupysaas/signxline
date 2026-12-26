@@ -26,3 +26,5 @@ email:
   dir: /data/mail
 completion:
   font_dir: /usr/share/fonts/signxline
+seal:
+  public_url: https://demo.docusign.net
