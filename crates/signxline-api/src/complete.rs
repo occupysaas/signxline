@@ -606,16 +606,16 @@ async fn prepare(
             email: r.email,
             role: r.kind.as_str().into(),
             identification,
-            addresses: [r.delivery_ip, r.signing_ip]
-                .into_iter()
-                .flatten()
-                .collect(),
+            delivery_ip: r.delivery_ip,
+            signing_ip: r.signing_ip,
+            declined: r.declined_at.is_some(),
             browser: r.user_agent.unwrap_or_default(),
-            disclosure: r.disclosure.map(|d| d.to_string()).unwrap_or_default(),
+            disclosure: r.disclosure.map(disclosure).unwrap_or_default(),
             times: times(&[
                 ("Sent", r.sent_at),
                 ("Delivered", r.delivered_at),
                 ("Completed", r.completed_at),
+                ("Declined", r.declined_at),
             ]),
             signature,
         });
@@ -656,7 +656,7 @@ async fn prepare(
                 })
                 .await??
             };
-            let count = if pages.is_empty() {
+            let (count, all_letter) = if pages.is_empty() {
                 use crate::render::{Call, RenderKind, RenderRequest, Reply, Slot};
                 let output = t
                     .state
@@ -674,9 +674,9 @@ async fn prepare(
                 let [Reply::Pages(rows)] = output.replies.as_slice() else {
                     anyhow::bail!("missing draft pages")
                 };
-                rows.len()
+                (rows.len(), rows.iter().all(|p| letter(p.width, p.height)))
             } else {
-                pages.len()
+                (pages.len(), pages.iter().all(|p| letter(p.width, p.height)))
             };
             parts.push(Part::Document {
                 source: flat.bytes,
@@ -684,6 +684,7 @@ async fn prepare(
             });
             facts.documents.push(cert::DocumentFacts {
                 name: d.name.clone(),
+                all_letter: count > 0 && all_letter,
                 pages: count.try_into()?,
                 original: *original,
                 sealed: None,
@@ -696,6 +697,37 @@ async fn prepare(
         result.with_context(|| format!("document {}", d.document_id))?;
     }
     Ok((facts, parts))
+}
+
+/// The record of an accepted disclosure. What isn't one of the four known texts
+/// is kept as it is, so that no evidence gets lost.
+fn disclosure(mut record: serde_json::Value) -> cert::Disclosure {
+    let mut take = |key: &str| {
+        let fields = record.as_object_mut()?;
+        if fields.get(key)?.is_string() {
+            fields.remove(key)?.as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    let (time, language, ip, hash) = (take("time"), take("language"), take("ip"), take("hash"));
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    let nothing = record.is_null() || record.as_object().is_some_and(serde_json::Map::is_empty);
+    cert::Disclosure {
+        time,
+        language,
+        ip,
+        hash,
+        other: (!nothing).then(|| record.to_string()),
+    }
+}
+
+// Visible page dimensions in points, allowing for rounding in either orientation.
+fn letter(w: f64, h: f64) -> bool {
+    let (short, long) = if w < h { (w, h) } else { (h, w) };
+    (short - 612.).abs() <= 1. && (long - 792.).abs() <= 1.
 }
 
 async fn cpu<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -1428,6 +1460,13 @@ async fn run_trial(
             r.user_agent = Some("W".repeat(256));
             r.delivery_ip = Some("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".into());
             r.signing_ip.clone_from(&r.delivery_ip);
+            // Reserve every disclosure row, including fractional seconds and an offset.
+            r.disclosure = Some(serde_json::json!({
+                "time": "2026-12-31T23:59:59.123456789+12:00",
+                "language": "ww-WW",
+                "ip": r.delivery_ip,
+                "hash": hex(&Sha256::digest(r.recipient_id.to_string()).into()),
+            }));
             input
                 .views
                 .insert(r.recipient_id.to_string(), "W".repeat(256));
@@ -1676,4 +1715,27 @@ fn fields_stay_on_the_page() {
     ] {
         assert_eq!(on_page(given, 10., page), wanted);
     }
+}
+
+#[test]
+fn no_evidence_of_a_disclosure_is_lost() {
+    use serde_json::json;
+    let d = disclosure(json!({"time": "t", "language": null, "ip": 7, "hash": "h", "version": 2}));
+    assert_eq!(
+        (d.time.as_deref(), d.hash.as_deref()),
+        (Some("t"), Some("h"))
+    );
+    assert_eq!((d.language, d.ip), (None, None));
+    assert_eq!(d.other.as_deref(), Some(r#"{"ip":7,"version":2}"#));
+    assert_eq!(disclosure(json!("yes")).other.as_deref(), Some("\"yes\""));
+    assert!(disclosure(json!({"time": "t"})).other.is_none());
+    assert!(disclosure(json!(null)).other.is_none());
+}
+
+#[test]
+fn letter_in_either_orientation() {
+    assert!(letter(612., 792.));
+    assert!(letter(791.6, 612.3));
+    assert!(!letter(612., 794.));
+    assert!(!letter(595., 842.));
 }

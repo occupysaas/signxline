@@ -11,6 +11,11 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- Certificates of completion now list disclosure details in plain text,
+  say which IP address opened and which signed, mark continued lines and
+  leave space above signatures. They use US Letter when every document
+  page is Letter and A4 otherwise.
+
 - A webhook that asks for signatures is no longer sent unsigned if the account has
   no key. The attempt fails and is tried again for about a day, so a key that is
   added in time still gets the message delivered. A receiver that is set to a

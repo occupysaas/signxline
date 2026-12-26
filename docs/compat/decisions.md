@@ -2088,7 +2088,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Context:** We control the certificate layout and cannot guarantee
   conformance of uploaded pages.
 - **Decision:** Use an original tagged English certificate with UTC times,
-  document hashes, omitted attachments, recipient evidence and audit hash. For
+  document hashes, omitted attachments, recipient evidence and audit hash.
+  Use US Letter when every page of every document measures 612 by 792
+  points in either orientation, allowing one point per side. Otherwise use
+  A4. Distinguish delivery and signing IP addresses and mark wrapped lines
+  as continued. Show the recorded disclosure acceptance time, language,
+  IP address and text SHA-256 separately. Omit missing fields. For
   embedded signing report the last `view_created` statement recorded at or
   before that signer finished. Require
   PDF/A-2b for the sealed certificate alone. Record other verdicts without
