@@ -107,8 +107,9 @@ Also check these rules in the reader and when filling or laying out the file.
 - Reject repeated JSON keys. Check language tags and licence IDs.
   Check ID uniqueness within each kind, role names and every reference.
 - Check spot settings by kind. Leading rows made entirely of header cells
-  repeat on each page. Keep spots out of them. Match row lengths and
-  column weights. Give all columns a weight or none.
+  repeat on each page, unless they take more than half of it or a row
+  would have to be split for them. Keep spots out of them. Match row
+  lengths and column weights. Give all columns a weight or none.
 - Stop Roman lists at 3999. Nest lists at most six deep.
 - Check defaults and values against their types, calendar dates and
   language. Reject unknown value keys, control characters and forced

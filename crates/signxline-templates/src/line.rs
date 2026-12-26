@@ -82,11 +82,13 @@ fn measure(fonts: &Fonts, p: &mut Piece, text: &str) -> bool {
     true
 }
 
+/// Ends with an error soon after `most` lines.
 pub(crate) fn lines(
     input: &[FilledInline],
     width: f32,
     s: &Style,
     fonts: &Fonts,
+    most: usize,
 ) -> Result<Vec<Line>, RenderError> {
     let mut text = String::new();
     let mut spans: Vec<(usize, &FilledInline)> = vec![];
@@ -152,7 +154,7 @@ pub(crate) fn lines(
         }
         let allowed = breaks.peek() == Some(&end);
         hard = g == "\u{2028}";
-        if row.lines.len() > 50000 {
+        if row.lines.len() > most.min(50_000) {
             return Err(RenderError::Pages);
         }
         if hard {
@@ -274,6 +276,10 @@ impl Row<'_> {
     }
 
     fn word(&mut self, word: Vec<Piece>, long: bool) -> Result<(), RenderError> {
+        // Spaces that hang over the edge need no line for nothing after them.
+        if word.is_empty() {
+            return Ok(());
+        }
         let (inked, all) = width(self.fonts, &word)?;
         if !long && self.fits(&word, inked) {
             self.used += all;
@@ -317,12 +323,17 @@ impl Row<'_> {
             if end <= 1 {
                 return Err(Invalid);
             }
-            let cut = self.cuts.iter().rev().find(|c| **c < end && **c > 0);
-            // By halves after a few, so that the work stays bounded.
-            end = match cut {
-                Some(&cut) if attempt < 3 => cut,
-                _ => end.div_ceil(2).min(end - 1),
-            };
+            // By halves after a few, so that the work stays bounded, but inside a
+            // word only if not even the first one fits.
+            let half = end.div_ceil(2).min(end - 1);
+            let last = if attempt < 3 { end - 1 } else { half };
+            let mut cuts = self.cuts.iter().copied().filter(|c| (1..end).contains(c));
+            let first = cuts.next();
+            end = cuts
+                .take_while(|c| *c <= last)
+                .last()
+                .or(first)
+                .unwrap_or(half);
         }
         self.parts.drain(..end);
         self.cuts.retain(|c| *c > end);
@@ -475,6 +486,7 @@ mod tests {
                 w,
                 &style,
                 &fonts,
+                50_000,
             )
         };
         for (s, w, first) in [
@@ -507,10 +519,10 @@ mod tests {
             },
         };
         assert!(
-            matches!(lines(std::slice::from_ref(&spot),139.,&style,&fonts),Err(RenderError::SpotTooWide(id)) if id=="ink")
+            matches!(lines(std::slice::from_ref(&spot),139.,&style,&fonts, 50_000),Err(RenderError::SpotTooWide(id)) if id=="ink")
         );
         assert_eq!(
-            lines(&[spot], 140., &style, &fonts).unwrap()[0].baseline,
+            lines(&[spot], 140., &style, &fonts, 50_000).unwrap()[0].baseline,
             40.
         );
         let marked = lines(
@@ -527,6 +539,7 @@ mod tests {
             120.,
             &style,
             &fonts,
+            50_000,
         )
         .unwrap();
         assert_eq!(marked[0].pieces.len(), 2);
@@ -575,11 +588,18 @@ mod tests {
     #[test]
     fn spaces_hang_at_the_end_of_a_line() {
         let fonts = test_fonts();
-        let one = &lines(&plain("one two"), 200., &style(Align::Left), &fonts).unwrap()[0];
+        let one = &lines(&plain("one two"), 200., &style(Align::Left), &fonts, 50_000).unwrap()[0];
         let exact = one.pieces[0].width;
         for align in [Align::Left, Align::Right] {
             // Two words fit exactly, their space is over the edge.
-            let l = lines(&plain("one two   one two"), exact, &style(align), &fonts).unwrap();
+            let l = lines(
+                &plain("one two   one two"),
+                exact,
+                &style(align),
+                &fonts,
+                50_000,
+            )
+            .unwrap();
             assert_eq!(l.len(), 2);
             assert_eq!(text(&l[0]), "one two ");
             assert_eq!(text(&l[1]), "one two");
@@ -587,9 +607,32 @@ mod tests {
                 assert!(line.pieces[0].x.abs() < 0.01, "{}", line.pieces[0].x);
             }
         }
-        let l = lines(&plain("one two"), 40., &style(Align::Right), &fonts).unwrap();
+        let l = lines(&plain("one two"), 40., &style(Align::Right), &fonts, 50_000).unwrap();
         let p = &l[0].pieces[0];
         assert!((p.x + p.width - 40.).abs() < 0.01);
+    }
+
+    #[test]
+    fn spaces_over_the_edge_make_no_line() {
+        let fonts = test_fonts();
+        let far = |rest: &[FilledInline]| {
+            let start = plain(&format!("A{}", " ".repeat(100)));
+            let input = [&start, rest].concat();
+            let l = lines(&input, 60., &style(Align::Left), &fonts, 50_000).unwrap();
+            l.iter()
+                .map(|l| text(l).trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(far(&[]), ["A"]);
+        let after = [&[FilledInline::HardBreak], plain("B").as_slice()].concat();
+        assert_eq!(far(&after), ["A", "B"]);
+    }
+
+    #[test]
+    fn lines_end_at_their_limit() {
+        let breaks = vec![FilledInline::HardBreak; 1000];
+        let end = lines(&breaks, 60., &style(Align::Left), &test_fonts(), 10);
+        assert!(matches!(end, Err(RenderError::Pages)));
     }
 
     #[test]
@@ -599,10 +642,10 @@ mod tests {
         let words = "علي ".repeat(60);
         for width in [30u8, 41, 77, 120, 200] {
             let width = f32::from(width);
-            let l = lines(&plain(&words), width, &style(Align::Right), &fonts).unwrap();
-            let word = lines(&plain("علي "), 200., &style(Align::Left), &fonts).unwrap()[0].pieces
-                [0]
-            .width;
+            let l = lines(&plain(&words), width, &style(Align::Right), &fonts, 50_000).unwrap();
+            let word = lines(&plain("علي "), 200., &style(Align::Left), &fonts, 50_000).unwrap()[0]
+                .pieces[0]
+                .width;
             assert_eq!(l.iter().map(text).collect::<String>().trim(), words.trim());
             for line in &l[..l.len() - 1] {
                 // The last piece is the space over the edge.
@@ -620,7 +663,14 @@ mod tests {
         for part in ["a", "علي", "é", "i\u{200d}", " ", "a-"] {
             let work = |n| {
                 CALLS.set(0);
-                let l = lines(&plain(&part.repeat(n)), 65., &style(Align::Left), &fonts).unwrap();
+                let l = lines(
+                    &plain(&part.repeat(n)),
+                    65.,
+                    &style(Align::Left),
+                    &fonts,
+                    50_000,
+                )
+                .unwrap();
                 assert!(
                     l.iter()
                         .flat_map(|l| &l.pieces)

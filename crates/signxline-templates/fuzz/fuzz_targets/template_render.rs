@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use signxline_fonts::Fonts;
-use signxline_templates::{Filled, Values, parse, render, render_draft};
+use signxline_templates::{Filled, PageSize, Values, parse, render, render_draft};
 use time::OffsetDateTime;
 
 /// Larger inputs are skipped, so that time goes to many small ones.
@@ -20,9 +20,15 @@ fn check(filled: &Filled) {
         return;
     };
     assert!((1..=500).contains(&done.pages));
+    let (width, height) = match filled.page.size {
+        PageSize::Letter => (612, 792),
+        PageSize::A4 => (595, 842),
+    };
+    let margin = filled.page.margin.ceil() as u32;
     for spot in &done.spots {
+        assert!(spot.x >= margin && spot.y >= margin);
         assert!((1..=done.pages).contains(&spot.page));
-        assert!(spot.x + spot.width <= 612 && spot.y + spot.height <= 842);
+        assert!(spot.x + spot.width <= width - margin && spot.y + spot.height <= height - margin);
     }
     let _ = done.tabs_json("1");
 }

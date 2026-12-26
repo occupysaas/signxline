@@ -317,7 +317,7 @@ impl<'a> Layout<'a> {
                         _ => return Err(Invalid),
                     };
                     let tag = self.node(parent, group);
-                    let ls = lines(content, a.width, &style, self.fonts)?;
+                    let ls = lines(content, a.width, &style, self.fonts, self.lines)?;
                     let n = ls.len();
                     self.lines = self.lines.checked_sub(n).ok_or(RenderError::Pages)?;
                     for (i, line) in ls.into_iter().enumerate() {
@@ -376,8 +376,13 @@ impl<'a> Layout<'a> {
                             align: Some(Align::Right),
                             ..self.style
                         };
-                        let mut marker =
-                            lines(std::slice::from_ref(&inline), a.width, &style, self.fonts)?;
+                        let mut marker = lines(
+                            std::slice::from_ref(&inline),
+                            a.width,
+                            &style,
+                            self.fonts,
+                            50,
+                        )?;
                         let length = marker
                             .iter()
                             .flat_map(|l| &l.pieces)
@@ -385,7 +390,7 @@ impl<'a> Layout<'a> {
                             .sum::<f32>();
                         // Keep the marker inside its indent, including long Roman numerals.
                         style.size *= (17.99 / length).min(1.);
-                        marker = lines(&[inline], 18., &style, self.fonts)?;
+                        marker = lines(&[inline], 18., &style, self.fonts, 50)?;
                         if marker.len() != 1 {
                             return Err(Invalid);
                         }
@@ -555,22 +560,51 @@ impl<'a> Layout<'a> {
         let height =
             |r: Range<usize>| heights[r.end] - heights[r.start] - f64::from(bands[r.start].gap);
         // How far each band reaches that has to be on its page: the strongest rule
-        // that an empty page can satisfy. From the end, since a heading takes the
-        // first lines after it along, with all that these take along.
+        // that an empty page can satisfy, with all that the bands inside take along
+        // if that fits too. From the end, so that those are known.
         let mut stay = vec![0; bands.len()];
         for (i, b) in bands.iter().enumerate().rev() {
-            let mut rules = [b.group, 0, 0, b.lead, b.row, b.keep];
+            let fits = |end: &usize| height(i..*end) <= limit;
+            // A heading takes two lines, but none that will move on without it.
+            let mut lines = i + 1;
             if b.heading {
-                let after = i + b.keep;
-                let mut end = after;
-                while end < after + 2 && end < bands.len() && !bands[end].new_page {
-                    end = stay[end]
+                let first = i + b.keep;
+                lines = first;
+                while lines < first + 2
+                    && let Some(next) = bands.get(lines)
+                    && !next.new_page
+                    && fits(&stay[lines])
+                {
+                    lines = stay[lines]
                 }
-                rules[1] = end - i;
-                rules[2] = end.min(after + 2) - i;
             }
-            let fits = |n: &usize| *n > 0 && height(i..i + n) <= limit;
-            stay[i] = i + rules.into_iter().find(fits).unwrap_or(1);
+            stay[i] = [b.group, b.lead, b.row, b.keep.max(1)]
+                .into_iter()
+                .filter(|n| *n > 0)
+                .flat_map(|n| {
+                    let inside = stay[i + 1..i + n].iter().copied().max();
+                    [inside.unwrap_or(0).max(lines).max(i + n), i + n]
+                })
+                .find(fits)
+                .unwrap_or(i + 1);
+        }
+        // Whether a row has the table's header above it on a new page. That is one
+        // answer for all pages of a row: not if a part of it would have no room
+        // left, and not if the header takes most of the page.
+        let mut repeats = vec![false; bands.len()];
+        for (i, b) in bands.iter().enumerate() {
+            if b.row == 0 || b.headers.is_empty() {
+                continue;
+            }
+            let row = i..i + b.row;
+            let need = |j: usize| height(j..stay[j]) + f64::from(bands[j].gap);
+            let most = if stay[i] >= row.end {
+                need(i)
+            } else {
+                row.clone().map(need).fold(0., f64::max)
+            };
+            let header = height(b.headers.clone());
+            repeats[row].fill(header <= limit / 2. && header + most <= limit);
         }
         let mut pages = vec![];
         let mut page = vec![];
@@ -578,14 +612,8 @@ impl<'a> Layout<'a> {
         let mut used = 0f64;
         let top = self.margin;
         for (i, b) in bands.iter().enumerate() {
-            let need = if i < protected_until {
-                f64::from(b.height)
-            } else {
-                height(i..stay[i])
-            };
-            if b.group > 0 && stay[i] == i + b.group {
-                protected_until = stay[i];
-            }
+            let need = height(i..if i < protected_until { i + 1 } else { stay[i] });
+            protected_until = protected_until.max(stay[i]);
             if b.new_page || (!page.is_empty() && used + f64::from(b.gap) + need > limit) {
                 pages.push(std::mem::take(&mut page));
                 used = 0.;
@@ -595,25 +623,19 @@ impl<'a> Layout<'a> {
                 if b.new_page {
                     continue;
                 }
-                // Without them if what follows would have to be split for it, and
-                // if they would take most of each page.
-                let headers = b.headers.clone();
-                if !headers.is_empty() {
-                    let repeat = height(headers.clone());
-                    if repeat <= limit / 2. && repeat + f64::from(b.gap) + need <= limit {
-                        for index in headers {
-                            let h = &bands[index];
-                            let gap = if page.is_empty() { 0. } else { h.gap };
-                            used += f64::from(gap);
-                            page.push(Placement {
-                                index,
-                                y: top + used as f32,
-                                repeat: true,
-                                gap,
-                                baseline: top + used as f32 + h.baseline,
-                            });
-                            used += f64::from(h.height);
-                        }
+                if repeats[i] {
+                    for index in b.headers.clone() {
+                        let h = &bands[index];
+                        let gap = if page.is_empty() { 0. } else { h.gap };
+                        used += f64::from(gap);
+                        page.push(Placement {
+                            index,
+                            y: top + used as f32,
+                            repeat: true,
+                            gap,
+                            baseline: top + used as f32 + h.baseline,
+                        });
+                        used += f64::from(h.height);
                     }
                 }
             }

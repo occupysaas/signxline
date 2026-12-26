@@ -22,14 +22,22 @@ use std::{collections::HashMap, sync::Arc};
 use time::OffsetDateTime;
 type Result<T> = std::result::Result<T, RenderError>;
 
-#[derive(Debug)]
 pub struct Rendered {
     pub pdf: Vec<u8>,
     pub pages: u32,
     pub spots: Vec<PlacedSpot>,
 }
+impl std::fmt::Debug for Rendered {
+    /// Nothing of what the contract says.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Rendered")
+            .field("bytes", &self.pdf.len())
+            .field("pages", &self.pages)
+            .field("spots", &self.spots.len())
+            .finish()
+    }
+}
 /// Whole points from the top left of the page, with pages numbered from one.
-#[derive(Debug)]
 pub struct PlacedSpot {
     pub id: String,
     pub role: String,
@@ -123,11 +131,11 @@ impl Writer<'_> {
             text,
             marks: vec![],
         }];
-        let mut ls = lines(&input, width, &style, self.fonts)?;
+        let mut ls = lines(&input, width, &style, self.fonts, 50_000)?;
         let total = ls.iter().map(|l| l.height).sum::<f32>();
         if total > height {
             style.size *= height / total;
-            ls = lines(&input, width, &style, self.fonts)?;
+            ls = lines(&input, width, &style, self.fonts, 50_000)?;
         }
         artifact(s, kind);
         let mut top = y;

@@ -16,7 +16,10 @@ check() { # <template> <size> <values>
   grep -q "\"size\": \"$2\"" "$work/template.sxl.json"
   printf '%s' "$3" >"$work/values.json"
   "$render" "$work/template.sxl.json" "$work/values.json" "$work/out"
-  echo "$(basename "$1") $2: $("$here/verapdf.sh" "$work/out/document.pdf")"
+  local code=0 result
+  result="$("$here/verapdf.sh" "$work/out/document.pdf")" || code=$?
+  echo "$(basename "$1") $2: $result"
+  return "$code"
 }
 
 for size in letter a4; do

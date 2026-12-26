@@ -644,3 +644,78 @@ fn a_header_cell_beside_values_names_its_row() {
     };
     assert_eq!((scopes("Column"), scopes("Row")), (2, 1));
 }
+
+fn heading(t: &str) -> FilledBlock {
+    Block::Heading {
+        attrs: signxline_templates::Heading {
+            level: 3,
+            text_align: None,
+        },
+        content: vec![text(t)],
+    }
+}
+
+fn page_of(pages: &[Vec<String>], word: &str) -> usize {
+    pages
+        .iter()
+        .position(|p| p.iter().any(|w| w == word))
+        .unwrap()
+}
+
+#[test]
+fn a_heading_that_ends_a_group_has_its_lines_too() {
+    for before in 36..=47 {
+        let group = KeepTogether {
+            content: vec![para("group"), heading("Title")],
+        };
+        let f = sized(10., vec![tall("b", before), group, tall("k", 4)]);
+        let pages = words(&f);
+        let at = |w| page_of(&pages, w);
+        assert_eq!(at("group"), at("Title"), "{before}: {pages:?}");
+        assert_eq!(at("Title"), at("k2"), "{before}: {pages:?}");
+    }
+}
+
+#[test]
+fn a_heading_doesnt_move_for_a_row_that_leaves_it_anyway() {
+    // The row fills a page, so that the heading can't be on it.
+    let table = Table {
+        content: vec![TableRow {
+            content: vec![cell(vec![tall("t", 47)], false)],
+        }],
+    };
+    let pages = words(&sized(10., vec![tall("b", 40), heading("Title"), table]));
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert_eq!(page_of(&pages, "Title"), 0);
+}
+
+#[test]
+fn all_pages_of_a_row_have_the_header_or_none() {
+    let mut content = vec![tall("r", 70)];
+    content.push(keep_for_role("s"));
+    content.push(tall("q", 70));
+    for header in 1..=30 {
+        let table = Table {
+            content: vec![
+                TableRow {
+                    content: vec![cell(vec![tall("h", header)], true)],
+                },
+                TableRow {
+                    content: vec![cell(content.clone(), false)],
+                },
+            ],
+        };
+        let pages = words(&sized(10., vec![table]));
+        let with = pages[1..].iter().filter(|p| p[0] == "h1").count();
+        assert!(with == 0 || with == pages.len() - 1, "{header}: {pages:?}");
+        assert!(header > 10 || with > 0);
+        assert!(header < 25 || with == 0);
+    }
+}
+
+#[test]
+fn debugging_shows_nothing_of_the_contract() {
+    let done = render(&sized(10., vec![para("Zebra")]), &fonts(), DATE).unwrap();
+    let shown = format!("{done:?}");
+    assert!(shown.contains("pages: 1") && shown.len() < 80, "{shown}");
+}
