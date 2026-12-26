@@ -1032,6 +1032,9 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    /// Simulate commits between the first and last reads of a draft.
+    pub changing_versions: AtomicUsize,
+    pub changing_policy: AtomicUsize,
     /// Inject a fault on the nth write of a finish (zero disables it).
     pub fail_write: AtomicUsize,
     /// Change one event on read, leaving its stored hash alone.
@@ -1084,6 +1087,8 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            changing_versions: AtomicUsize::new(0),
+            changing_policy: AtomicUsize::new(0),
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
             revoke_download_on_read: AtomicUsize::new(0),
@@ -1169,6 +1174,7 @@ pub struct FaultStore {
 
 /// A transaction of a [`FaultStore`].
 pub struct FaultTx<'a> {
+    read_version: bool,
     inner: Box<dyn Tx + 'a>,
     faults: Arc<Faults>,
 }
@@ -1190,6 +1196,7 @@ macro_rules! fault_store {
             async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
                 let inner = self.inner.begin().await?;
                 Ok(Box::new(FaultTx {
+                    read_version: false,
                     inner,
                     faults: self.faults.clone(),
                 }))
@@ -1234,6 +1241,24 @@ macro_rules! fault_tx {
                     self.inner.$name($($arg),*).await
                 }
             )*
+
+            async fn versioned_envelope(
+                &mut self,
+                account: AccountId,
+                id: EnvelopeId,
+                viewer: &Viewer,
+            ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
+                let mut row = self.inner.versioned_envelope(account, id, viewer).await?;
+                if self.read_version && let Some((env, generation)) = &mut row {
+                    let changed = |counter: &AtomicUsize| {
+                        counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+                    };
+                    env.version += u64::from(changed(&self.faults.changing_versions));
+                    *generation += u64::from(changed(&self.faults.changing_policy));
+                }
+                self.read_version = true;
+                Ok(row)
+            }
 
             async fn audit_events(
                 &mut self,
@@ -1292,7 +1317,7 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
             }
 
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults } = *self;
+                let FaultTx { inner, faults, .. } = *self;
                 match faults.commit_mode() {
                     CommitMode::Unclear => {
                         inner.commit().await?;
@@ -1313,7 +1338,7 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
             }
 
             async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults } = *self;
+                let FaultTx { inner, faults, .. } = *self;
                 inner.rollback().await?;
                 if let Some(run) = faults.take_after_rollback() {
                     run.await;
@@ -1594,8 +1619,7 @@ fault_tx! {
     mark_totp_passed(session: [u8; 32]) -> Result<Option<bool>, StoreError>;
     count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
-    versioned_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
-        -> Result<Option<(EnvelopeRow,u64)>, StoreError>;
+
     recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(

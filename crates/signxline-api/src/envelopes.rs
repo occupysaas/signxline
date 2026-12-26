@@ -1676,6 +1676,15 @@ impl Gathered {
     /// Reads the target in a transaction of its own. One its writer may not
     /// see is `ENVELOPE_DOES_NOT_EXIST` ([`Fresh::read`]).
     pub(crate) async fn read(target: &Target<'_>) -> Result<Gathered, ApiError> {
+        for _ in 0..crate::write::ATTEMPTS {
+            if let Some(rows) = Self::read_once(target).await? {
+                return Ok(rows);
+            }
+        }
+        Err(ApiError::Busy)
+    }
+
+    async fn read_once(target: &Target<'_>) -> Result<Option<Self>, ApiError> {
         let account = target.account().id;
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
@@ -1718,8 +1727,19 @@ impl Gathered {
                 working.insert(doc.document_id, meta);
             }
         }
+        // Under READ COMMITTED the placements can be newer than the draft.
+        let (row, generation) = tx
+            .versioned_envelope(account, envelope_id, &viewer)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
         tx.rollback().await.map_err(store_error)?;
-        Ok(Gathered {
+        if row.version != fresh.envelope.version
+            || generation != fresh.workflow.as_ref().map_or(0, |w| w.generation)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Gathered {
             fresh,
             metas,
             tabs,
@@ -1727,7 +1747,7 @@ impl Gathered {
             preps,
             pages,
             working,
-        })
+        }))
     }
 
     /// Each document, in order, as a preparation by the build `build`

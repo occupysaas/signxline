@@ -3553,12 +3553,13 @@ impl Put<'_> {
         // a read), so one that a form field gave stays the field's. Two
         // items of a list may share a value: the same one must be selected.
         let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
-        let props = TabProps {
-            from_field: shown.props.from_field
-                && value == shown.value
-                && item(&tab.props) == item(shown.props),
-            ..tab.props
-        };
+        let mut props = tab.props;
+        if shown.props.from_field && value == shown.value && item(&props) == item(shown.props) {
+            props.from_field = true;
+            props
+                .field_documents
+                .clone_from(&shown.props.field_documents);
+        }
         let mut staged = Staged::default();
         match found {
             Found::Row(row) => {

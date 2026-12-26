@@ -363,6 +363,26 @@ pub async fn prepare_job_within(
             discard_copies(state, &copies).await;
             Ok(())
         }
+        // Retrying unchanged access cannot make a shared field safe.
+        Err(WriteError::Refused(ApiError::InvalidRequestParameter))
+            if fresh
+                .workflow
+                .as_ref()
+                .is_some_and(|w| w.visibility_enabled)
+                && let Some(source) = prepared
+                    .sender_values
+                    .iter()
+                    .find_map(|(_, _, docs)| docs.first()) =>
+        {
+            discard_copies(state, &copies).await;
+            store_failed(
+                &target,
+                version,
+                &ApiError::InvalidRequestParameter,
+                *source,
+            )
+            .await
+        }
         Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
             discard_copies(state, &copies).await;
             Err(prepare_retry(envelope_id, "could not be written"))

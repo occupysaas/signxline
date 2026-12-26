@@ -202,6 +202,16 @@ pub(crate) async fn after_edit(
 }
 
 fn apply_placements(tabs: &mut Vec<TabRow>, prep: &PreparationWrite) {
+    let updates = prep
+        .tab_updates
+        .iter()
+        .map(|t| (t.tab_id, t))
+        .collect::<std::collections::HashMap<_, _>>();
+    for tab in tabs.iter_mut() {
+        if let Some(update) = updates.get(&tab.tab_id) {
+            tab.clone_from(update);
+        }
+    }
     for doc in &prep.documents {
         if doc.transformed {
             tabs.retain(|t| {
@@ -424,6 +434,7 @@ async fn respond(
                 version: fresh.envelope.version,
             },
             |current| {
+                current.check_open()?;
                 if current.workflow != fresh.workflow {
                     return Err(ApiError::EnvelopeInvalidStatus);
                 }

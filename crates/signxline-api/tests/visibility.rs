@@ -11,7 +11,7 @@ use common::{
 use serde_json::{Value, json};
 
 use tower::ServiceExt;
-on_both_databases! {incomplete_draft,draft_patch,viewer_scope,eg040,}
+on_both_databases! {draft_source,mixed_versions,trashed,pdf_source,prepared_source,incomplete_draft,draft_patch,viewer_scope,eg040,}
 
 async fn draft() -> (common::Env, String, signxline_core::EnvelopeId) {
     let e = env_pdf().await;
@@ -212,19 +212,55 @@ async fn viewer_scope() {
         }
     }
 }
+
+struct ToPdf;
+
+#[async_trait::async_trait]
+impl signxline_convert::Converter for ToPdf {
+    fn accepts(&self, ext: &str) -> bool {
+        matches!(ext, "html" | "docx")
+    }
+    async fn convert(
+        &self,
+        input: &signxline_convert::ConvertInput,
+        _max_bytes: u64,
+    ) -> Result<axum::body::Bytes, signxline_convert::ConvertError> {
+        let anchor = match input.file_extension.as_str() {
+            "html" => "FirstHere",
+            "docx" => "SecondHere",
+            _ => unreachable!(),
+        };
+        Ok(pdf(&[Page::with_text(anchor)]).into())
+    }
+}
+
 async fn eg040() {
-    let e = env_pdf().await;
+    let e = common::env_pdf_with(|state| state.converter = std::sync::Arc::new(ToPdf)).await;
     let token = e.token_a(&e.sender_a).await;
-    let mut who = person(1, 1);
-    who["tabs"] = json!({"signHereTabs":[{"anchorString":"SignHere"}]});
-    // Some clients send the numbers as numbers.
-    let mut cc = person(3, 2);
-    cc["excludedDocuments"] = json!([2]);
-    let id=e.create_envelope(&token,&json!({"enforceSignerVisibility":"true","status":"sent","emailSubject":"Lease","documents":[inline_doc(1,&pdf(&[Page::with_text("SignHere")])),inline_doc(2,&pdf(&[Page::with_text("Other")]))],"recipients":{"signers":[who,person(2,1)],"carbonCopies":[cc]}})).await;
+    let mut html = inline_doc(1, b"<p>FirstHere</p>");
+    html["name"] = json!("lease.html");
+    let mut word = inline_doc(2, b"PK\x03\x04SecondHere");
+    word["name"] = json!("terms.docx");
+    let mut first = person(1, 1);
+    first["tabs"] = json!({"signHereTabs":[{"anchorString":"FirstHere"}]});
+    first["excludedDocuments"] = json!([2, 3]);
+    let mut second = person(2, 2);
+    second["tabs"] = json!({"signHereTabs":[{"anchorString":"SecondHere"}]});
+    second["excludedDocuments"] = json!([1]);
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({
+                "enforceSignerVisibility":"true","status":"sent","emailSubject":"Lease",
+                "documents":[html,word,inline_doc(3,&pdf(&[Page::with_text("Appendix")]))],
+                "recipients":{"signers":[first,second],"carbonCopies":[person(3,3)]}
+            }),
+        )
+        .await;
     for (r, want) in [
-        (1, ["true", "true"]),
-        (2, ["false", "true"]),
-        (3, ["true", "false"]),
+        (1, ["true", "false", "false"]),
+        (2, ["false", "true", "true"]),
+        (3, ["true", "true", "true"]),
     ] {
         let (code, v) = e
             .on_envelope(
@@ -238,7 +274,7 @@ async fn eg040() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(
             v["documentVisibility"],
-            json!([{"recipientId":r.to_string(),"documentId":"1","visible":want[0]},{"recipientId":r.to_string(),"documentId":"2","visible":want[1]}])
+            json!([{"recipientId":r.to_string(),"documentId":"1","visible":want[0]},{"recipientId":r.to_string(),"documentId":"2","visible":want[1]},{"recipientId":r.to_string(),"documentId":"3","visible":want[2]}])
         );
     }
 }
@@ -258,4 +294,193 @@ async fn incomplete_draft() {
         .await;
     assert_eq!(code, 200, "{result}");
     assert_eq!(result["documentVisibility"], json!([]));
+}
+
+async fn mixed_versions() {
+    let (e, token, id) = draft().await;
+    use std::sync::atomic::Ordering;
+    for counter in [&e.faults.changing_versions, &e.faults.changing_policy] {
+        for (changes, expected) in [(100, 503), (1, 200)] {
+            counter.store(changes, Ordering::SeqCst);
+            let (code, _) = e
+                .on_envelope(
+                    ("Recipients_GetRecipientDocumentVisibility", Method::GET),
+                    id,
+                    "/recipients/1/document_visibility",
+                    &token,
+                    None,
+                )
+                .await;
+            assert_eq!(code, expected);
+            assert!(counter.load(Ordering::SeqCst) < changes);
+        }
+    }
+}
+
+async fn trashed() {
+    let (e, token, id) = draft().await;
+    for folder in ["recyclebin", "sentitems"] {
+        let path = account_path(e.a.id, &format!("/folders/{folder}"));
+        let (status, _, _) = e
+            .send(
+                REST_HOST,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(&json!({"envelopeIds":[id.to_string()]})),
+            )
+            .await;
+        assert!(status.is_success());
+        for (op, path) in [
+            (
+                "Recipients_PutRecipientDocumentVisibility",
+                "/recipients/1/document_visibility",
+            ),
+            (
+                "Recipients_PutRecipientsDocumentVisibility",
+                "/recipients/document_visibility",
+            ),
+        ] {
+            let patch = json!({"documentVisibility":[
+                {"recipientId":"1","documentId":"2","visible":false}
+            ]});
+            let got = e
+                .on_envelope((op, Method::PUT), id, path, &token, Some(&patch))
+                .await;
+            if folder == "recyclebin" {
+                common::assert_code(&got, "ENVELOPE_INVALID_STATUS")
+            } else {
+                assert_eq!(got.0, 200, "{got:?}");
+            }
+        }
+    }
+}
+
+fn matched_form() -> Value {
+    use common::pdf::{Doc, text_field};
+    let form = Doc::new(vec![Page::with_text("Private")])
+        .field(text_field(
+            "Total",
+            1,
+            [300., 600., 400., 620.],
+            Some("SECRET-8752"),
+        ))
+        .build();
+    let mut source = inline_doc(1, &form);
+    source["transformPdfFields"] = json!("true");
+    let mut who = person(1, 1);
+    who["tabs"] = json!({"textTabs":[{"documentId":"2","pageNumber":"1","xPosition":"10","yPosition":"10","tabLabel":"Total"}]});
+    json!({"status":"created","emailSubject":"Form","enforceSignerVisibility":true,"documents":[source,inline_doc(2,&pdf(&[Page::with_text("Public")]))],"recipients":{"signers":[who]}})
+}
+
+async fn pdf_source() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = matched_form();
+    body["status"] = json!("sent");
+    body["recipients"]["signers"][0]["excludedDocuments"] = json!([1]);
+    let (status, _, v) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert!(!v.to_string().contains("SECRET-8752"));
+    common::assert_code(&(status, v), "INVALID_REQUEST_PARAMETER");
+
+    // With separate labels the restricted signer can safely receive document 2.
+    body["recipients"]["signers"][0]["tabs"]["textTabs"][0]["tabLabel"] = json!("Public");
+    body["recipients"]["signers"]
+        .as_array_mut()
+        .unwrap()
+        .push(person(2, 1));
+    body["documents"][0]["assignTabsToRecipientId"] = json!("2");
+    let id = e.create_envelope(&token, &body).await;
+    let writer = common::signer_writer(&e, id, 1).await;
+    let target = signxline_api::write::Target::new(&e.api, &writer, id, None);
+    let signxline_api::write::SignerView::Envelope(content) =
+        signxline_api::write::Fresh::load_for_signer(&target)
+            .await
+            .unwrap()
+    else {
+        panic!("expected signing content")
+    };
+    assert_eq!(content.tabs.len(), 1);
+    assert_eq!(content.tabs[0].document_id, Some(2));
+    assert!(!content.tabs[0].value.contains("SECRET-8752"));
+}
+
+async fn prepared_source() {
+    use signxline_api::jobs::{PREPARE_KIND, prepare_job};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&token, &matched_form()).await;
+    prepare_job(&e.api, &e.faults.enqueued(PREPARE_KIND)[0].1.payload)
+        .await
+        .unwrap();
+    let got = e
+        .on_envelope(
+            ("Recipients_PutRecipientDocumentVisibility", Method::PUT),
+            id,
+            "/recipients/1/document_visibility",
+            &token,
+            Some(&json!({"documentVisibility":[{"documentId":"1","visible":false}]})),
+        )
+        .await;
+    common::assert_code(&got, "INVALID_REQUEST_PARAMETER");
+
+    // Simulate a draft saved before access changes checked field sources.
+    let mut tx = e.store.begin().await.unwrap();
+    let generation = tx.workflow(e.a.id, id).await.unwrap().unwrap().generation;
+    let mut pairs = tx.read_access(e.a.id, id).await.unwrap();
+    let source = pairs.iter_mut().find(|p| p.document_id == 1).unwrap();
+    source.excluded = true;
+    source.allowed = false;
+    tx.replace_access(e.a.id, id, generation, &pairs)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let got = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            id,
+            "",
+            &token,
+            Some(&json!({"status":"sent"})),
+        )
+        .await;
+    common::assert_code(&got, "INVALID_REQUEST_PARAMETER");
+}
+
+async fn draft_source() {
+    use signxline_api::jobs::{PREPARE_KIND, prepare_job};
+    for prepared in [false, true] {
+        common::apart(async {
+            let e = env_pdf().await;
+            let token = e.token_a(&e.sender_a).await;
+            let mut body = matched_form();
+            body["recipients"]["signers"][0]["excludedDocuments"] = json!([1]);
+            let id = e.create_envelope(&token, &body).await;
+            if prepared {
+                prepare_job(&e.api, &e.faults.enqueued(PREPARE_KIND)[0].1.payload)
+                    .await
+                    .unwrap();
+            }
+            let got = e
+                .on_envelope(
+                    ("Envelopes_PutEnvelope", Method::PUT),
+                    id,
+                    "",
+                    &token,
+                    Some(&json!({"status":"sent"})),
+                )
+                .await;
+            common::assert_code(&got, "INVALID_REQUEST_PARAMETER");
+            assert!(e.read_envelope(id).await.sent_at.is_none());
+        })
+        .await;
+    }
 }

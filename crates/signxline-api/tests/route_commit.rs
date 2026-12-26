@@ -199,17 +199,38 @@ async fn plain_send() {
 }
 
 async fn losing_trial() {
-    race(true).await
+    race(TrialChange::Version).await
 }
 
 async fn changed_input() {
-    race(false).await
+    apart(race(TrialChange::Recipient)).await;
+    apart(race(TrialChange::CustomField)).await
 }
 
-async fn race(change_version: bool) {
+enum TrialChange {
+    Version,
+    Recipient,
+    CustomField,
+}
+
+async fn race(change: TrialChange) {
+    let custom = matches!(change, TrialChange::CustomField);
+    let change_version = matches!(change, TrialChange::Version);
     let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
-    let id = draft(&e, &token).await;
+    let id = if custom {
+        e.create_envelope(
+            &token,
+            &json!({
+                "status":"created","documents":[inline_doc(1,&pdf::letter_hello())],
+                "recipients":{"signers":[person(1,1)]},
+                "customFields":{"textCustomFields":[{"name":"Job","value":"ok"}]}
+            }),
+        )
+        .await
+    } else {
+        draft(&e, &token).await
+    };
     gate(&e).await;
     let op = ("Envelopes_PutEnvelope", Method::PUT);
     let send = json!({"status":"sent"});
@@ -220,7 +241,9 @@ async fn race(change_version: bool) {
         e.on_envelope(op.clone(), id, "", &token, Some(&send)),
         async {
             e.renderer.entered.notified().await;
-            if !change_version {
+            if custom {
+                seed(&e, "UPDATE custom_field SET value='\u{10ffff}'").await;
+            } else if !change_version {
                 // Simulate a changed trial input without moving the envelope version.
                 seed(&e, "UPDATE recipient SET name='\u{10ffff}'").await;
             } else {
