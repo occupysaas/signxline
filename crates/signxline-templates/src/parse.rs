@@ -244,7 +244,7 @@ impl Checks<'_> {
 }
 
 // RFC 5646 syntax, including private use and grandfathered tags.
-fn language(tag: &str) -> bool {
+pub(crate) fn language(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     const LEGACY: &str = "en-gb-oed i-ami i-bnn i-default i-enochian i-hak i-klingon i-lux i-mingo i-navajo i-pwn i-tao i-tay i-tsu sgn-be-fr sgn-be-nl sgn-ch-de";
     if LEGACY.split_whitespace().any(|x| x == lower) {

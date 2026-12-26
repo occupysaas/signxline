@@ -1,14 +1,19 @@
 //! Native contract templates and their signing spots.
 
+mod draw;
 mod fill;
+mod line;
 mod model;
+mod page;
 mod parse;
 mod problem;
 mod read;
 mod schema;
 mod values;
 
+pub use draw::{PlacedSpot, Rendered, render, render_draft};
 pub use fill::*;
+pub use line::RenderError;
 pub use model::*;
 pub use parse::parse;
 pub use problem::{Code, Problem, Problems};

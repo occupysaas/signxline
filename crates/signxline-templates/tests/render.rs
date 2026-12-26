@@ -1,0 +1,468 @@
+use Block::*;
+use signxline_fonts::Fonts;
+use signxline_templates::*;
+use time::OffsetDateTime;
+const DATE: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+fn fonts() -> Fonts {
+    Fonts::load(Some(std::path::Path::new(
+        "../signxline-fonts/tests/fixtures",
+    )))
+    .unwrap()
+}
+fn example() -> Template {
+    parse(include_bytes!(
+        "../../../docs/template-format/example.sxl.json"
+    ))
+    .unwrap()
+}
+fn filled() -> Filled {
+    example()
+        .fill(&Values::from([
+            ("a".into(), "Cedar".into()),
+            ("b".into(), "Birch".into()),
+        ]))
+        .unwrap()
+}
+fn text(t: &str) -> FilledInline {
+    FilledInline::Text {
+        text: t.into(),
+        marks: vec![],
+    }
+}
+fn para(t: &str) -> FilledBlock {
+    Block::Paragraph {
+        attrs: Default::default(),
+        content: vec![text(t)],
+    }
+}
+fn save(name: &str, data: &[u8]) {
+    if let Some(path) = std::env::var_os("P22_REPORTS") {
+        std::fs::write(std::path::PathBuf::from(path).join(name), data).unwrap()
+    }
+}
+#[test]
+fn letter() {
+    let r = render(&filled(), &fonts(), DATE).unwrap();
+    assert_eq!((r.pages, r.spots.len()), (1, 4));
+    save("p22-example.pdf", &r.pdf);
+    let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+    assert_eq!(pdf.get_pages().len(), 1);
+    assert!(pdf.catalog().unwrap().has(b"StructTreeRoot"));
+    assert!(pdf.extract_text(&[1]).unwrap().contains("Cedar"));
+    let doc = signxline_pdf::Document::open(r.pdf).unwrap();
+    assert_eq!((doc.pages()[0].width, doc.pages()[0].height), (612., 792.));
+    let page = pdf.get_pages()[&1];
+    let stream = String::from_utf8_lossy(&pdf.get_page_content(page)).into_owned();
+    for spot in r.spots {
+        let base = spot.y + spot.height;
+        assert!(stream.contains(&format!(
+            "{} {}.75 m {} {}.75 l {} {}.25 l",
+            spot.x,
+            base + 1,
+            spot.x + spot.width,
+            base + 1,
+            spot.x + spot.width,
+            base + 2
+        )));
+    }
+}
+#[test]
+fn boundaries() {
+    let mut f = filled();
+    let fonts = fonts();
+    let keep = f.body.pop().unwrap();
+    f.body = vec![para(""); 29];
+    f.body.push(keep);
+    let r = render(&f, &fonts, DATE).unwrap();
+    assert!(r.spots.iter().all(|s| s.page == 2));
+    f.body = vec![keep_for_role("duplicate"), keep_for_role("duplicate")];
+    assert!(render(&f, &fonts, DATE).is_err());
+    f.body = vec![para(&"a".repeat(2 * 1024 * 1024 + 1))];
+    assert!(matches!(
+        render(&f, &fonts, DATE),
+        Err(RenderError::Invalid)
+    ));
+    f.body = vec![PageBreak; 500];
+    assert!(matches!(render(&f, &fonts, DATE), Err(RenderError::Pages)));
+    f.body = vec![Table {
+        content: vec![TableRow { content: vec![] }],
+    }];
+    assert!(render(&f, &fonts, DATE).is_err());
+    f.body = vec![para("x")];
+    f.page.margin = f64::NAN;
+    assert!(render(&f, &fonts, DATE).is_err());
+}
+fn row(t: &str, header: bool) -> FilledBlock {
+    let content = vec![para(t)];
+    TableRow {
+        content: vec![if header {
+            TableHeader {
+                attrs: Default::default(),
+                content,
+            }
+        } else {
+            TableCell {
+                attrs: Default::default(),
+                content,
+            }
+        }],
+    }
+}
+#[test]
+fn all() {
+    let mut f = filled();
+    f.page.size = PageSize::A4;
+    f.body.truncate(1);
+    f.body.push(para("علي   Agreement   علي"));
+    f.body.push(HorizontalRule);
+    for kind in [
+        SpotKind::Sign,
+        SpotKind::Initial,
+        SpotKind::Name,
+        SpotKind::Company,
+        SpotKind::Title,
+        SpotKind::Email,
+        SpotKind::Checkbox,
+        SpotKind::Text,
+        SpotKind::Date,
+    ] {
+        let label = format!("{kind:?}");
+        f.body.push(KeepTogether {
+            content: vec![Block::Paragraph {
+                attrs: Default::default(),
+                content: vec![
+                    text(&format!("{label}   ")),
+                    FilledInline::Spot {
+                        attrs: Spot {
+                            id: label.to_lowercase(),
+                            role: "a".into(),
+                            kind,
+                            label: matches!(kind, SpotKind::Text | SpotKind::Checkbox)
+                                .then_some(label),
+                            required: None,
+                            width: None,
+                        },
+                    },
+                ],
+            }],
+        });
+    }
+    let content: Vec<_> = (1..36)
+        .map(|n| ListItem {
+            content: vec![para(&format!("Review item {n}"))],
+        })
+        .collect();
+    f.body.push(BulletList {
+        content: content.clone(),
+    });
+    f.body.push(OrderedList {
+        attrs: Default::default(),
+        content,
+    });
+    f.body.push(PageBreak);
+    let mut rows = vec![row("Description", true)];
+    rows.extend((1..36).map(|i| row(&format!("Service {i}"), false)));
+    f.body.push(Table { content: rows });
+    let fonts = fonts();
+    let r = render(&f, &fonts, DATE).unwrap();
+    assert_eq!(r.spots.len(), 9);
+    let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+    for n in r.pages - 1..=r.pages {
+        assert!(pdf.extract_text(&[n]).unwrap().contains("Description"))
+    }
+    let doc = signxline_pdf::Document::open(r.pdf.clone()).unwrap();
+    assert_eq!((doc.pages()[0].width, doc.pages()[0].height), (595., 842.));
+    assert_eq!(
+        pdf.objects
+            .values()
+            .filter(|o| o
+                .as_dict()
+                .and_then(|d| d.get(b"S"))
+                .and_then(|v| v.as_name())
+                .ok()
+                == Some(b"TH"))
+            .count(),
+        1
+    );
+    save("p22-all.pdf", &r.pdf);
+    f.body = vec![Table {
+        content: vec![row("Description", true), row(&"word ".repeat(2000), false)],
+    }];
+    assert!(render(&f, &fonts, DATE).unwrap().pages > 1);
+    let mut draft = example().preview(&Values::new()).unwrap();
+    draft.body = f.body;
+    let pdf = lopdf::Document::load_mem(&render_draft(&draft, &fonts, DATE).unwrap()).unwrap();
+    for n in pdf.get_pages().keys() {
+        assert!(pdf.extract_text(&[*n]).unwrap().contains("DRAFT"))
+    }
+}
+
+#[test]
+fn same_bytes_across_processes() {
+    use std::{io::Write, process::Command};
+    let bytes = render(&filled(), &fonts(), DATE).unwrap().pdf;
+    if std::env::var_os("SXL_CHILD_PDF").is_some() {
+        std::io::stdout().write_all(&bytes).unwrap();
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "same_bytes_across_processes", "--nocapture"])
+        .env("SXL_CHILD_PDF", "1")
+        .output()
+        .unwrap();
+    assert!(child.status.success());
+    let start = child.stdout.windows(5).position(|s| s == b"%PDF-").unwrap();
+    assert!(child.stdout[start..].starts_with(&bytes));
+}
+
+#[test]
+fn mixed_spots_stay_clear() {
+    let fonts = fonts();
+    let mut f = filled();
+    let mut seed = 13241u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as usize
+    };
+    for n in 0..200 {
+        f.page.margin = 36. + (next() % 109) as f64;
+        f.footer.page_numbers = false;
+        let mut content = vec![];
+        for i in 0..4 {
+            content.push(text(&"word ".repeat(next() % 9 + 1)));
+            let kind = [
+                SpotKind::Checkbox,
+                SpotKind::Sign,
+                SpotKind::Date,
+                SpotKind::Initial,
+            ][next() / 256 % 4];
+            content.push(FilledInline::Spot {
+                attrs: Spot {
+                    id: format!("field{i}"),
+                    role: "a".into(),
+                    kind,
+                    label: (kind == SpotKind::Checkbox).then(|| "Check".into()),
+                    required: None,
+                    width: None,
+                },
+            });
+        }
+        f.body = vec![Block::Paragraph {
+            attrs: signxline_templates::Paragraph {
+                text_align: Some([Align::Left, Align::Center, Align::Right][next() % 3]),
+            },
+            content,
+        }];
+        let r = render(&f, &fonts, DATE).unwrap_or_else(|e| panic!("{n}: {e}"));
+        assert_eq!(r.spots.len(), 4);
+        let doc = signxline_pdf::Document::open(r.pdf).unwrap();
+        let glyphs = doc.text().unwrap();
+        let m = f.page.margin as u32;
+        for (i, s) in r.spots.iter().enumerate() {
+            assert!(s.x >= m && s.y >= m && s.x + s.width <= 612 - m && s.y + s.height <= 792 - m);
+            for other in &r.spots[..i] {
+                assert!(
+                    s.x + s.width <= other.x
+                        || other.x + other.width <= s.x
+                        || s.y + s.height <= other.y
+                        || other.y + other.height <= s.y
+                )
+            }
+            for g in &glyphs[0].glyphs {
+                let b = g.bounds;
+                assert!(b.x >= f.page.margin - 0.01 && b.x + b.width <= 612.01 - f.page.margin);
+                assert!(
+                    b.x + b.width <= s.x as f64 + 0.01
+                        || b.x + 0.01 >= (s.x + s.width) as f64
+                        || b.y + b.height <= s.y as f64 + 0.01
+                        || b.y + 0.01 >= (s.y + s.height) as f64
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn page_edges() {
+    let mut f = filled();
+    let fonts = fonts();
+    f.footer.page_numbers = false;
+    let heading = f.body.remove(0);
+    for (before, expected) in [(40, 2), (41, 2), (42, 2)] {
+        let mut content = vec![text("first")];
+        for t in ["second", "third", "fourth"] {
+            content.extend([FilledInline::HardBreak, text(t)])
+        }
+        f.body = vec![
+            Block::Paragraph {
+                attrs: Default::default(),
+                content: vec![FilledInline::HardBreak; before - 1],
+            },
+            Block::Paragraph {
+                attrs: Default::default(),
+                content,
+            },
+        ];
+        let r = render(&f, &fonts, DATE).unwrap();
+        let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+        let second = pdf.extract_text(&[2]).unwrap();
+        assert_eq!(r.pages, expected);
+        assert!(!second.contains("fourth") || second.contains("third"));
+        assert_eq!(second.contains("first"), second.contains("second"));
+        f.body.insert(1, heading.clone());
+        let pdf = lopdf::Document::load_mem(&render(&f, &fonts, DATE).unwrap().pdf).unwrap();
+        let first = pdf.extract_text(&[1]).unwrap();
+        assert!(!first.contains("Mutual") || first.contains("second"));
+    }
+}
+
+#[test]
+fn tags_follow_cells_not_paint_order() {
+    fn visit(doc: &lopdf::Document, obj: &lopdf::Object, ids: &mut Vec<i64>) {
+        match obj {
+            lopdf::Object::Reference(id) => visit(doc, doc.get_object(*id).unwrap(), ids),
+            lopdf::Object::Dictionary(d) => visit(doc, d.get(b"K").unwrap(), ids),
+            lopdf::Object::Array(kids) => {
+                for kid in kids {
+                    visit(doc, kid, ids)
+                }
+            }
+            lopdf::Object::Integer(i) => ids.push(*i),
+            _ => panic!("unexpected structure child"),
+        }
+    }
+    let mut f = filled();
+    f.footer.page_numbers = false;
+    let cell = |s: &str, t: &str| TableCell {
+        attrs: Default::default(),
+        content: vec![Block::Paragraph {
+            attrs: Default::default(),
+            content: vec![text(s), FilledInline::HardBreak, text(t)],
+        }],
+    };
+    f.body = vec![Table {
+        content: vec![TableRow {
+            content: vec![cell("A", "B"), cell("C", "D")],
+        }],
+    }];
+    let pdf = lopdf::Document::load_mem(&render(&f, &fonts(), DATE).unwrap().pdf).unwrap();
+    let mut ids = vec![];
+    visit(
+        &pdf,
+        pdf.catalog().unwrap().get(b"StructTreeRoot").unwrap(),
+        &mut ids,
+    );
+    let painted: Vec<_> = pdf
+        .extract_text(&[1])
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(painted.len(), 4);
+    assert_eq!(
+        ids.iter().map(|i| painted[*i as usize]).collect::<String>(),
+        "ABCD"
+    );
+}
+
+#[test]
+fn malformed_and_extreme() {
+    let mut f = filled();
+    let fonts = fonts();
+    for b in [
+        Block::Heading {
+            attrs: signxline_templates::Heading {
+                level: 0,
+                text_align: None,
+            },
+            content: vec![],
+        },
+        KeepTogether {
+            content: vec![KeepTogether {
+                content: vec![para("x")],
+            }],
+        },
+        para(&format!("a{}", "\u{301}".repeat(5000))),
+        Table {
+            content: vec![TableRow {
+                content: vec![TableCell {
+                    attrs: Cell {
+                        colwidth: Some([0]),
+                    },
+                    content: vec![para("x")],
+                }],
+            }],
+        },
+    ] {
+        f.body = vec![b];
+        let decoded: Filled = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
+        assert!(render(&decoded, &fonts, DATE).is_err());
+    }
+}
+
+#[test]
+fn nested_lists_and_long_markers() {
+    let fonts = fonts();
+    let mut f = filled();
+    f.page.font_size = 16.;
+    let mut inner = OrderedList {
+        attrs: Ordered {
+            start: Some(3888),
+            style: Some("I".into()),
+        },
+        content: vec![ListItem {
+            content: vec![para("end")],
+        }],
+    };
+    for _ in 0..5 {
+        inner = BulletList {
+            content: vec![ListItem {
+                content: vec![para("item"), inner],
+            }],
+        }
+    }
+    f.body = vec![inner];
+    let pdf = lopdf::Document::load_mem(&render(&f, &fonts, DATE).unwrap().pdf).unwrap();
+    let text = pdf.extract_text(&[1]).unwrap();
+    for marker in ["•", "◦", "▪", "MMMDCCCLXXXVIII."] {
+        assert!(text.contains(marker), "{text}")
+    }
+}
+
+#[test]
+fn adjacent_rows_move_with_their_header() {
+    let fonts = fonts();
+    let mut f = filled();
+    let table = Table {
+        content: vec![row("Header", true), row("Data", false)],
+    };
+    for (n, page) in [(40, 1), (41, 2)] {
+        f.body = vec![
+            Block::Paragraph {
+                attrs: Default::default(),
+                content: vec![FilledInline::HardBreak; n - 1],
+            },
+            table.clone(),
+        ];
+        let r = render(&f, &fonts, DATE).unwrap();
+        let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+        let t = pdf.extract_text(&[page]).unwrap();
+        assert!(t.contains("Header") && t.contains("Data"), "{n} {t}");
+    }
+}
+
+fn keep_for_role(id: &str) -> FilledBlock {
+    Block::Paragraph {
+        attrs: Default::default(),
+        content: vec![FilledInline::Spot {
+            attrs: Spot {
+                id: id.into(),
+                role: "a".into(),
+                kind: SpotKind::Sign,
+                label: None,
+                required: None,
+                width: None,
+            },
+        }],
+    }
+}
