@@ -212,6 +212,10 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         }
         Boot::Use => match store.check_schema(store.migrations()).await? {
             SchemaState::Current { .. } => {}
+            SchemaState::Ahead { db, binary } => tracing::warn!(
+                "the database schema is at version {db}, newer than this binary's {binary}, \
+                 which still works with it; upgrade this server too"
+            ),
             SchemaState::Pending { db, binary } => return Err(BootError::Pending { db, binary }),
             SchemaState::Empty { binary } => return Err(BootError::Pending { db: 0, binary }),
         },

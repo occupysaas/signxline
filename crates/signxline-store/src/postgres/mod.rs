@@ -129,15 +129,24 @@ impl PgStore {
         if !exists {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query("SELECT version, name, checksum FROM schema_migration")
-            .fetch_all(&mut *conn)
+        let support: bool = sqlx::query_scalar("SELECT to_regclass('schema_support') IS NOT NULL")
+            .fetch_one(&mut *conn)
             .await?;
+        let rows = sqlx::query(if support {
+            "SELECT m.version, m.name, m.checksum, s.oldest_server
+             FROM schema_migration m LEFT JOIN schema_support s ON s.version = m.version"
+        } else {
+            "SELECT version, name, checksum, NULL::BIGINT AS oldest_server FROM schema_migration"
+        })
+        .fetch_all(&mut *conn)
+        .await?;
         rows.iter()
             .map(|r| {
                 Ok(Applied {
                     version: r.try_get("version")?,
                     name: r.try_get("name")?,
                     checksum: r.try_get("checksum")?,
+                    oldest_server: r.try_get("oldest_server")?,
                 })
             })
             .collect()
@@ -154,6 +163,14 @@ impl PgStore {
                 name TEXT NOT NULL,
                 checksum TEXT NOT NULL,
                 applied_at TIMESTAMPTZ NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_support (
+                version BIGINT PRIMARY KEY,
+                oldest_server BIGINT NOT NULL
             )",
         )
         .execute(&mut *conn)
@@ -175,6 +192,11 @@ impl PgStore {
             .bind(OffsetDateTime::now_utc())
             .execute(&mut *tx)
             .await?;
+            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES ($1, $2)")
+                .bind(m.version)
+                .bind(m.oldest_server())
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             count += 1;
         }

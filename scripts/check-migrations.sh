@@ -6,6 +6,9 @@
 # databases in use, so this fails on:
 # - a migration added in base..head numbered at or below the highest one in
 #   the same driver folder at <base> (it would be skipped);
+# - a migration added in base..head that doesn't say in its first line which
+#   servers still work with it (CONTRIBUTING.md, "Migrations and running
+#   servers"), or says something else for the other driver;
 # - a migration that exists where the branch left <merged> and is edited,
 #   deleted, renamed or changed in mode or type on the branch. <merged>
 #   (default <base>) is the branch whose migrations have run on databases in
@@ -163,6 +166,7 @@ while IFS= read -r path; do
 	[ -n "$inside" ] || err "$path" "$path is outside the driver folders; a migration goes in $root/sqlite/ and $root/postgres/, and nothing else goes under $root/"
 done <<<"$lines"
 
+declare -A oldest # number -> what its first line says, in the first driver folder
 declare -A numbers # driver -> space-separated numbers at <head>
 for driver in "${drivers[@]}"; do
 	dir=$root/$driver
@@ -187,6 +191,18 @@ for driver in "${drivers[@]}"; do
 			err "$path" "$(printf 'migration %s is numbered at or below the base branch latest (%04d) in %s; renumber it to %04d or higher' \
 				"$name" "$latest" "$dir" "$((latest + 1))")"
 		fi
+		says=$(git show "$head:$path" 2>/dev/null | head -n 1 | tr -d '\r' || true)
+		if ! [[ $says =~ ^--\ oldest-server:\ (this|[0-9]{4})$ ]]; then
+			err "$path" "$path must begin with the line \"-- oldest-server: NNNN\", the oldest migration whose servers still work after it, or \"-- oldest-server: this\" if none do"
+			continue
+		fi
+		says=${BASH_REMATCH[1]}
+		if [ "$says" != this ] && { ((10#$says >= n)) || ((10#$says == 0)); }; then
+			err "$path" "$(printf '%s names %s as its oldest server; name an earlier migration, or \"this\" if no older server works after it' "$path" "$says")"
+		elif [ "${oldest[$n]:-$says}" != "$says" ]; then
+			err "$path" "$(printf 'migration %04d names %s as its oldest server in %s and %s in %s; name the same in both' "$n" "${oldest[$n]}" "${drivers[0]}" "$says" "$driver")"
+		fi
+		[ -n "${oldest[$n]:-}" ] || oldest[$n]=$says
 	done <<<"$lines"
 
 	# The folder as it is at <head>.

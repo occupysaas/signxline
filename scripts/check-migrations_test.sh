@@ -9,6 +9,9 @@ trap 'rm -rf "$tmp"' EXIT
 mig=crates/signxline-store/migrations
 fails=0
 
+# sql <text>: a migration that no older server works with.
+sql() { printf -- '-- oldest-server: this\n-- %s\n' "$1"; }
+
 # new_repo <dir> [files in the base commit...]
 new_repo() {
 	local dir=$1
@@ -30,7 +33,8 @@ new_repo() {
 # run_case <name> <base-ref> <want-exit> <must-contain> <must-not-contain> -- <changes...>
 # A change is a path to add, "~path" to edit a file, "-path" to delete one,
 # "*path" to make one executable, "@path" to turn one into a symlink, or
-# "old>new" to rename one.
+# "old>new" to rename one. $says is what the first added file names as its
+# oldest server, $other what the ones after it do; both are "this" by default.
 run_case() {
 	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
 	shift 6
@@ -44,7 +48,8 @@ run_case() {
 		*">"*) git mv -- "${f%%>*}" "${f#*>}" ;;
 		*)
 			mkdir -p "$(dirname "$f")"
-			echo "-- $name" > "$f"
+			printf -- '-- oldest-server: %s\n-- %s\n' "${says:-this}" "$name" > "$f"
+			says=${other:-${says:-}}
 			;;
 		esac
 	done
@@ -157,7 +162,7 @@ run_case to-symlink main 1 "postgres/0002_jobs.sql was changed" "" -- "@$mig/pos
 # A new migration that is a symlink: its target could change unseen.
 git checkout -q -b new-symlink main
 ln -s ../../../../README.md "$mig/sqlite/0003_o.sql"
-echo "-- new-symlink" > "$mig/postgres/0003_o.sql"
+sql "new-symlink" > "$mig/postgres/0003_o.sql"
 git add -A && git commit -qm new-symlink
 expect new-symlink main 1 "sqlite/0003_o.sql is not a regular file (120000)" ""
 # A branch cut before main gained a migration is not blamed for it.
@@ -165,15 +170,15 @@ git checkout -q -b behind main
 echo behind > docs-behind.md
 git add -A && git commit -qm behind
 git checkout -q main
-echo "-- later" > "$mig/sqlite/0003_p.sql"
-echo "-- later" > "$mig/postgres/0003_p.sql"
+sql "later" > "$mig/sqlite/0003_p.sql"
+sql "later" > "$mig/postgres/0003_p.sql"
 git add -A && git commit -qm later
 expect behind main 0 "0 new migration(s)" "::error"
 # A branch cut before main gained 0003 adds its own 0003 in both folders:
 # only the stale check sees it.
 git checkout -q -b stale-behind behind
-echo "-- stale-behind" > "$mig/sqlite/0003_q.sql"
-echo "-- stale-behind" > "$mig/postgres/0003_q.sql"
+sql "stale-behind" > "$mig/sqlite/0003_q.sql"
+sql "stale-behind" > "$mig/postgres/0003_q.sql"
 git add -A && git commit -qm stale-behind
 expect stale-behind main 1 "0003_q.sql is numbered at or below the base branch latest (0003)" "share the number"
 expect stale-behind main 1 "2 migration problem(s)" "share the number"
@@ -185,8 +190,8 @@ expect unrelated main 2 "share no history" ""
 # migration that only "lower" has: checked against main as <merged> it passes,
 # and an edit of one main has is still caught.
 git checkout -q -b lower main
-echo "-- lower" > "$mig/sqlite/0004_r.sql"
-echo "-- lower" > "$mig/postgres/0004_r.sql"
+sql "lower" > "$mig/sqlite/0004_r.sql"
+sql "lower" > "$mig/postgres/0004_r.sql"
 git add -A && git commit -qm lower
 git checkout -q -b upper lower
 echo "-- fixed" >> "$mig/sqlite/0004_r.sql"
@@ -202,15 +207,15 @@ expect upper lower 2 "nosuchmerged" "" nosuchmerged
 # retargeted to main: its fork point is still the old main, so only the
 # comparison with main itself sees it change lower's migration.
 git checkout -q -b squash-lower main
-echo "-- squash-lower" > "$mig/sqlite/0004_v.sql"
-echo "-- squash-lower" > "$mig/postgres/0004_v.sql"
+sql "squash-lower" > "$mig/sqlite/0004_v.sql"
+sql "squash-lower" > "$mig/postgres/0004_v.sql"
 git add -A && git commit -qm squash-lower
 git checkout -q -b squash-upper squash-lower
 echo "-- fixed" >> "$mig/sqlite/0004_v.sql"
 git add -A && git commit -qm squash-upper
 git checkout -q -b squash-upper-adds squash-lower
-echo "-- adds" > "$mig/sqlite/0005_w.sql"
-echo "-- adds" > "$mig/postgres/0005_w.sql"
+sql "adds" > "$mig/sqlite/0005_w.sql"
+sql "adds" > "$mig/postgres/0005_w.sql"
 git add -A && git commit -qm squash-upper-adds
 git checkout -q -b squash-main main
 git checkout -q squash-lower -- "$mig"
@@ -240,7 +245,7 @@ run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 
 # Run from a subdirectory: the answer must not depend on the current directory.
 git checkout -q -b from-subdir main
-echo "-- from-subdir" > "$mig/sqlite/0002_s.sql"
+sql "from-subdir" > "$mig/sqlite/0002_s.sql"
 git add -A && git commit -qm from-subdir
 got=0
 out=$(cd "$mig" && "$script" main from-subdir 2>&1) || got=$?
@@ -259,6 +264,16 @@ run_case first-migration main 0 "2 new migration(s)" "" -- "$mig/sqlite/0001_fou
 run_case gap-at-one main 1 "migration 0001 is missing from $mig/sqlite" "" -- "$mig/sqlite/0002_a.sql" "$mig/postgres/0002_a.sql"
 run_case range-at-one main 1 "migrations 0001 to 0002 are missing from $mig/postgres" "" -- "$mig/sqlite/0003_a.sql" "$mig/postgres/0003_a.sql"
 expect range-at-one main 1 "=2 migration problem(s); 2 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+
+# Which servers still work with a new migration.
+a="$mig/sqlite/0002_a.sql" b="$mig/postgres/0002_a.sql"
+new_repo "$tmp/servers" "$mig/sqlite/0001_foundation.sql" "$mig/postgres/0001_foundation.sql"
+says=0001 run_case servers-before main 0 "2 new migration(s)" "" -- "$a" "$b"
+says=this run_case servers-none main 0 "2 new migration(s)" "" -- "$a" "$b"
+says=0002 run_case servers-itself main 1 "names 0002 as its oldest server" "" -- "$a" "$b"
+says=0000 run_case servers-zero main 1 "names 0000 as its oldest server" "" -- "$a" "$b"
+says=2 run_case servers-short main 1 "must begin with the line" "" -- "$a" "$b"
+says=0001 other=this run_case servers-differ main 1 "in sqlite and this in postgres" "" -- "$a" "$b"
 
 if [ "$fails" -gt 0 ]; then
 	echo "$fails case(s) failed"

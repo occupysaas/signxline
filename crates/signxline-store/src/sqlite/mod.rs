@@ -151,15 +151,27 @@ impl SqliteStore {
         if exists.is_none() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query("SELECT version, name, checksum FROM schema_migration")
-            .fetch_all(&self.pool)
-            .await?;
+        let support: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_support'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let support = support.is_some();
+        let rows = sqlx::query(if support {
+            "SELECT m.version, m.name, m.checksum, s.oldest_server
+             FROM schema_migration m LEFT JOIN schema_support s ON s.version = m.version"
+        } else {
+            "SELECT version, name, checksum, NULL AS oldest_server FROM schema_migration"
+        })
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter()
             .map(|r| {
                 Ok(Applied {
                     version: r.try_get("version")?,
                     name: r.try_get("name")?,
                     checksum: r.try_get("checksum")?,
+                    oldest_server: r.try_get("oldest_server")?,
                 })
             })
             .collect()
@@ -208,6 +220,14 @@ impl Store for SqliteStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_support (
+                version INTEGER PRIMARY KEY,
+                oldest_server INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         let applied = self.applied().await?;
         migrate::check(&applied, migrations)?;
         let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
@@ -229,6 +249,11 @@ impl Store for SqliteStore {
                 .bind(m.name)
                 .bind(crate::migration_checksum(m.sql))
                 .bind(format(time::OffsetDateTime::now_utc()))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES (?, ?)")
+                .bind(m.version)
+                .bind(m.oldest_server())
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;

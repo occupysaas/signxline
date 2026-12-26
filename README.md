@@ -430,6 +430,14 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
+- **Upgrades.** Back up the database and the blobs. Run the new version's
+  `signxline migrate` once, then replace the servers one after the other. Old
+  servers go on working meanwhile, and may restart, if the changelog doesn't say
+  that all of them must be stopped. One that is too old for the new schema
+  doesn't start, and while it runs `/readyz` answers `503` with
+  `"schema": "error"`. This also lets you go back to the version before, without
+  restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
+  don't start on a newer schema.
 
 ## Checking a completed envelope
 
