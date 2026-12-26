@@ -150,7 +150,7 @@ pub(crate) fn draw_copy(
     let tag = unique_name(data.as_ref());
     let edit = |file: &mut lopdf::Document, pdf: &Pdf| {
         check_annotations(pdf)?;
-        nested::check(file, pdf.xref())?.check_complete()?;
+        nested::check(file, pdf)?.check_complete()?;
         let values = (&values, &*tag);
         edit(
             file,
