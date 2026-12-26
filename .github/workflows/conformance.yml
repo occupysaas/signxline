@@ -39,7 +39,7 @@ jobs:
           fi
           paths=(crates apps api tests/conformance tests/validators Dockerfile Dockerfile.dockerignore .dockerignore
                  scripts LICENSE NOTICE
-                 Cargo.toml Cargo.lock rust-toolchain.toml Makefile .github/workflows)
+                 Cargo.toml Cargo.lock rust-toolchain.toml Makefile .github/workflows .github/actions)
           if [[ -n "$BEFORE" ]] && git diff --quiet "$BEFORE" HEAD -- "${paths[@]}"; then
             exit 0
           fi
@@ -92,10 +92,22 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  # Beside the server's build, so that the examples find it in the cache.
+  validator:
+    needs: select
+    if: needs.select.outputs.run == 'true'
+    runs-on: ${{ inputs.image-artifact == 'image-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dss-image
+
   examples:
-    needs: [select, server]
+    needs: [select, server, validator]
     if: >-
-      !cancelled() && needs.select.outputs.run == 'true' &&
+      !cancelled() && needs.select.outputs.run == 'true' && needs.validator.result == 'success' &&
       (inputs.image-artifact || needs.server.result == 'success')
     runs-on: ${{ inputs.image-artifact == 'image-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -136,6 +148,7 @@ jobs:
       - if: github.event_name == 'schedule'
         working-directory: tests/conformance
         run: node lib/weekly.mjs "$TASK"
+      - uses: ./.github/actions/dss-image
       # No shared layers or runner images. C# packages stay on this machine.
       - run: |
           language="$TASK"
