@@ -430,12 +430,20 @@ pub struct EnvelopeSummary {
     pub uri: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFailure {
+    pub workflow_status: String,
+}
+
 /// The contract's `envelope`, the answer of `GET /envelopes/{envelopeId}`
 /// (spec §8.2). The current routing order is in `recipients`, where the
 /// contract declares it (`EnvelopeRecipients.currentRoutingOrder`).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowFailure>,
     pub envelope_id: String,
     pub status: String,
     pub status_changed_date_time: String,

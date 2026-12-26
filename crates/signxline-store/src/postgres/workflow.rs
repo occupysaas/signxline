@@ -1,7 +1,7 @@
 use super::PgTx;
-use crate::StepRow;
 use crate::envelopes::{u64_from_db, u64_to_db};
 use crate::time_text::{json, to_json};
+use crate::{DueKey, DueRow, StepRow};
 use crate::{StoreError, WorkflowRow, WorkflowTx};
 use async_trait::async_trait;
 use signxline_core::visibility::AccessPair;
@@ -11,6 +11,133 @@ use sqlx::Row;
 
 #[async_trait]
 impl WorkflowTx for PgTx {
+    async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError> {
+        let owner = sqlx::query("SELECT id FROM envelope WHERE account_id=$1 AND id=$2 FOR UPDATE")
+            .bind(key.account.to_string())
+            .bind(key.envelope.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        if owner.is_none() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT * FROM workflow_due WHERE envelope_id=$1 AND kind=$2 AND subject=$3",
+        )
+        .bind(key.envelope.to_string())
+        .bind(&key.kind)
+        .bind(&key.subject)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(DueRow {
+                key: key.clone(),
+                generation: r.try_get("generation")?,
+                occurrence: r.try_get("occurrence")?,
+                due_at: r.try_get("due_at")?,
+                retry_at: r.try_get("retry_at")?,
+            })
+        })
+        .transpose()
+    }
+    async fn allocate_due(&mut self, key: &DueKey) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar(
+            "UPDATE envelope SET timer_generation=timer_generation+1
+             WHERE account_id=$1 AND id=$2 AND policy_version>0
+               AND timer_generation<9223372036854775807 RETURNING timer_generation",
+        )
+        .bind(key.account.to_string())
+        .bind(key.envelope.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+    async fn save_due(&mut self, row: &DueRow) -> Result<(), StoreError> {
+        let k = &row.key;
+        let result = sqlx::query(
+            "INSERT INTO workflow_due
+                (envelope_id,kind,subject,generation,occurrence,due_at,retry_at)
+             SELECT id,$3,$4,$5,$6,$7,$8 FROM envelope WHERE account_id=$1 AND id=$2 AND timer_generation>=$5
+             ON CONFLICT(envelope_id,kind,subject) DO UPDATE SET
+                generation=excluded.generation, occurrence=excluded.occurrence,
+                due_at=excluded.due_at,retry_at=excluded.retry_at
+             WHERE workflow_due.generation<=excluded.generation",
+        )
+        .bind(k.account.to_string())
+        .bind(k.envelope.to_string())
+        .bind(&k.kind)
+        .bind(&k.subject)
+        .bind(row.generation)
+        .bind(row.occurrence)
+        .bind(row.due_at)
+        .bind(row.retry_at)
+        .execute(&mut *self.tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict("timer changed".into()));
+        }
+        Ok(())
+    }
+    async fn take_due(&mut self, row: &DueRow) -> Result<bool, StoreError> {
+        let k = &row.key;
+        Ok(sqlx::query(
+            "DELETE FROM workflow_due WHERE envelope_id=$2 AND kind=$3 AND subject=$4
+               AND generation=$5 AND occurrence=$6 AND due_at=$7
+               AND EXISTS(SELECT 1 FROM envelope WHERE account_id=$1 AND id=$2)",
+        )
+        .bind(k.account.to_string())
+        .bind(k.envelope.to_string())
+        .bind(&k.kind)
+        .bind(&k.subject)
+        .bind(row.generation)
+        .bind(row.occurrence)
+        .bind(row.due_at)
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+    async fn scan_due(
+        &mut self,
+        now: i64,
+        cursor: Option<&DueRow>,
+        limit: u32,
+    ) -> Result<Vec<DueRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT d.*,e.account_id FROM workflow_due d JOIN envelope e ON e.id=d.envelope_id
+             WHERE retry_at<=$1 AND (retry_at,d.envelope_id,kind,subject)>($2,$3,$4,$5)
+             ORDER BY retry_at,d.envelope_id,kind,subject LIMIT $6",
+        )
+        .bind(now)
+        .bind(cursor.map_or(i64::MIN, |r| r.retry_at))
+        .bind(cursor.map_or_else(String::new, |r| r.key.envelope.to_string()))
+        .bind(cursor.map_or("", |r| r.key.kind.as_str()))
+        .bind(cursor.map_or("", |r| r.key.subject.as_str()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(DueRow {
+                    key: DueKey {
+                        account: r
+                            .try_get::<&str, _>("account_id")?
+                            .parse()
+                            .map_err(|_| StoreError::Db("bad timer account".into()))?,
+                        envelope: r
+                            .try_get::<&str, _>("envelope_id")?
+                            .parse()
+                            .map_err(|_| StoreError::Db("bad timer envelope".into()))?,
+                        kind: r.try_get("kind")?,
+                        subject: r.try_get("subject")?,
+                    },
+                    generation: r.try_get("generation")?,
+                    occurrence: r.try_get("occurrence")?,
+                    due_at: r.try_get("due_at")?,
+                    retry_at: r.try_get("retry_at")?,
+                })
+            })
+            .collect()
+    }
+
     async fn load_steps(
         &mut self,
         account: AccountId,

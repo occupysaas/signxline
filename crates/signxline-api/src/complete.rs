@@ -1431,7 +1431,7 @@ pub(crate) struct TrialKey {
     adoptions: Vec<(Uuid, u32, bool, BlobMeta)>,
     laid: Vec<signxline_store::LaidValue>,
     head: [u8; 32],
-    sender: User,
+    sender: (signxline_core::UserId, String, String),
     dates: signxline_store::DateSettings,
 }
 
@@ -1465,7 +1465,11 @@ async fn trial_input(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(Input, TrialKey
         adoptions: input.adoptions.clone(),
         laid: input.laid.clone(),
         head: input.head.hash,
-        sender: input.sender.clone(),
+        sender: (
+            input.sender.id,
+            input.sender.name.clone(),
+            input.sender.email.clone(),
+        ),
         dates,
     };
     Ok((input, key))

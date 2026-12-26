@@ -49,6 +49,7 @@ mod same;
 mod signed_tabs;
 pub mod state;
 pub mod tabs;
+pub mod timers;
 pub mod views;
 pub mod write;
 

@@ -118,6 +118,17 @@ impl StepRow {
 }
 #[async_trait]
 pub trait WorkflowTx: Send {
+    async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError>;
+    async fn allocate_due(&mut self, key: &DueKey) -> Result<i64, StoreError>;
+    async fn save_due(&mut self, row: &DueRow) -> Result<(), StoreError>;
+    async fn take_due(&mut self, row: &DueRow) -> Result<bool, StoreError>;
+    async fn scan_due(
+        &mut self,
+        now: i64,
+        cursor: Option<&DueRow>,
+        limit: u32,
+    ) -> Result<Vec<DueRow>, StoreError>;
+
     async fn load_steps(
         &mut self,
         account: AccountId,
@@ -189,4 +200,20 @@ pub(crate) async fn advance(
         tx.put_workflow(&row).await?;
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DueKey {
+    pub account: AccountId,
+    pub envelope: EnvelopeId,
+    pub kind: String,
+    pub subject: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DueRow {
+    pub key: DueKey,
+    pub generation: i64,
+    pub occurrence: i64,
+    pub due_at: i64,
+    pub retry_at: i64,
 }

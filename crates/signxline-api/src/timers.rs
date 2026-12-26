@@ -1,0 +1,148 @@
+//! Durable deadlines. The queue wakes a worker, the locked row authorizes it.
+use crate::{
+    ApiError, ApiState,
+    envelopes::{now_millis, store_error},
+    write::{Target, Writer, append_audit, audit_effect},
+};
+use signxline_store::{DueKey, DueRow, NewJob, StoreError, Tx};
+use time::OffsetDateTime;
+
+pub const DUE_KIND: &str = "workflow_due";
+pub const REPAIR_KIND: &str = "workflow_repair";
+
+async fn enqueue(tx: &mut dyn Tx, row: &DueRow) -> Result<(), StoreError> {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(row.due_at) * 1_000_000)
+        .map_err(|_| StoreError::Db("invalid deadline".into()))?;
+    tx.enqueue_job(NewJob {
+        kind: DUE_KIND.into(),
+        payload: serde_json::json!(row),
+        run_at: Some(at),
+        dedupe_key: Some(format!(
+            "workflow:{}:{}:{}",
+            row.key.envelope, row.generation, row.occurrence
+        )),
+        ..NewJob::default()
+    })
+    .await?;
+    Ok(())
+}
+
+/// Pass None to cancel, or the absolute deadline in milliseconds and occurrence.
+pub async fn replace_due(
+    tx: &mut dyn Tx,
+    key: &DueKey,
+    next: Option<(i64, i64)>,
+) -> Result<Option<DueRow>, StoreError> {
+    if let Some(old) = tx.lock_due(key).await? {
+        if next == Some((old.due_at, old.occurrence)) {
+            return Ok(Some(old));
+        }
+        tx.take_due(&old).await?;
+    }
+    let Some((due_at, occurrence)) = next else {
+        return Ok(None);
+    };
+    let row = DueRow {
+        key: key.clone(),
+        generation: tx.allocate_due(key).await?,
+        occurrence,
+        due_at,
+        retry_at: due_at,
+    };
+    tx.save_due(&row).await?;
+    enqueue(tx, &row).await?;
+    Ok(Some(row))
+}
+
+fn now(state: &ApiState) -> i64 {
+    (now_millis(&*state.oauth.clock).unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+async fn repair_one(state: &ApiState, row: &DueRow) -> Result<bool, StoreError> {
+    let mut tx = state.store.begin().await?;
+    let Some(mut current) = tx.lock_due(&row.key).await? else {
+        return Ok(false);
+    };
+    let at = now(state);
+    if current != *row || current.retry_at > at {
+        return Ok(false);
+    }
+    enqueue(&mut *tx, row).await?;
+    current.retry_at = at.saturating_add(60_000);
+    tx.save_due(&current).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn repair_due(state: &ApiState, limit: u32) -> Result<usize, StoreError> {
+    let cutoff = now(state);
+    let mut cursor = None;
+    let mut count = 0;
+    let mut error = None;
+    loop {
+        let mut tx = state.store.begin().await?;
+        let page = tx.scan_due(cutoff, cursor.as_ref(), limit).await?;
+        tx.rollback().await?;
+        if page.is_empty() {
+            break;
+        }
+        for row in &page {
+            match repair_one(state, row).await {
+                Ok(repaired) => count += usize::from(repaired),
+                Err(e) => {
+                    tracing::warn!(error=%e,"workflow repair failed");
+                    error = Some(e);
+                }
+            }
+        }
+        cursor = page.into_iter().last();
+    }
+    error.map_or(Ok(count), Err)
+}
+
+pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let k = &row.key;
+    let Some(current) = tx.lock_due(k).await.map_err(store_error)? else {
+        return Ok(());
+    };
+    // Repair can move retry_at while a claim is running.
+    if current.generation != row.generation
+        || current.occurrence != row.occurrence
+        || current.due_at != row.due_at
+        || now(state) < current.due_at
+    {
+        return Ok(());
+    }
+    if !tx.take_due(&current).await.map_err(store_error)? {
+        return Ok(());
+    }
+    let mut policy = tx
+        .workflow(k.account, k.envelope)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::Internal)?;
+    if policy.failure_code.is_none() {
+        // No enabled transition owns this deadline. Keep the gate closed.
+        let account = tx
+            .get_account(k.account)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::Internal)?;
+        let writer = Writer::system(account);
+        let target = Target::new(state, &writer, k.envelope, None);
+        let envelope = tx
+            .get_envelope(k.account, k.envelope, &target.viewer())
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::Internal)?;
+        let code = "WORKFLOW_INVALID_TIMER";
+        policy.failure_code = Some(code.into());
+        policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
+        tx.put_workflow(&policy).await.map_err(store_error)?;
+        // Administrators can read the audit trail too.
+        let event = audit_effect("workflow_failure", Default::default());
+        append_audit(&mut *tx, &target, vec![(event, envelope.status)]).await?;
+    }
+    tx.commit().await.map_err(store_error)
+}

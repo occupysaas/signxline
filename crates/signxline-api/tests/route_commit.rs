@@ -7,7 +7,7 @@ use signxline_core::{EnvelopeId, mail::MailKind, workflow::RoutePhase};
 use signxline_store::{CONNECT_DELIVER_KIND, DeliveryRow, DeliveryStatus};
 use std::time::Duration;
 
-on_both_databases! {parallel_skip, lost_finalize, changed_input, losing_trial, plain_send,}
+on_both_databases! {fixed_version_retry,profile_retry,password_change,armed_edit,parallel_skip, lost_finalize, changed_input, losing_trial, plain_send,}
 
 async fn draft(e: &Env, token: &str) -> EnvelopeId {
     let body = json!({
@@ -299,4 +299,78 @@ async fn drain(e: &Env) -> Vec<DeliveryRow> {
             tx.commit().await.unwrap();
         }
     }
+}
+
+async fn profile_retry() {
+    create_race("UPDATE app_user SET name='New Name'", 3).await
+}
+async fn password_change() {
+    create_race("UPDATE app_user SET password_hash='changed'", 2).await
+}
+async fn create_race(sql: &'static str, inserts: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let body = json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    e.renderer.gate.store(true, SeqCst);
+    tokio::join!(e.create_envelope(&token, &body), async {
+        e.renderer.entered.notified().await;
+        seed(&e, sql).await;
+        e.renderer.resume.notify_one();
+    });
+    assert_eq!(e.faults.insert_envelope_calls.load(SeqCst), inserts);
+}
+async fn armed_edit() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = draft(&e, &token).await;
+    gate(&e).await;
+    seed(&e,"UPDATE envelope SET sent_at=created_at; UPDATE workflow SET phase='armed',armed_at=1,send_due=9999999999999").await;
+    let got = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            id,
+            "",
+            &token,
+            Some(&json!({"emailSubject":"updated"})),
+        )
+        .await;
+    assert!(got.0.is_success(), "{got:?}");
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(
+        tx.workflow_at(e.a.id, id, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        "armed"
+    );
+}
+
+async fn fixed_version_retry() {
+    use signxline_api::write::{Change, Retry, write_envelope};
+    use signxline_core::envelope::{Action, apply};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = draft(&e, &token).await;
+    e.run_jobs().await;
+    let version = e.read_envelope(id).await.version;
+    let writer = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
+    let t = Target::new(&e.api, &writer, id, None);
+    e.renderer
+        .gate
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let send = write_envelope(&t, Retry::Never { version }, |fresh| {
+        Ok(Change::new(
+            apply(&fresh.state(), &Action::Send, t0()).unwrap(),
+            (),
+        ))
+    });
+    let (result, ()) = tokio::join!(send, async {
+        e.renderer.entered.notified().await;
+        seed(&e, "UPDATE app_user SET name='Updated'").await;
+        e.renderer.resume.notify_one();
+    });
+    result.unwrap();
+    assert_eq!(e.read_envelope(id).await.version, version + 1);
 }

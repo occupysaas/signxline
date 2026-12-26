@@ -1471,6 +1471,12 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { WorkflowTx,
+lock_due(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+allocate_due(key:&signxline_store::DueKey)->Result<i64,StoreError>;
+save_due(row:&signxline_store::DueRow)->Result<(),StoreError>;
+take_due(row:&signxline_store::DueRow)->Result<bool,StoreError>;
+scan_due(now:i64,cursor:Option<&signxline_store::DueRow>,limit:u32)->Result<Vec<signxline_store::DueRow>,StoreError>;
+
 load_steps(account:AccountId,id:EnvelopeId)->Result<Vec<signxline_store::StepRow>,StoreError>;
 save_steps(account:AccountId,id:EnvelopeId,generation:u64,steps:&[signxline_store::StepRow])->Result<(),StoreError>;
 read_access(account: AccountId,id: EnvelopeId)->Result<Vec<signxline_core::visibility::AccessPair>,StoreError>;

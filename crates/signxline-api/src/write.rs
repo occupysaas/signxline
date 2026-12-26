@@ -145,7 +145,7 @@ use signxline_store::{StepRow, WorkflowRow};
 
 /// How often a write is run at most. A write loses only to one that won, so
 /// this many writes of one envelope at the same time all succeed.
-const ATTEMPTS: u32 = 10;
+pub(crate) const ATTEMPTS: u32 = 10;
 
 /// The wait before a write's second run; each later wait is this much longer.
 const RETRY_WAIT: Duration = Duration::from_millis(5);
@@ -655,6 +655,9 @@ impl Fresh {
                 Err(signxline_store::StoreError::Conflict(_)) => continue,
                 result => result.map_err(store_error)?,
             };
+            if workflow.as_ref().is_some_and(|p| p.failure_code.is_some()) {
+                return Err(ApiError::EnvelopeInvalidStatus);
+            }
             let allowed = target
                 .writer
                 .signer
@@ -1624,7 +1627,7 @@ enum Pass<T> {
     Replay(u64, Box<crate::complete::TrialBudget>),
 }
 
-/// A trial rolls back its write. Replay exactly once at the same version.
+/// A trial rolls back its write. Replay at the same version.
 /// A conflict goes back to the caller's retry policy.
 async fn attempt<T, F>(
     target: &Target<'_>,
@@ -1638,12 +1641,14 @@ where
 {
     let mut version = version;
     let mut budget = None;
+    let mut run = 0;
     loop {
         match write_once(target, version, read_held, f, budget).await? {
             Pass::Done(value) => return Ok(value),
             Pass::Replay(base, prep) => {
+                run += 1;
                 version = Some(base);
-                budget = Some(prep);
+                budget = Some((prep, run));
             }
         }
     }
@@ -1654,7 +1659,7 @@ async fn write_once<T, F>(
     version: Option<u64>,
     read_held: bool,
     f: &F,
-    budget: Option<Box<crate::complete::TrialBudget>>,
+    budget: Option<(Box<crate::complete::TrialBudget>, u32)>,
 ) -> Result<Pass<T>, WriteError>
 where
     T: Send,
@@ -1984,11 +1989,16 @@ where
     events.extend(route_events);
     append_audit(&mut *tx, target, events).await?;
     if trial == TrialMode::Required && target.state.preparer.trial() {
-        if let Some(prep) = budget {
-            if !crate::complete::accept_trial(&mut *tx, target, &prep).await? {
-                return Err(WriteError::Lost);
+        let accepted = if let Some((prep, run)) = budget {
+            let accepted = crate::complete::accept_trial(&mut *tx, target, &prep).await?;
+            if !accepted && run == ATTEMPTS {
+                return Err(ApiError::Busy.into());
             }
+            accepted
         } else {
+            false
+        };
+        if !accepted {
             let prep = crate::complete::trial(tx, target, change.deadline).await?;
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
@@ -2080,6 +2090,9 @@ pub(crate) fn set_phase(
     steps: &[StepRow],
     state: &EnvelopeState,
 ) -> Result<(), ApiError> {
+    if state.status == EnvelopeStatus::Created {
+        return Ok(());
+    }
     p.current_step_id = None;
     let phase = if state.all_acted() {
         "sealing"
@@ -2096,8 +2109,6 @@ pub(crate) fn set_phase(
         } else {
             "routing"
         }
-    } else if state.status == EnvelopeStatus::Created {
-        "draft"
     } else {
         state.status.as_str()
     };

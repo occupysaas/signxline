@@ -124,6 +124,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "workflow_step",
         sql: include_str!("../../migrations/sqlite/0014_workflow_step.sql"),
     },
+    Migration {
+        version: 15,
+        name: "workflow_due",
+        sql: include_str!("../../migrations/sqlite/0015_workflow_due.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers

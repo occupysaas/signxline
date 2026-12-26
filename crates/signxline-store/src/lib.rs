@@ -19,7 +19,7 @@ pub mod storetest;
 mod tabs;
 mod time_text;
 mod workflow;
-pub use workflow::{StepRow, WorkflowRow, WorkflowTx};
+pub use workflow::{DueKey, DueRow, StepRow, WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;

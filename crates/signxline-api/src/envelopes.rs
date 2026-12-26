@@ -698,11 +698,16 @@ async fn commit_new(
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if new.sent.is_some() && state.preparer.trial() {
-        let prep = crate::complete::trial(tx, &target, new.deadline).await?;
-        tx = state.store.begin().await.map_err(store_error)?;
-        taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
-        if !crate::complete::accept_trial(&mut *tx, &target, &prep).await? {
-            return Err(ApiError::EnvelopeInvalidStatus.into());
+        for run in 1..=crate::write::ATTEMPTS {
+            let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+            tx = state.store.begin().await.map_err(store_error)?;
+            taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
+            if crate::complete::accept_trial(&mut *tx, &target, &prep).await? {
+                break;
+            }
+            if run == crate::write::ATTEMPTS {
+                return Err(ApiError::Busy.into());
+            }
         }
     }
     commit_route(
@@ -1244,6 +1249,14 @@ pub async fn get_envelope(
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
+    if row.sender_user_id == caller.viewer.user {
+        response.workflow = tx
+            .workflow(caller.account.id, envelope_id)
+            .await
+            .map_err(store_error)?
+            .and_then(|p| p.failure_code)
+            .map(|workflow_status| crate::model::WorkflowFailure { workflow_status });
+    }
     if with_tabs && let Some(recipients) = response.recipients.as_mut() {
         let rows = tx
             .recipients(caller.account.id, &caller.viewer, envelope_id)
@@ -1358,6 +1371,7 @@ pub(crate) fn envelope_response(
 ) -> Result<EnvelopeResponse, ApiError> {
     let uri = envelope_uri(row.id);
     Ok(EnvelopeResponse {
+        workflow: None,
         envelope_id: row.id.to_string(),
         status: row.status.as_str().to_owned(),
         status_changed_date_time: date_time(row.last_status_at)?,

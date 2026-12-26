@@ -2761,6 +2761,19 @@ File trials run after rollback. A changed policy, proposed edit or evidence
 invalidates the trial. A lost commit reply never triggers a second create.
 These are local consistency and recovery rules.
 
+## D-0251 Durable workflow deadlines
+
+Store absolute UTC milliseconds and enqueue the wakeup with its timer. A
+per-envelope counter gives each replacement a new generation. Under the
+envelope lock, compare the occurrence, generation, deadline and current time
+before consuming a timer with its effect. Startup and minute scans repair
+overdue jobs with a persisted minute between attempts. A backward clock jump
+delays work. Synchronise hosts and alert on drift because skew can send early.
+Queue retries cannot guarantee exactly-once SMTP delivery.
+
+An unowned deadline closes access and records one workflow failure. Only
+the sender sees its code in `workflow.workflowStatus` on an envelope read.
+
 ## D-0257 Document visibility
 
 All local accounts can enable signer visibility when creating an envelope.
