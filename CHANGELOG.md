@@ -19,6 +19,9 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- A send checks up to four documents of its envelope at the same time, as far as
+  `render.send_workers` allows, and no longer keeps the uploads in memory while it
+  waits.
 - The signing page asks for a field with its `tooltip`, if it has one, and no longer
   with the `tabLabel`, which is often a name for programs.
 - If a signer's name or address doesn't fit its field, the refusal of the send names

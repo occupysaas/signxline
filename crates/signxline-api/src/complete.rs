@@ -828,6 +828,50 @@ pub(crate) async fn unsealed(
     }
 }
 
+/// Poll at most one file per send slot. Each make and verify queues separately
+/// in the pool. No task outlives the request. On failure only earlier files
+/// can still change the refusal, so drop everything after it immediately.
+async fn trial_documents<T, E>(
+    mut jobs: impl Iterator<Item = impl Future<Output = Result<T, E>>>,
+    width: usize,
+) -> Result<Vec<T>, E> {
+    use std::task::Poll;
+    let mut active = Vec::new();
+    let mut files = vec![];
+    let mut failure = None;
+    loop {
+        while failure.is_none() && active.len() < width {
+            let Some(job) = jobs.next() else { break };
+            active.push((files.len(), Box::pin(job)));
+            files.push(None);
+        }
+        if active.is_empty() {
+            break;
+        }
+        let (index, result) = std::future::poll_fn(|cx| {
+            for (index, (_, job)) in active.iter_mut().enumerate() {
+                if let Poll::Ready(result) = job.as_mut().poll(cx) {
+                    return Poll::Ready((index, result));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let (position, _) = active.remove(index);
+        match result {
+            Ok(file) => files[position] = Some(file),
+            Err(error) => {
+                active.truncate(index);
+                failure = Some(error);
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(files.into_iter().flatten().collect())
+}
+
 impl Build<'_> {
     async fn files(
         &self,
@@ -839,21 +883,25 @@ impl Build<'_> {
             prepare(self.t, input, projected, self.hash, self.fonts, self.trial).await?;
         let mut files = vec![];
         let mut parts = Vec::with_capacity(prepared.len());
-        for ((doc, fact), part) in input
-            .fresh
-            .documents
-            .iter()
-            .zip(&mut facts.documents)
-            .zip(prepared)
-        {
-            let mut single = vec![part];
-            let file = self
-                .store(&mut single, SealedKind::Document, doc.document_id, blobs)
-                .await
-                .with_context(|| format!("document {}", doc.document_id))?;
-            parts.append(&mut single);
+        let documents = input.fresh.documents.iter().zip(prepared);
+        if self.trial.is_some() {
+            let jobs = documents.map(|(doc, part)| async move {
+                self.document(doc.document_id, part, &mut vec![]).await
+            });
+            let width = crate::render::TRIAL_WIDTH.get();
+            for (mut single, file) in trial_documents(jobs, width).await? {
+                parts.append(&mut single);
+                files.push(file);
+            }
+        } else {
+            for (doc, part) in documents {
+                let (mut single, file) = self.document(doc.document_id, part, blobs).await?;
+                parts.append(&mut single);
+                files.push(file);
+            }
+        }
+        for (fact, file) in facts.documents.iter_mut().zip(&files) {
             fact.sealed = Some(file.sha256);
-            files.push(file);
         }
         let mut certificate = vec![Part::Certificate(certificate(facts, self.fonts).await?)];
         files.push(
@@ -872,6 +920,20 @@ impl Build<'_> {
                 .await?,
         );
         Ok(files)
+    }
+
+    async fn document(
+        &self,
+        id: u32,
+        part: Part,
+        blobs: &mut Vec<BlobMeta>,
+    ) -> Result<(Vec<Part>, SealedFile)> {
+        let mut single = vec![part];
+        let file = self
+            .store(&mut single, SealedKind::Document, id, blobs)
+            .await
+            .with_context(|| format!("document {id}"))?;
+        Ok((single, file))
     }
 
     async fn store(
@@ -1359,14 +1421,18 @@ pub(crate) async fn trial(
     tx.rollback().await.map_err(store_error)?;
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
-    let weight = trial_weight(bytes, input.fresh.tabs.len());
+    let base = trial_weight(bytes, input.fresh.tabs.len());
+    let workers = t.state.renderer.send_workers().min(input.documents.len());
+    let (width, weight) = trial_reservation(base, workers);
     // The transaction is over, so that waiting here holds nothing up.
     let work = async {
         let _room = TRIALS
             .acquire_many(weight)
             .await
             .map_err(|_| ApiError::Internal)?;
-        run_trial(input, t, dates).await
+        crate::render::TRIAL_WIDTH
+            .scope(width, run_trial(input, t, dates))
+            .await
     };
     if let Some(end) = deadline {
         let end = end + trial_time(pages);
@@ -1384,7 +1450,7 @@ pub(crate) async fn trial(
 }
 
 /// What the trial adds to the time of a send. Every page is drawn several
-/// times, so 2,000 pages, the most there can be, take about a minute.
+/// times, including in the combined file even when documents run together.
 fn trial_time(pages: usize) -> std::time::Duration {
     std::time::Duration::from_millis(50 * pages.min(2000) as u64)
 }
@@ -1400,6 +1466,17 @@ static TRIALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(TRIAL_
 fn trial_weight(bytes: u64, tabs: usize) -> u32 {
     let mib = 1 + bytes.saturating_mul(4) / (1 << 20) + tabs as u64 / 8;
     mib.min(TRIAL_MIB.into()) as u32
+}
+
+/// Sources and layouts are counted across all documents. Reserve a full
+/// candidate frame for each additional concurrent verification. Take the
+/// whole reservation before starting a worker, never in instalments.
+fn trial_reservation(base: u32, workers: usize) -> (usize, u32) {
+    const FRAME_MIB: u32 = 256;
+    let extra = workers
+        .saturating_sub(1)
+        .min(((TRIAL_MIB - base) / FRAME_MIB) as usize);
+    (1 + extra, base + FRAME_MIB * extra as u32)
 }
 
 async fn run_trial(
@@ -1665,6 +1742,10 @@ pub fn date(settings: &signxline_store::DateSettings, at: OffsetDateTime) -> Res
 
 #[test]
 fn trials_share_the_memory() {
+    assert_eq!(trial_reservation(111, 1), (1, 111));
+    assert_eq!(trial_reservation(111, 2), (2, 367));
+    assert_eq!(trial_reservation(111, 64), (4, 879));
+    assert_eq!(trial_reservation(TRIAL_MIB, 2), (1, TRIAL_MIB));
     assert_eq!(trial_weight(200_000, 10), 2);
     assert_eq!(trial_weight(25 << 20, 80), 111);
     assert_eq!(trial_weight(u64::MAX, usize::MAX), TRIAL_MIB);
@@ -1755,4 +1836,79 @@ fn letter_in_either_orientation() {
     assert!(letter(791.6, 612.3));
     assert!(!letter(612., 794.));
     assert!(!letter(595., 842.));
+}
+
+#[tokio::test]
+async fn trial_shares_workers_and_drops_pending_files() {
+    use tokio::sync::Semaphore;
+    let pool = Semaphore::new(2);
+    let gate = Semaphore::new(0);
+    let started = std::cell::Cell::new(0);
+    let mut large = Box::pin(trial_documents(
+        (0..10).map(|_| async {
+            let _slot = pool.acquire().await.unwrap();
+            started.set(started.get() + 1);
+            gate.acquire().await.unwrap().forget();
+            Ok::<_, ()>(())
+        }),
+        2,
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(large.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(started.get(), 2);
+    let mut other = Box::pin(pool.acquire());
+    assert!(other.as_mut().poll(&mut cx).is_pending());
+    gate.add_permits(1);
+    assert!(large.as_mut().poll(&mut cx).is_pending());
+    assert!(other.as_mut().poll(&mut cx).is_ready());
+    drop(large);
+    assert_eq!(pool.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn trial_refuses_in_order_and_cancels_later_files() {
+    let first = tokio::sync::Semaphore::new(0);
+    let seen = std::cell::Cell::new(0);
+    let mut trial = Box::pin(trial_documents(
+        (0..5).map(|i| {
+            let (first, seen) = (&first, &seen);
+            async move {
+                seen.set(seen.get() + 1);
+                if i == 0 {
+                    first.acquire().await.unwrap().forget();
+                }
+                Err::<(), _>(i)
+            }
+        }),
+        3,
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(trial.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(seen.get(), 2);
+    first.add_permits(1);
+    assert_eq!(trial.await, Err(0));
+}
+
+#[tokio::test]
+async fn trial_bounds_files_and_returns_them_in_order() {
+    let gates = [0, 1, 0, 0].map(tokio::sync::Semaphore::new);
+    let started = std::cell::Cell::new(0);
+    let mut jobs = Box::pin(trial_documents(
+        gates.iter().enumerate().map(|(i, gate)| {
+            let started = &started;
+            async move {
+                started.set(started.get() + 1);
+                gate.acquire().await.unwrap().forget();
+                Ok::<_, ()>(i)
+            }
+        }),
+        2,
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(jobs.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(started.get(), 3);
+    for gate in &gates {
+        gate.add_permits(1);
+    }
+    assert_eq!(jobs.await.unwrap(), [0, 1, 2, 3]);
 }

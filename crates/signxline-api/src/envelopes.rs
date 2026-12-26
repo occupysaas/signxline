@@ -191,7 +191,7 @@ pub async fn create_envelope(
         transform_pdf_fields,
         envelope_id_stamping,
     } = checked;
-    let received = intake::receive(&state.config, documents, parts.as_mut()).await?;
+    let mut received = intake::receive(&state.config, documents, parts.as_mut()).await?;
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
@@ -225,13 +225,18 @@ pub async fn create_envelope(
             .collect();
         let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
         new.deadline = Some(deadline);
-        let work = create_work(&new, inputs);
+        let mut work = create_work(&new, inputs);
         let preparation = prepare(&state, &work, deadline).await?;
+        // plan_write only needs the document metadata.
+        for doc in &mut work.documents {
+            doc.input.bytes = Bytes::new();
+        }
         (pdfs, Some((work, preparation)))
     } else {
         (vec![None; received.len()], None)
     };
     let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
+    release_uploads(&mut received);
 
     match finish(&state, &caller, new, &received, &metas, pdfs, prepared).await {
         Ok(summary) => {
@@ -571,6 +576,7 @@ async fn finish(
             }
         }
     }
+    drop(prepared);
     let written = commit_new(state, caller, new, received, metas, &pdfs, hashes).await;
     if let Err(Failure::BeforeCommit(_)) = &written {
         discard_working(state, &working).await;
@@ -584,6 +590,12 @@ async fn finish(
 async fn discard_working(state: &ApiState, working: &[(u32, BlobMeta)]) {
     let metas: Vec<BlobMeta> = working.iter().map(|(_, m)| m.clone()).collect();
     intake::discard(&state.blobs, &metas).await;
+}
+
+fn release_uploads(docs: &mut [Received]) {
+    for doc in docs {
+        doc.bytes = Bytes::new();
+    }
 }
 
 /// The preparation work of a create with `status=sent`: every document as
@@ -1854,7 +1866,7 @@ async fn unreadable(
 mod tests {
     use signxline_core::envelope::TransitionError;
 
-    use super::{send_budget, transition_error};
+    use super::{Bytes, Received, release_uploads, send_budget, transition_error};
     use crate::config::ApiConfig;
     use crate::error::ApiError;
 
@@ -1895,5 +1907,21 @@ mod tests {
         };
         assert_eq!([budget(30, 0), budget(30, 1), budget(30, 4)], [30, 50, 110]);
         assert_eq!([budget(30, 5), budget(120, 0), budget(1, 1000)], [120; 3]);
+    }
+
+    #[test]
+    fn trial_wait_keeps_only_upload_metadata() {
+        let bytes = Bytes::from(vec![1; 256]);
+        let mut docs = [Received {
+            document_id: 1,
+            name: "a".into(),
+            file_extension: "pdf".into(),
+            order: 1,
+            transform_pdf_fields: false,
+            bytes: bytes.clone(),
+        }];
+        release_uploads(&mut docs);
+        assert!(bytes.is_unique());
+        assert_eq!(docs[0].document_id, 1);
     }
 }
