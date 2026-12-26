@@ -28,12 +28,12 @@ export function checkProduction(report, image) {
 if (import.meta.main) {
   const [command, ...languages] = process.argv.slice(2);
   if (command === "compare") {
-    const report = joinReports(languages.map(lang => read(`reports/report-${lang}/report.json`)));
+    const report = joinReports(languages.map(lang => read(`reports/report-${lang}.json`)));
     const { problems, compared } = check(report, { languages });
     assert.deepEqual(problems, []);
     assert.equal(compared, 13 * languages.length);
     assert.ok(verdicts(report).every(cell => cell.result === "pass"));
-    if (languages.length === 4) checkProduction(read("reports/report-prod/report.json"), report.image);
+    if (languages.length === 4) checkProduction(read("reports/report-prod.json"), report.image);
     console.log("Compared", compared, "cells");
   } else {
     const folder = "tests/conformance/.cache/report";

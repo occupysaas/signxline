@@ -22,6 +22,7 @@ jobs:
         with:
           pattern: cells-*
           path: results
+          merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -41,7 +42,7 @@ jobs:
 
           const lines = ["Weekly conformance failed in run " + process.env.GITHUB_RUN_ID, ""];
           for (const language of ["node","python","java","csharp"]) {
-            const file = "results/cells-" + language + "/cells.json";
+            const file = "results/cells-" + language + ".json";
             let cells;
             try {
               cells = existsSync(file) ? JSON.parse(readFileSync(file)) : [];
