@@ -2748,6 +2748,19 @@ explicit opt-out.
 - **Sources:** `esignature.rest.swagger-v2.1.json` in
   `docusign/OpenAPI-Specifications`, read on 2026-12-26.
 
+## D-0250 Routing and completion
+
+A held order has no current recipient. Its actors stay created until release.
+Copies below the hold can proceed. A skipped slot leaves its parallel peers
+responsible for their own actions. Completion and recovery both wait for
+every remaining actor and every closed gate.
+
+The envelope version decides which transition wins. The same transaction
+records step decisions, audit, mail, Connect deliveries and completion work.
+File trials run after rollback. A changed policy, proposed edit or evidence
+invalidates the trial. A lost commit reply never triggers a second create.
+These are local consistency and recovery rules.
+
 ## D-0257 Document visibility
 
 All local accounts can enable signer visibility when creating an envelope.

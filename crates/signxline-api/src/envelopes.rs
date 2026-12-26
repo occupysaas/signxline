@@ -121,7 +121,7 @@ use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
     Change, DocumentWrite, Fresh, PreparationWrite, Retry, Target, WriteError, audit_effect,
-    audit_rows, queue_mails, write_envelope, write_preparation,
+    audit_rows, commit_route, write_envelope, write_preparation,
 };
 
 /// The path parameter that names the envelope.
@@ -683,10 +683,7 @@ async fn commit_new(
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let mut taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
-    if let Some(settings) = &new.notification {
-        connect::store_notification(&mut *tx, &target, settings).await?;
-    }
+    let mut taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -703,30 +700,21 @@ async fn commit_new(
     if new.sent.is_some() && state.preparer.trial() {
         let prep = crate::complete::trial(tx, &target, new.deadline).await?;
         tx = state.store.begin().await.map_err(store_error)?;
-        taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
-        if let Some(settings) = &new.notification {
-            connect::store_notification(&mut *tx, &target, settings).await?;
+        taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
+        if !crate::complete::accept_trial(&mut *tx, &target, &prep).await? {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
         }
-        crate::complete::save_budget(&mut *tx, &target, &prep).await?;
     }
-    if let Some(excluded) = &new.visibility {
-        crate::visibility::initialize(
-            &mut *tx,
-            &target,
-            &rows.envelope,
-            &rows.documents,
-            &rows.recipients,
-            excluded,
-        )
-        .await?;
-    }
-    if after.all_acted() {
-        crate::jobs::schedule_completion(&mut *tx, envelope_id, rows.envelope.version)
-            .await
-            .map_err(store_error)?;
-    }
-    queue_mails(&mut *tx, &target, None, after, false).await?;
-    connect::enqueue(&mut *tx, &target, rows.envelope.sender_user_id, &events).await?;
+    commit_route(
+        &mut *tx,
+        &target,
+        None,
+        &rows.envelope,
+        after,
+        false,
+        &events,
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
@@ -1124,13 +1112,14 @@ fn audit_events(
 /// metas the preparation took, for deletion after the commit.
 async fn write_rows(
     tx: &mut (dyn Tx + '_),
-    caller: &Caller,
+    target: &Target<'_>,
+    new: &NewEnvelope,
     rows: &Rows,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
 ) -> Result<Vec<BlobMeta>, ApiError> {
-    let account = caller.account.id;
-    let viewer = caller.viewer;
+    let account = target.account().id;
+    let viewer = target.viewer();
     let envelope_id = rows.envelope.id;
     let written = |done: bool| {
         if done {
@@ -1211,12 +1200,20 @@ async fn write_rows(
         .await
         .map_err(store_error)?;
     }
-    for event in audit {
-        written(
-            tx.append_audit_event(account, &viewer, event)
-                .await
-                .map_err(store_error)?,
-        )?;
+    crate::write::write_audit_rows(tx, target, audit).await?;
+    if let Some(settings) = &new.notification {
+        connect::store_notification(tx, target, settings).await?;
+    }
+    if let Some(excluded) = &new.visibility {
+        crate::visibility::initialize(
+            tx,
+            target,
+            &rows.envelope,
+            &rows.documents,
+            &rows.recipients,
+            excluded,
+        )
+        .await?;
     }
     Ok(taken)
 }

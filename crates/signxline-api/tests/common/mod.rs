@@ -1471,6 +1471,8 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { WorkflowTx,
+load_steps(account:AccountId,id:EnvelopeId)->Result<Vec<signxline_store::StepRow>,StoreError>;
+save_steps(account:AccountId,id:EnvelopeId,generation:u64,steps:&[signxline_store::StepRow])->Result<(),StoreError>;
 read_access(account: AccountId,id: EnvelopeId)->Result<Vec<signxline_core::visibility::AccessPair>,StoreError>;
 start_visibility(row:&signxline_store::WorkflowRow,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;
 replace_access(account: AccountId,id: EnvelopeId,generation:u64,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;

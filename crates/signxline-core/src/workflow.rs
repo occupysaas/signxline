@@ -6,7 +6,7 @@ use crate::envelope::{
 use time::OffsetDateTime;
 
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum GateState {
     Pending,
     Waiting,

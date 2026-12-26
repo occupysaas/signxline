@@ -1,14 +1,113 @@
 use super::PgTx;
+use crate::StepRow;
 use crate::envelopes::{u64_from_db, u64_to_db};
 use crate::time_text::{json, to_json};
 use crate::{StoreError, WorkflowRow, WorkflowTx};
 use async_trait::async_trait;
 use signxline_core::visibility::AccessPair;
+use signxline_core::workflow::GateState;
 use signxline_core::{AccountId, EnvelopeId};
 use sqlx::Row;
 
 #[async_trait]
 impl WorkflowTx for PgTx {
+    async fn load_steps(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+    ) -> Result<Vec<StepRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT s.* FROM workflow_step s JOIN envelope e ON e.id=s.envelope_id
+            WHERE e.account_id=$1 AND e.id=$2 ORDER BY s.routing_order",
+        )
+        .bind(account.to_string())
+        .bind(id.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                let step = StepRow {
+                    step_id: r.try_get("step_id")?,
+                    routing_order: crate::envelopes::u32_from_db(i64::from(
+                        r.try_get::<i32, _>("routing_order")?,
+                    ))?,
+                    rule: json(r.try_get("rule")?)?,
+                    status: match r.try_get("status")? {
+                        "pending" => GateState::Pending,
+                        "waiting" => GateState::Waiting,
+                        "released" => GateState::Released,
+                        "skipped" => GateState::Skipped,
+                        _ => return Err(StoreError::Db("unknown workflow step state".into())),
+                    },
+                    triggered_at: r.try_get("triggered_at")?,
+                    resume_at: r.try_get("resume_at")?,
+                    completed_at: r.try_get("completed_at")?,
+                    selected_rule_order: r
+                        .try_get::<Option<i32>, _>("selected_rule_order")?
+                        .map(|n| crate::envelopes::u32_from_db(i64::from(n)))
+                        .transpose()?,
+                    selected_label: r.try_get("selected_label")?,
+                };
+                step.validate()?;
+                Ok(step)
+            })
+            .collect()
+    }
+
+    async fn save_steps(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        generation: u64,
+        steps: &[StepRow],
+    ) -> Result<(), StoreError> {
+        if self
+            .workflow_at(account, id, Some(generation))
+            .await?
+            .is_none()
+        {
+            return Err(StoreError::Conflict("missing workflow".into()));
+        }
+        for step in steps {
+            step.validate()?;
+        }
+        sqlx::query(
+            "DELETE FROM workflow_step WHERE envelope_id=$1 AND EXISTS
+            (SELECT 1 FROM envelope WHERE id=$1 AND account_id=$2 AND policy_version=$3)",
+        )
+        .bind(id.to_string())
+        .bind(account.to_string())
+        .bind(u64_to_db(generation)?)
+        .execute(&mut *self.tx)
+        .await?;
+        for s in steps {
+            let status = match s.status {
+                GateState::Pending => "pending",
+                GateState::Waiting => "waiting",
+                GateState::Released => "released",
+                GateState::Skipped => "skipped",
+            };
+            sqlx::query(
+                "INSERT INTO workflow_step (envelope_id,step_id,routing_order,rule,status,
+                triggered_at,resume_at,completed_at,selected_rule_order,selected_label)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(id.to_string())
+            .bind(&s.step_id)
+            .bind(crate::envelopes::u32_to_i32(s.routing_order)?)
+            .bind(to_json(&s.rule))
+            .bind(status)
+            .bind(s.triggered_at)
+            .bind(s.resume_at)
+            .bind(s.completed_at)
+            .bind(super::opt_i32(s.selected_rule_order)?)
+            .bind(&s.selected_label)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn workflow_at(
         &mut self,
         account: AccountId,

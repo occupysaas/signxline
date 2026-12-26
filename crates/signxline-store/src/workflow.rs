@@ -2,9 +2,10 @@
 use crate::StoreError;
 use async_trait::async_trait;
 use serde_json::Value;
+use signxline_core::workflow::GateState;
 use signxline_core::{AccountId, EnvelopeId};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowRow {
     pub account_id: AccountId,
     pub envelope_id: EnvelopeId,
@@ -75,8 +76,62 @@ impl WorkflowRow {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StepRow {
+    pub step_id: String,
+    pub routing_order: u32,
+    pub rule: Value,
+    pub status: GateState,
+    pub triggered_at: Option<i64>,
+    pub resume_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    pub selected_rule_order: Option<u32>,
+    pub selected_label: Option<String>,
+}
+
+impl StepRow {
+    // An order can still release when only one parallel slot was skipped.
+    pub fn skipped_recipient(&self) -> Option<u32> {
+        self.rule
+            .get("skippedRecipientId")?
+            .as_u64()?
+            .try_into()
+            .ok()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.rule.get("version").and_then(Value::as_u64) != Some(1)
+            || (self.rule.get("skippedRecipientId").is_some()
+                && (self.skipped_recipient().is_none_or(|n| n == 0)
+                    || self.selected_label.is_some()))
+            || self.routing_order == 0
+            || self.step_id.is_empty()
+            || self.selected_rule_order.is_some() != self.selected_label.is_some()
+            || self.triggered_at.is_some() != (self.status != GateState::Pending)
+            || self.completed_at.is_some()
+                != matches!(self.status, GateState::Released | GateState::Skipped)
+        {
+            return Err(StoreError::Db("invalid workflow step".into()));
+        }
+        Ok(())
+    }
+}
 #[async_trait]
 pub trait WorkflowTx: Send {
+    async fn load_steps(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+    ) -> Result<Vec<StepRow>, StoreError>;
+    /// Replace the ordered set after winning the policy generation.
+    async fn save_steps(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        generation: u64,
+        steps: &[StepRow],
+    ) -> Result<(), StoreError>;
+
     async fn read_access(
         &mut self,
         account: AccountId,

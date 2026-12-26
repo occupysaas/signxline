@@ -365,6 +365,10 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            steps: tx
+                .load_steps(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?,
             access: Vec::new(),
             workflow: tx
                 .workflow(caller.account.id, row.id)

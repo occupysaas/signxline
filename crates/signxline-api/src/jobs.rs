@@ -246,7 +246,13 @@ pub async fn prepare_job_within(
         return Ok(());
     };
     // The sender's own view, never an admin's (spec §9.2).
-    let writer = Writer::preparing(account.clone(), job.sender_user_id);
+    let writer = Writer::job(
+        account.clone(),
+        job.sender_user_id,
+        envelope_id,
+        version,
+        None,
+    );
     let mut target = Target::new(state, &writer, envelope_id, None);
     let gathered = match Gathered::read(&target).await {
         Ok(gathered) => gathered,

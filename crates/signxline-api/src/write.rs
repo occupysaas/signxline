@@ -140,6 +140,8 @@ use crate::prepare::take_back_value;
 use crate::signed_tabs;
 use crate::state::ApiState;
 use crate::tabs::{ADD_TABS_ACTION, PlacedTabs, TabWrites};
+use signxline_core::workflow::{GateState, RoutePhase, RoutePlan};
+use signxline_store::{StepRow, WorkflowRow};
 
 /// How often a write is run at most. A write loses only to one that won, so
 /// this many writes of one envelope at the same time all succeed.
@@ -202,6 +204,49 @@ impl From<WriteError> for ApiError {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct DueOrder {
+    pub generation: u64,
+    pub step_id: String,
+    pub resume_at: i64,
+}
+
+impl DueOrder {
+    fn replay(
+        &self,
+        old: &EnvelopeState,
+        steps: &[StepRow],
+        generation: u64,
+        now: OffsetDateTime,
+    ) -> Option<Transition> {
+        if generation != self.generation || millis(now) < self.resume_at {
+            return None;
+        }
+        let step = steps.iter().find(|s| {
+            s.step_id == self.step_id
+                && s.resume_at == Some(self.resume_at)
+                && s.status == GateState::Waiting
+        })?;
+        let mut state = old.clone();
+        signxline_core::workflow::release_order(&mut state, step.routing_order, now).ok()?;
+        let effects = net_events(old, &state)
+            .into_iter()
+            .map(|(event, recipient_id)| Effect::Connect {
+                event,
+                recipient_id,
+            })
+            .collect();
+        Some(Transition { state, effects })
+    }
+}
+
+#[derive(Clone)]
+struct JobScope {
+    id: EnvelopeId,
+    version: u64,
+    release: Option<DueOrder>,
+}
+
 /// Who writes: a user, the system, or a recipient who signs.
 #[derive(Clone)]
 pub struct Writer {
@@ -210,6 +255,7 @@ pub struct Writer {
     pub(crate) viewer: Viewer,
     /// Who the audit events name.
     actor: Actor,
+    job: Option<JobScope>,
     /// The session of a recipient who signs, checked in every write.
     signer: Option<SessionGrant>,
 }
@@ -223,6 +269,7 @@ impl Writer {
                 id: viewer.user,
                 name,
             },
+            job: None,
             signer: None,
         }
     }
@@ -257,13 +304,19 @@ impl Writer {
                 guid: grant.at.guid,
                 name: name.to_owned(),
             },
+            job: None,
             signer: Some(grant),
         }
     }
 
-    /// The prepare job: the system, which sees what `sender` sees, never what
-    /// an admin does.
-    pub(crate) fn preparing(account: Account, sender: UserId) -> Writer {
+    /// A job only sees what the sender sees.
+    pub(crate) fn job(
+        account: Account,
+        sender: UserId,
+        id: EnvelopeId,
+        version: u64,
+        release: Option<DueOrder>,
+    ) -> Writer {
         Writer {
             account,
             viewer: Viewer {
@@ -271,6 +324,11 @@ impl Writer {
                 admin: false,
             },
             actor: Actor::System,
+            job: Some(JobScope {
+                id,
+                version,
+                release,
+            }),
             signer: None,
         }
     }
@@ -284,6 +342,7 @@ impl Writer {
                 admin: true,
             },
             actor: Actor::System,
+            job: None,
             signer: None,
         }
     }
@@ -343,6 +402,7 @@ impl<'a> Target<'a> {
 
 /// An envelope as it is now, read in one transaction.
 pub struct Fresh {
+    pub(crate) steps: Vec<StepRow>,
     pub(crate) access: Vec<signxline_core::visibility::AccessPair>,
     pub(crate) workflow: Option<signxline_store::WorkflowRow>,
     pub signing_date: String,
@@ -382,6 +442,66 @@ pub enum SignerView {
     },
     /// Past the code. The further steps follow from it.
     Envelope(Box<Fresh>),
+}
+
+fn validate_steps(
+    policy: Option<&WorkflowRow>,
+    steps: &[StepRow],
+    rows: &[RecipientRow],
+) -> Result<(), ApiError> {
+    let mut waiting = None;
+    for step in steps {
+        if !rows
+            .iter()
+            .any(|r| r.kind.can_act() && r.routing_order == step.routing_order)
+        {
+            return Err(ApiError::internal("workflow", &"missing acting order"));
+        }
+        if let Some(id) = step.skipped_recipient()
+            && !rows.iter().any(|r| {
+                r.recipient_id == id && r.kind.can_act() && r.routing_order == step.routing_order
+            })
+        {
+            return Err(ApiError::internal("workflow", &"missing skipped slot"));
+        }
+        if step.status == GateState::Waiting && waiting.replace(&step.step_id).is_some() {
+            return Err(ApiError::internal("workflow", &"multiple waiting orders"));
+        }
+    }
+    if let Some(w) = policy
+        && matches!(
+            w.phase.as_str(),
+            "waiting" | "routing" | "delivered" | "sealing" | "draft"
+        )
+        && (waiting != w.current_step_id.as_ref() || (waiting.is_some() != (w.phase == "waiting")))
+    {
+        return Err(ApiError::internal(
+            "workflow",
+            &"inconsistent waiting order",
+        ));
+    }
+    Ok(())
+}
+
+fn route_plan(steps: &[StepRow], rows: &[RecipientRow]) -> RoutePlan {
+    let mut plan = RoutePlan::default();
+    for step in steps {
+        let order = step.routing_order;
+        plan.gates.insert(order, step.status);
+        if let Some(id) = step.skipped_recipient() {
+            plan.skipped.insert(id);
+        }
+        match step.status {
+            GateState::Waiting => plan.phase = RoutePhase::Waiting(order),
+            GateState::Skipped => plan.skipped.extend(
+                rows.iter()
+                    .filter(|r| r.kind.can_act() && r.routing_order == order)
+                    .map(|r| r.recipient_id),
+            ),
+            _ => {}
+        }
+    }
+    plan
 }
 
 impl Fresh {
@@ -521,6 +641,13 @@ impl Fresh {
             } else {
                 Vec::new()
             };
+            let steps = if marker == 0 {
+                Vec::new()
+            } else {
+                tx.load_steps(account, target.envelope_id)
+                    .await
+                    .map_err(store_error)?
+            };
             let workflow = match tx
                 .workflow_at(account, target.envelope_id, Some(marker))
                 .await
@@ -604,7 +731,9 @@ impl Fresh {
                     }
                 }
             }
+            validate_steps(workflow.as_ref(), &steps, &recipients)?;
             return Ok(Fresh {
+                steps,
                 workflow,
                 access,
                 areas,
@@ -663,7 +792,7 @@ impl Fresh {
     pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
-            route_plan: Default::default(),
+            route_plan: route_plan(&self.steps, &self.recipients),
             status: row.status,
             folder: row.folder,
             deleted_at: row.deleted_at,
@@ -1113,14 +1242,7 @@ impl<T> Change<T> {
         if write.is_empty() {
             return;
         }
-        let details = write.audit_details().unwrap_or_else(|| {
-            let ids: Vec<String> = write
-                .documents
-                .iter()
-                .map(|d| d.prep.document_id.to_string())
-                .collect();
-            BTreeMap::from([("document_ids".to_owned(), ids.join(","))])
-        });
+        let details = write.job_details();
         self.events.push((
             audit_effect(crate::prepare::PREPARE_ACTION, details),
             self.state.status,
@@ -1128,10 +1250,40 @@ impl<T> Change<T> {
         self.preparation = Some(write);
     }
 
+    fn matches_transition(&self, replay: Option<Transition>) -> bool {
+        replay.is_some_and(|next| {
+            let expected = Change::new(next, ());
+            self.state == expected.state && self.events == expected.events
+        })
+    }
+
+    fn replay_preparation(&self, old: &EnvelopeState) -> bool {
+        if self.signing.is_some()
+            || self.state != *old
+            || old.status != EnvelopeStatus::Created
+            || old.folder == Folder::RecycleBin
+        {
+            return false;
+        }
+        let details = match (&self.preparation, &self.store_error) {
+            (Some(write), None) if !write.is_empty() => write.job_details(),
+            (None, Some((code, id))) => BTreeMap::from([
+                ("error_code".into(), code.clone()),
+                ("document_id".into(), id.to_string()),
+            ]),
+            _ => return false,
+        };
+        self.events
+            == [(
+                audit_effect(crate::prepare::PREPARE_ACTION, details),
+                old.status,
+            )]
+    }
+
     /// Replay the permitted actions against this snapshot. A closure can
     /// supply both a state and arbitrary events, so check both before CAS.
     fn authorized(&self, target: &Target<'_>, fresh: &Fresh) -> bool {
-        use signxline_core::envelope::{Action, apply};
+        use signxline_core::envelope::Action;
         if target.is_caller() {
             return self.signing.is_none();
         }
@@ -1153,25 +1305,36 @@ impl<T> Change<T> {
             return false;
         }
         let old = fresh.state();
+        let Some(grant) = target.writer.signer else {
+            let Some(job) = &target.writer.job else {
+                return false;
+            };
+            if (job.id, job.version) != (fresh.envelope.id, fresh.envelope.version)
+                || target.writer.viewer.user != fresh.envelope.sender_user_id
+            {
+                return false;
+            }
+            let Some(due) = &job.release else {
+                return self.replay_preparation(&old);
+            };
+            return self.preparation.is_none()
+                && self.store_error.is_none()
+                && self.signing.is_none()
+                && fresh.workflow.as_ref().is_some_and(|p| {
+                    !p.manual_hold
+                        && p.failure_code.is_none()
+                        && p.current_step_id.as_ref() == Some(&due.step_id)
+                        && self.matches_transition(due.replay(
+                            &old,
+                            &fresh.steps,
+                            p.generation,
+                            target.now,
+                        ))
+                });
+        };
         if self.events.is_empty() {
             return self.state == old && self.signing.is_none();
         }
-        let Some(grant) = target.writer.signer else {
-            return self.signing.is_none()
-                && self.state == old
-                && old.status == EnvelopeStatus::Created
-                && (self.preparation.is_some() ^ self.store_error.is_some())
-                && matches!(
-                    self.events.as_slice(),
-                    [(
-                        Effect::Audit {
-                            action: crate::prepare::PREPARE_ACTION,
-                            ..
-                        },
-                        EnvelopeStatus::Created
-                    )]
-                );
-        };
         if self.preparation.is_some() || self.store_error.is_some() {
             return false;
         }
@@ -1230,10 +1393,12 @@ impl<T> Change<T> {
             if filling && !matches!(action, Action::Completed { .. }) {
                 return false;
             }
-            apply(&old, action, target.now).is_ok_and(|next| {
-                let expected = Change::new(next, ());
-                self.state == expected.state && self.events == expected.events
-            })
+            self.matches_transition(replay_transition(
+                fresh,
+                action,
+                self.signing.as_ref().and_then(|s| s.values.as_ref()),
+                target.now,
+            ))
         })
     }
 
@@ -1419,9 +1584,44 @@ where
     }
 }
 
+fn replay_transition(
+    fresh: &Fresh,
+    action: &signxline_core::envelope::Action,
+    answers: Option<&BTreeMap<Uuid, fields::Value>>,
+    now: OffsetDateTime,
+) -> Option<Transition> {
+    if let Some(values) = answers {
+        signed_tabs::filled(&fresh.tabs, values).ok()?;
+    }
+    signxline_core::envelope::apply(&fresh.state(), action, now).ok()
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum TrialMode {
+    Required,
+    Retained,
+}
+
+impl<T> Change<T> {
+    fn trial_mode(&self, before: EnvelopeStatus) -> TrialMode {
+        if self.state.status.is_open()
+            && (before == EnvelopeStatus::Created
+                || self.writes_items()
+                || !self.recipients_changed.is_empty()
+                || !self.recipients_added.is_empty()
+                || !self.recipients_removed.is_empty()
+                || self.email_subject.is_some())
+        {
+            TrialMode::Required
+        } else {
+            TrialMode::Retained
+        }
+    }
+}
+
 enum Pass<T> {
     Done(T),
-    Replay(u64, EnvelopePrepRow),
+    Replay(u64, Box<crate::complete::TrialBudget>),
 }
 
 /// A trial rolls back its write. Replay exactly once at the same version.
@@ -1454,7 +1654,7 @@ async fn write_once<T, F>(
     version: Option<u64>,
     read_held: bool,
     f: &F,
-    budget: Option<EnvelopePrepRow>,
+    budget: Option<Box<crate::complete::TrialBudget>>,
 ) -> Result<Pass<T>, WriteError>
 where
     T: Send,
@@ -1465,6 +1665,29 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    if let Some(due) = target.writer.job.as_ref().and_then(|j| j.release.as_ref()) {
+        if !tx
+            .lock_envelope(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(WriteError::Lost);
+        }
+        let active = tx
+            .get_user(viewer.user)
+            .await
+            .map_err(store_error)?
+            .is_some_and(|u| u.status == signxline_store::UserStatus::Active);
+        let member = tx
+            .memberships_for_user(viewer.user)
+            .await
+            .map_err(store_error)?
+            .iter()
+            .any(|m| m.account_id == account);
+        if !active || !member || millis(now_millis(&*target.state.oauth.clock)) < due.resume_at {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        }
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
@@ -1502,20 +1725,20 @@ where
         )
         .into());
     }
-    let trial = target.is_caller()
-        && matches!(
-            envelope.status,
-            EnvelopeStatus::Sent | EnvelopeStatus::Delivered
-        )
-        && (fresh.envelope.status == EnvelopeStatus::Created
-            || change.writes_items()
-            || !change.recipients_changed.is_empty()
-            || !change.recipients_added.is_empty()
-            || !change.recipients_removed.is_empty()
-            || change.email_subject.is_some());
+    let trial = change.trial_mode(fresh.envelope.status);
+    if budget.is_some() && trial != TrialMode::Required {
+        return Err(WriteError::Lost);
+    }
     let prep = change.prep(&fresh.prep, clearing, clearing && documents_change);
-    if change.events.is_empty() {
+    if change.events.is_empty()
+        && target
+            .writer
+            .job
+            .as_ref()
+            .is_none_or(|job| job.release.is_none())
+    {
         if envelope != fresh.envelope
+            || change.state.route_plan != route_plan(&fresh.steps, &fresh.recipients)
             || prep.is_some()
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
@@ -1533,7 +1756,7 @@ where
         .as_ref()
         .is_some_and(|w| w.visibility_enabled);
     let sending = fresh.envelope.sent_at.is_none() && envelope.sent_at.is_some();
-    let policy = if enforced && sending {
+    let mut policy = if enforced && sending {
         Some(
             crate::visibility::freeze(&mut *tx, target, &fresh, change.preparation.as_ref())
                 .await?,
@@ -1541,6 +1764,33 @@ where
     } else {
         None
     };
+    if policy.is_none() {
+        policy = fresh.policy()?;
+        if let Some(p) = &mut policy {
+            p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
+        }
+    }
+    let mut steps = fresh.steps.clone();
+    let mut route_events = Vec::new();
+    if let Some(p) = &mut policy {
+        if sending {
+            p.released_at = Some(millis(target.now));
+        }
+        route_events = advance_steps(&mut steps, &change.state, target.now)?;
+        set_phase(p, &steps, &change.state)?;
+    }
+    if steps.iter().any(|step| {
+        !change
+            .state
+            .recipients
+            .iter()
+            .any(|r| r.kind.can_act() && r.routing_order == step.routing_order)
+    }) {
+        return Err(ApiError::EnvelopeInvalidStatus.into());
+    }
+    if change.state.route_plan != route_plan(&steps, &fresh.recipients) {
+        return Err(ApiError::EnvelopeInvalidStatus.into());
+    }
     let won = tx
         .update_with_policy(
             account,
@@ -1550,9 +1800,18 @@ where
             policy.as_ref(),
         )
         .await
-        .map_err(store_error)?;
+        .map_err(|err| match err {
+            signxline_store::StoreError::Conflict(_) => WriteError::Lost,
+            e => store_error(e).into(),
+        })?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    if steps != fresh.steps {
+        let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
+        tx.save_steps(account, envelope_id, generation, &steps)
+            .await
+            .map_err(store_error)?;
     }
     if let Some(prep) = &prep {
         let written = tx
@@ -1722,27 +1981,147 @@ where
     if change.several {
         connect_events = net_events(&fresh.state(), &change.state);
     }
+    events.extend(route_events);
     append_audit(&mut *tx, target, events).await?;
-    if trial && target.state.preparer.trial() {
+    if trial == TrialMode::Required && target.state.preparer.trial() {
         if let Some(prep) = budget {
-            crate::complete::save_budget(&mut *tx, target, &prep).await?;
+            if !crate::complete::accept_trial(&mut *tx, target, &prep).await? {
+                return Err(WriteError::Lost);
+            }
         } else {
             let prep = crate::complete::trial(tx, target, change.deadline).await?;
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
     }
-    if change.state.all_acted() {
-        crate::jobs::schedule_completion(&mut *tx, envelope_id, fresh.envelope.version + 1)
-            .await
-            .map_err(store_error)?;
-    }
-    queue_mails(&mut *tx, target, Some(&fresh), &change.state, change.resend).await?;
-    connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
+    commit_route(
+        &mut *tx,
+        target,
+        Some(&fresh),
+        &envelope,
+        &change.state,
+        change.resend,
+        &connect_events,
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
+}
+
+fn millis(now: OffsetDateTime) -> i64 {
+    (now.unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn advance_steps(
+    steps: &mut [StepRow],
+    after: &EnvelopeState,
+    now: OffsetDateTime,
+) -> Result<Vec<(Effect, EnvelopeStatus)>, ApiError> {
+    let mut events = Vec::new();
+    for step in steps {
+        let mut skipped = after.recipients.iter().filter(|r| {
+            r.routing_order == step.routing_order
+                && after.route_plan.skipped.contains(&r.recipient_id)
+        });
+        if let Some(slot) = skipped.next()
+            && step.skipped_recipient().is_none()
+        {
+            if skipped.next().is_some() {
+                return Err(ApiError::EnvelopeInvalidStatus);
+            }
+            step.rule["skippedRecipientId"] = json!(slot.recipient_id);
+        }
+        let next = *after
+            .route_plan
+            .gates
+            .get(&step.routing_order)
+            .ok_or(ApiError::Internal)?;
+        if step.status == next {
+            continue;
+        }
+        let action = match (step.status, next) {
+            (GateState::Pending, GateState::Waiting) => "workflow_trigger",
+            (GateState::Waiting, GateState::Released) => "workflow_release",
+            (GateState::Pending | GateState::Waiting, GateState::Skipped) => "workflow_skip",
+            _ => return Err(ApiError::EnvelopeInvalidStatus),
+        };
+        step.triggered_at.get_or_insert(millis(now));
+        if next != GateState::Waiting {
+            step.completed_at = Some(millis(now));
+        }
+        step.status = next;
+        events.push((
+            audit_effect(
+                action,
+                BTreeMap::from([
+                    ("step_id".into(), step.step_id.clone()),
+                    (
+                        "reason".into(),
+                        match next {
+                            GateState::Waiting => "order_reached",
+                            GateState::Released => "resumed",
+                            _ => "no_actor",
+                        }
+                        .into(),
+                    ),
+                    ("routing_order".into(), step.routing_order.to_string()),
+                ]),
+            ),
+            after.status,
+        ));
+    }
+    Ok(events)
+}
+
+pub(crate) fn set_phase(
+    p: &mut WorkflowRow,
+    steps: &[StepRow],
+    state: &EnvelopeState,
+) -> Result<(), ApiError> {
+    p.current_step_id = None;
+    let phase = if state.all_acted() {
+        "sealing"
+    } else if state.status.is_open() {
+        if let RoutePhase::Waiting(order) = state.route_plan.phase {
+            let step = steps
+                .iter()
+                .find(|s| s.routing_order == order && s.status == GateState::Waiting)
+                .ok_or(ApiError::Internal)?;
+            p.current_step_id = Some(step.step_id.clone());
+            "waiting"
+        } else if state.status == EnvelopeStatus::Delivered {
+            "delivered"
+        } else {
+            "routing"
+        }
+    } else if state.status == EnvelopeStatus::Created {
+        "draft"
+    } else {
+        state.status.as_str()
+    };
+    p.phase = phase.into();
+    Ok(())
+}
+
+pub(crate) async fn commit_route(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    before: Option<&Fresh>,
+    envelope: &EnvelopeRow,
+    after: &EnvelopeState,
+    resend: bool,
+    events: &[(signxline_core::connect::ConnectEvent, Option<u32>)],
+) -> Result<(), ApiError> {
+    if after.all_acted() {
+        let version = before.map_or(envelope.version, |f| f.envelope.version + 1);
+        crate::jobs::schedule_completion(tx, envelope.id, version)
+            .await
+            .map_err(store_error)?;
+    }
+    queue_mails(tx, target, before, after, resend).await?;
+    connect::enqueue(tx, target, envelope.sender_user_id, events).await
 }
 
 /// The session of `grant`, if it still holds and is one of this envelope. The
@@ -1778,9 +2157,18 @@ pub(crate) async fn append_audit(
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
-    for event in audit_rows(target, last, events)? {
+    write_audit_rows(tx, target, &audit_rows(target, last, events)?).await
+}
+
+pub(crate) async fn write_audit_rows(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    events: &[AuditEventRow],
+) -> Result<(), ApiError> {
+    let (account, viewer) = (target.account().id, target.viewer());
+    for event in events {
         let written = tx
-            .append_audit_event(account, &viewer, &event)
+            .append_audit_event(account, &viewer, event)
             .await
             .map_err(store_error)?;
         done(written, "an audit event was not written")?;
@@ -2516,6 +2904,16 @@ pub(crate) struct PreparationWrite {
 }
 
 impl PreparationWrite {
+    fn job_details(&self) -> BTreeMap<String, String> {
+        self.audit_details().unwrap_or_else(|| {
+            let ids = self
+                .documents
+                .iter()
+                .map(|d| d.prep.document_id.to_string())
+                .collect::<Vec<_>>();
+            BTreeMap::from([("document_ids".into(), ids.join(","))])
+        })
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.documents.is_empty()
             && self.source_updates.is_empty()
@@ -2731,6 +3129,63 @@ mod tests {
             effects: Vec::new(),
         };
         Change::new(transition, ())
+    }
+
+    #[test]
+    fn exact_release() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut old = change(&[1]).state;
+        old.route_plan.gates.insert(1, GateState::Pending);
+        let old =
+            signxline_core::envelope::apply(&old, &signxline_core::envelope::Action::Send, now)
+                .unwrap()
+                .state;
+        let step = StepRow {
+            step_id: "a".into(),
+            routing_order: 1,
+            status: GateState::Waiting,
+            rule: json!({"version":1}),
+            triggered_at: Some(0),
+            resume_at: Some(1),
+            completed_at: None,
+            selected_rule_order: None,
+            selected_label: None,
+        };
+        let due = DueOrder {
+            generation: 2,
+            step_id: "a".into(),
+            resume_at: 1,
+        };
+        let next = now + time::Duration::milliseconds(1);
+        let steps = &[step];
+        assert!(due.replay(&old, steps, 2, now).is_none());
+        assert!(due.replay(&old, steps, 3, next).is_none());
+        let mut c = Change::new(due.replay(&old, steps, 2, next).unwrap(), ());
+        assert!(c.matches_transition(due.replay(&old, steps, 2, next)));
+        c.state.folder = Folder::RecycleBin;
+        assert!(!c.matches_transition(due.replay(&old, steps, 2, next)));
+    }
+
+    #[test]
+    fn exact_worker() {
+        let mut c = change(&[1]);
+        c.store_error = Some(("bad".into(), 1));
+        c.events.push((
+            audit_effect(crate::prepare::PREPARE_ACTION, BTreeMap::new()),
+            EnvelopeStatus::Created,
+        ));
+        assert!(!c.replay_preparation(&c.state));
+        c.events[0].0 = audit_effect(
+            crate::prepare::PREPARE_ACTION,
+            BTreeMap::from([
+                ("error_code".into(), "bad".into()),
+                ("document_id".into(), "1".into()),
+            ]),
+        );
+        assert!(c.replay_preparation(&c.state));
+        let old = c.state.clone();
+        c.state.current_routing_order = Some(1);
+        assert!(!c.replay_preparation(&old));
     }
 
     #[test]

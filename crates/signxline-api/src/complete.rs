@@ -274,6 +274,8 @@ pub async fn complete(
                 .await?
                 .context("missing envelope")?;
             if row.version != input.fresh.envelope.version
+                || tx.workflow(a, id).await? != input.fresh.workflow
+                || tx.load_steps(a, id).await? != input.fresh.steps
                 || tx.last_audit_event(a, &v, id).await?.as_ref() != Some(&input.head)
             {
                 tx.rollback().await?;
@@ -293,8 +295,13 @@ pub async fn complete(
                 "completion differs from projection"
             );
             let after = change.envelope(&row, t.now);
+            let mut policy = input.fresh.policy()?;
+            if let Some(p) = &mut policy {
+                p.generation += 1;
+                crate::write::set_phase(p, &input.fresh.steps, &change.state)?;
+            }
             ensure!(
-                tx.update_envelope_if_version(a, &v, &after, row.version)
+                tx.update_with_policy(a, &v, &after, row.version, policy.as_ref())
                     .await?,
                 "lost envelope"
             );
@@ -1407,19 +1414,83 @@ pub(crate) async fn save_budget(
     Ok(())
 }
 
-pub(crate) async fn trial(
-    mut tx: Box<dyn Tx + '_>,
-    t: &Target<'_>,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<signxline_store::EnvelopePrepRow, ApiError> {
-    let input = snapshot(&mut *tx, t, true)
+// The audit head covers the evidence. Compare the actual staged rows too:
+// replay can run a closure again with different proposed edits.
+#[derive(PartialEq)]
+pub(crate) struct TrialKey {
+    version: u64,
+    policy_version: u64,
+    plan_digest: [u8; 32],
+    access: Vec<signxline_core::visibility::AccessPair>,
+    envelope: signxline_store::EnvelopeRow,
+    recipients: Vec<RecipientRow>,
+    files: Vec<signxline_store::DocumentRow>,
+    prep: signxline_store::EnvelopePrepRow,
+    tabs: Vec<TabRow>,
+    documents: Vec<Source>,
+    adoptions: Vec<(Uuid, u32, bool, BlobMeta)>,
+    laid: Vec<signxline_store::LaidValue>,
+    head: [u8; 32],
+    sender: User,
+    dates: signxline_store::DateSettings,
+}
+
+pub(crate) struct TrialBudget {
+    key: TrialKey,
+    prep: signxline_store::EnvelopePrepRow,
+}
+
+async fn trial_input(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(Input, TrialKey), ApiError> {
+    let input = snapshot(tx, t, true)
         .await
         .map_err(|e| ApiError::internal("trial snapshot", &e))?
         .ok_or(ApiError::Internal)?;
+    let f = &input.fresh;
     let dates = tx
         .account_dates(t.account().id)
         .await
         .map_err(store_error)?;
+    let plan = serde_json::to_vec(&(&f.workflow, &f.steps)).map_err(|_| ApiError::Internal)?;
+    let key = TrialKey {
+        version: f.envelope.version,
+        policy_version: f.workflow.as_ref().map_or(0, |p| p.generation),
+        plan_digest: Sha256::digest(plan).into(),
+        access: f.access.clone(),
+        envelope: f.envelope.clone(),
+        recipients: f.recipients.clone(),
+        files: f.documents.clone(),
+        prep: f.prep.clone(),
+        tabs: f.tabs.clone(),
+        documents: input.documents.clone(),
+        adoptions: input.adoptions.clone(),
+        laid: input.laid.clone(),
+        head: input.head.hash,
+        sender: input.sender.clone(),
+        dates,
+    };
+    Ok((input, key))
+}
+
+pub(crate) async fn accept_trial(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    budget: &TrialBudget,
+) -> Result<bool, ApiError> {
+    let (_, key) = trial_input(tx, t).await?;
+    if key != budget.key {
+        return Ok(false);
+    }
+    save_budget(tx, t, &budget.prep).await?;
+    Ok(true)
+}
+
+pub(crate) async fn trial(
+    mut tx: Box<dyn Tx + '_>,
+    t: &Target<'_>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Box<TrialBudget>, ApiError> {
+    let (input, key) = trial_input(&mut *tx, t).await?;
+    let dates = key.dates.clone();
     tx.rollback().await.map_err(store_error)?;
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
@@ -1436,7 +1507,7 @@ pub(crate) async fn trial(
             .scope(width, run_trial(input, t, dates))
             .await
     };
-    if let Some(end) = deadline {
+    let mut prep = if let Some(end) = deadline {
         let end = end + trial_time(pages);
         let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
             tracing::warn!(pages, "no time left to try the completion of an envelope");
@@ -1448,7 +1519,14 @@ pub(crate) async fn trial(
         result
     } else {
         work.await
+    }?;
+    // A correction cannot refund space already charged to signed values.
+    if !key.laid.is_empty()
+        && let (Some(old), Some(new)) = (key.prep.completion_budget, prep.completion_budget)
+    {
+        prep.completion_budget = Some(old.min(new));
     }
+    Ok(Box::new(TrialBudget { key, prep }))
 }
 
 /// What the trial adds to the time of a send. Every page is drawn several
