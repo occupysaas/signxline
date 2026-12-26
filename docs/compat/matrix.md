@@ -64,5 +64,22 @@ below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-No full run has been made yet, so nothing is said about any scenario.
+From a full run of the image `sha256:683f041ba2416c5bbd2dca60905933a4e75fe3ddc785ba24493e594e943fdf21`, in dev mode.
+Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
+
+| # | Scenario | Node | Python | Java | C# |
+|---|----------|------|--------|------|----|
+| 1 | Embedded signing | pass | pass | pass | pass |
+| 2 | Signing via email | pass | pass | pass | pass |
+| 3 | Send binary documents | pass | pass | pass | pass |
+| 4 | List envelopes | pass | pass | pass | pass |
+| 5 | Envelope info | pass | pass | pass | pass |
+| 6 | Envelope recipients | pass | pass | pass | pass |
+| 7 | List envelope documents | pass | pass | pass | pass |
+| 8 | Download a document | pass | pass | pass | pass |
+| 9 | Envelope tab data | pass | pass | pass | pass |
+| 10 | Set tab values | pass | pass | pass | pass |
+| 11 | Access code | pass | pass | pass | pass |
+| 12 | Custom field data | pass | pass | pass | pass |
+| 13 | Delete and restore | pass | pass | pass | pass |
 <!-- conformance:end -->
