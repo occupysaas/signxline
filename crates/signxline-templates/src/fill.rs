@@ -71,31 +71,53 @@ impl Template {
     fn expand(&self, given: &Values, draft: bool) -> Result<Vec<FilledBlock>, Problems> {
         let values = self.resolve(given, draft)?;
         // Charge each occurrence before copying any of the resolved text.
-        let mut remaining = 2 * 1024 * 1024usize;
-        if let Err(id) = charge(self.body(), &values, &mut remaining) {
-            let mut e = Problems::default();
-            e.add(id, Code::Limit, "The filled text exceeds 2 MiB.");
-            return Err(e);
-        }
+        charge(self.body(), &values, &mut Budget::default(), "/body")?;
         Ok(blocks(self.body(), &values))
     }
 }
 
-fn charge<'a>(body: &'a [Block], values: &Values, left: &mut usize) -> Result<(), &'a str> {
+#[derive(Default)]
+struct Budget {
+    bytes: usize,
+    elements: usize,
+}
+
+fn charge(body: &[Block], values: &Values, used: &mut Budget, path: &str) -> Result<(), Problems> {
     use Block::*;
-    for b in body {
+    for (i, b) in body.iter().enumerate() {
         match b {
             Paragraph { content, .. } | Heading { content, .. } => {
-                for inline in content {
-                    let (n, id) = match inline {
-                        Inline::Text { text, .. } => (text.len(), "/body"),
-                        Inline::Variable { attrs, .. } => (
-                            values.get(&attrs.id).map_or(0, String::len),
-                            attrs.id.as_str(),
-                        ),
-                        _ => continue,
+                for (j, inline) in content.iter().enumerate() {
+                    let (bytes, elements) = match inline {
+                        Inline::Text { text, .. } => (text.len(), 1),
+                        Inline::Variable { attrs, .. } => {
+                            let value = values.get(&attrs.id).map_or("", String::as_str);
+                            // Each newline makes a break, each nonempty run makes text.
+                            let count = value
+                                .split('\n')
+                                .enumerate()
+                                .map(|(i, s)| usize::from(i > 0) + usize::from(!s.is_empty()))
+                                .sum();
+                            (value.len(), count)
+                        }
+                        _ => (0, 1),
                     };
-                    *left = left.checked_sub(n).ok_or(id)?;
+                    used.bytes += bytes;
+                    used.elements += elements;
+                    let message = if used.bytes > 2 * 1024 * 1024 {
+                        "The filled text exceeds 2 MiB."
+                    } else if used.elements > 100_000 {
+                        "The filled document exceeds 100,000 inline elements."
+                    } else {
+                        continue;
+                    };
+                    let mut e = Problems::default();
+                    let place = match inline {
+                        Inline::Variable { attrs, .. } => &attrs.id,
+                        _ => &format!("{path}/content/{i}/content/{j}"),
+                    };
+                    e.add(place, Code::Limit, message);
+                    return Err(e);
                 }
             }
             BulletList { content }
@@ -105,7 +127,9 @@ fn charge<'a>(body: &'a [Block], values: &Values, left: &mut usize) -> Result<()
             | TableRow { content }
             | TableHeader { content, .. }
             | TableCell { content, .. }
-            | KeepTogether { content } => charge(content, values, left)?,
+            | KeepTogether { content } => {
+                charge(content, values, used, &format!("{path}/content/{i}"))?
+            }
             PageBreak | HorizontalRule => (),
         }
     }
@@ -186,4 +210,24 @@ fn blocks(src: &[Block], values: &Values) -> Vec<FilledBlock> {
             HorizontalRule => HorizontalRule,
         })
         .collect()
+}
+
+#[test]
+fn charge_before_expansion() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/files/base.json")).unwrap();
+    v["variables"][0]["type"] = "multiline".into();
+    let p = &mut v["body"]["content"][0]["content"];
+    *p = serde_json::json!(vec![p[1].clone(); 10]);
+    let values = Values::from([("v".into(), "\n".repeat(10000))]);
+    let t = parse(v.to_string().as_bytes()).unwrap();
+    let mut used = Budget::default();
+    charge(t.body(), &values, &mut used, "/body").unwrap();
+    assert_eq!(used.elements, 100_000);
+    v["body"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type":"paragraph","content":[{"type":"hardBreak"}]}));
+    let t = parse(v.to_string().as_bytes()).unwrap();
+    assert!(charge(t.body(), &values, &mut Budget::default(), "/body").is_err());
 }

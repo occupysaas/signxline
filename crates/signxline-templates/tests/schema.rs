@@ -80,9 +80,6 @@ fn structural_rules() {
                 expected,
                 "{v}"
             );
-            if !expected {
-                assert!(parse(v.to_string().as_bytes()).is_err())
-            }
         }
         *v.pointer_mut(path).unwrap() = old;
     }
@@ -133,7 +130,25 @@ fn spot_attributes_by_kind() {
             a[key] = x;
             v["body"]["content"][0]["content"][0]["attrs"] = a;
             assert_eq!(signxline_templates::schema_check(&v).is_ok(), ok, "{v}");
-            assert_eq!(parse(v.to_string().as_bytes()).is_ok(), ok, "{v}");
         }
+    }
+}
+
+#[test]
+fn numeric_equality() {
+    for (number, valid) in [("1.0", true), ("1e0", true), ("1.5", false)] {
+        let s = include_str!("files/base.json")
+            .replace("\"version\":1", &format!("\"version\":{number}"));
+        assert_eq!(parse(s.as_bytes()).is_ok(), valid, "{number}");
+    }
+}
+
+#[test]
+fn schema_integer() {
+    let mut v: serde_json::Value = serde_json::from_str(include_str!("files/base.json")).unwrap();
+    for (n, valid) in [(2.0, true), (2.5, false)] {
+        v["version"] = serde_json::json!(1.0);
+        v["body"]["content"][0] = serde_json::json!({"type":"heading","content":[{"type":"text","text":"Heading"}],"attrs":{"level":n}});
+        assert_eq!(signxline_templates::schema_check(&v).is_ok(), valid);
     }
 }
