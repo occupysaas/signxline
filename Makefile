@@ -120,7 +120,7 @@ test-validators: signing-ui
 	cargo build --locked -p signxline
 	SIGNXLINE_BIN="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/signxline" tests/validators/run-table.sh
 
-# Fuzz each target of signxline-pdf and signxline-api for FUZZ_SECONDS. Needs
+# Fuzz each target of signxline-pdf, signxline-api and signxline-templates for FUZZ_SECONDS. Needs
 # this nightly toolchain, `cargo install --locked cargo-fuzz --version 0.13.2`
 # and a C++ compiler.
 fuzz:
@@ -133,6 +133,12 @@ fuzz:
 	cd crates/signxline-api && cargo +$(FUZZ_TOOLCHAIN) fuzz run json \
 		fuzz/corpus/json tests/fixtures -- \
 		-max_total_time=$(FUZZ_SECONDS) -timeout=60
+	cd crates/signxline-templates && for target in template template_render; do \
+		mkdir -p fuzz/corpus/$$target; \
+		cargo +$(FUZZ_TOOLCHAIN) fuzz run $$target \
+			fuzz/corpus/$$target ../../docs/template-format -- \
+			-max_total_time=$(FUZZ_SECONDS) -timeout=60 || exit 1; \
+	done
 
 # Run DocuSign's example programs, unchanged, against the Docker image, cut off
 # from the internet: `make conformance LANG=node SCENARIO=1`, or all without

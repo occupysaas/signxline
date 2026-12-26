@@ -1,0 +1,37 @@
+[package]
+name = "signxline-templates-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+signxline-fonts = { path = "../../signxline-fonts" }
+signxline-templates = { path = ".." }
+serde_json = "1"
+time = "0.3"
+
+# A workspace of its own, like spikes/. The main workspace excludes this folder.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "template"
+path = "fuzz_targets/template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "template_render"
+path = "fuzz_targets/template_render.rs"
+test = false
+doc = false
+bench = false

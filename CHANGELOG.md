@@ -9,8 +9,20 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Added
+
+- **A template format of our own,** `.sxl.json`: contracts as text with blanks, lists,
+  tables and places to sign. A library turns a template into a PDF (tagged,
+  PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
+  [guide](docs/template-format/README.md) has an example to try. There is no page or
+  API for it yet.
+
 ### Changed
 
+- The signing page asks for a field with its `tooltip`, if it has one, and no longer
+  with the `tabLabel`, which is often a name for programs.
+- If a signer's name or address doesn't fit its field, the refusal of the send names
+  the field.
 - Certificates of completion now list disclosure details in plain text,
   say which IP address opened and which signed, mark continued lines and
   leave space above signatures. They use US Letter when every document
@@ -22,6 +34,9 @@ The desktop app has versions and releases of its own.
   no key. The attempt fails and is tried again for about a day, so a key that is
   added in time still gets the message delivered. A receiver that is set to a
   single attempt doesn't get it.
+- A PDF whose forms rely on the colour space of what draws them is judged by that
+  space. Before, it was refused if it was right in RGB, and accepted if it was wrong
+  and viewers showed it differently.
 
 ## [0.1.0-rc.2]
 
