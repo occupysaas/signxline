@@ -176,6 +176,9 @@ docker compose run --rm -T server user create --email admin@example.test --name 
   the name in `hosts` in `examples/compose.config.yaml`, and change `ports` in
   `examples/compose.yaml`: SDKs are told `https://` and the name, without a
   port, so clients must reach the server on port 443.
+- For another port on this machine set `SIGNXLINE_PORT`, and the same port in
+  `signing.url` in `examples/compose.config.yaml`: signing works only at that
+  address, and the links in the emails hold it.
 - `docker compose down` stops everything and keeps the data. With `-v` it
   deletes the database and the documents too.
 - With Podman: `export BUILDAH_FORMAT=docker

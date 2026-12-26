@@ -259,6 +259,10 @@ cp -r "$root/examples" "$tmp/tree/examples"
 rm -rf "$tmp/tree/examples/secrets"
 SIGNXLINE_PORT=$(free_port)
 export SIGNXLINE_PORT
+# As the README says for another port.
+sed "s|^  url: https://localhost:8443$|  url: https://localhost:$SIGNXLINE_PORT|" \
+	"$root/examples/compose.config.yaml" >"$tmp/tree/examples/compose.config.yaml"
+grep -q "url: https://localhost:$SIGNXLINE_PORT" "$tmp/tree/examples/compose.config.yaml" || stop "the example has signing.url"
 # Only the port differs from what is written there.
 awk '/^<!-- end of what scripts\/test-image.sh runs/ { on = 0 }
 	on && /^```$/ { block = 0 }
@@ -370,7 +374,7 @@ asset=$(sed -n 's|.*src="\(/signing/assets/[a-zA-Z0-9_.-]*\.js\)".*|\1|p' "$tmp/
 api "$base$asset"
 same "the signing script loads" "$status" 200
 grep -qF 'This link doesn' "$tmp/answer.json" || stop "the signing script explains an invalid link"
-api "$base/signing/api/sessions" -H 'Origin: https://localhost:8443' -H 'X-Signxline-Signing: 1' \
+api "$base/signing/api/sessions" -H "Origin: $base" -H 'X-Signxline-Signing: 1' \
 	-H 'Content-Type: application/json' -d "{\"kind\":\"link\",\"token\":\"$fake\"}"
 same "the made-up link does not work" "$status" 404
 grep -qF unknown_link "$tmp/answer.json" || stop "the signing API reports an unknown link"

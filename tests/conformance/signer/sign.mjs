@@ -40,10 +40,10 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
     await empty.first().waitFor();
     const seen = {};
     if (expect.salary) {
-      const amount = await page.locator("[data-field] :is(input,textarea,output):visible").evaluateAll(fields =>
-        fields.map(f => f.value ?? f.textContent).find(v => v.replace(/[^0-9]/g, "").match(/^123000(00)?$/)));
-      if (!amount) throw new Error("salary not shown");
-      seen.salary = "123000";
+      // The examples call the field "Salary", and Java's "salary".
+      const fields = await page.getByLabel(/^salary, /i).evaluateAll(found => found.map(f => f.value ?? f.textContent));
+      if (fields.length !== 1) throw new Error("salary not shown");
+      seen.salary = fields[0].trim();
     }
     for (const [label, value] of Object.entries(values)) await page.getByLabel(label).fill(value);
     const adopted = new Set();
