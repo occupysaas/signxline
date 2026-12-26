@@ -708,6 +708,7 @@ async fn stdin_not_read_is_wall() {
 /// short `/RunLengthDecode` stream, on a pool with the smallest memory
 /// limit the configuration accepts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tracing_test::traced_test]
 async fn memory_limit_aborts_and_pool_recovers() {
     scripts();
     let pool = real_pool(RenderConfig {
@@ -756,6 +757,7 @@ async fn memory_limit_aborts_and_pool_recovers() {
         ),
         other => panic!("expected Aborted: {other:?}"),
     }
+    assert!(logs_contain("a render worker aborted (allocation failed)"));
     assert_normal(&pool).await;
 }
 

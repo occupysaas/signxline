@@ -222,12 +222,38 @@ struct SpawnOrder {
 struct Running {
     /// `None` only while it drops.
     held: Option<(Child, Held)>,
+    diagnostic: tokio::task::JoinHandle<&'static str>,
 }
 
 impl Running {
-    fn new(child: Child, slot: Held) -> Running {
+    fn new(mut child: Child, slot: Held) -> Running {
+        let stderr = child.stderr.take();
         Running {
             held: Some((child, slot)),
+            diagnostic: tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let Some(mut pipe) = stderr else {
+                    return "unknown";
+                };
+                // Drain even noisy dependencies without retaining arbitrary output.
+                let mut bytes = Vec::new();
+                if (&mut pipe).take(512).read_to_end(&mut bytes).await.is_err() {
+                    return "unknown";
+                }
+                if bytes.len() == 512 {
+                    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+                    return "unknown";
+                }
+                abort_reason(&bytes)
+            }),
+        }
+    }
+
+    async fn diagnose(&mut self, failed: &mut Failed, deadline: Instant) {
+        if failed.failure == RenderFailure::Aborted
+            && let Ok(Ok(reason)) = tokio::time::timeout_at(deadline, &mut self.diagnostic).await
+        {
+            failed.reason = reason;
         }
     }
 
@@ -303,8 +329,8 @@ fn start_spawner(
 }
 
 /// Starts one child: the executable, the arguments, an empty environment,
-/// the working directory `/`, stdin and stdout piped, stderr to
-/// `/dev/null` (a dependency's message could quote the document).
+/// the working directory `/`, all three streams piped. Never log stderr
+/// verbatim: a dependency could quote the document.
 fn spawn_child(
     exe: &WorkerExe,
     parent: u32,
@@ -327,7 +353,7 @@ fn spawn_child(
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     command.spawn().map_err(|e| SpawnFailure::Io(e.kind()))
 }
@@ -403,11 +429,17 @@ impl RenderPool {
     /// by itself. A limit it ran into is the file's fault, a crash is not.
     async fn file_failure(
         &self,
-        child: &mut Child,
+        running: &mut Running,
         timed_out: bool,
         deadline: Instant,
         slot: Slot,
     ) -> RenderError {
+        let Some(child) = running.child() else {
+            return RenderError {
+                at: 0,
+                failure: RenderFailure::Unavailable,
+            };
+        };
         let failure = if timed_out {
             None
         } else {
@@ -421,7 +453,8 @@ impl RenderPool {
             Some(Ok(status)) => exit_failure(&status, slot),
             Some(Err(_)) => unknown_exit(),
         };
-        let failed = Failed::new(0, failure);
+        let mut failed = Failed::new(0, failure);
+        running.diagnose(&mut failed, deadline).await;
         note_failure(RenderKind::Prepare.label(), slot, &failed);
         failed.into_error()
     }
@@ -491,7 +524,7 @@ impl RenderPool {
             failure => {
                 let slot = self.file_slot(job.space == 0);
                 Err(self
-                    .file_failure(child, failure.is_err(), deadline, slot)
+                    .file_failure(&mut running, failure.is_err(), deadline, slot)
                     .await)
             }
         }
@@ -678,7 +711,7 @@ impl RenderPool {
             }
             return Err(Failed::new(progress, RenderFailure::Wall));
         };
-        match step {
+        let mut result = match step {
             Step::Finished { output, status } => match status {
                 Ok(status) if status.success() => Ok(output),
                 Ok(status) => Err(Failed::new(progress, exit_failure(&status, request.slot))
@@ -708,7 +741,11 @@ impl RenderPool {
                 end(child).await;
                 Ok(output)
             }
+        };
+        if let Err(failed) = &mut result {
+            running.diagnose(failed, deadline).await;
         }
+        result
     }
 
     /// Writes the request, closes stdin, reads the replies and, when they
@@ -778,7 +815,7 @@ impl Renderer for RenderPool {
             failure => {
                 let slot = self.file_slot(signxline_api::render::downloading());
                 Err(self
-                    .file_failure(child, failure.is_err(), deadline, slot)
+                    .file_failure(&mut running, failure.is_err(), deadline, slot)
                     .await)
             }
         }
@@ -853,6 +890,7 @@ fn refused_file(failure: PdfFailure) -> RenderError {
 /// A failure, the number of complete replies read before it, and for a
 /// protocol fault its kind.
 struct Failed {
+    reason: &'static str,
     at: usize,
     failure: RenderFailure,
     fault: Option<&'static str>,
@@ -861,6 +899,7 @@ struct Failed {
 impl Failed {
     fn new(at: usize, failure: RenderFailure) -> Failed {
         Failed {
+            reason: "unknown",
             at,
             failure,
             fault: None,
@@ -1008,7 +1047,7 @@ fn note_failure(kind: &'static str, slot: Slot, failed: &Failed) {
                 kind,
                 slot = ?slot,
                 at,
-                "a render worker aborted (its memory limit, or a stack overflow)"
+                "a render worker aborted ({})", failed.reason
             );
         }
         RenderFailure::TooLarge => {
@@ -1279,6 +1318,31 @@ fn fault_kind(error: ProtocolError) -> &'static str {
     }
 }
 
+// SIGABRT alone says nothing about which limit, if any, was hit.
+fn abort_reason(bytes: &[u8]) -> &'static str {
+    let bytes = bytes
+        .strip_suffix(
+            b"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+        )
+        .unwrap_or(bytes);
+    if let Some(size) = bytes
+        .strip_prefix(b"memory allocation of ")
+        .and_then(|s| s.strip_suffix(b" bytes failed\n"))
+        && !size.is_empty()
+        && size.iter().all(u8::is_ascii_digit)
+    {
+        return "allocation failed";
+    }
+    if bytes.starts_with(b"\nthread '")
+        && bytes.ends_with(
+            b" has overflowed its stack\nfatal runtime error: stack overflow, aborting\n",
+        )
+    {
+        return "stack overflow";
+    }
+    "unknown"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,5 +1407,21 @@ mod tests {
             .expect("a given path");
         assert_eq!(app.path(), exe.path());
         assert!(app.identity().is_none());
+    }
+
+    #[test]
+    fn abort_diagnostics() {
+        assert_eq!(
+            abort_reason(b"memory allocation of 4096 bytes failed\n"),
+            "allocation failed"
+        );
+        assert_eq!(abort_reason(b"\nthread 'main' (1) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n"), "stack overflow");
+        for other in [
+            b"".as_slice(),
+            b"secret memory allocation of 4 bytes failed\n",
+            b"memory allocation of 4 bytes",
+        ] {
+            assert_eq!(abort_reason(other), "unknown");
+        }
     }
 }
