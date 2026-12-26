@@ -1472,6 +1472,8 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { WorkflowTx,
+notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
+save_notice(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid,cursor:Option<&signxline_store::NoticeCursor>)->Result<(),StoreError>;
 lock_due(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
 allocate_due(key:&signxline_store::DueKey)->Result<i64,StoreError>;
 save_due(row:&signxline_store::DueRow)->Result<(),StoreError>;

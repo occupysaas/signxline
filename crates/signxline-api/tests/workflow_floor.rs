@@ -127,7 +127,7 @@ async fn missing_policy() {
         send_due: None,
         released_at: None,
         expires_at: None,
-        notification: Some(json!({"version":1})),
+        notification: Some(json!({"version":1,"generation":1})),
         visibility_enabled: false,
         failure_code: None,
     };

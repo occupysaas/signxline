@@ -508,6 +508,7 @@ impl Signing {
 
     async fn queue(&self, to: MailTarget, kind: MailKind) -> MailRow {
         let mail = MailRow {
+            notice: None,
             id: Uuid::new_v4(),
             to,
             kind,
@@ -2308,6 +2309,7 @@ pub(super) async fn mails_end_once(store: Arc<dyn Store>) {
     // To nobody.
     let mut tx = s.store.begin().await.unwrap();
     let lost = MailRow {
+        notice: None,
         id: Uuid::new_v4(),
         to: MailTarget::Recipient(RecipientIdGuid::new()),
         kind: MailKind::Voided,

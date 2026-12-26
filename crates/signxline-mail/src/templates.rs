@@ -20,7 +20,7 @@ pub struct Vars<'a> {
     pub subject: &'a str,
     /// The sender's message; an invitation shows it, if it isn't blank.
     pub body: &'a str,
-    /// Where to sign; only an invitation shows it. It becomes the target of a
+    /// Where to sign or download the documents. It becomes the target of a
     /// link as it is: **the caller guarantees its scheme**, `https`, or `http`
     /// on a loopback address.
     pub link: Option<&'a str>,
@@ -31,6 +31,17 @@ pub struct Vars<'a> {
 
 /// The mail of this kind to `to`, an address and a name.
 pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: String) -> Message {
+    render_with_expiry(kind, to, vars, message_id, None)
+}
+
+/// The UTC expiry date is shown only in warnings.
+pub fn render_with_expiry(
+    kind: MailKind,
+    to: (&str, &str),
+    vars: &Vars<'_>,
+    message_id: String,
+    expires: Option<&str>,
+) -> Message {
     let (to, to_name) = (one_line(to.0), one_line(to.1));
     let [account, sender, recipient, subject] =
         [vars.account, vars.sender, vars.recipient, vars.subject].map(one_line);
@@ -41,7 +52,7 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
         subject: &subject,
         ..*vars
     };
-    let blocks = blocks(kind, &to_name, &vars);
+    let blocks = blocks(kind, &to_name, &vars, expires);
     Message {
         subject: subject_line(kind, &vars),
         text: text(&blocks),
@@ -72,6 +83,10 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     match kind {
         MailKind::Completed if blank => "Documents completed".into(),
         MailKind::Completed => format!("Completed: {subject}"),
+        MailKind::Reminder if blank => format!("Reminder from {sender}"),
+        MailKind::Reminder => format!("Reminder: {subject}"),
+        MailKind::Warning if blank => format!("Documents from {sender} expire soon"),
+        MailKind::Warning => format!("Expiring soon: {subject}"),
         MailKind::Invitation if blank => format!("Documents from {sender}"),
         MailKind::Invitation => (*subject).to_owned(),
         MailKind::Declined if blank => format!("{recipient} declined to sign"),
@@ -81,7 +96,12 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     }
 }
 
-fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> {
+fn blocks<'a>(
+    kind: MailKind,
+    to_name: &str,
+    vars: &Vars<'a>,
+    expires: Option<&str>,
+) -> Vec<Block<'a>> {
     use Block::{Link, Paragraph, Quote};
     let Vars {
         account,
@@ -111,6 +131,25 @@ fn blocks<'a>(kind: MailKind, to_name: &str, vars: &Vars<'a>) -> Vec<Block<'a>> 
             out.push(Paragraph(format!("Everyone has finished with {what}.")));
             if let Some(link) = vars.link {
                 out.push(Link("Download the completed documents", link));
+            }
+        }
+        MailKind::Reminder | MailKind::Warning => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!("{sender} ({account}) sent you {what}.")));
+            if kind == MailKind::Warning
+                && let Some(date) = expires
+            {
+                out.push(Paragraph(format!(
+                    "Please finish before the envelope expires on {date} UTC."
+                )));
+            } else {
+                out.push(Paragraph("You still have a step to complete.".into()));
+            }
+            if let Some(link) = vars.link {
+                out.push(Link("Open the documents", link));
+                out.push(Paragraph(
+                    "This link is for you alone. Please don’t share it.".into(),
+                ));
             }
         }
         MailKind::Invitation => {

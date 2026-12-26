@@ -142,6 +142,10 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         {
             return tx.commit().await.map_err(store_error);
         }
+        if matches!(k.kind.as_str(), "warning" | "reminder") && policy.notification.is_some() {
+            crate::notices::advance_notice(&mut *tx, &target, &policy, &current).await?;
+            return tx.commit().await.map_err(store_error);
+        }
         // No enabled transition owns this deadline. Keep the gate closed.
         let code = "WORKFLOW_INVALID_TIMER";
         policy.failure_code = Some(code.into());

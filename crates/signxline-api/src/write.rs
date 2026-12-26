@@ -1924,6 +1924,9 @@ where
             if !removed {
                 continue;
             }
+            if policy.as_ref().is_some_and(|p| p.notification.is_some()) {
+                crate::notices::cancel(&mut *tx, target, row).await?;
+            }
             entry::settle_removed(&mut *tx, target, &at).await?;
             mails::settle_removed(&mut *tx, target, &envelope, row).await?;
         }
@@ -2088,7 +2091,7 @@ where
     Ok(Pass::Done(change.value))
 }
 
-fn millis(now: OffsetDateTime) -> i64 {
+pub(crate) fn millis(now: OffsetDateTime) -> i64 {
     (now.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
@@ -2457,21 +2460,34 @@ pub(crate) async fn queue_mails(
                 .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?,
         };
         let row = MailRow {
+            notice: None,
             id: Uuid::new_v4(),
             to,
             kind: mail.kind,
             status: MailStatus::Queued,
         };
-        tx.insert_mail(&row).await.map_err(store_error)?;
-        tx.enqueue_job(NewJob {
-            kind: DELIVER_MAIL_KIND.to_owned(),
-            payload: json!({ "mail": row.id }),
-            max_attempts: DELIVER_MAIL_MAX_ATTEMPTS,
-            ..NewJob::default()
-        })
-        .await
-        .map_err(store_error)?;
+        enqueue_mail(tx, &row).await?;
     }
+    if let Some(policy) = tx
+        .workflow(account, envelope_id)
+        .await
+        .map_err(store_error)?
+        && policy.notification.is_some()
+    {
+        crate::notices::sync(tx, target, &policy, &rows, after).await?;
+    }
+    Ok(())
+}
+pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
+    tx.insert_mail(row).await.map_err(store_error)?;
+    tx.enqueue_job(NewJob {
+        kind: DELIVER_MAIL_KIND.to_owned(),
+        payload: json!({ "mail": row.id }),
+        max_attempts: DELIVER_MAIL_MAX_ATTEMPTS,
+        ..NewJob::default()
+    })
+    .await
+    .map_err(store_error)?;
     Ok(())
 }
 

@@ -116,8 +116,30 @@ impl StepRow {
         Ok(())
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeCursor {
+    pub activated_at: i64,
+    pub next_index: i64,
+    pub warned_at: Option<i64>,
+    pub address_version: i64,
+    pub generation: i64,
+}
+
 #[async_trait]
 pub trait WorkflowTx: Send {
+    async fn notice_cursor(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        guid: signxline_core::RecipientIdGuid,
+    ) -> Result<Option<NoticeCursor>, StoreError>;
+    async fn save_notice(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        guid: signxline_core::RecipientIdGuid,
+        cursor: Option<&NoticeCursor>,
+    ) -> Result<(), StoreError>;
     async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError>;
     async fn allocate_due(&mut self, key: &DueKey) -> Result<i64, StoreError>;
     async fn save_due(&mut self, row: &DueRow) -> Result<(), StoreError>;

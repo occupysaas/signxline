@@ -40,6 +40,7 @@ pub mod list;
 pub mod mails;
 pub mod model;
 pub mod names;
+pub mod notices;
 pub mod pages;
 pub mod prepare;
 pub mod recipients;

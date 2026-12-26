@@ -306,11 +306,19 @@ pub enum MailStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoticeStamp {
+    pub generation: i64,
+    pub occurrence: i64,
+    pub address_version: i64,
+}
+
 /// A mail to send. Its text and its link are made when it is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailRow {
     pub id: Uuid,
     pub to: MailTarget,
+    pub notice: Option<NoticeStamp>,
     pub kind: MailKind,
     pub status: MailStatus,
 }
@@ -620,7 +628,7 @@ pub trait SigningTx: Send {
     /// [`Sent`](MailStatus::Sent), and nothing else. False, and nothing changes,
     /// if it can't.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
-    /// Drops the recipient's mails that are still queued and
+    /// Drops queued notices and any other queued mails that are
     /// [in doubt](MailPlace::in_doubt), and returns them: for a recipient who is
     /// about to be removed, and their mails with them.
     async fn drop_doubtful_mails(
@@ -749,6 +757,8 @@ pub(crate) fn missing(what: &str) -> StoreError {
 
 pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
     match kind {
+        MailKind::Reminder => "reminder",
+        MailKind::Warning => "warning",
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
@@ -758,6 +768,8 @@ pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
 
 fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
     match s {
+        "reminder" => Ok(MailKind::Reminder),
+        "warning" => Ok(MailKind::Warning),
         "invitation" => Ok(MailKind::Invitation),
         "declined" => Ok(MailKind::Declined),
         "voided" => Ok(MailKind::Voided),
@@ -803,6 +815,7 @@ pub(crate) fn mail_from_db(
     Ok(MailRow {
         id: crate::time_text::id(id)?,
         to,
+        notice: None,
         kind: mail_kind_from_db(kind)?,
         status: MailStatus::from_db(status)?,
     })

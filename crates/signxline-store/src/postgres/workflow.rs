@@ -11,6 +11,76 @@ use sqlx::Row;
 
 #[async_trait]
 impl WorkflowTx for PgTx {
+    async fn notice_cursor(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        guid: signxline_core::RecipientIdGuid,
+    ) -> Result<Option<crate::NoticeCursor>, StoreError> {
+        let row = sqlx::query(
+            "SELECT c.* FROM notice_cursor c JOIN envelope e ON e.id=c.envelope_id
+             WHERE e.account_id=$1 AND e.id=$2 AND c.recipient_guid=$3",
+        )
+        .bind(account.to_string())
+        .bind(id.to_string())
+        .bind(guid.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(crate::NoticeCursor {
+                activated_at: r.try_get("activated_at")?,
+                next_index: r.try_get("next_index")?,
+                warned_at: r.try_get("warned_at")?,
+                address_version: r.try_get("address_version")?,
+                generation: r.try_get("generation")?,
+            })
+        })
+        .transpose()
+    }
+    async fn save_notice(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        guid: signxline_core::RecipientIdGuid,
+        cursor: Option<&crate::NoticeCursor>,
+    ) -> Result<(), StoreError> {
+        if let Some(c) = cursor {
+            let result = sqlx::query(
+                "INSERT INTO notice_cursor
+                    (envelope_id,recipient_guid,activated_at,next_index,warned_at,address_version,generation)
+                 SELECT id,$3,$4,$5,$6,$7,$8 FROM envelope
+                 WHERE account_id=$1 AND id=$2 AND policy_version >= $8
+                 ON CONFLICT(envelope_id,recipient_guid) DO UPDATE SET
+                    activated_at=excluded.activated_at, next_index=excluded.next_index,
+                    warned_at=excluded.warned_at, address_version=excluded.address_version,
+                    generation=excluded.generation",
+            )
+            .bind(account.to_string())
+            .bind(id.to_string())
+            .bind(guid.to_string())
+            .bind(c.activated_at)
+            .bind(c.next_index)
+            .bind(c.warned_at)
+            .bind(c.address_version)
+            .bind(c.generation)
+            .execute(&mut *self.tx)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::Db("missing notice owner".into()));
+            }
+        } else {
+            sqlx::query(
+                "DELETE FROM notice_cursor WHERE envelope_id=$2 AND recipient_guid=$3
+                 AND EXISTS (SELECT 1 FROM envelope WHERE account_id=$1 AND id=$2)",
+            )
+            .bind(account.to_string())
+            .bind(id.to_string())
+            .bind(guid.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
     async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError> {
         let owner = sqlx::query("SELECT id FROM envelope WHERE account_id=$1 AND id=$2 FOR UPDATE")
             .bind(key.account.to_string())

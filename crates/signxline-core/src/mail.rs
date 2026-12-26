@@ -9,6 +9,8 @@ use crate::ids::RecipientIdGuid;
 /// What a mail says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MailKind {
+    Reminder,
+    Warning,
     Invitation,
     Declined,
     Voided,

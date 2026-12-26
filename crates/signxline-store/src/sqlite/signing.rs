@@ -44,7 +44,7 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status";
+const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version";
 
 fn lock_row(r: &SqliteRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -113,13 +113,21 @@ fn adopted_row(r: &SqliteRow) -> Result<AdoptedSignatureRow, StoreError> {
 }
 
 fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
-    mail_from_db(
+    let mut mail = mail_from_db(
         &r.try_get::<String, _>("id")?,
         r.try_get("recipient_guid")?,
         r.try_get("envelope_id")?,
         &r.try_get::<String, _>("kind")?,
         &r.try_get::<String, _>("status")?,
-    )
+    )?;
+    if let Some(generation) = r.try_get("generation")? {
+        mail.notice = Some(crate::NoticeStamp {
+            generation,
+            occurrence: r.try_get("occurrence")?,
+            address_version: r.try_get("address_version")?,
+        });
+    }
+    Ok(mail)
 }
 
 /// The recipient as stored, whoever may see the envelope.
@@ -1064,8 +1072,8 @@ impl SigningTx for SqliteTx {
         };
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
-                                       address_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                       address_hash, generation, occurrence, address_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1073,6 +1081,9 @@ impl SigningTx for SqliteTx {
         .bind(mail_kind(m.kind))
         .bind(m.status.as_str())
         .bind(address)
+        .bind(m.notice.map(|n| n.generation))
+        .bind(m.notice.map(|n| n.occurrence))
+        .bind(m.notice.map(|n| n.address_version))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1147,7 +1158,7 @@ impl SigningTx for SqliteTx {
     async fn finish_mail(&mut self, mail: Uuid, status: MailStatus) -> Result<bool, StoreError> {
         let done = sqlx::query(
             "UPDATE email_outbox SET status = ?2
-             WHERE id = ?1 AND (status = ?3 OR (?2 = ?4 AND status <> ?4))",
+             WHERE id = ?1 AND (status = ?3 OR (?2 = ?4 AND status <> ?4 AND generation IS NULL))",
         )
         .bind(mail.to_string())
         .bind(status.as_str())
@@ -1164,8 +1175,8 @@ impl SigningTx for SqliteTx {
     ) -> Result<Vec<MailRow>, StoreError> {
         sqlx::query(
             "UPDATE email_outbox SET status = ?3
-             WHERE recipient_guid = ?1 AND status = ?2 AND in_doubt > 0
-             RETURNING id, recipient_guid, envelope_id, kind, status",
+             WHERE recipient_guid = ?1 AND status = ?2 AND (in_doubt > 0 OR generation IS NOT NULL)
+             RETURNING id, recipient_guid, envelope_id, kind, status, generation, occurrence, address_version",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())
@@ -1203,7 +1214,7 @@ impl SigningTx for SqliteTx {
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
              JOIN envelope e ON e.id = r.envelope_id
-             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind = ?3
+             WHERE e.account_id = ?1 AND e.id = ?2 AND m.kind IN (?3,'reminder','warning')
                AND (m.status = ?4 OR m.in_doubt > 0)",
         )
         .bind(account.to_string())

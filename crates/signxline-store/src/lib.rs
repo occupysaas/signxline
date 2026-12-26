@@ -19,7 +19,7 @@ pub mod storetest;
 mod tabs;
 mod time_text;
 mod workflow;
-pub use workflow::{DueKey, DueRow, StepRow, WorkflowRow, WorkflowTx};
+pub use workflow::{DueKey, DueRow, NoticeCursor, StepRow, WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -55,8 +55,8 @@ pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
     DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
-    MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
-    SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
+    MailTarget, NoticeStamp, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save,
+    SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };
 pub use tabs::{
     AnchorSourceRow, Derived, Detach, DocumentPrepRow, EnvelopePrepRow, InsertPages, PageImageRow,

@@ -72,7 +72,7 @@ pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::Enve
         send_due: None,
         released_at: None,
         expires_at: None,
-        notification: Some(json!({"version":1})),
+        notification: Some(json!({"version":1,"generation":1})),
         visibility_enabled: true,
         failure_code: None,
     };
