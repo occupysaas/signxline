@@ -259,12 +259,21 @@ pub(crate) async fn read(
     if !matches!(s.step, Step::Fields | Step::ReadOnly) {
         return Err(Error::WrongStep);
     }
+    let visible =
+        crate::content::visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    let missing = || Error::Fault(StatusCode::NOT_FOUND);
     let a = s
         .fresh
         .adopted
         .iter()
         .find(|a| a.id.to_string() == path.image)
-        .ok_or(Error::InvalidValue)?;
+        .ok_or_else(missing)?;
+    let used = visible.fields.iter().any(|p| {
+        matches!(p.field.initial, Some(signxline_core::fields::Value::Adopted(id)) if id == a.id)
+    });
+    if visible.documents.is_empty() || (s.recipient.signed_hash.is_some() && !used) {
+        return Err(missing());
+    }
     let account = s.writer.account();
     let mut tx = state.api.store.begin().await.map_err(fault)?;
     let meta = tx

@@ -74,8 +74,13 @@ impl From<Error> for Problem {
     }
 }
 type Answers = BTreeMap<Uuid, Value>;
-fn answers(body: &Final, f: &Fresh, r: &mut RecipientRow) -> Result<Answers, Problem> {
-    let (revision, fields) = fields_of(f, r);
+fn answers(
+    body: &Final,
+    f: &Fresh,
+    r: &mut RecipientRow,
+    grant: signxline_store::SessionGrant,
+) -> Result<Answers, Problem> {
+    let (revision, fields) = fields_of(f, grant)?;
     if body.revision != hex(revision) {
         return Err(Error::Conflict.into());
     }
@@ -211,7 +216,12 @@ async fn decide(
         let step = screen(f, &recipient, s.disclosure.as_ref());
         let (action, values) = match &decision {
             Ok(body) if step == Step::Fields => {
-                let values = match answers(body, f, &mut recipient) {
+                let values = match answers(
+                    body,
+                    f,
+                    &mut recipient,
+                    s.writer.signer().ok_or(ApiError::EnvelopeInvalidStatus)?,
+                ) {
                     Ok(v) => v,
                     Err(p) => return unchanged(Some(p)),
                 };

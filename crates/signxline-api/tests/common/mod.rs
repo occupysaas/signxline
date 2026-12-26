@@ -1466,6 +1466,8 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { WorkflowTx,
+read_access(account: AccountId,id: EnvelopeId)->Result<Vec<signxline_core::visibility::AccessPair>,StoreError>;
+replace_access(account: AccountId,id: EnvelopeId,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;
  workflow(account: AccountId, id: EnvelopeId) -> Result<Option<signxline_store::WorkflowRow>, StoreError>;
  put_workflow(row: &signxline_store::WorkflowRow) -> Result<(), StoreError>;
 }

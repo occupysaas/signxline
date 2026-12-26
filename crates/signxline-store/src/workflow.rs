@@ -40,6 +40,17 @@ impl WorkflowRow {
 
 #[async_trait]
 pub trait WorkflowTx: Send {
+    async fn read_access(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+    ) -> Result<Vec<signxline_core::visibility::AccessPair>, StoreError>;
+    async fn replace_access(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        pairs: &[signxline_core::visibility::AccessPair],
+    ) -> Result<(), StoreError>;
     async fn workflow(
         &mut self,
         account: AccountId,

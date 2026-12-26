@@ -343,6 +343,7 @@ impl<'a> Target<'a> {
 
 /// An envelope as it is now, read in one transaction.
 pub struct Fresh {
+    pub(crate) access: Vec<signxline_core::visibility::AccessPair>,
     pub(crate) workflow: Option<signxline_store::WorkflowRow>,
     pub signing_date: String,
     pub areas: crate::complete::Areas,
@@ -560,11 +561,20 @@ impl Fresh {
                 areas.insert(saved.tab.0, saved.area);
             }
         }
-        Ok(Fresh {
-            workflow: tx
-                .workflow(account, target.envelope_id)
+        let workflow = tx
+            .workflow(account, target.envelope_id)
+            .await
+            .map_err(store_error)?;
+        let access = if workflow.as_ref().is_some_and(|w| w.visibility_enabled) {
+            tx.read_access(account, target.envelope_id)
                 .await
-                .map_err(store_error)?,
+                .map_err(store_error)?
+        } else {
+            Vec::new()
+        };
+        Ok(Fresh {
+            workflow,
+            access,
             areas,
             signing_date,
             laid,

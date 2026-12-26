@@ -108,6 +108,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "workflow",
         sql: include_str!("../../migrations/postgres/0011_workflow.sql"),
     },
+    Migration {
+        version: 12,
+        name: "document_access",
+        sql: include_str!("../../migrations/postgres/0012_document_access.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never

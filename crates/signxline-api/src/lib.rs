@@ -61,3 +61,4 @@ pub use names::{ContractType, RequestBody};
 pub use prepare::{HeaderCheck, PageSize, Prepared, PreparedInput, Preparer};
 pub use routes::{Operation, ROUTES, router};
 pub use state::{ApiState, BuildId};
+pub mod visibility;

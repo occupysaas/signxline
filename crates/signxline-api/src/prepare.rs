@@ -1668,6 +1668,76 @@ pub(crate) fn plan_write(
     Ok(out)
 }
 
+/// Supply the final fixed, transformed and anchor rows together. A radio group
+/// shares one answer across all documents containing its choices.
+pub fn document_access(
+    documents: &[u32],
+    recipients: &[signxline_store::RecipientRow],
+    tabs: &[TabRow],
+    exclusions: &[(u32, u32)],
+    overrides: &[(u32, u32, bool)],
+) -> Result<Vec<signxline_core::visibility::AccessPair>, ApiError> {
+    use signxline_core::visibility::{AccessError, Placed, matrix};
+    let ids: BTreeMap<_, _> = recipients
+        .iter()
+        .map(|r| (r.recipient_id, r.recipient_id_guid))
+        .collect();
+    let guid = |id: u32| {
+        ids.get(&id)
+            .copied()
+            .ok_or_else(|| ApiError::UnknownEnvelopeRecipient {
+                recipient_id: id.to_string(),
+            })
+    };
+    let document = |id| {
+        if documents.contains(&id) {
+            Ok(id)
+        } else {
+            Err(ApiError::DocumentDoesNotExist { document_id: id })
+        }
+    };
+    let mut placed = Vec::new();
+    let mut groups = BTreeMap::new();
+    let mut dependencies = Vec::new();
+    for t in tabs {
+        if let Some(d) = t.document_id {
+            placed.push((guid(t.recipient_id)?, document(d)?));
+            if let Some(group) = t.parent_tab_id
+                && let Some(other) = groups.insert(group, d)
+                && other != d
+            {
+                dependencies.push((other, d));
+            }
+        }
+    }
+    let roles = recipients
+        .iter()
+        .map(|r| (r.recipient_id_guid, r.kind))
+        .collect::<Vec<_>>();
+    let exclusions = exclusions
+        .iter()
+        .map(|&(r, d)| Ok((guid(r)?, document(d)?)))
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let overrides = overrides
+        .iter()
+        .map(|&(r, d, v)| Ok((guid(r)?, document(d)?, v)))
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    matrix(
+        &Placed {
+            documents,
+            recipients: &roles,
+            tabs: &placed,
+            dependencies: &dependencies,
+        },
+        &exclusions,
+        &overrides,
+    )
+    .map_err(|e| match e {
+        AccessError::Invalid => ApiError::InvalidRequestParameter,
+        _ => ApiError::internal("visibility", &"unresolved placement"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Bytes;

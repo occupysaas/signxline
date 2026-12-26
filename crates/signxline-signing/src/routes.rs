@@ -144,7 +144,14 @@ async fn own_page(Shared(state): Shared<Arc<SigningState>>, req: Request, next: 
 }
 
 async fn headers(req: Request, next: Next) -> Response {
+    let session = req.uri().path().starts_with("/signing/api/sessions");
     let mut answer = next.run(req).await;
+    if session {
+        answer.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
     // Only the app's own files say that they may be kept.
     answer
         .headers_mut()

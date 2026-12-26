@@ -3,6 +3,7 @@ use crate::envelopes::{u64_from_db, u64_to_db};
 use crate::time_text::{json, to_json};
 use crate::{StoreError, WorkflowRow, WorkflowTx};
 use async_trait::async_trait;
+use signxline_core::visibility::AccessPair;
 use signxline_core::{AccountId, EnvelopeId};
 use sqlx::Row;
 
@@ -112,6 +113,70 @@ impl WorkflowTx for SqliteTx {
         .bind(&row.failure_code)
         .execute(&mut *self.tx)
         .await?;
+        Ok(())
+    }
+
+    async fn read_access(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+    ) -> Result<Vec<AccessPair>, StoreError> {
+        sqlx::query(
+            "SELECT a.* FROM document_access a JOIN envelope e ON e.id=a.envelope_id
+             WHERE e.account_id=? AND e.id=? ORDER BY recipient_guid,document_id",
+        )
+        .bind(account.to_string())
+        .bind(id.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(AccessPair {
+                recipient_guid: r
+                    .try_get::<String, _>("recipient_guid")?
+                    .parse()
+                    .map_err(|_| StoreError::Db("invalid recipient guid".into()))?,
+                document_id: u32::try_from(r.try_get::<i64, _>("document_id")?)
+                    .map_err(|_| StoreError::Db("invalid document".into()))?,
+                explicit_visible: r.try_get("explicit_visible")?,
+                excluded: r.try_get("excluded")?,
+                allowed: r.try_get("allowed")?,
+            })
+        })
+        .collect()
+    }
+    async fn replace_access(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        pairs: &[AccessPair],
+    ) -> Result<(), StoreError> {
+        if !self
+            .workflow(account, id)
+            .await?
+            .is_some_and(|w| w.phase == "draft")
+        {
+            return Err(StoreError::Db("access requires a draft policy".into()));
+        }
+        sqlx::query("DELETE FROM document_access WHERE envelope_id=?")
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        for pair in pairs {
+            sqlx::query(
+                "INSERT INTO document_access
+                 (envelope_id,recipient_guid,document_id,explicit_visible,excluded,allowed)
+                 VALUES (?,?,?,?,?,?)",
+            )
+            .bind(id.to_string())
+            .bind(pair.recipient_guid.to_string())
+            .bind(i64::from(pair.document_id))
+            .bind(pair.explicit_visible)
+            .bind(pair.excluded)
+            .bind(pair.allowed)
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(())
     }
 }

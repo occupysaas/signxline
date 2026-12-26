@@ -365,6 +365,7 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            access: Vec::new(),
             workflow: tx
                 .workflow(caller.account.id, row.id)
                 .await

@@ -167,8 +167,8 @@ impl Visit {
             Some(event) => self.redirect(state, event).await?,
             None => None,
         };
-        let mut documents: Vec<_> = fresh.documents.iter().collect();
-        documents.sort_by_key(|d| (d.order, d.document_id));
+        let grant = self.writer.signer().ok_or(SigningError::SessionOver)?;
+        let documents = crate::content::visible_content(fresh, grant)?.documents;
         let mut listed = Vec::new();
         for doc in documents {
             let mut item = Document {
@@ -181,7 +181,7 @@ impl Visit {
                 item.pages = signxline_api::pages::page_list_of(
                     &state.api,
                     self.writer.account(),
-                    fresh.envelope.id,
+                    grant,
                     doc.document_id,
                 )
                 .await
