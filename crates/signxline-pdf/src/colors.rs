@@ -16,12 +16,13 @@ use crate::flatten::lopdf_id;
 use crate::nested;
 
 /// What the operands of a colour have to be.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Parts {
-    /// The content takes the colour space from what draws it. That starts as gray.
-    Inherited,
     /// Viewers may not agree on them.
     Unknown,
+    /// An uncoloured pattern. It can't set colours: some viewers pass over them,
+    /// others take a light one for less paint. All agree on black in gray.
+    Stencil,
     Numbers(usize),
     /// The name of a pattern, after the parts of its colour space if it has one.
     Pattern(usize),
@@ -119,9 +120,7 @@ impl Parts {
     /// whether the last one is a name.
     pub(crate) fn fit(self, count: usize, has_pattern: bool) -> bool {
         match self {
-            // Real files rely on the gray.
-            Parts::Inherited => count == 1 && !has_pattern,
-            Parts::Unknown => false,
+            Parts::Unknown | Parts::Stencil => false,
             Parts::Numbers(parts) => count == parts && !has_pattern,
             Parts::Pattern(parts) => has_pattern && count == parts + 1,
         }
@@ -141,6 +140,8 @@ pub(crate) struct Spaces<'a> {
     file: &'a lopdf::Document,
     xref: &'a XRef,
     named: Dict<'a>,
+    pub(crate) first: [Parts; 2],
+    pub(crate) calls: Option<crate::nested::Calls<'a>>,
     /// Those of a page. Other content can have none for its inline images.
     profiles: Option<&'a mut Profiles>,
     /// What was found for a name, for images and for colours.
@@ -161,18 +162,12 @@ impl<'a> Spaces<'a> {
             file,
             xref,
             named,
+            first: [Parts::Numbers(1); 2],
+            calls: None,
             profiles,
             parts: HashMap::new(),
             colors: HashMap::new(),
             indirect: HashMap::new(),
-        }
-    }
-
-    /// The colour space that the content starts with.
-    pub(crate) fn first(&self) -> Parts {
-        match self.profiles {
-            Some(_) => Parts::Numbers(1),
-            None => Parts::Inherited,
         }
     }
 

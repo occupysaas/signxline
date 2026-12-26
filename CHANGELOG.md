@@ -34,6 +34,9 @@ The desktop app has versions and releases of its own.
   no key. The attempt fails and is tried again for about a day, so a key that is
   added in time still gets the message delivered. A receiver that is set to a
   single attempt doesn't get it.
+- A PDF whose forms rely on the colour space of what draws them is judged by that
+  space. Before, it was refused if it was right in RGB, and accepted if it was wrong
+  and viewers showed it differently.
 
 ## [0.1.0-rc.2]
 
