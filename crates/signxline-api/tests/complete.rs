@@ -334,11 +334,32 @@ fn hex(b: &[u8]) -> String {
 
 async fn certificate_names_the_final_files() {
     let c = Case::new(2).await;
+    let mut rows = c.e.read_recipients(c.id).await;
+    rows[0].disclosure = Some(json!({"language":"fr","ip":null}));
+    rows[0].signing_ip = Some("192.0.2.3".into());
+    let mut tx = c.e.store.begin().await.unwrap();
+    assert!(
+        tx.update_recipient(c.e.a.id, &c.e.admin_viewer(), c.id, &rows[0])
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
     c.w.timestamp.store(true, SeqCst);
     c.run().await.unwrap();
     let cert = c.certificate().await;
     let files = c.files().await;
     assert_eq!(files.len(), 5);
+    let file = files
+        .iter()
+        .find(|f| f.kind == SealedKind::Certificate)
+        .unwrap();
+    let doc = Document::open(c.bytes(file).await).unwrap();
+    for page in doc.pages() {
+        assert_eq!((page.width, page.height), (612., 792.));
+    }
+    assert!(cert.contains("Disclosurelanguagefr"), "{cert}");
+    assert!(cert.contains("SignedfromIP192.0.2.3"));
+    assert!(!cert.contains("Disclosureaccepted") && !cert.contains("DisclosureIP"));
     for f in files.iter().filter(|f| f.kind == SealedKind::Document) {
         let bytes = c.bytes(f).await;
         // RFC 3161 signature timestamp attribute in the final Contents.

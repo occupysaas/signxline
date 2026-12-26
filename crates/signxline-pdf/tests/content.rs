@@ -1270,3 +1270,143 @@ fn rows_of_a_fax_are_limited() {
         assert_content(&inline(&entries, &data), &expected);
     }
 }
+
+fn calling(page: &str, body: &str, depth: usize) -> lopdf::Document {
+    let mut doc = one_page();
+    set_content(&mut doc, 1, plain(page));
+    let mut child = add_form(&mut doc, UPRIGHT, body);
+    for _ in 1..depth {
+        let parent = add_form(&mut doc, UPRIGHT, "/X Do");
+        let stream = doc.get_object_mut(parent).unwrap().as_stream_mut().unwrap();
+        stream.dict.set(
+            "Resources",
+            dictionary! {"XObject" => dictionary! {"X" => child}},
+        );
+        child = parent;
+    }
+    add_resource(&mut doc, 1, "XObject", "X", child);
+    doc
+}
+
+#[test]
+fn inherited_rgb() {
+    for depth in [1, 3] {
+        let doc = calling("0 0 0 rg q 0 g Q /X Do", "1 0 0 scn 0 SC", depth);
+        assert_both(&doc, &Ok(()), "restored RGB");
+    }
+}
+
+#[test]
+fn inherited_mismatch() {
+    for page in [
+        "/X Do q 0 0 0 rg /X Do Q",
+        "/Pattern cs /X Do",
+        "0 0 0 1 k /X Do",
+    ] {
+        assert_both(&calling(page, "0 sc", 2), &REFUSED, page);
+    }
+}
+
+#[test]
+fn inherited_depth() {
+    assert_both(&calling("/X Do", "0 sc", 258), &TOO_MUCH, "deep calls");
+}
+
+#[test]
+fn inherited_stroke_and_mask() {
+    for (body, expected) in [("1 0 0 SCN 0 sc", Ok(())), ("0 SC", REFUSED)] {
+        let mut doc = calling("/DeviceRGB CS /S gs /X Do", body, 1);
+        let mask = add_form(&mut doc, UPRIGHT, "0 1 0 SC");
+        let state =
+            doc.add_object(dictionary! {"SMask" => dictionary! {"S" => "Alpha", "G" => mask}});
+        add_resource(&mut doc, 1, "ExtGState", "S", state);
+        assert_both(&doc, &expected, body);
+    }
+    let mut doc = calling("0 0 0 rg /S gs", "", 1);
+    let mask = add_form(&mut doc, UPRIGHT, "0 sc");
+    let state = doc.add_object(dictionary! {"SMask" => dictionary! {"S" => "Alpha", "G" => mask}});
+    add_resource(&mut doc, 1, "ExtGState", "S", state);
+    assert_both(&doc, &REFUSED, "mask");
+}
+
+#[test]
+fn inherited_resources() {
+    let mut doc = calling("/X Do", "/C cs 1 0 0 sc", 1);
+    let space = doc.add_object(Object::Name(b"DeviceRGB".to_vec()));
+    add_resource(&mut doc, 1, "ColorSpace", "C", space);
+    for object in doc.objects.values_mut() {
+        if let Ok(stream) = object.as_stream_mut() {
+            stream.dict.remove(b"Resources");
+        }
+    }
+    assert_both(&doc, &Ok(()), "page resources");
+}
+
+#[test]
+fn inherited_special_streams() {
+    for (way, body, expected) in [
+        ("pattern", "0 sc", Ok(())),
+        ("glyph", "0 sc", REFUSED),
+        ("glyph", "0 0 0 rg 1 0 0 sc", Ok(())),
+    ] {
+        let mut doc = one_page();
+        let page = nest(&mut doc, way, body);
+        set_content(&mut doc, 1, plain(format!("0 0 0 rg {page}")));
+        assert_both(&doc, &expected, way);
+    }
+    // One viewer shows nothing for the light ones, the others the pattern.
+    for (body, expected) in [
+        ("0 g 0 G", Ok(())),
+        ("0 g 1 g", REFUSED),
+        ("1 0 0 rg", REFUSED),
+        ("0 sc", REFUSED),
+    ] {
+        let mut doc = one_page();
+        let pattern = doc.add_object(Stream::new(
+            dictionary! {"PatternType" => 1, "PaintType" => 2},
+            body.as_bytes().to_vec(),
+        ));
+        add_resource(&mut doc, 1, "Pattern", "P", pattern);
+        assert_both(&doc, &expected, body);
+    }
+}
+
+#[test]
+fn inherited_appearance_starts_in_gray() {
+    let mut doc = one_page();
+    let form = add_form(&mut doc, UPRIGHT, "1 0 0 sc 0 0 9 9 re f");
+    add_widget(&mut doc, 1, [10.0, 10.0, 90.0, 90.0], form);
+    add_resource(&mut doc, 1, "XObject", "X", form);
+    set_content(&mut doc, 1, plain("0 0 0 rg /X Do"));
+    assert_both(&doc, &REFUSED, "appearance also used by Do");
+}
+
+#[test]
+fn inherited_type3_resources() {
+    for (body, expected) in [
+        ("500 0 d0 0 0 0 rg /X Do", Ok(())),
+        ("500 0 d0 0 g /X Do", REFUSED),
+        // All viewers pass over the colours of these.
+        ("500 0 0 0 500 500 d1 0 g 0 0 0 rg /X Do", Ok(())),
+        ("500 0 0 0 500 500 d1 1 g 1 0 0 rg /X Do", Ok(())),
+    ] {
+        let mut doc = one_page();
+        let form = add_form(&mut doc, UPRIGHT, "1 0 0 sc");
+        let glyph = doc.add_object(plain(body));
+        let mut font = common::type3_font(&mut doc);
+        font.set("CharProcs", dictionary! {"a" => glyph});
+        font.set(
+            "Resources",
+            dictionary! {"XObject" => dictionary! {"X" => form}},
+        );
+        let mut via_state = doc.clone();
+        let id = via_state.add_object(font.clone());
+        let state = dictionary! {"Font" => vec![id.into(), 12.into()]};
+        add_resource(&mut via_state, 1, "ExtGState", "S", state);
+        set_content(&mut via_state, 1, plain("BT /S gs (a) Tj ET"));
+        assert_both(&via_state, &expected, body);
+        add_resource(&mut doc, 1, "Font", "T", font);
+        set_content(&mut doc, 1, plain("BT /T 12 Tf (a) Tj ET"));
+        assert_both(&doc, &expected, body);
+    }
+}

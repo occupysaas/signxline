@@ -502,7 +502,7 @@ fn draw_annotations(
     edits: &mut Edits,
     flat: &mut Flat,
 ) -> Result<(), PdfError> {
-    let nested = nested::check(file, pdf.xref())?;
+    let nested = nested::check(file, pdf)?;
     let mut looks = Appearances::new(off, nested);
     // Pages can share a list.
     let mut plans: HashMap<*const u8, Rc<Plan>> = HashMap::new();

@@ -21,12 +21,12 @@ use std::{collections::HashMap, sync::Arc};
 
 struct Writer<'a> {
     fonts: &'a Fonts,
+    right: f32,
     loaded: HashMap<FontId, Font>,
 }
-const LEFT: f32 = 42.;
+const MARGIN: f32 = 42.;
 const VALUE: f32 = 185.;
-const RIGHT: f32 = 553.;
-const BOTTOM: f32 = 800.;
+const SIGNATURE_GAP: f32 = 8.;
 struct Text {
     line: Line,
     size: f32,
@@ -45,7 +45,7 @@ impl Item<'_> {
             Self::Heading(t) => t.height + 16.,
             Self::Note(t) => t.height,
             Self::Row(l, r) => l.height.max(r.height),
-            Self::Image(..) => 52.,
+            Self::Image(..) => 52. + SIGNATURE_GAP,
         }
     }
 }
@@ -100,21 +100,29 @@ impl Writer<'_> {
         let mut items = vec![];
         for block in wording::content(a, self.fonts) {
             match block {
-                Block::Heading(s) => items.push(Item::Heading(self.single(&s, LEFT, RIGHT, 15.)?)),
+                Block::Heading(s) => {
+                    items.push(Item::Heading(self.single(&s, MARGIN, self.right, 15.)?))
+                }
                 Block::Note(s) => items.extend(
-                    self.lines(s, LEFT, RIGHT, 10., false)?
+                    self.lines(s, MARGIN, self.right, 10., false)?
                         .into_iter()
                         .map(Item::Note),
                 ),
                 Block::Row(label, value) => {
-                    let lines =
-                        self.lines(&crate::shown(&value, self.fonts), VALUE, RIGHT, 10., false)?;
-                    for line in lines {
-                        items.push(Item::Row(self.single(label, LEFT, VALUE, 10.)?, line));
+                    let lines = self.lines(
+                        &crate::shown(&value, self.fonts),
+                        VALUE,
+                        self.right,
+                        10.,
+                        false,
+                    )?;
+                    for (i, line) in lines.into_iter().enumerate() {
+                        let label = if i == 0 { label } else { "Continued" };
+                        items.push(Item::Row(self.single(label, MARGIN, VALUE, 10.)?, line));
                     }
                 }
                 Block::Image(s, alt) => items.push(Item::Image(
-                    self.single(wording::SIGNATURE, LEFT, VALUE, 10.)?,
+                    self.single(wording::SIGNATURE, MARGIN, VALUE, 10.)?,
                     s,
                     alt,
                 )),
@@ -178,14 +186,14 @@ impl Writer<'_> {
         number: usize,
         completed: bool,
     ) -> Result<(), Error> {
-        let running = self.single(&wording::running(number), LEFT, RIGHT, 10.)?;
+        let running = self.single(&wording::running(number), MARGIN, self.right, 10.)?;
         tree.push(self.draw(s, &running, 28., TagGroup::new(Tag::P))?);
         if !completed {
-            let warning = self.single(wording::WARNING, 430., RIGHT, 14.)?;
+            let warning = self.single(wording::WARNING, 430., self.right, 14.)?;
             tree.push(self.draw(s, &warning, 24., TagGroup::new(Tag::P))?);
         }
         if number == 1 {
-            let title = self.single(wording::TITLE, LEFT, RIGHT, 25.)?;
+            let title = self.single(wording::TITLE, MARGIN, self.right, 25.)?;
             tree.push(self.draw(
                 s,
                 &title,
@@ -213,7 +221,11 @@ impl Writer<'_> {
                     row.push(self.draw(
                         s,
                         label,
-                        y,
+                        if matches!(item, Item::Image(..)) {
+                            y + SIGNATURE_GAP
+                        } else {
+                            y
+                        },
                         TagGroup::new(Tag::TH(TableHeaderScope::Row)),
                     )?);
                     let mut cell = TagGroup::new(Tag::TD);
@@ -232,7 +244,7 @@ impl Writer<'_> {
                             let size = Size::from_wh(w * scale, h * scale).ok_or(Error::Image)?;
                             let mut figure = TagGroup::new(Tag::Figure(Some(alt.clone())));
                             figure.push(s.start_tagged(ContentTag::Other));
-                            s.push_transform(&Transform::from_translate(VALUE, y));
+                            s.push_transform(&Transform::from_translate(VALUE, y + SIGNATURE_GAP));
                             s.draw_image(
                                 Image::from_rgba8(sig.rgba.clone(), sig.width, sig.height),
                                 size,
@@ -288,7 +300,14 @@ pub fn render(a: &Facts, fonts: &Fonts) -> Result<Vec<u8>, Error> {
             .creation_date(date),
     );
     let mut tree = TagTree::new().with_lang(Some("en".into()));
+    let (width, height) = if !a.documents.is_empty() && a.documents.iter().all(|d| d.all_letter) {
+        (612., 792.)
+    } else {
+        (595., 842.)
+    };
+    let bottom = height - MARGIN;
     let mut writer = Writer {
+        right: width - MARGIN,
         fonts,
         loaded: HashMap::new(),
     };
@@ -308,7 +327,7 @@ pub fn render(a: &Facts, fonts: &Fonts) -> Result<Vec<u8>, Error> {
                     .take_while(|r| !matches!(r, Item::Heading(_)))
                     .map(Item::height)
                     .sum();
-                if i > 0 && height + item.height() <= BOTTOM - start(2) {
+                if i > 0 && height + item.height() <= bottom - start(2) {
                     height
                 } else {
                     rows.first().map_or(0., Item::height)
@@ -317,7 +336,7 @@ pub fn render(a: &Facts, fonts: &Fonts) -> Result<Vec<u8>, Error> {
                 0.
             };
             y += item.height();
-            if y + keep > BOTTOM {
+            if y + keep > bottom {
                 break;
             }
             count += 1;
@@ -326,7 +345,7 @@ pub fn render(a: &Facts, fonts: &Fonts) -> Result<Vec<u8>, Error> {
             return Err(Error::Text);
         }
         let mut page =
-            doc.start_page_with(PageSettings::from_wh(595., 842.).ok_or(Error::Configuration)?);
+            doc.start_page_with(PageSettings::from_wh(width, height).ok_or(Error::Configuration)?);
         writer.page(
             &mut page.surface(),
             &mut tree,

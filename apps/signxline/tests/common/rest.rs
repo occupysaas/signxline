@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use signxline::config::Config;
 use signxline::server::router;
@@ -113,4 +113,32 @@ impl Rest {
         let answer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, answer)
     }
+}
+
+/// A request of the page: the status, the cookie it set and the body.
+pub async fn page(
+    http: &Router,
+    method: Method,
+    path: &str,
+    cookie: &str,
+    body: Value,
+) -> (StatusCode, String, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "localhost:8080")
+        .header(header::ORIGIN, "http://localhost:8080")
+        .header("x-signxline-signing", "1")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = http.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let set = res.headers().get(header::SET_COOKIE);
+    let set = set.map_or("", |v| v.to_str().unwrap());
+    let set = set.split(';').next().unwrap().to_owned();
+    let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, set, body)
 }

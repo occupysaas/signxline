@@ -52,7 +52,7 @@ const MAX_ADDED: usize = 1_000_000;
 /// How many bytes the content of all pages may have, each step of a decoding counted. A
 /// page can list the same stream any number of times, and pages can share it. The README
 /// says how the number was chosen.
-const MAX_CONTENT: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_CONTENT: usize = 128 * 1024 * 1024;
 
 /// How many nodes of the page tree are looked at for inherited resources. lopdf
 /// doesn't find pages that are deeper.
@@ -1152,7 +1152,7 @@ fn stamp(
     mut layer: Layer,
     text: &str,
 ) -> Result<Changes, PdfError> {
-    nested::check(file, pdf.xref())?.check_complete()?;
+    nested::check(file, pdf)?.check_complete()?;
     let font = add_stamp_font(file)?;
     let mut wrappers = Vec::new();
     let mut added = HashSet::from([hayro_id(font)]);
@@ -1404,6 +1404,27 @@ fn listed_streams<'a>(
     streams.ok_or(PdfError::CannotRewrite)
 }
 
+/// Use the same stream boundaries and token checks as the page wrapper.
+pub(crate) fn page_calls(
+    file: &lopdf::Document,
+    pdf: &Pdf,
+    page: &Page<'_>,
+    profiles: &mut Profiles,
+    left: &mut usize,
+) -> Result<Vec<nested::Call>, PdfError> {
+    let streams = listed_streams(file, pdf.xref(), page.raw())?;
+    let resources = page.resources();
+    let mut spaces = Spaces::new(
+        file,
+        pdf.xref(),
+        resources.color_spaces.clone(),
+        Some(profiles),
+    );
+    spaces.calls = Some(nested::Calls::new(resources));
+    wrapper_for(file, pdf.xref(), &streams, &mut spaces, left)?;
+    Ok(spaces.calls.unwrap().pending)
+}
+
 /// Counts in the content of a page. hayro leaves out a stream that it can't
 /// decode. Another viewer may show a part of it, with operators that weren't
 /// counted, so that is an error here.
@@ -1562,8 +1583,8 @@ impl Wrapper {
         // How many marks were open where the outermost layer began.
         let mut layer = None;
         let mut frames = Frames::default();
-        let first = spaces.as_ref().map(|spaces| spaces.first());
-        let mut colors = Colors::new(first.unwrap_or(Parts::Inherited));
+        let first = spaces.as_ref().map(|spaces| spaces.first);
+        let mut colors = Colors::new(first.unwrap_or([Parts::Numbers(1); 2]));
         let mut at_end = false;
         let mut operators = UntypedIter::new(content);
         // Other viewers have to find the same operators.
@@ -1685,9 +1706,9 @@ struct Colors {
 }
 
 impl Colors {
-    fn new(first: Parts) -> Self {
+    fn new(first: [Parts; 2]) -> Self {
         Colors {
-            first: [first; 2],
+            first,
             changed: Saved(Vec::new()),
         }
     }
@@ -1724,6 +1745,17 @@ impl Colors {
         let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
         let last = found.operands().last();
         *color = match (operator, last) {
+            (b"Do" | b"gs", Some(syntax::Object::Name(name))) => {
+                if let Some(calls) = spaces.and_then(|spaces| spaces.calls.as_mut()) {
+                    calls.record(operator, name, colors, left)?;
+                }
+                return Ok(());
+            }
+            (b"g" | b"G", Some(syntax::Object::Number(black)))
+                if *color == Parts::Stencil && black.as_f64() == 0. =>
+            {
+                return Ok(());
+            }
             (b"g" | b"G", _) => Parts::Numbers(1),
             (b"rg" | b"RG", _) => Parts::Numbers(3),
             (b"k" | b"K", _) => Parts::Numbers(4),
@@ -1736,6 +1768,7 @@ impl Colors {
             }
             _ => return Ok(()),
         };
+        require(!self.first.contains(&Parts::Stencil))?;
         self.changed.set(depth, colors);
         Ok(())
     }
