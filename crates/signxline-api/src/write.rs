@@ -205,46 +205,9 @@ impl From<WriteError> for ApiError {
 }
 
 #[derive(Clone)]
-pub(crate) struct DueOrder {
-    pub generation: u64,
-    pub step_id: String,
-    pub resume_at: i64,
-}
-
-impl DueOrder {
-    fn replay(
-        &self,
-        old: &EnvelopeState,
-        steps: &[StepRow],
-        generation: u64,
-        now: OffsetDateTime,
-    ) -> Option<Transition> {
-        if generation != self.generation || millis(now) < self.resume_at {
-            return None;
-        }
-        let step = steps.iter().find(|s| {
-            s.step_id == self.step_id
-                && s.resume_at == Some(self.resume_at)
-                && s.status == GateState::Waiting
-        })?;
-        let mut state = old.clone();
-        signxline_core::workflow::release_order(&mut state, step.routing_order, now).ok()?;
-        let effects = net_events(old, &state)
-            .into_iter()
-            .map(|(event, recipient_id)| Effect::Connect {
-                event,
-                recipient_id,
-            })
-            .collect();
-        Some(Transition { state, effects })
-    }
-}
-
-#[derive(Clone)]
 struct JobScope {
     id: EnvelopeId,
     version: u64,
-    release: Option<DueOrder>,
 }
 
 /// Who writes: a user, the system, or a recipient who signs.
@@ -310,13 +273,7 @@ impl Writer {
     }
 
     /// A job only sees what the sender sees.
-    pub(crate) fn job(
-        account: Account,
-        sender: UserId,
-        id: EnvelopeId,
-        version: u64,
-        release: Option<DueOrder>,
-    ) -> Writer {
+    pub(crate) fn job(account: Account, sender: UserId, id: EnvelopeId, version: u64) -> Writer {
         Writer {
             account,
             viewer: Viewer {
@@ -324,11 +281,7 @@ impl Writer {
                 admin: false,
             },
             actor: Actor::System,
-            job: Some(JobScope {
-                id,
-                version,
-                release,
-            }),
+            job: Some(JobScope { id, version }),
             signer: None,
         }
     }
@@ -1359,23 +1312,7 @@ impl<T> Change<T> {
             {
                 return false;
             }
-            let Some(due) = &job.release else {
-                return self.replay_preparation(&old);
-            };
-            return self.preparation.is_none()
-                && self.store_error.is_none()
-                && self.signing.is_none()
-                && fresh.workflow.as_ref().is_some_and(|p| {
-                    !p.manual_hold
-                        && p.failure_code.is_none()
-                        && p.current_step_id.as_ref() == Some(&due.step_id)
-                        && self.matches_transition(due.replay(
-                            &old,
-                            &fresh.steps,
-                            p.generation,
-                            target.now,
-                        ))
-                });
+            return self.replay_preparation(&old);
         };
         if self.events.is_empty() {
             return self.state == old && self.signing.is_none();
@@ -1732,19 +1669,6 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
-    if let Some(due) = target.writer.job.as_ref().and_then(|j| j.release.as_ref()) {
-        if !tx
-            .lock_envelope(account, &viewer, envelope_id)
-            .await
-            .map_err(store_error)?
-        {
-            return Err(WriteError::Lost);
-        }
-        let active = still_member(&mut *tx, account, viewer.user).await?;
-        if !active || millis(now_millis(&*target.state.oauth.clock)) < due.resume_at {
-            return Err(ApiError::EnvelopeInvalidStatus.into());
-        }
-    }
     if let Some(grant) = &target.writer.signer {
         tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
     }
@@ -1833,13 +1757,7 @@ where
         return Err(WriteError::Lost);
     }
     let prep = change.prep(&fresh.prep, clearing, clearing && documents_change);
-    if change.events.is_empty()
-        && target
-            .writer
-            .job
-            .as_ref()
-            .is_none_or(|job| job.release.is_none())
-    {
+    if change.events.is_empty() {
         if envelope != fresh.envelope
             || change.state.route_plan != fresh.state().route_plan
             || prep.is_some()
@@ -1898,8 +1816,8 @@ where
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
-        if sending && held {
-            crate::workflow::arm(p, target.now);
+        if sent && held && (sending || change.definition.is_some()) {
+            crate::workflow::arm(p, target.now)?;
         }
         if !sent {
             crate::workflow::disarm(p);
@@ -1945,6 +1863,15 @@ where
         crate::timers::cancel_expiry(&mut *tx, p).await?;
     } else if reset && let Some(p) = &policy {
         crate::timers::set_expiry(&mut *tx, p, p.expires_at).await?;
+    }
+    if let Some(p) = &policy
+        && (p.send_due.is_some()
+            || fresh
+                .workflow
+                .as_ref()
+                .is_some_and(|w| w.send_due.is_some()))
+    {
+        crate::timers::set_dispatch(&mut *tx, p).await?;
     }
     if steps != fresh.steps {
         let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
@@ -2265,7 +2192,7 @@ pub(crate) fn set_phase(
 pub(crate) async fn expire_locked(
     tx: &mut dyn Tx,
     target: &Target<'_>,
-    mut policy: signxline_store::WorkflowRow,
+    policy: signxline_store::WorkflowRow,
 ) -> Result<crate::timers::Gate, ApiError> {
     use crate::timers::Gate;
     use signxline_core::{
@@ -2285,13 +2212,42 @@ pub(crate) async fn expire_locked(
         target.now,
     )
     .map_err(|_| ApiError::Internal)?;
-    let change = Change::new(transition, ());
+    apply_locked(tx, target, &fresh, policy, Change::new(transition, ())).await?;
+    Ok(Gate::Expired)
+}
+
+/// Commits a change that the clock causes, in `tx`, which holds the envelope's
+/// lock and has read `fresh` and `policy`. It changes only what the state
+/// machine decides.
+async fn apply_locked(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    fresh: &Fresh,
+    policy: WorkflowRow,
+    change: Change<()>,
+) -> Result<(), ApiError> {
+    let (account, id) = (target.account().id, target.envelope_id);
     let envelope = change.envelope(&fresh.envelope, target.now);
+    let recipients = change.recipients(&fresh.recipients)?;
+    let mut steps = fresh.steps.clone();
+    let route_events = advance_steps(&mut steps, &change.state, target.now)?;
+    let dispatched = envelope.status.is_open()
+        && crate::workflow::held(&policy)
+        && change.state.route_plan.phase != RoutePhase::Held;
+    let mut policy = Some(policy);
+    if dispatched {
+        let now = Some(millis(target.now));
+        crate::notices::start_clocks(target, &mut policy, None, now)?;
+    }
+    let mut policy = policy.ok_or(ApiError::Internal)?;
+    if envelope.sent_at.is_none() {
+        crate::workflow::disarm(&mut policy);
+    }
     policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
-    set_phase(&mut policy, &fresh.steps, &change.state)?;
+    set_phase(&mut policy, &steps, &change.state)?;
     if !tx
         .update_with_policy(
-            target.account().id,
+            account,
             &target.viewer(),
             &envelope,
             fresh.envelope.version,
@@ -2302,7 +2258,18 @@ pub(crate) async fn expire_locked(
     {
         return Err(ApiError::Busy);
     }
-    crate::timers::cancel_expiry(tx, &policy).await?;
+    if dispatched {
+        crate::timers::set_expiry(tx, &policy, policy.expires_at).await?;
+    } else if !envelope.status.is_open() {
+        crate::timers::cancel_expiry(tx, &policy).await?;
+    }
+    crate::timers::set_dispatch(tx, &policy).await?;
+    if steps != fresh.steps {
+        tx.save_steps(account, id, policy.generation, &steps)
+            .await
+            .map_err(store_error)?;
+    }
+    write_recipients(tx, target, &[], &recipients).await?;
     let mut audit = vec![];
     let mut events = vec![];
     for (effect, status) in change.events {
@@ -2315,18 +2282,73 @@ pub(crate) async fn expire_locked(
             Effect::SchedulePurge { .. } => return Err(ApiError::Internal),
         }
     }
+    audit.extend(route_events);
     append_audit(tx, target, audit).await?;
     commit_route(
         tx,
         target,
-        Some(&fresh),
+        Some(fresh),
         &envelope,
         &change.state,
         false,
         &events,
     )
-    .await?;
-    Ok(Gate::Expired)
+    .await
+}
+
+/// The planned time of a send has come: `tx` holds the envelope's lock and has
+/// consumed the timer.
+pub(crate) async fn dispatch_due(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    mut policy: WorkflowRow,
+) -> Result<(), ApiError> {
+    let fresh = Fresh::read(tx, target).await?;
+    let status = fresh.envelope.status;
+    if policy.manual_hold {
+        // The pause goes on. Its end dispatches at once.
+        policy.schedule_ready = true;
+        policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
+        tx.put_workflow(&policy).await.map_err(store_error)?;
+        let event = audit_effect("workflow_ready", BTreeMap::new());
+        return append_audit(tx, target, vec![(event, status)]).await;
+    }
+    let sender = fresh.envelope.sender_user_id;
+    let member = still_member(tx, target.account().id, sender).await?;
+    let mut change = fresh.unchanged();
+    let (action, reason) = if member {
+        let next = signxline_core::workflow::resume(&change.state, target.now)
+            .map_err(|_| ApiError::Internal)?;
+        change = Change::new(next, ());
+        ("workflow_dispatch", "scheduled")
+    } else {
+        signxline_core::workflow::reset_intent(&mut change.state)
+            .map_err(|_| ApiError::Internal)?;
+        ("workflow_cancel", "sender_inactive")
+    };
+    let details = BTreeMap::from([("reason".to_owned(), reason.to_owned())]);
+    let event = (audit_effect(action, details), change.state.status);
+    change.events.insert(0, event);
+    let enforced = policy.visibility_enabled;
+    apply_locked(tx, target, &fresh, policy, change).await?;
+    if member {
+        return Ok(());
+    }
+    if enforced {
+        crate::visibility::after_edit(tx, target, &fresh, true).await?;
+    }
+    enqueue_mail(
+        tx,
+        &MailRow {
+            notice: None,
+            carries_warning: false,
+            id: Uuid::new_v4(),
+            to: MailTarget::Sender(target.envelope_id),
+            kind: mail::MailKind::NotSent,
+            status: MailStatus::Queued,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn commit_route(
@@ -3396,41 +3418,6 @@ mod tests {
             effects: Vec::new(),
         };
         Change::new(transition, ())
-    }
-
-    #[test]
-    fn exact_release() {
-        let now = OffsetDateTime::UNIX_EPOCH;
-        let mut old = change(&[1]).state;
-        old.route_plan.gates.insert(1, GateState::Pending);
-        let old =
-            signxline_core::envelope::apply(&old, &signxline_core::envelope::Action::Send, now)
-                .unwrap()
-                .state;
-        let step = StepRow {
-            step_id: "a".into(),
-            routing_order: 1,
-            status: GateState::Waiting,
-            rule: json!({"version":1}),
-            triggered_at: Some(0),
-            resume_at: Some(1),
-            completed_at: None,
-            selected_rule_order: None,
-            selected_label: None,
-        };
-        let due = DueOrder {
-            generation: 2,
-            step_id: "a".into(),
-            resume_at: 1,
-        };
-        let next = now + time::Duration::milliseconds(1);
-        let steps = &[step];
-        assert!(due.replay(&old, steps, 2, now).is_none());
-        assert!(due.replay(&old, steps, 3, next).is_none());
-        let mut c = Change::new(due.replay(&old, steps, 2, next).unwrap(), ());
-        assert!(c.matches_transition(due.replay(&old, steps, 2, next)));
-        c.state.folder = Folder::RecycleBin;
-        assert!(!c.matches_transition(due.replay(&old, steps, 2, next)));
     }
 
     #[test]

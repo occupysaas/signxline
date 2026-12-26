@@ -101,8 +101,67 @@ pub fn parse_rule(
 pub struct WorkflowInput {
     workflow_status: Option<String>,
     workflow_steps: Option<Vec<StepInput>>,
+    #[serde(default, deserialize_with = "crate::model::unless_empty")]
+    scheduled_sending: Option<ScheduleInput>,
+}
+
+/// When to send. As above, `status` and its own `resumeDate` are read-only.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleInput {
+    rules: Option<Vec<RuleInput>>,
     #[serde(default, deserialize_with = "crate::fields::asks")]
-    scheduled_sending: bool,
+    bulk_list_id: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleInput {
+    delay: Option<String>,
+    resume_date: Option<String>,
+}
+
+impl ScheduleInput {
+    /// Its one rule as it is stored: a delay as given, a date in UTC.
+    fn rule(self, now: OffsetDateTime) -> Result<Value, ApiError> {
+        if self.bulk_list_id {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "bulkListId",
+            });
+        }
+        let [rule] =
+            <[RuleInput; 1]>::try_from(self.rules.unwrap_or_default()).map_err(|_| Invalid)?;
+        let given = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let (delay, date) = (given(rule.delay), given(rule.resume_date));
+        Ok(
+            match parse_rule(delay.as_deref(), date.as_deref(), now, true)? {
+                DelayRule::Duration(_) => json!({"delay":delay}),
+                DelayRule::Instant(at) => json!({"resumeDate":utc(at)?}),
+            },
+        )
+    }
+}
+
+fn utc(at: OffsetDateTime) -> Result<String, ApiError> {
+    crate::model::date_time(at.to_offset(time::UtcOffset::UTC))
+}
+
+fn schedule(p: &WorkflowRow) -> Option<&Value> {
+    p.definition.get("scheduledSending")
+}
+
+/// Checked again whenever its clock starts: a planned date may have passed.
+fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
+    let rule = parse_rule(
+        rule["delay"].as_str(),
+        rule["resumeDate"].as_str(),
+        now,
+        true,
+    )?;
+    Ok(millis(match rule {
+        DelayRule::Duration(span) => now + span,
+        DelayRule::Instant(at) => at,
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -176,13 +235,18 @@ fn initial(f: &Fresh) -> bool {
 /// Whether nobody is reached yet though the envelope is sent, or nobody will be
 /// when this draft is.
 pub(crate) fn held(p: &WorkflowRow) -> bool {
-    p.released_at.is_none() && (p.armed_at.is_some() || initial_pause(p))
+    p.released_at.is_none() && (p.armed_at.is_some() || initial_pause(p) || schedule(p).is_some())
 }
 
-/// A send that is not dispatched yet.
-pub(crate) fn arm(p: &mut WorkflowRow, now: OffsetDateTime) {
-    p.armed_at = Some(millis(now));
-    p.manual_hold = initial_pause(p);
+/// A send that is not dispatched yet, or a new date for one.
+pub(crate) fn arm(p: &mut WorkflowRow, now: OffsetDateTime) -> Result<(), ApiError> {
+    p.send_due = schedule(p).map(|rule| deadline(rule, now)).transpose()?;
+    p.schedule_ready = false;
+    if p.armed_at.is_none() {
+        p.armed_at = Some(millis(now));
+        p.manual_hold = initial_pause(p);
+    }
+    Ok(())
 }
 
 pub(crate) fn disarm(p: &mut WorkflowRow) {
@@ -224,15 +288,31 @@ pub(crate) fn resume_current<T>(
     if *seen.get_or_init(|| current.clone()) != current || f.failed() {
         return Err(Frozen);
     }
-    let next = signxline_core::workflow::resume(&f.state(), now).map_err(|_| Frozen)?;
-    let mut c = Change::new(next, value);
+    let waits = initial
+        && f.workflow
+            .as_ref()
+            .is_some_and(|p| p.send_due.is_some() && !p.schedule_ready);
+    let mut c = if waits {
+        // The planned date still holds it.
+        f.unchanged().with(value)
+    } else {
+        let next = signxline_core::workflow::resume(&f.state(), now).map_err(|_| Frozen)?;
+        Change::new(next, value)
+    };
     c.resume = true;
     // The end of a step is audited where its row is written.
     if initial {
         c.events.insert(
             0,
             (
-                audit_effect("workflow_dispatch", Default::default()),
+                audit_effect(
+                    if waits {
+                        "workflow_resume"
+                    } else {
+                        "workflow_dispatch"
+                    },
+                    Default::default(),
+                ),
                 f.envelope.status,
             ),
         );
@@ -245,10 +325,7 @@ pub(crate) fn present(f: &Fresh) -> bool {
 fn exists(steps: &[StepRow], policy: Option<&WorkflowRow>) -> bool {
     !steps.is_empty()
         || policy.is_some_and(|p| {
-            initial_pause(p)
-                || p.manual_hold
-                || p.send_due.is_some()
-                || p.definition.get("scheduledSending").is_some()
+            initial_pause(p) || p.manual_hold || p.send_due.is_some() || schedule(p).is_some()
         })
 }
 
@@ -265,9 +342,7 @@ fn step_value(s: &StepRow) -> Result<Value, ApiError> {
         ("resumeDate", s.resume_at),
     ] {
         if let Some(ms) = at {
-            let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-                .map_err(|_| ApiError::Internal)?;
-            value[key] = crate::model::date_time(t)?.into();
+            value[key] = instant(ms)?.into();
         }
     }
     Ok(value)
@@ -302,10 +377,31 @@ pub(crate) fn read(
         _ => "in_progress",
     };
     let mut v = definition(steps, status)?;
+    if let Some(rule) = schedule(p) {
+        v["scheduledSending"] = schedule_value(p, rule)?;
+    }
     if let Some(id) = &p.current_step_id {
         v["currentWorkflowStepId"] = json!(id)
     }
     Ok(Some(v))
+}
+
+fn schedule_value(p: &WorkflowRow, rule: &Value) -> Result<Value, ApiError> {
+    let mut v = planned(rule);
+    if p.phase != "draft" {
+        let started = p.phase == "armed";
+        v["status"] = json!(if started { "started" } else { "completed" });
+    }
+    if let Some(ms) = p.send_due {
+        v["resumeDate"] = instant(ms)?.into();
+    }
+    Ok(v)
+}
+
+fn instant(ms: i64) -> Result<String, ApiError> {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| ApiError::Internal)?;
+    crate::model::date_time(at)
 }
 
 pub fn get_step(f: &Fresh, id: &str) -> Result<Value, ApiError> {
@@ -316,14 +412,11 @@ pub fn get_step(f: &Fresh, id: &str) -> Result<Value, ApiError> {
 pub(crate) struct Edit {
     pub steps: Vec<StepRow>,
     pub paused: bool,
+    /// The rule of a planned send.
+    pub schedule: Option<Value>,
 }
 
-fn edit<T>(
-    f: &Fresh,
-    mut steps: Vec<StepRow>,
-    paused: bool,
-    value: T,
-) -> Result<Change<T>, ApiError> {
+fn edit<T>(f: &Fresh, mut edit: Edit, value: T) -> Result<Change<T>, ApiError> {
     let mut c = f.unchanged().with(value);
     if armed(f) {
         signxline_core::workflow::reset_intent(&mut c.state).map_err(|_| Frozen)?;
@@ -337,9 +430,8 @@ fn edit<T>(
     {
         return Err(Frozen);
     }
-    steps.sort_by_key(|s| s.routing_order);
-    validate_graph(&steps, &c.state.recipients)?;
-    let edit = Edit { steps, paused };
+    edit.steps.sort_by_key(|s| s.routing_order);
+    validate_graph(&edit.steps, &c.state.recipients)?;
     c.state.route_plan = edit.plan(&f.recipients);
     c.definition = Some(edit);
     c.events.push((
@@ -355,17 +447,13 @@ impl WorkflowInput {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("in_progress"))
             && self.workflow_steps.as_ref().is_none_or(Vec::is_empty)
-            && !self.scheduled_sending
+            && self.scheduled_sending.is_none()
     }
 
     /// The workflow of a draft, checked as far as it can be without the
     /// recipients.
-    pub(crate) fn edit(self) -> Result<Edit, ApiError> {
-        if self.scheduled_sending {
-            return Err(ApiError::NotImplementedInThisRelease {
-                field: "scheduledSending",
-            });
-        }
+    pub(crate) fn edit(self, now: OffsetDateTime) -> Result<Edit, ApiError> {
+        let schedule = self.scheduled_sending.map(|s| s.rule(now)).transpose()?;
         let status = self.workflow_status.map(|s| s.trim().to_ascii_lowercase());
         let paused = match status.as_deref() {
             Some("paused") => true,
@@ -378,11 +466,15 @@ impl WorkflowInput {
             .flatten()
             .map(StepInput::row)
             .collect::<Result<Vec<_>, _>>()?;
-        if !paused && steps.is_empty() {
+        if !paused && steps.is_empty() && schedule.is_none() {
             return Err(Invalid);
         }
         steps.sort_by_key(|s| s.routing_order);
-        Ok(Edit { steps, paused })
+        Ok(Edit {
+            steps,
+            paused,
+            schedule,
+        })
     }
 }
 
@@ -390,14 +482,29 @@ impl Edit {
     /// In the envelope's policy. The steps have rows of their own.
     pub(crate) fn store(&self, p: &mut WorkflowRow) {
         p.definition = json!({"version":1,"initialPause":self.paused});
+        if let Some(rule) = &self.schedule {
+            p.definition["scheduledSending"] = rule.clone();
+        }
     }
 
     pub(crate) fn plan(&self, recipients: &[RecipientRow]) -> RoutePlan {
         let mut plan = route_plan(None, &self.steps, recipients);
-        if self.paused {
+        if self.held() {
             plan.phase = RoutePhase::Held;
         }
         plan
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.paused || self.schedule.is_some()
+    }
+
+    fn of(f: &Fresh) -> Edit {
+        Edit {
+            steps: f.steps.clone(),
+            paused: initial(f),
+            schedule: f.workflow.as_ref().and_then(schedule).cloned(),
+        }
     }
 
     /// Steps at the same order keep their IDs.
@@ -422,42 +529,67 @@ pub(crate) fn define(f: &Fresh, input: &Edit) -> Result<Change<()>, ApiError> {
     if armed(f) {
         return Err(Frozen);
     }
-    edit(f, new.steps, new.paused, ())
+    edit(f, new, ())
 }
 
 /// Replaces the whole definition. Before the dispatch this takes the send back.
-pub fn replace_definition(f: &Fresh, input: WorkflowInput) -> Result<Change<Value>, ApiError> {
+pub fn replace_definition(
+    f: &Fresh,
+    input: WorkflowInput,
+    now: OffsetDateTime,
+) -> Result<Change<Value>, ApiError> {
     if input.resumes() && f.envelope.sent_at.is_some() {
         return Err(Frozen);
     }
-    let mut new = input.edit()?;
+    let mut new = input.edit(now)?;
     new.keep_ids(f);
     let status = if new.paused { "paused" } else { "pending" };
-    let value = definition(&new.steps, status)?;
-    edit(f, new.steps, new.paused, value)
+    let mut value = definition(&new.steps, status)?;
+    if let Some(rule) = &new.schedule {
+        value["scheduledSending"] = planned(rule);
+    }
+    edit(f, new, value)
+}
+
+/// The schedule of a draft.
+fn planned(rule: &Value) -> Value {
+    let mut v = json!({"status":"pending","rules":[rule]});
+    if let Some(at) = rule.get("resumeDate") {
+        v["resumeDate"] = at.clone();
+    }
+    v
 }
 pub fn delete_definition(f: &Fresh) -> Result<Change<()>, ApiError> {
     if !present(f) {
         return Err(Missing);
     }
-    edit(f, vec![], false, ())
+    let none = Edit {
+        steps: vec![],
+        paused: false,
+        schedule: None,
+    };
+    edit(f, none, ())
 }
 pub fn create_step(f: &Fresh, input: StepInput) -> Result<Change<Value>, ApiError> {
     settled(f)?;
     let s = input.row()?;
     let value = step_value(&s)?;
-    let mut steps = f.steps.clone();
-    steps.push(s);
-    edit(f, steps, initial(f), value)
+    let mut new = Edit::of(f);
+    new.steps.push(s);
+    edit(f, new, value)
 }
 pub fn put_step(f: &Fresh, id: &str, input: StepInput) -> Result<Change<Value>, ApiError> {
     settled(f)?;
-    let mut steps = f.steps.clone();
-    let s = steps.iter_mut().find(|s| s.step_id == id).ok_or(Missing)?;
+    let mut new = Edit::of(f);
+    let s = new
+        .steps
+        .iter_mut()
+        .find(|s| s.step_id == id)
+        .ok_or(Missing)?;
     *s = input.row()?;
     s.step_id = id.into();
     let value = step_value(s)?;
-    edit(f, steps, initial(f), value)
+    edit(f, new, value)
 }
 /// Only a change of the whole definition takes a send back.
 fn settled(f: &Fresh) -> Result<(), ApiError> {
@@ -465,10 +597,55 @@ fn settled(f: &Fresh) -> Result<(), ApiError> {
 }
 pub fn delete_step(f: &Fresh, id: &str) -> Result<Change<()>, ApiError> {
     settled(f)?;
-    let mut steps = f.steps.clone();
-    let i = steps.iter().position(|s| s.step_id == id).ok_or(Missing)?;
-    steps.remove(i);
-    edit(f, steps, initial(f), ())
+    let mut new = Edit::of(f);
+    let i = new.steps.iter().position(|s| s.step_id == id);
+    new.steps.remove(i.ok_or(Missing)?);
+    edit(f, new, ())
+}
+
+pub fn get_schedule(f: &Fresh) -> Result<Value, ApiError> {
+    let p = f.workflow.as_ref().ok_or(Missing)?;
+    schedule_value(p, schedule(p).ok_or(Missing)?)
+}
+
+/// Plans the send of a draft that has a workflow, or gives a send that is not
+/// dispatched yet a new date.
+pub fn put_schedule(
+    f: &Fresh,
+    input: ScheduleInput,
+    now: OffsetDateTime,
+) -> Result<Change<Value>, ApiError> {
+    if !present(f) {
+        return Err(Missing);
+    }
+    let rule = input.rule(now)?;
+    let mut value = planned(&rule);
+    let mut new = Edit::of(f);
+    new.schedule = Some(rule.clone());
+    if !armed(f) {
+        return edit(f, new, value);
+    }
+    if f.failed() {
+        return Err(Frozen);
+    }
+    value["status"] = json!("started");
+    value["resumeDate"] = instant(deadline(&rule, now)?)?.into();
+    let mut c = f.unchanged().with(value);
+    c.definition = Some(new);
+    c.events.push((
+        audit_effect("workflow_reschedule", Default::default()),
+        f.envelope.status,
+    ));
+    Ok(c)
+}
+
+/// Only in a draft. Afterwards the whole workflow has to go.
+pub fn delete_schedule(f: &Fresh) -> Result<Change<()>, ApiError> {
+    get_schedule(f)?;
+    settled(f)?;
+    let mut new = Edit::of(f);
+    new.schedule = None;
+    edit(f, new, ())
 }
 
 pub(crate) fn structure_frozen(f: &Fresh) -> bool {
@@ -543,12 +720,41 @@ async fn change<T, F>(
 ) -> Result<T, ApiError>
 where
     T: Send,
-    F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
+    F: Fn(&Fresh, OffsetDateTime) -> Result<Change<T>, ApiError> + Send + Sync,
 {
     let id = path_envelope_id(params)?;
     let writer = caller.writer();
     let target = Target::new(state, &writer, id, None);
-    Ok(write_envelope(&target, Retry::Fresh, f).await?)
+    Ok(write_envelope(&target, Retry::Fresh, |fresh: &Fresh| f(fresh, target.now)).await?)
+}
+
+pub(crate) async fn get_scheduled_sending(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    get_schedule(&load(&state, &caller, &params).await?).map(Json)
+}
+
+pub(crate) async fn put_scheduled_sending(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<ScheduleInput>,
+) -> Result<Json<Value>, ApiError> {
+    change(&state, &caller, &params, |f, now| {
+        put_schedule(f, input.clone(), now)
+    })
+    .await
+    .map(Json)
+}
+
+pub(crate) async fn delete_scheduled_sending(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<(), ApiError> {
+    change(&state, &caller, &params, |f, _| delete_schedule(f)).await
 }
 
 pub(crate) async fn get_workflow(
@@ -565,8 +771,8 @@ pub(crate) async fn put_workflow(
     params: PathParams,
     ApiJson(input): ApiJson<WorkflowInput>,
 ) -> Result<Json<Value>, ApiError> {
-    change(&state, &caller, &params, |f| {
-        replace_definition(f, input.clone())
+    change(&state, &caller, &params, |f, now| {
+        replace_definition(f, input.clone(), now)
     })
     .await
     .map(Json)
@@ -577,7 +783,7 @@ pub(crate) async fn delete_workflow(
     caller: Caller,
     params: PathParams,
 ) -> Result<(), ApiError> {
-    change(&state, &caller, &params, delete_definition).await
+    change(&state, &caller, &params, |f, _| delete_definition(f)).await
 }
 
 pub(crate) async fn post_workflow_step(
@@ -586,7 +792,10 @@ pub(crate) async fn post_workflow_step(
     params: PathParams,
     ApiJson(input): ApiJson<StepInput>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let step = change(&state, &caller, &params, |f| create_step(f, input.clone())).await?;
+    let step = change(&state, &caller, &params, |f, _| {
+        create_step(f, input.clone())
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(step)))
 }
 
@@ -606,9 +815,11 @@ pub(crate) async fn put_workflow_step(
     ApiJson(input): ApiJson<StepInput>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_param(&params, STEP_ID_PARAM)?;
-    change(&state, &caller, &params, |f| put_step(f, id, input.clone()))
-        .await
-        .map(Json)
+    change(&state, &caller, &params, |f, _| {
+        put_step(f, id, input.clone())
+    })
+    .await
+    .map(Json)
 }
 
 pub(crate) async fn delete_workflow_step(
@@ -617,7 +828,7 @@ pub(crate) async fn delete_workflow_step(
     params: PathParams,
 ) -> Result<(), ApiError> {
     let id = path_param(&params, STEP_ID_PARAM)?;
-    change(&state, &caller, &params, |f| delete_step(f, id)).await
+    change(&state, &caller, &params, |f, _| delete_step(f, id)).await
 }
 
 #[cfg(test)]

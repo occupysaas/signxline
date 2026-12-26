@@ -140,11 +140,12 @@ fn asks_leaf(v: &serde_json::Value) -> bool {
     crate::fields::asks(v).unwrap_or(true)
 }
 
-/// `workflow` in an envelope's body. One that asks for nothing is as good as
-/// absent.
-fn optional_workflow<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<crate::workflow::WorkflowInput>, D::Error> {
+/// An object that asks for nothing is as good as absent.
+pub(crate) fn unless_empty<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let value = serde_json::Value::deserialize(d)?;
     if !any_leaf(&value, asks_leaf) {
         return Ok(None);
@@ -189,7 +190,7 @@ fn optional_notification<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
-    #[serde(default, deserialize_with = "optional_workflow")]
+    #[serde(default, deserialize_with = "unless_empty")]
     pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,
@@ -316,7 +317,7 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
-    #[serde(default, deserialize_with = "optional_workflow")]
+    #[serde(default, deserialize_with = "unless_empty")]
     pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,

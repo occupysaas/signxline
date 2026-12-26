@@ -8,6 +8,7 @@ use signxline_store::{DueKey, DueRow, NewJob, StoreError, Tx};
 use time::OffsetDateTime;
 
 pub const DUE_KIND: &str = "workflow_due";
+const DISPATCH: &str = "dispatch";
 pub const REPAIR_KIND: &str = "workflow_repair";
 
 async fn enqueue(tx: &mut dyn Tx, row: &DueRow) -> Result<(), StoreError> {
@@ -154,6 +155,11 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         }
         if matches!(k.kind.as_str(), "warning" | "reminder") && policy.notification.is_some() {
             crate::notices::advance_notice(&mut *tx, &target, &policy, &current).await?;
+            return tx.commit().await.map_err(store_error);
+        }
+        if k.kind == DISPATCH && policy.phase == "armed" && policy.send_due == Some(current.due_at)
+        {
+            crate::write::dispatch_due(&mut *tx, &target, policy).await?;
             return tx.commit().await.map_err(store_error);
         }
         // No enabled transition owns this deadline. Keep the gate closed.
@@ -326,6 +332,27 @@ async fn locked<'a>(
             Ok(None)
         }
     }
+}
+
+/// The timer of a planned send: there is one while nothing but the clock, or a
+/// pause beside it, holds the envelope.
+pub(crate) async fn set_dispatch(
+    tx: &mut dyn Tx,
+    p: &signxline_store::WorkflowRow,
+) -> Result<(), ApiError> {
+    let key = DueKey {
+        account: p.account_id,
+        envelope: p.envelope_id,
+        kind: DISPATCH.into(),
+        subject: "envelope".into(),
+    };
+    let due = p
+        .send_due
+        .filter(|_| p.phase == "armed" && !p.schedule_ready);
+    replace_due(tx, &key, due.map(|at| (at, 0)))
+        .await
+        .map_err(store_error)?;
+    Ok(())
 }
 
 pub(crate) async fn cancel_expiry(

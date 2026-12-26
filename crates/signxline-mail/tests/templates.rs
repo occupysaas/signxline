@@ -9,7 +9,12 @@ use signxline_core::email::email_is_valid;
 use signxline_core::mail::MailKind;
 use signxline_mail::{Driver, EmailConfig, LogMailer, MailError, Mailer, Message, Vars, render};
 
-const KINDS: [MailKind; 3] = [MailKind::Invitation, MailKind::Declined, MailKind::Voided];
+const KINDS: [MailKind; 4] = [
+    MailKind::Invitation,
+    MailKind::Declined,
+    MailKind::Voided,
+    MailKind::NotSent,
+];
 const LINK: &str = "https://sign.example.test/s/dG9rZW4";
 
 fn vars() -> Vars<'static> {

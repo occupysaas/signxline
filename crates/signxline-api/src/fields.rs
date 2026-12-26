@@ -548,8 +548,11 @@ impl<'de> Deserialize<'de> for LaterWorkflow {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(d)?;
         let has = |v: &serde_json::Value, key| v.get(key).is_some_and(|v| asks(v).unwrap_or(true));
-        if has(&value, "scheduledSending") {
-            return Ok(Self(Some("scheduledSending")));
+        if value
+            .get("scheduledSending")
+            .is_some_and(|v| has(v, "bulkListId"))
+        {
+            return Ok(Self(Some("bulkListId")));
         }
         let steps = value.get("workflowSteps").and_then(|v| v.as_array());
         let found = ["delayedRouting", "recipientRouting"]
@@ -1318,14 +1321,14 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
     };
     match field {
         "notification" => Some(Feature::Notice),
-        "workflow" | "scheduledSending" | "delayedRouting" | "recipientRouting" => {
-            Some(Feature::Workflow)
-        }
+        "workflow" | "delayedRouting" | "recipientRouting" => Some(Feature::Workflow),
         "inPersonSigners" => Some(Feature::Host),
         "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
             Some(Feature::Visibility)
         }
-        "isBulkRecipient" | "bulkSendV2Recipient" | "mailingListId" => Some(Feature::Bulk),
+        "isBulkRecipient" | "bulkSendV2Recipient" | "mailingListId" | "bulkListId" => {
+            Some(Feature::Bulk)
+        }
         _ => None,
     }
 }
@@ -1737,8 +1740,8 @@ mod tests {
     fn later_parts_of_a_workflow_are_named() {
         for (workflow, field) in [
             (
-                json!({"scheduledSending": {"rules": []}}),
-                "scheduledSending",
+                json!({"scheduledSending": {"bulkListId": "x"}}),
+                "bulkListId",
             ),
             (
                 json!({"workflowSteps": [{}, {"delayedRouting": {"rules": [{}]}}]}),

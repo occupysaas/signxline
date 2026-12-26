@@ -13,7 +13,7 @@ async fn refuses_every_entry() {
     let token = e.token_a(&e.sender_a).await;
     let path = account_path(e.a.id, "/envelopes");
     for body in [
-        json!({"workflow":{"scheduledSending":{"rules":[{}]}}}),
+        json!({"workflow":{"workflowSteps":[{"recipientRouting":{"rules":{}}}]}}),
         json!({"recipients":{"inPersonSigners":null}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
         json!({"customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
@@ -181,21 +181,6 @@ async fn refuses_every_entry() {
             "BulkSendV2Test_PostBulkSendTestRequest",
             Method::POST,
             "/bulk_send_lists/{bulkSendListId}/test",
-        ),
-        (
-            "EnvelopeWorkflowScheduledSending_GetEnvelopeScheduledSendingDefinition",
-            Method::GET,
-            "/envelopes/{envelopeId}/workflow/scheduledSending",
-        ),
-        (
-            "EnvelopeWorkflowScheduledSending_PutEnvelopeScheduledSendingDefinition",
-            Method::PUT,
-            "/envelopes/{envelopeId}/workflow/scheduledSending",
-        ),
-        (
-            "EnvelopeWorkflowScheduledSending_DeleteEnvelopeScheduledSendingDefinition",
-            Method::DELETE,
-            "/envelopes/{envelopeId}/workflow/scheduledSending",
         ),
         (
             "EnvelopeWorkflowDelayedRouting_GetEnvelopeDelayedRoutingDefinition",

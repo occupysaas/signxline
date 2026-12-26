@@ -169,7 +169,7 @@ pub async fn create_envelope(
         .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
     let workflow = match definition.workflow.take() {
-        Some(input) => Some(input.edit()?),
+        Some(input) => Some(input.edit(now_millis(&*state.oauth.clock))?),
         None => None,
     };
     let checked = check_definition(definition, &*state.converter)?;
@@ -1236,7 +1236,7 @@ async fn write_rows(
     }
     let mut policy = None;
     if new.notice.is_some() || rows.envelope.sent_at.is_some() {
-        let held = new.workflow.as_ref().is_some_and(|edit| edit.paused);
+        let held = new.workflow.as_ref().is_some_and(|edit| edit.held());
         let released = rows.envelope.sent_at.filter(|_| !held);
         let released = released.map(crate::write::millis);
         crate::notices::start_clocks(target, &mut policy, new.notice, released)?;
@@ -1245,10 +1245,10 @@ async fn write_rows(
     if let Some(edit) = &new.workflow {
         let w = policy.get_or_insert_with(|| crate::notices::new_policy(target));
         edit.store(w);
-        if edit.paused
+        if edit.held()
             && let Some(at) = rows.envelope.sent_at
         {
-            crate::workflow::arm(w, at);
+            crate::workflow::arm(w, at)?;
         }
     }
     if new.visibility.is_some() {
@@ -1277,6 +1277,9 @@ async fn write_rows(
             tx.save_steps(account, envelope_id, w.generation, steps)
                 .await
                 .map_err(store_error)?;
+        }
+        if w.send_due.is_some() {
+            crate::timers::set_dispatch(tx, &w).await?;
         }
         if w.expires_at.is_some() && w.phase != "sealing" {
             crate::timers::set_expiry(tx, &w, w.expires_at).await?;
@@ -1495,7 +1498,9 @@ pub async fn put_envelope(
     let body = Body::new(&raw, EnvelopeUpdate::CONTRACT)?;
     let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let update = check_update(&query, body.parse()?, state.config.default_expiry_days)?;
+    let now = now_millis(&*state.oauth.clock);
+    let default = state.config.default_expiry_days;
+    let update = check_update(&query, body.parse()?, default, now)?;
     drop(body);
 
     let writer = caller.writer();
@@ -1559,6 +1564,7 @@ fn check_update(
     query: &UpdateQuery,
     body: EnvelopeUpdate,
     default: u16,
+    now: OffsetDateTime,
 ) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
@@ -1574,7 +1580,7 @@ fn check_update(
     let workflow = match body.workflow {
         None => None,
         Some(w) if w.resumes() && status.is_none() => Some(WorkflowUpdate::Resume(OnceLock::new())),
-        Some(w) => Some(WorkflowUpdate::Define(w.edit()?)),
+        Some(w) => Some(WorkflowUpdate::Define(w.edit(now)?)),
     };
     if matches!(workflow, Some(WorkflowUpdate::Define(_)))
         && (resend || status.as_deref() == Some("voided"))

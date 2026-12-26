@@ -1471,6 +1471,33 @@ fn visibility_body(_: &str) -> Value {
     json!({"documentVisibility": [{"recipientId": "1", "documentId": "1", "visible": "true"}]})
 }
 
+/// A pause before the routing order `order`.
+fn pause_step(order: u32) -> Value {
+    json!({
+        "action": "pause_before",
+        "triggerOnItem": "routing_order",
+        "itemId": order.to_string(),
+    })
+}
+
+fn schedule() -> Value {
+    json!({"rules": [{"delay": "1:00:00"}]})
+}
+
+fn workflow_body(_: &str) -> Value {
+    json!({"workflowSteps": [pause_step(1)], "scheduledSending": schedule()})
+}
+
+/// [`draft_definition`] with a second routing order, a pause before the first
+/// and a planned send.
+fn workflow_definition() -> Value {
+    let mut definition = draft_definition();
+    let signers = definition["recipients"]["signers"].as_array_mut();
+    signers.unwrap().push(person(2, 2));
+    definition["workflow"] = workflow_body("");
+    definition
+}
+
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
@@ -1565,66 +1592,70 @@ fn case(op: Operation) -> Case {
         )
         .on(visibility_definition)
         .body(visibility_body),
-        Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => Case::new(
-            Method::GET,
-            "/envelopes/{envelopeId}/workflow",
-            Kind::Refused,
-        ),
-        Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => Case::new(
-            Method::PUT,
-            "/envelopes/{envelopeId}/workflow",
-            Kind::Refused,
-        )
-        .body(|_| json!({})),
-        Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition => Case::new(
-            Method::DELETE,
-            "/envelopes/{envelopeId}/workflow",
-            Kind::Refused,
-        ),
+        Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}/workflow", Envelope)
+                .on(workflow_definition)
+        }
+        Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => {
+            Case::new(Method::PUT, "/envelopes/{envelopeId}/workflow", Envelope)
+                .on(workflow_definition)
+                .body(workflow_body)
+        }
+        Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition => {
+            Case::new(Method::DELETE, "/envelopes/{envelopeId}/workflow", Envelope)
+                .on(workflow_definition)
+        }
         Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition => {
             Case::new(
                 Method::GET,
                 "/envelopes/{envelopeId}/workflow/scheduledSending",
-                Kind::Refused,
+                Envelope,
             )
+            .on(workflow_definition)
         }
         Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition => {
             Case::new(
                 Method::PUT,
                 "/envelopes/{envelopeId}/workflow/scheduledSending",
-                Kind::Refused,
+                Envelope,
             )
-            .body(|_| json!({}))
+            .on(workflow_definition)
+            .body(|_| schedule())
         }
         Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition => {
             Case::new(
                 Method::DELETE,
                 "/envelopes/{envelopeId}/workflow/scheduledSending",
-                Kind::Refused,
+                Envelope,
             )
+            .on(workflow_definition)
         }
         Operation::EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition => Case::new(
             Method::POST,
             "/envelopes/{envelopeId}/workflow/steps",
-            Kind::Refused,
+            Envelope,
         )
-        .body(|_| json!({})),
+        .on(workflow_definition)
+        .body(|_| pause_step(2)),
         Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
-            Kind::Refused,
-        ),
+            Envelope,
+        )
+        .on(workflow_definition),
         Operation::EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
-            Kind::Refused,
+            Envelope,
         )
-        .body(|_| json!({})),
+        .on(workflow_definition)
+        .body(|_| pause_step(1)),
         Operation::EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition => Case::new(
             Method::DELETE,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
-            Kind::Refused,
-        ),
+            Envelope,
+        )
+        .on(workflow_definition),
         Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
@@ -1902,7 +1933,6 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{connectId}", "1")
         .replace("{bulkSendBatchId}", "1")
         .replace("{bulkSendListId}", "1")
-        .replace("{workflowStepId}", "1")
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
         .replace("{folderId}", c.folder);
@@ -1912,7 +1942,11 @@ fn fill(c: &Case, envelope: &str) -> String {
 /// `c`'s request on `account`'s path, about the envelope `envelope`, with
 /// the bearer `token`.
 async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str) -> Res {
-    let uri = rest_path(account, &fill(c, envelope));
+    let mut path = fill(c, envelope);
+    if path.contains(STEP) {
+        path = path.replace(STEP, &first_step(e, envelope).await);
+    }
+    let uri = rest_path(account, &path);
     let body = match &c.payload {
         Payload::Empty => None,
         Payload::Json(make) => Some((
@@ -1929,6 +1963,22 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
         }
     };
     send(e, rest_req(c.method.clone(), &uri, token, body)).await
+}
+
+const STEP: &str = "{workflowStepId}";
+
+/// The ID of the first workflow step of the envelope `envelope`, read as
+/// [`signer_tabs`] reads, so that every refusal names a step that exists. `1`
+/// if it has none, for the operations that aren't built yet.
+async fn first_step(e: &Env, envelope: &str) -> String {
+    let id: EnvelopeId = envelope.parse().expect("an envelope ID");
+    let mut tx = e._app.store.begin().await.unwrap();
+    for account in [e.a, e.b] {
+        if let Some(step) = tx.load_steps(account, id).await.unwrap().first() {
+            return step.step_id.clone();
+        }
+    }
+    "1".to_owned()
 }
 
 /// The signer 1's tabs of the envelope `envelope`, of whichever account
@@ -2001,11 +2051,11 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
         ),
         (
             "ea",
-            read_ok(e, e.a, &format!("/envelopes/{ea}"), &t.a1).await,
+            read_ok(e, e.a, &format!("/envelopes/{ea}?include=workflow"), &t.a1).await,
         ),
         (
             "eb",
-            read_ok(e, e.b, &format!("/envelopes/{eb}"), &t.b1).await,
+            read_ok(e, e.b, &format!("/envelopes/{eb}?include=workflow"), &t.b1).await,
         ),
         (
             "ea's tabs of signer 1",

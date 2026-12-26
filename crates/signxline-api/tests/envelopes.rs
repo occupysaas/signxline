@@ -2106,18 +2106,23 @@ async fn update_refused_and_ignored_fields() {
     assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 2));
 }
 
-/// A `workflow` that asks for something is refused, and nothing is sent; an
-/// empty one is accepted.
+/// A `workflow` that is wrong or asks for something not built yet is refused,
+/// and nothing is sent; an empty one is accepted.
 #[tokio::test]
 async fn update_with_a_workflow_refused() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "created").await;
-    let body = json!({"status": "sent", "workflow": {"workflowSteps": [{}]}});
-    let got = update(&e, &token, id, "", &body).await;
-    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
-    let message = got.1["message"].as_str().unwrap();
-    assert!(message.ends_with(": workflow"), "{message}");
+    for (steps, code) in [
+        (json!([{}]), "INVALID_REQUEST_BODY"),
+        (
+            json!([{"delayedRouting": {"rules": [{"delay": "1:00:00"}]}}]),
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+        ),
+    ] {
+        let body = json!({"status": "sent", "workflow": {"workflowSteps": steps}});
+        assert_code(&update(&e, &token, id, "", &body).await, code);
+    }
     let row = read_envelope(&e, id).await;
     assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
 

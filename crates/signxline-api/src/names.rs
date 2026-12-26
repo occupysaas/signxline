@@ -114,8 +114,7 @@ pub(crate) type Workflow = crate::workflow::WorkflowInput;
 impl RequestBody for Workflow {
     const CONTRACT: ContractType = ContractType::Workflow;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct ScheduledSending {}
+pub(crate) type ScheduledSending = crate::workflow::ScheduleInput;
 impl RequestBody for ScheduledSending {
     const CONTRACT: ContractType = ContractType::ScheduledSending;
 }

@@ -389,10 +389,6 @@ async fn refused_edits() {
             json!({"workflowSteps":[step(5)]}),
             "INVALID_REQUEST_PARAMETER",
         ),
-        (
-            json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}}),
-            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
-        ),
     ] {
         let path = account_path(e.a.id, "/envelopes");
         let (_, _, v) = e

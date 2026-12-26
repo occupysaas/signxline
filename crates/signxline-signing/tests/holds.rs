@@ -1,4 +1,4 @@
-//! Pauses between routing orders, with recipients who really sign.
+//! Pauses and planned sends, with recipients who really sign.
 mod common;
 use axum::http::Method;
 use common::rest::{on_both_databases, on_postgres};
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_store::UserStatus;
 
-on_both_databases! {pause_and_resume, disabled_at_finish, declined_before_the_pause,}
+on_both_databases! {pause_and_resume, disabled_at_finish, declined_before_the_pause, scheduled, scheduled_without_sender,}
 
 async fn call(s: &Signing, b: &Browser, path: &str, body: Option<Value>) -> Answer {
     let method = if body.is_some() {
@@ -20,6 +20,10 @@ async fn call(s: &Signing, b: &Browser, path: &str, body: Option<Value>) -> Answ
 }
 /// Two signers, with a pause before the second.
 async fn paused(s: &Signing) -> EnvelopeId {
+    let step = json!({"action":"pause_before","triggerOnItem":"routing_order","itemId":2});
+    send(s, json!({ "workflowSteps": [step] })).await
+}
+async fn send(s: &Signing, workflow: Value) -> EnvelopeId {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let pages = [common::rest::pdf::Page::empty([0., 0., 612., 792.])];
     let signers = [1, 2].map(|n| {
@@ -31,7 +35,7 @@ async fn paused(s: &Signing) -> EnvelopeId {
         "status":"sent", "emailSubject":"Paused",
         "documents":[{"documentId":"1","name":"a.pdf","documentBase64":STANDARD.encode(common::rest::pdf::pdf(&pages))}],
         "recipients":{"signers":signers},
-        "workflow":{"workflowSteps":[{"action":"pause_before","triggerOnItem":"routing_order","itemId":2}]}
+    "workflow":workflow
     });
     let made = s.rest(Method::POST, "/envelopes", &body).await;
     made["envelopeId"].as_str().unwrap().parse().unwrap()
@@ -145,4 +149,54 @@ async fn declined_before_the_pause() {
     assert_eq!(resume(&s, id).await.0, 400);
     let read = workflow(&s, id).await;
     assert_eq!(read["workflowStatus"], "completed");
+}
+
+async fn due(s: &Signing) {
+    s.env.clock.advance(time::Duration::hours(1));
+    let mut tx = s.env.store.begin().await.unwrap();
+    let all = tx.scan_due(i64::MAX, None, 9).await.unwrap();
+    drop(tx);
+    let row = all.iter().find(|d| d.key.kind == "dispatch").unwrap();
+    signxline_api::timers::run_due(&s.env.api, row)
+        .await
+        .unwrap();
+}
+
+/// Scenario eg035, signed to the end.
+async fn scheduled() {
+    let s = signing().await;
+    let rule = json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}});
+    let id = send(&s, rule).await;
+    assert!(s.mails().await.is_empty());
+    due(&s).await;
+    for _ in 0..2 {
+        let one = begin(&s).await;
+        assert_eq!(finish(&s, &one).await.body["step"], "done");
+    }
+    assert!(
+        s.recipients(id)
+            .await
+            .iter()
+            .all(|r| r.completed_at.is_some())
+    );
+    assert_eq!(s.count(id, "send").await, 1);
+}
+
+/// The sender alone gets a mail, and it says that nothing was sent.
+async fn scheduled_without_sender() {
+    let s = signing().await;
+    let rule = json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}});
+    let id = send(&s, rule).await;
+    let sender = s.env.read_envelope(id).await.sender_user_id;
+    let mut tx = s.env.store.begin().await.unwrap();
+    let mut user = tx.get_user(sender).await.unwrap().unwrap();
+    user.status = UserStatus::Disabled;
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    due(&s).await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 1);
+    assert_eq!(mails[0].to, user.email);
+    assert_eq!(mails[0].subject, "Not sent: Paused");
+    assert!(!mails[0].text.contains("/signing/"));
 }

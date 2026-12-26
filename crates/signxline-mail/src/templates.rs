@@ -81,6 +81,8 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     } = vars;
     let blank = subject.trim().is_empty();
     match kind {
+        MailKind::NotSent if blank => "Your documents were not sent".into(),
+        MailKind::NotSent => format!("Not sent: {subject}"),
         MailKind::Completed if blank => "Documents completed".into(),
         MailKind::Completed => format!("Completed: {subject}"),
         MailKind::Reminder if blank => format!("Reminder from {sender}"),
@@ -126,6 +128,13 @@ fn blocks<'a>(
     };
     let mut out = Vec::new();
     match kind {
+        MailKind::NotSent => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!(
+                "You had planned to send {what}. When the time came, your user could no longer \
+                 send for {account}, so nobody received it. It is a draft again."
+            )));
+        }
         MailKind::Completed => {
             out.push(greeting(to_name));
             out.push(Paragraph(format!("Everyone has finished with {what}.")));

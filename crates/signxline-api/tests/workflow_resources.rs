@@ -151,7 +151,8 @@ async fn definition_round_trip() {
     let w = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
     let t = Target::new(&e.api, &w, id, None);
     let body = json!({"workflowStatus":"paused","workflowSteps":[{"itemId":"1","action":"pause_before","triggerOnItem":"routing_order"}]});
-    let replace = |f: &Fresh| replace_definition(f, serde_json::from_value(body.clone()).unwrap());
+    let replace =
+        |f: &Fresh| replace_definition(f, serde_json::from_value(body.clone()).unwrap(), t0());
     let first = write_envelope(&t, Retry::Fresh, replace).await.unwrap();
     assert_eq!(first["workflowStatus"], "paused");
     let got = e
@@ -213,7 +214,7 @@ async fn read_back() {
     sent["workflowSteps"][0]["triggeredDate"] = json!("");
     sent["workflowSteps"][0]["delayedRouting"] = json!({});
     write_envelope(&t, Retry::Fresh, |f| {
-        replace_definition(f, serde_json::from_value(sent.clone()).unwrap())
+        replace_definition(f, serde_json::from_value(sent.clone()).unwrap(), t0())
     })
     .await
     .unwrap();
@@ -222,7 +223,10 @@ async fn read_back() {
     sent["workflowSteps"][0]["delayedRouting"] = json!({"rules":[{"delay":"1:00:00"}]});
     let input = serde_json::from_value(sent).unwrap();
     assert_eq!(
-        replace_definition(&after, input).err().unwrap().code(),
+        replace_definition(&after, input, t0())
+            .err()
+            .unwrap()
+            .code(),
         "NOT_IMPLEMENTED_IN_THIS_RELEASE"
     );
 }

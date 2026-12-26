@@ -15,6 +15,8 @@ pub enum MailKind {
     Declined,
     Voided,
     Completed,
+    /// To the sender: a planned send went back to a draft.
+    NotSent,
 }
 
 /// Whom a mail goes to.

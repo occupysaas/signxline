@@ -2788,6 +2788,29 @@ and zero frequency stops after one occurrence. Replacing settings preserves
 activation times and skips elapsed reminders. This supersedes D-0005 for
 `notification` only.
 
+## D-0253 Scheduled sending
+
+Per `how-to/schedule-an-envelope`, an envelope with a schedule reads as `sent`
+at once. `envelope-sent` fires then, but nobody is reached and no deadline runs
+until the planned time. Consumers of webhooks must not read `sent` as proof of
+an invitation.
+
+A schedule has one rule: a delay, as `[days.]hours:mm:ss`, or a `resumeDate`
+with a time zone. We read a date alone (`YYYY-MM-DD` or `MM/DD/YYYY`) as midnight
+UTC. The time must lie ahead, by 30 days at most. It is checked when the rule is
+written and again when the envelope is sent.
+
+During the countdown PUT of the schedule sets a new time. DELETE of the schedule
+works in a draft only and otherwise gets `WORKFLOW_UPDATE_NOT_ALLOWED`; PUT or
+DELETE of the whole workflow takes the send back, as in D-0254. With a pause as
+well, the envelope goes out once both are over, in either order.
+
+If the sender's user is disabled or has left the account at the planned time,
+nothing is sent. The envelope becomes a draft again, its audit trail says why,
+and the sender gets a mail. The documentation we read doesn't cover this.
+
+`bulkListId` is refused.
+
 ## D-0254 Pauses
 
 An initial pause marks the envelope as sent and fires `envelope-sent`, but

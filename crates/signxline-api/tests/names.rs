@@ -224,13 +224,25 @@ fn refused_fields_in_any_case() {
         "notification",
     );
     for field in ASKED_TOP {
-        for check in [check_update_fields, check_documents_fields] {
-            assert_refused(check, &json!({ field: "x" }), field);
+        assert_refused(check_documents_fields, &json!({ field: "x" }), field);
+        // An update reads it (D-0254).
+        if field != "workflow" {
+            assert_refused(check_update_fields, &json!({ field: "x" }), field);
         }
-        // A create reads it (D-0257).
-        if field != "enforceSignerVisibility" {
+        // A create reads these (D-0254, D-0257).
+        if !["enforceSignerVisibility", "workflow"].contains(&field) {
             assert_refused(check_fields, &json!({ field: "x" }), field);
         }
+    }
+    for field in ["delayedRouting", "recipientRouting"] {
+        let body = json!({"workflow": {"workflowSteps": [{}, { field: "x" }]}});
+        for check in [check_fields, check_update_fields] {
+            assert_refused(check, &body, field);
+        }
+    }
+    let body = json!({"workflow": {"scheduledSending": {"bulkListId": "x"}}});
+    for check in [check_fields, check_update_fields] {
+        assert_refused(check, &body, "bulkListId");
     }
     for field in ["envelopeId", "envelopeDocuments"] {
         assert_refused(check_fields, &json!({ field: "x" }), field);
@@ -591,8 +603,8 @@ async fn a_repeated_file() {
 /// A repeated field is refused, or ignored, as if it were there once.
 #[test]
 fn a_repeat_is_checked_as_one() {
-    let field = "workflow";
-    let body = br#"{"workflow": {"a": 1, "b": 2}, "Workflow": {"b": 2, "a": 1}}"#;
+    let field = "envelopeId";
+    let body = br#"{"envelopeId": {"a": 1, "b": 2}, "EnvelopeId": {"b": 2, "a": 1}}"#;
     let refused = Err(ApiError::NotImplementedInThisRelease { field });
     assert_eq!(check_fields(body), refused);
     let field = IGNORED_ON_CREATE[0];

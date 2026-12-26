@@ -725,7 +725,6 @@ fn handler_for(
         | Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
         | Operation::BulkSendV2CRUDGetBulkSendLists
         | Operation::BulkSendV2CRUDGetBulkSendList
-        | Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition
         | Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
         | Operation::NotificationDefaultsGetNotificationDefaults => {
             get(unsupported).layer(axum::Extension(op))
@@ -751,7 +750,6 @@ fn handler_for(
                 .layer(axum::Extension(op))
         }
         Operation::BulkSendV2CRUDDeleteBulkSendList
-        | Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition
         | Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition => {
             delete(unsupported).layer(axum::Extension(op))
         }
@@ -797,10 +795,14 @@ fn handler_for(
         Operation::RecipientsPutRecipientsDocumentVisibility => {
             put(crate::visibility::put_all_visibility).layer(small)
         }
+        Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition => {
+            get(crate::workflow::get_scheduled_sending)
+        }
         Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition => {
-            put(unsupported_body::<crate::names::ScheduledSending>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            put(crate::workflow::put_scheduled_sending).layer(small)
+        }
+        Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition => {
+            delete(crate::workflow::delete_scheduled_sending)
         }
         Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition => {
             put(unsupported_body::<crate::names::DelayedRouting>)
