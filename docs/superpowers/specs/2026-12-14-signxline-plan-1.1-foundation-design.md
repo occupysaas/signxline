@@ -138,7 +138,9 @@ must cope with the new schema until they are replaced. Only an old server
 that restarts after the migration refuses to start. Rules that make this
 safe, such as allowing only migrations that add to the schema, are left
 until before the first 1.0 release candidate, together with any schema
-check while a server runs.
+check while a server runs. *(Decided 2026-12-26, #36: CONTRIBUTING.md, "Migrations
+and running servers". An old server may now restart if the newer migrations say
+that it still works, and `/readyz` checks the schema.)*
 
 New `storetest` cases: `edited_migration_refused`,
 `missing_migration_refused` and `skipped_migration_refused`, plus a CLI test

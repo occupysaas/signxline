@@ -16,6 +16,11 @@ The desktop app has versions and releases of its own.
   PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
   [guide](docs/template-format/README.md) has an example to try. There is no page or
   API for it yet.
+- **Upgrades without stopping the service.** Each new migration says which older
+  servers still work after it. These may restart on the newer schema now. A server
+  that is too old doesn't start, and `/readyz` answers `503` while it runs. Its
+  answer has a new field, `schema`. The [README](README.md#operations-notes) says how
+  to upgrade.
 
 ### Changed
 
