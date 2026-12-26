@@ -307,3 +307,38 @@ fn golden_compare_notices_a_change() {
 
     assert!(compare(&filled(621, 480, WHITE), &white).is_err());
 }
+
+/// hayro's cache of glyphs brought such text back onto the page. A sender could
+/// have shown the signer what no other viewer shows.
+#[test]
+fn what_is_far_outside_stays_outside() {
+    let far = [
+        "32868",
+        "65636",
+        "2147483748",
+        "4294967396",
+        "-4294967196",
+        "18446744073709551716",
+        "777777777777777777777777777",
+    ];
+    for far in far {
+        for (x, y) in [(far, "100"), ("100", far), (far, far)] {
+            for content in [
+                format!("BT /F1 12 Tf {x} {y} Td (Far away) Tj ET"),
+                format!("BT /F1 12 Tf 1 Tr {x} {y} Td (Far away) Tj ET"),
+                format!("1 0 0 1 {x} {y} cm BT /F1 12 Tf (Far away) Tj ET"),
+                format!("{x} {y} 50 50 re f"),
+                format!("{x} {y} 50 50 re S"),
+                format!("1 0 0 1 {x} {y} cm 0 0 m 50 9 l 9 50 l f"),
+                format!("50 0 0 50 {x} {y} cm BI /W 1 /H 1 /BPC 8 /CS /G /D [1 0] ID \u{7f} EI"),
+            ] {
+                let doc = open(common::document(&[page(&content)]));
+                for width in [612, 1000] {
+                    let image = render(&doc, RenderSize::Width(width));
+                    let white = image.rgba.iter().all(|byte| *byte == 255);
+                    assert!(white, "{content} at {width}");
+                }
+            }
+        }
+    }
+}

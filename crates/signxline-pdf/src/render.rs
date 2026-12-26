@@ -89,7 +89,12 @@ pub(crate) fn render<'a>(
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
-        &hayro::RenderSettings::default(),
+        &hayro::RenderSettings {
+            // The cache cuts positions down to 32 bits: text far outside the
+            // page would come back onto it, and only here.
+            glyph_caching: false,
+            ..hayro::RenderSettings::default()
+        },
         &mut context,
         scale * page.initial_transform(true).to_kurbo(),
     );

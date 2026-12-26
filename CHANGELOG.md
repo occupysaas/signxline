@@ -43,6 +43,13 @@ The desktop app has versions and releases of its own.
   space. Before, it was refused if it was right in RGB, and accepted if it was wrong
   and viewers showed it differently.
 
+### Fixed
+
+- **Security:** the signing page showed text that a PDF puts very far outside the
+  page, and other PDF viewers don't. A sender could have shown signers something
+  that isn't visible in the signed file. Such text now stays outside. The fault
+  is in version 0.1.0-rc.2, too.
+
 ## [0.1.0-rc.2]
 
 The second preview. **Envelopes can now be signed from start to finish**: a
