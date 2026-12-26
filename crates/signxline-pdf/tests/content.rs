@@ -1354,13 +1354,21 @@ fn inherited_special_streams() {
         set_content(&mut doc, 1, plain(format!("0 0 0 rg {page}")));
         assert_both(&doc, &expected, way);
     }
-    let mut doc = one_page();
-    let pattern = doc.add_object(Stream::new(
-        dictionary! {"PatternType" => 1, "PaintType" => 2},
-        b"0 sc".to_vec(),
-    ));
-    add_resource(&mut doc, 1, "Pattern", "P", pattern);
-    assert_both(&doc, &REFUSED, "uncoloured pattern");
+    // One viewer shows nothing for the light ones, the others the pattern.
+    for (body, expected) in [
+        ("0 g 0 G", Ok(())),
+        ("0 g 1 g", REFUSED),
+        ("1 0 0 rg", REFUSED),
+        ("0 sc", REFUSED),
+    ] {
+        let mut doc = one_page();
+        let pattern = doc.add_object(Stream::new(
+            dictionary! {"PatternType" => 1, "PaintType" => 2},
+            body.as_bytes().to_vec(),
+        ));
+        add_resource(&mut doc, 1, "Pattern", "P", pattern);
+        assert_both(&doc, &expected, body);
+    }
 }
 
 #[test]
@@ -1378,7 +1386,9 @@ fn inherited_type3_resources() {
     for (body, expected) in [
         ("500 0 d0 0 0 0 rg /X Do", Ok(())),
         ("500 0 d0 0 g /X Do", REFUSED),
-        ("500 0 0 0 500 500 d1 0 g", REFUSED),
+        // All viewers pass over the colours of these.
+        ("500 0 0 0 500 500 d1 0 g 0 0 0 rg /X Do", Ok(())),
+        ("500 0 0 0 500 500 d1 1 g 1 0 0 rg /X Do", Ok(())),
     ] {
         let mut doc = one_page();
         let form = add_form(&mut doc, UPRIGHT, "1 0 0 sc");

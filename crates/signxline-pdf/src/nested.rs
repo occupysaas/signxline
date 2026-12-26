@@ -231,6 +231,9 @@ pub(crate) type Call = (ObjectId, [Parts; 2]);
 pub(crate) struct Calls<'a> {
     objects: syntax::Dict<'a>,
     states: syntax::Dict<'a>,
+    /// The group of the soft mask of each state that was looked up. To find it
+    /// takes reading the whole state.
+    masks: HashMap<Vec<u8>, Option<ObjectId>>,
     pub(crate) pending: Vec<Call>,
 }
 
@@ -239,6 +242,7 @@ impl<'a> Calls<'a> {
         Self {
             objects: resources.x_objects.clone(),
             states: resources.ext_g_states.clone(),
+            masks: HashMap::new(),
             pending: Vec::new(),
         }
     }
@@ -251,21 +255,40 @@ impl<'a> Calls<'a> {
         left: &mut usize,
     ) -> Result<(), PdfError> {
         let target = if op == b"Do" {
-            self.objects.get_ref(name)
+            let form = self.objects.get_ref(name);
+            form.map(|id| crate::flatten::lopdf_id(id.into()))
+                .transpose()?
+        } else if let Some(group) = self.masks.get(name) {
+            *group
         } else {
-            self.states
-                .get::<syntax::Dict<'_>>(name)
-                .and_then(|state| state.get::<syntax::Dict<'_>>("SMask"))
-                .and_then(|mask| mask.get_ref("G"))
+            let group = self.group(name, left)?;
+            spend(left, name.len() + std::mem::size_of::<ObjectId>())?;
+            self.masks.insert(name.to_vec(), group);
+            group
         };
         if let Some(stream) = target {
-            let call = (crate::flatten::lopdf_id(stream.into())?, colors);
+            let call = (stream, colors);
             if self.pending.last() != Some(&call) {
                 spend(left, std::mem::size_of::<Call>())?;
                 self.pending.push(call);
             }
         }
         Ok(())
+    }
+
+    fn group(&self, name: &[u8], left: &mut usize) -> Result<Option<ObjectId>, PdfError> {
+        let Some(state) = self.states.get::<syntax::Dict<'_>>(name) else {
+            return Ok(None);
+        };
+        spend(left, state.data().len())?;
+        let Some(mask) = state.get::<syntax::Dict<'_>>("SMask") else {
+            return Ok(None);
+        };
+        spend(left, mask.data().len())?;
+        let group = mask.get_ref("G");
+        group
+            .map(|id| crate::flatten::lopdf_id(id.into()))
+            .transpose()
     }
 }
 
@@ -543,8 +566,8 @@ fn streams(file: &lopdf::Document, roots: &mut Vec<Call>) -> BTreeSet<ObjectId> 
                     found.insert(id);
                     // Appearances start afresh. Coloured tiling patterns have
                     // the initial state, uncoloured ones cannot set colours
-                    // (ISO 32000-2, 8.7.3). Type 3 d0 must specify its own
-                    // colours and d1 cannot set them (9.6.4).
+                    // (ISO 32000-2, 8.7.3). What a Type 3 glyph starts with
+                    // isn't said, so it has to choose its spaces (9.6.4).
                     match used {
                         Use::Glyph => roots.push((id, [Parts::Unknown; 2])),
                         Use::Pattern
@@ -649,4 +672,27 @@ fn inherited_state_costs_once_even_for_alternating_calls() {
         Err(PdfError::TooComplex)
     ));
     check_with_limit(&doc, &pdf, 25000).unwrap();
+}
+
+#[test]
+fn a_state_is_read_once_however_often_it_is_selected() {
+    use crate::common;
+    use lopdf::dictionary;
+    let mut doc = common::document(&[common::Page {
+        content: "/S gs ".repeat(1000).into(),
+        ..Default::default()
+    }]);
+    let form = common::add_form(&mut doc, [1., 0., 0., 1., 0., 0.], "");
+    common::add_resource(&mut doc, 1, "XObject", "X", form);
+    let state = dictionary! {"Pad" => Object::string_literal("x".repeat(100_000))};
+    common::add_resource(&mut doc, 1, "ExtGState", "S", state);
+    let pdf = hayro_syntax::Pdf::new(common::save_classic(doc.clone())).unwrap();
+    let calls = |left: &mut usize| {
+        let page = &pdf.pages()[0];
+        crate::rewrite::page_calls(&doc, &pdf, page, &mut Profiles::default(), left)
+    };
+    let mut left = 150_000;
+    calls(&mut left).unwrap();
+    // It is counted, and only once.
+    assert!(left < 50_000, "{left}");
 }

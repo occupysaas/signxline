@@ -80,7 +80,10 @@ applied. Page numbers start at 1.
   and the name of a pattern where it is one for patterns. Otherwise the page images can
   leave out what other viewers show, and it is `CannotRewrite`. So is a colour in a space
   that isn't in the resources of the page, or in those of the form itself. A form that
-  sets a colour before it chooses a space may only set one number, a gray.
+  sets a colour before it chooses a space has the one of what draws it, and is checked
+  for each. Nothing says what a glyph of a Type 3 font has then, so it has to choose. An
+  uncoloured pattern may only set black in gray: one viewer takes a light colour for
+  less paint.
 - An inline image is accepted if all viewers surely find the same end: its size has to
   follow from its own entries, and its data has to give exactly that many bytes and say
   where it ends. These are `CannotRewrite`:

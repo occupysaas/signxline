@@ -20,7 +20,8 @@ use crate::nested;
 pub(crate) enum Parts {
     /// Viewers may not agree on them.
     Unknown,
-    /// An uncoloured pattern or glyph cannot set colours.
+    /// An uncoloured pattern. It can't set colours: some viewers pass over them,
+    /// others take a light one for less paint. All agree on black in gray.
     Stencil,
     Numbers(usize),
     /// The name of a pattern, after the parts of its colour space if it has one.

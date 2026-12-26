@@ -1741,10 +1741,6 @@ impl Colors {
         left: &mut usize,
     ) -> Result<(), PdfError> {
         let operator: &[u8] = found.operator;
-        if operator == b"d1" {
-            self.first = [Parts::Stencil; 2];
-            self.changed.0.clear();
-        }
         let mut colors = self.last();
         let color = &mut colors[usize::from(operator.first().is_some_and(u8::is_ascii_uppercase))];
         let last = found.operands().last();
@@ -1753,6 +1749,11 @@ impl Colors {
                 if let Some(calls) = spaces.and_then(|spaces| spaces.calls.as_mut()) {
                     calls.record(operator, name, colors, left)?;
                 }
+                return Ok(());
+            }
+            (b"g" | b"G", Some(syntax::Object::Number(black)))
+                if *color == Parts::Stencil && black.as_f64() == 0. =>
+            {
                 return Ok(());
             }
             (b"g" | b"G", _) => Parts::Numbers(1),
