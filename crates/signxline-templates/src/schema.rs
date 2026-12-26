@@ -48,7 +48,7 @@ fn check(root: &Value, s: &Value, v: &Value, p: &str, e: &mut crate::problem::Di
         return;
     }
     if let Some(expected) = s.get("const") {
-        if v != expected {
+        if v != expected && !(expected.is_number() && v.as_f64() == expected.as_f64()) {
             e.add(p, Code::Invalid, "This value does not match the format.")
         }
         return;
@@ -142,7 +142,7 @@ fn check(root: &Value, s: &Value, v: &Value, p: &str, e: &mut crate::problem::Di
         }),
         Some("boolean") => v.is_boolean(),
         Some(t @ ("integer" | "number")) => v.as_f64().is_some_and(|x| {
-            (t == "number" || v.is_u64())
+            (t == "number" || x.fract() == 0.)
                 && s["minimum"].as_f64().is_some_and(|n| x >= n)
                 && s["maximum"].as_f64().is_some_and(|n| x <= n)
         }),

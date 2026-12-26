@@ -155,3 +155,14 @@ fn invisible_only_values_follow_layout() {
     assert!(t.fill(&values(" \u{200d} ")).is_err());
     assert!(t.fill(&values("a\u{200d}b")).is_ok());
 }
+
+#[test]
+fn literal_over_budget() {
+    let mut v = source("text", "");
+    let p = &mut v["body"]["content"][0]["content"];
+    let mut nodes = vec![p[1].clone(); 209];
+    nodes.push(json!({"type":"text","text":"a".repeat(8000)}));
+    *p = json!(nodes);
+    let err = template(&v).fill(&values(&"x".repeat(10000))).unwrap_err();
+    assert_eq!(err.first[0].place, "/body/content/0/content/209");
+}

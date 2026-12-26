@@ -65,27 +65,27 @@ pub(crate) fn child(path: &str, key: &str) -> String {
 // at 100 refers to the first errors in the file.
 #[derive(Default)]
 pub(crate) struct Diagnostics {
-    positions: std::collections::BTreeMap<String, usize>,
+    positions: std::collections::BTreeMap<(usize, String), usize>,
     problems: Problems,
 }
 
 impl Diagnostics {
-    pub fn record(&mut self, path: &str) {
-        let position = self.positions.len();
-        self.positions.entry(path.to_owned()).or_insert(position);
+    pub fn record(&mut self, parent: usize, key: &str) -> usize {
+        let position = self.positions.len() + 1;
+        self.positions.insert((parent, key.to_owned()), position);
+        position
     }
 
-    fn position(&self, mut path: &str) -> usize {
-        while !path.is_empty() {
-            if let Some(n) = self.positions.get(path) {
-                return *n;
-            }
-            let Some((parent, _)) = path.rsplit_once('/') else {
+    fn position(&self, path: &str) -> usize {
+        let mut parent = 0;
+        for key in path.split('/').skip(1) {
+            let key = key.replace("~1", "/").replace("~0", "~");
+            let Some(&next) = self.positions.get(&(parent, key)) else {
                 break;
             };
-            path = parent;
+            parent = next;
         }
-        0
+        parent
     }
 
     pub fn add(&mut self, path: &str, code: Code, msg: &str) {
@@ -114,4 +114,20 @@ impl Diagnostics {
     pub fn take_result(&mut self) -> Result<(), Problems> {
         std::mem::take(&mut self.problems).result()
     }
+}
+
+#[test]
+fn compact_positions() {
+    let mut json = format!("[{}]", vec!["{}"; 1000].join(","));
+    for _ in 0..29 {
+        json = format!(r#"{{"{}":{json}}}"#, "x".repeat(64));
+    }
+    let mut d = Diagnostics::default();
+    crate::read::read(json.as_bytes(), &mut d).unwrap();
+    let bytes: usize = d
+        .positions
+        .keys()
+        .map(|(_, key)| key.capacity() + size_of::<(usize, String, usize)>())
+        .sum();
+    assert!(bytes < 128 * 1024, "{bytes} bytes");
 }

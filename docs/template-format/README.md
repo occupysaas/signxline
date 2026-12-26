@@ -22,6 +22,7 @@ text. A spot reserves room for a signer or for a value set at signing.
 
 Keep `format` set to `signxline-template` and `version` set to 1.
 Use a short title and a BCP 47 language tag such as `en-US`.
+The reader checks tag syntax only. It does not consult the subtag registry.
 Choose `letter` or `a4` for `page.size`. The defaults are a 72 point
 margin, 11 point type and a serif font. Use `font: "sans"` for sans serif.
 Set `footer.pageNumbers` to false to hide page numbers.
@@ -51,7 +52,8 @@ Known optional attributes may be null.
 - A `table` holds `tableRow` nodes. Each row holds up to 12 `tableCell` or
   `tableHeader` nodes. Fill each with paragraphs or lists. To split the
   width in thirds, use `"colwidth":[1]` and `"colwidth":[2]`. Omit both
-  for equal widths. Cells cannot span rows or columns.
+  for equal widths. Each weight must be a whole number from 1 to
+  4,294,967,295. Cells cannot span rows or columns.
 - Use `horizontalRule` for a line. Wrap a signature block in
   `keepTogether` so it stays on one page if it fits. Put this wrapper
   and any `pageBreak` directly in the document.
@@ -102,4 +104,6 @@ Also check these rules in the reader and when filling or laying out the file.
 - Limit the file to 2 MiB, nesting to 32 levels, the body to 20,000
   nodes and spots to 1,000. Allow 10,000 characters per value and
   1 MiB in all. Count repeated text each time toward the 2 MiB filled
-  text limit. Check that spots fit and the result fits in 500 pages.
+  text limit. Before expansion, check that the filled document has at most
+  100,000 inline elements. Count each text run, hard break and spot once.
+  Check that spots fit and the result fits in 500 pages.

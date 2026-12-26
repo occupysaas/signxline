@@ -17,7 +17,8 @@ pub(crate) fn read(
         errors: &mut errors,
         diagnostics,
         nodes: &mut 0,
-        path: String::new(),
+        path: &mut Vec::new(),
+        position: 0,
         depth: 0,
     }
     .deserialize(&mut d)
@@ -34,25 +35,37 @@ struct Reader<'a> {
     errors: &'a mut Problems,
     diagnostics: &'a mut crate::problem::Diagnostics,
     nodes: &'a mut usize,
-    path: String,
+    path: &'a mut Vec<String>,
+    position: usize,
     depth: u8,
 }
 
 impl Reader<'_> {
-    fn next(&mut self, path: String) -> Reader<'_> {
+    fn pointer(&self) -> String {
+        self.path
+            .iter()
+            .fold(String::new(), |p, key| child(&p, key))
+    }
+
+    fn next(&mut self, key: String) -> Reader<'_> {
+        self.path.push(key);
         Reader {
             errors: self.errors,
             diagnostics: self.diagnostics,
             nodes: self.nodes,
-            path,
+            path: self.path,
+            position: self.position,
             depth: self.depth + 1,
         }
     }
 
     fn check<E: Error>(&mut self) -> Result<(), E> {
         if self.depth >= 32 {
-            self.errors
-                .add(&self.path, Code::Limit, "JSON nesting exceeds 32 levels.");
+            self.errors.add(
+                &self.pointer(),
+                Code::Limit,
+                "JSON nesting exceeds 32 levels.",
+            );
             return Err(E::custom("depth"));
         }
         Ok(())
@@ -61,7 +74,10 @@ impl Reader<'_> {
 
 impl<'de> DeserializeSeed<'de> for Reader<'_> {
     type Value = Value;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(mut self, d: D) -> Result<Value, D::Error> {
+        if let Some(key) = self.path.last() {
+            self.position = self.diagnostics.record(self.position, key);
+        }
         d.deserialize_any(self)
     }
 }
@@ -93,45 +109,50 @@ impl<'de> Visitor<'de> for Reader<'_> {
     }
 
     fn visit_f64<E>(self, x: f64) -> Result<Value, E> {
+        // All v1 integer fields fit in u32, including column weights.
+        if x.fract() == 0. && (0.0..=u32::MAX as f64).contains(&x) {
+            return Ok((x as u32).into());
+        }
         Ok(x.into())
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut a: A) -> Result<Value, A::Error> {
         self.check()?;
-        if self.path == "/body"
-            || self
-                .path
-                .rsplit_once('/')
-                .is_some_and(|(p, _)| p.ends_with("/content"))
+        if matches!(self.path.as_slice(), [key] if key == "body")
+            || matches!(self.path.as_slice(), [.., key, _] if key == "content")
         {
             *self.nodes += 1;
             if *self.nodes > 20000 {
                 self.errors.add(
-                    &self.path,
+                    &self.pointer(),
                     Code::Limit,
                     "The document exceeds 20,000 nodes.",
                 );
                 return Err(A::Error::custom("nodes"));
             }
         }
-        self.diagnostics.record(&self.path);
         let mut m = Map::new();
         while let Some(k) = a.next_key::<String>()? {
-            let p = child(&self.path, &k);
             if m.contains_key(&k) {
-                self.errors
-                    .add(&p, Code::Duplicate, "This key appears twice.");
+                self.errors.add(
+                    &child(&self.pointer(), &k),
+                    Code::Duplicate,
+                    "This key appears twice.",
+                );
                 return Err(A::Error::custom("duplicate"));
             }
-            // No field name in v1 exceeds 64 bytes. Avoid copying a huge
-            // unknown name into every descendant pointer.
+            // No field name in v1 exceeds 64 bytes.
             if k.len() > 64 {
-                self.errors
-                    .add(&p, Code::Unknown, "This field is not allowed here.");
+                self.errors.add(
+                    &child(&self.pointer(), &k),
+                    Code::Unknown,
+                    "This field is not allowed here.",
+                );
                 return Err(A::Error::custom("unknown field"));
             }
-            self.diagnostics.record(&p);
-            m.insert(k, a.next_value_seed(self.next(p))?);
+            let value = a.next_value_seed(self.next(k.clone()))?;
+            self.path.pop();
+            m.insert(k, value);
         }
         Ok(Value::Object(m))
     }
@@ -139,9 +160,13 @@ impl<'de> Visitor<'de> for Reader<'_> {
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut a: A) -> Result<Value, A::Error> {
         self.check()?;
         let mut v = vec![];
-        while let Some(x) = a.next_element_seed(self.next(format!("{}/{}", self.path, v.len())))? {
-            v.push(x)
+        loop {
+            let next = a.next_element_seed(self.next(v.len().to_string()))?;
+            self.path.pop();
+            match next {
+                Some(x) => v.push(x),
+                None => return Ok(Value::Array(v)),
+            }
         }
-        Ok(Value::Array(v))
     }
 }
