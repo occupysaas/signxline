@@ -1932,6 +1932,7 @@ async fn completion_at_every_limit() {
         documents.append(&mut job.parts);
         facts.documents.push(cert::DocumentFacts {
             name: format!("file-{i}.pdf"),
+            all_letter: false,
             pages: 500,
             original: Sha256::digest(&bytes).into(),
             sealed: Some(sealed),
@@ -1942,9 +1943,11 @@ async fn completion_at_every_limit() {
             email: format!("signer{i}@example.test"),
             role: "signer".into(),
             identification: vec![cert::Identification::Application("W".repeat(256))],
-            addresses: vec!["192.0.2.1".into()],
+            delivery_ip: Some("192.0.2.1".into()),
+            signing_ip: None,
+            declined: false,
             browser: "W".repeat(256),
-            disclosure: String::new(),
+            disclosure: cert::Disclosure::default(),
             times: vec![format!("Completed {at}")],
             signature: Some(cert::Signature {
                 width: 1600,
