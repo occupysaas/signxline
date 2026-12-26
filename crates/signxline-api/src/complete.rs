@@ -608,23 +608,14 @@ async fn prepare(
             identification,
             delivery_ip: r.delivery_ip,
             signing_ip: r.signing_ip,
+            declined: r.declined_at.is_some(),
             browser: r.user_agent.unwrap_or_default(),
-            disclosure: r
-                .disclosure
-                .map(|d| {
-                    let field = |key: &str| d[key].as_str().map(str::to_owned);
-                    cert::Disclosure {
-                        time: field("time"),
-                        language: field("language"),
-                        ip: field("ip"),
-                        hash: field("hash"),
-                    }
-                })
-                .unwrap_or_default(),
+            disclosure: r.disclosure.map(disclosure).unwrap_or_default(),
             times: times(&[
                 ("Sent", r.sent_at),
                 ("Delivered", r.delivered_at),
                 ("Completed", r.completed_at),
+                ("Declined", r.declined_at),
             ]),
             signature,
         });
@@ -706,6 +697,31 @@ async fn prepare(
         result.with_context(|| format!("document {}", d.document_id))?;
     }
     Ok((facts, parts))
+}
+
+/// The record of an accepted disclosure. What isn't one of the four known texts
+/// is kept as it is, so that no evidence gets lost.
+fn disclosure(mut record: serde_json::Value) -> cert::Disclosure {
+    let mut take = |key: &str| {
+        let fields = record.as_object_mut()?;
+        if fields.get(key)?.is_string() {
+            fields.remove(key)?.as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    let (time, language, ip, hash) = (take("time"), take("language"), take("ip"), take("hash"));
+    if let Some(fields) = record.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    let nothing = record.is_null() || record.as_object().is_some_and(serde_json::Map::is_empty);
+    cert::Disclosure {
+        time,
+        language,
+        ip,
+        hash,
+        other: (!nothing).then(|| record.to_string()),
+    }
 }
 
 // Visible page dimensions in points, allowing for rounding in either orientation.
@@ -1699,6 +1715,21 @@ fn fields_stay_on_the_page() {
     ] {
         assert_eq!(on_page(given, 10., page), wanted);
     }
+}
+
+#[test]
+fn no_evidence_of_a_disclosure_is_lost() {
+    use serde_json::json;
+    let d = disclosure(json!({"time": "t", "language": null, "ip": 7, "hash": "h", "version": 2}));
+    assert_eq!(
+        (d.time.as_deref(), d.hash.as_deref()),
+        (Some("t"), Some("h"))
+    );
+    assert_eq!((d.language, d.ip), (None, None));
+    assert_eq!(d.other.as_deref(), Some(r#"{"ip":7,"version":2}"#));
+    assert_eq!(disclosure(json!("yes")).other.as_deref(), Some("\"yes\""));
+    assert!(disclosure(json!({"time": "t"})).other.is_none());
+    assert!(disclosure(json!(null)).other.is_none());
 }
 
 #[test]

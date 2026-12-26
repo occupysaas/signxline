@@ -80,12 +80,20 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
         });
         for (label, value) in [
             ("Opened from IP", &r.delivery_ip),
-            ("Signed from IP", &r.signing_ip),
+            (
+                if r.declined {
+                    "Declined from IP"
+                } else {
+                    "Signed from IP"
+                },
+                &r.signing_ip,
+            ),
             ("Browser", &browser),
             ("Disclosure accepted", &accepted),
             ("Disclosure language", &r.disclosure.language),
             ("Disclosure IP", &r.disclosure.ip),
             ("Disclosure SHA-256", &r.disclosure.hash),
+            ("Disclosure, other", &r.disclosure.other),
         ] {
             if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
                 v.push(Row(label, value.clone()));

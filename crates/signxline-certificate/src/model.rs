@@ -30,7 +30,9 @@ pub struct Recipient {
     pub role: String,
     pub identification: Vec<Identification>,
     pub delivery_ip: Option<String>,
+    /// Where the recipient signed, or declined.
     pub signing_ip: Option<String>,
+    pub declined: bool,
     pub browser: String,
     pub disclosure: Disclosure,
     pub times: Vec<String>,
@@ -56,4 +58,6 @@ pub struct Disclosure {
     pub language: Option<String>,
     pub ip: Option<String>,
     pub hash: Option<String>,
+    /// What the record has besides these, as it is.
+    pub other: Option<String>,
 }

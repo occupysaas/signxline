@@ -1943,6 +1943,7 @@ async fn completion_at_every_limit() {
             identification: vec![cert::Identification::Application("W".repeat(256))],
             delivery_ip: Some("192.0.2.1".into()),
             signing_ip: None,
+            declined: false,
             browser: "W".repeat(256),
             disclosure: cert::Disclosure::default(),
             times: vec![format!("Completed {at}")],

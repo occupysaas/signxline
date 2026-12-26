@@ -32,12 +32,14 @@ fn sample() -> Facts {
             ],
             delivery_ip: Some("192.0.2.8".into()),
             signing_ip: Some("192.0.2.10".into()),
+            declined: false,
             browser: "Browser/42".into(),
             disclosure: Disclosure {
                 time: Some("2026-09-02T12:01:02.123Z".into()),
                 language: Some("fr".into()),
                 ip: Some("192.0.2.9".into()),
                 hash: Some("da".repeat(32)),
+                other: None,
             },
             times: vec!["Signed 2026-09-02 12:10 UTC".into()],
             signature: Some(Signature {
@@ -259,6 +261,19 @@ fn readable_evidence() {
     ] {
         assert!(t.contains(field), "{field}: {t}");
     }
+}
+
+#[test]
+fn who_declined_did_not_sign() {
+    let mut a = sample();
+    a.recipients[0].declined = true;
+    a.recipients[0].disclosure.other = Some("version 2".into());
+    let t = pages(render(&a, &Fonts::load(None).unwrap()).unwrap()).concat();
+    assert!(
+        t.contains("Declined from IP") && t.contains("version 2"),
+        "{t}"
+    );
+    assert!(!t.contains("Signed from IP"), "{t}");
 }
 
 #[test]

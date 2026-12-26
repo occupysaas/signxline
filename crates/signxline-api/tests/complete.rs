@@ -358,7 +358,7 @@ async fn certificate_names_the_final_files() {
         assert_eq!((page.width, page.height), (612., 792.));
     }
     assert!(cert.contains("Disclosurelanguagefr"), "{cert}");
-    assert!(cert.contains("SigningIP192.0.2.3"));
+    assert!(cert.contains("SignedfromIP192.0.2.3"));
     assert!(!cert.contains("Disclosureaccepted") && !cert.contains("DisclosureIP"));
     for f in files.iter().filter(|f| f.kind == SealedKind::Document) {
         let bytes = c.bytes(f).await;
