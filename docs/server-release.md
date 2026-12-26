@@ -66,6 +66,10 @@ also gets the image tag `<major>.<minor>`, unless a higher patch of it is tagged
 and `latest`, on GitHub too, unless any higher version is tagged. So these never
 go back, also when an old run is repeated (`scripts/release-tags.sh`).
 
+The image first gets only its version tag. After the Git tag and GitHub
+release exist, `promote-image` reads the published Git tags again and points
+eligible names at the same multi-platform digest. It skips pre-releases.
+
 If several runs are approved, they publish one after the other. Approve only the
 newest run of a version, and reject the others: once one is published, another
 commit with the same version is refused.
@@ -96,9 +100,8 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
 - **Before the approval:** nothing was published. Fix it on `main` and move
   `release` again. If only GitHub had a problem, choose "Re-run failed jobs".
 - **`publish-image`:** choose "Re-run failed jobs". It pushes the same tested files.
-- **`publish-release`:** the image is public already. Choose "Re-run failed jobs",
-  and approve no other version before it has worked: until the tag is there, a
-  lower version could take `latest` back.
+- **`publish-release`:** the versioned image is public already. The floating
+  names are unchanged. Choose "Re-run failed jobs".
   - If GitHub refuses to make the tag ("Resource not accessible by
     integration"), the workflow files of that commit may differ from those on
     `main`, which the workflow's own token may not tag. Make the tag by hand,
@@ -109,6 +112,8 @@ A release doesn't wait for a trademark search (maintainer, 2026-12-25). Before
     git push origin v0.1.0-rc.1
     ```
 
+- **`promote-image`** can be re-run alone, even after a newer release.
+  It needs neither the build artifacts nor another release.
 - **A bad release:** don't replace it or move its tag. Say so in its notes, and
   release a new version.
 - Files of a run are kept for as long as the repository's settings say (90 days by
@@ -127,3 +132,11 @@ The image is the file that was tested. It is Debian with signxline added, so it
 also holds Debian's own programs, some of them under the GPL. They run beside
 signxline and aren't linked to it; their licences are in `/usr/share/doc`. So is that
 of Mozilla's list of certificate authorities, which the image has too.
+
+## Reading image test failures
+
+A timeout on the outbound probe leaves isolation unproven. Check the listener
+and network before repeating the test. For the hostile PDF, the test accepts a
+CPU or wall-clock limit or a worker allocation failure. The latter is consistent
+with the address-space limit but does not prove what exhausted memory. A stack
+overflow or an abort without a recognized diagnostic fails the check.

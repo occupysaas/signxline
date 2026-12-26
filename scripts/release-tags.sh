@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Usage: scripts/release-tags.sh <version> <commit>
+# Usage: scripts/release-tags.sh <version> <commit> [image]
+# With an image, require the published Git tag and move only floating names.
 # Says under which names a version is published, by the tags that `origin` has
 # now. Run it right before publishing (.github/workflows/release-publish.yml): an
 # older run may be repeated when a newer version is out. It prints these lines
@@ -18,10 +19,10 @@
 set -euo pipefail
 export LC_ALL=C
 
-usage='usage: release-tags.sh <version> <commit>'
+usage='usage: release-tags.sh <version> <commit> [image]'
 version=${1:-}
 commit=${2:-}
-if [ $# -ne 2 ]; then
+if [ $# -ne 2 ] && [ $# -ne 3 ]; then
 	echo "$usage" >&2
 	exit 2
 fi
@@ -65,3 +66,21 @@ if [[ $version != *-* ]]; then
 	fi
 fi
 printf 'image_tags=%s\nlatest=%s\n' "$names" "$latest"
+
+if [ $# -eq 3 ]; then
+	if [ -z "$own" ]; then
+		echo "::error::Missing published tag v$version" >&2
+		exit 1
+	fi
+	image=$3
+	args=()
+	for name in $names; do
+		if [ "$name" != "$version" ]; then args+=(--tag "$image:$name"); fi
+	done
+	if [ "${#args[@]}" -gt 0 ]; then
+		# A single index source makes imagetools copy the index verbatim.
+		digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -er .digest)
+		[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+		docker buildx imagetools create "${args[@]}" "$image@$digest"
+	fi
+fi
