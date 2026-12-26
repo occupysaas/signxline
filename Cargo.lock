@@ -4087,6 +4087,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "signxline-templates"
+version = "0.1.0-rc.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "signxline-core",
+ "spdx",
+ "time",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4175,6 +4186,15 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spdx"
+version = "0.13.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9704219ef7583d19c5f5ef7de4635606e5f6fc27528d41b6bae654cb5a3df1b3"
+dependencies = [
+ "smallvec",
 ]
 
 [[package]]

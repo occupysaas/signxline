@@ -276,8 +276,9 @@ Third-party material
 11. Liberation fonts 2.1.5
    https://github.com/liberationfonts/liberation-fonts
    crates/signxline-fonts/fonts has the regular and bold files of Liberation
-   Sans, Serif and Mono, unchanged; its README.md names the release and the
-   hashes. They are compiled into binaries that include signxline-fonts, and
+   Sans, Serif and Mono, plus italic and bold italic for Sans and Serif.
+   All are unchanged. Its README.md names the release and the hashes.
+   They are compiled into binaries that include signxline-fonts, and
    parts of them are embedded in the PDFs that are made with them. They are
    licensed under the SIL Open Font License, Version 1.1. Their notice and
    licence, from the release:
