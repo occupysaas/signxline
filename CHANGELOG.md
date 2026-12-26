@@ -16,9 +16,17 @@ The desktop app has versions and releases of its own.
   PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
   [guide](docs/template-format/README.md) has an example to try. There is no page or
   API for it yet.
+- **Upgrades without stopping the service.** Each new migration says which older
+  servers still work after it. These may restart on the newer schema now. A server
+  that is too old doesn't start, and `/readyz` answers `503` while it runs. Its
+  answer has a new field, `schema`. The [README](README.md#operations-notes) says how
+  to upgrade.
 
 ### Changed
 
+- A send checks up to four documents of its envelope at the same time, as far as
+  `render.send_workers` allows, and no longer keeps the uploads in memory while it
+  waits.
 - The signing page asks for a field with its `tooltip`, if it has one, and no longer
   with the `tabLabel`, which is often a name for programs.
 - If a signer's name or address doesn't fit its field, the refusal of the send names
@@ -37,6 +45,13 @@ The desktop app has versions and releases of its own.
 - A PDF whose forms rely on the colour space of what draws them is judged by that
   space. Before, it was refused if it was right in RGB, and accepted if it was wrong
   and viewers showed it differently.
+
+### Fixed
+
+- **Security:** the signing page showed text that a PDF puts very far outside the
+  page, and other PDF viewers don't. A sender could have shown signers something
+  that isn't visible in the signed file. Such text now stays outside. The fault
+  is in version 0.1.0-rc.2, too.
 
 ## [0.1.0-rc.2]
 

@@ -4,7 +4,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit,}
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together,}
 
 async fn missing_glyph() {
     let e = env_pdf().await;
@@ -179,6 +179,24 @@ async fn concurrent_write() {
         e.add_user("other", "other@example.test").await;
         e.renderer.resume.notify_one();
     });
+}
+
+/// No file is made before a second one is asked for too, on both ways to a send.
+/// One after the other they would wait until the send runs out of time.
+async fn documents_together() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents: Vec<_> = (1..=4)
+        .map(|n| inline_doc(n, &pdf::letter_hello()))
+        .collect();
+    let definition = |status| json!({"status":status,"documents":documents,"recipients":{"signers":[person(1,1)]}});
+    let draft = e.create_envelope(&token, &definition("created")).await;
+    *e.renderer.together.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
+    e.create_envelope(&token, &definition("sent")).await;
+    let send = json!({"status":"sent"});
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let got = e.on_envelope(op, draft, "", &token, Some(&send)).await;
+    assert!(got.0.is_success(), "{got:?}");
 }
 
 async fn failures() {

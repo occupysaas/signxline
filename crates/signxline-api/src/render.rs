@@ -26,6 +26,12 @@ pub use signxline_pdf::{Drawn, Meta, Space};
 // Legacy working_copy calls flatten without a FileJob. Scope the slot to
 // this future so concurrent completions keep their own worker allocation.
 tokio::task_local! {pub(crate) static DOWNLOADING: ();}
+// A trial uses send slots even in a process that also runs background jobs.
+tokio::task_local! {pub(crate) static TRIAL_WIDTH: usize;}
+pub fn trying_completion() -> bool {
+    TRIAL_WIDTH.try_with(|_| ()).is_ok()
+}
+
 pub fn downloading() -> bool {
     DOWNLOADING.try_with(|_| ()).is_ok()
 }
@@ -54,6 +60,11 @@ pub enum Part {
 /// Runs requests on documents, each in a fresh worker.
 #[async_trait]
 pub trait Renderer: Send + Sync {
+    /// Maximum number of document files in flight for a send.
+    fn send_workers(&self) -> usize {
+        1
+    }
+
     /// Scripted renderers for earlier protocols have no file worker.
     fn completion_enabled(&self) -> bool {
         false

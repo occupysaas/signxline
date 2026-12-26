@@ -19,6 +19,7 @@ use signxline_api::{ApiState, BuildId};
 use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use signxline_signing::SigningState;
+use signxline_store::SchemaState;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -169,12 +170,20 @@ async fn readyz(State(app): State<Arc<App>>) -> Response {
     let state = |ok: bool| if ok { "ok" } else { "error" };
     let store = app.store.ping().await.is_ok();
     let blobs = app.blobs.ping().await.is_ok();
-    let status = if store && blobs {
+    // A newer version can migrate the database while this server runs.
+    let schema = app.store.check_schema(app.store.migrations()).await;
+    let schema = matches!(
+        schema,
+        Ok(SchemaState::Current { .. } | SchemaState::Ahead { .. })
+    );
+    let status = if store && blobs && schema {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let body = serde_json::json!({ "store": state(store), "blobs": state(blobs) });
+    let body = serde_json::json!({
+        "store": state(store), "blobs": state(blobs), "schema": state(schema)
+    });
     (status, Json(body)).into_response()
 }
 

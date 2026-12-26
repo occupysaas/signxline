@@ -165,7 +165,7 @@ yet, run `docker compose down -v`, delete `secrets` and start again: on a real
 installation the same steps destroy the documents, the database and the key.
 
 The `curl` command waits up to five minutes and then answers
-`{"blobs":"ok","store":"ok"}`. Add an account and a
+`{"blobs":"ok","schema":"ok","store":"ok"}`. Add an account and a
 user, whose password is the one in `secrets/admin_password`:
 
 ```bash
@@ -255,7 +255,7 @@ it.
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
-  documents (`send_budget_secs`, 30; more when it converts, see below). A request body is read into memory
+  documents (`send_budget_secs`, 30; more for conversion and completion checks, see below). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
   needs, plus 1 MiB, so plan the memory for several at once. Reading its
   JSON can take up to about 800 MB on top with these defaults. A JSON body
@@ -273,9 +273,15 @@ it.
   `prepare_cpu_secs` and `prepare_wall_secs` (20 and 30) to prepare one
   document, and `image_cpu_secs` and `image_wall_secs` (10 and 15) for one
   page request, each 1 to 600 seconds. A page request that finds no free
-  slot within `image_wall_secs` gets `503`. `api.send_budget_secs` still
-  bounds a whole send, waiting for a slot included; a send that is still
-  waiting for one then gets `503`. A process of role
+  slot within `image_wall_secs` gets `503`. Before accepting a send the
+  server tries completion with the longest values. Documents share the
+  send slots with other requests. The trials of a process share a budget of
+  1 GiB, estimated from the sizes of the documents and fields and 256 MiB for
+  each additional document in flight. So even with more slots one trial
+  runs at most four documents at once. The
+  certificate and combined files follow in order. The trial adds 50 ms
+  per page (up to 100 s) to the send deadline. Waiting for memory and
+  slots counts towards that deadline. A timeout returns `503`. A process of role
   `api` has the send and image slots, one of role `worker` the job slots,
   and one of role `all` all three, so the children of one process use at
   most the sum of its slots times `memory_mib`: with the defaults 10 GiB
@@ -323,7 +329,7 @@ it.
   30) and the largest PDF taken (`max_output_bytes`, 50 MiB). For more time per
   document raise Gotenberg's own `--api-timeout` (30 s) and
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
-  to convert, 120 s at most. A shutdown gives running requests 30 s; a send it
+  to convert, 120 s at most before the completion allowance. A shutdown gives running requests 30 s; a send it
   cuts off has sent nothing.
 - **Mail.** The `email` section says how invitations and notices are sent.
   `driver: smtp` needs `from` and `host`, and usually `user` and `password`
@@ -430,6 +436,15 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
+- **Upgrades.** Back up the database and the blobs. Run the new version's
+  `signxline migrate` once, then replace the servers one after the other. Old
+  servers go on working meanwhile, and may restart, unless the changelog says
+  that all of them must be stopped. Then stop them before `migrate`, those with
+  the role `worker` too. One that is too old for the new schema doesn't start. If it
+  still runs, `/readyz` answers `503` with `"schema": "error"`, but its workers
+  go on. If the changelog doesn't say otherwise, you can also go back to the
+  version before without restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
+  don't start on a newer schema.
 
 ## Checking a completed envelope
 

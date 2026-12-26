@@ -212,6 +212,58 @@ git fetch upstream
 scripts/check-migrations.sh upstream/main HEAD
 ```
 
+### Migrations and running servers
+
+An upgrade runs the new version's `signxline migrate` and then replaces the
+servers one by one. Until the last one is replaced, old servers work on the new
+schema, and they may also restart. So each new migration says in its first line
+how old a server may be:
+
+```sql
+-- oldest-server: 0012
+```
+
+This means: a server whose latest migration is 0012 or a later one still works
+after this migration has run. Write the same in both folders. Servers read the
+strictest of these numbers from the database. One that is too old doesn't
+start. `-- oldest-server: this` says that no older server works. The `migrations`
+check asks for the line.
+
+That is no lock. A server that runs already goes on: `/readyz` answers `503`, so
+that a load balancer leaves it out, but its workers still take jobs, and a server
+with the role `worker` has no `/readyz`. So everything must be stopped before a
+migration that some running server doesn't cope with.
+
+**What old servers usually cope with:** new tables, new indexes that aren't unique,
+and new columns that may be `NULL` or have a default. Look at the queries of the
+old version all the same: an `INSERT` without column names or a new trigger or
+foreign key can break them.
+
+**What they don't cope with:**
+
+- a table or column that is dropped, renamed or has another type
+- a new `NOT NULL`, `UNIQUE` or `CHECK` on what they write, also as a unique index
+- a new kind of value where they read one, such as another `status`, or a new
+  format in a column, a job's payload or a blob
+
+Do these in two releases. The first one adds the new form and stops using the
+old one, or learns to read the new values without writing them. The second one
+does the rest and names the last migration of the first release. If the first one
+has no migration of its own, give it one that only says what it is for: servers
+are told apart by their latest migration.
+
+Old workers leave jobs of a kind that they don't know. That is fine while newer
+ones run beside them. After going back to the old version these jobs wait until
+the next upgrade, so say in the changelog what stops then.
+
+From 1.0 on, `this` is only for a new major version, and a release must work next
+to the minor version before it. Until then it is allowed, but the changelog has
+to say that all servers must be stopped for the upgrade.
+
+A migration holds its locks until it ends: on PostgreSQL `CREATE INDEX` stops
+writes to its table, on SQLite every migration stops all writes, and a server
+gives up after five seconds. If a table can be large, say so in the changelog.
+
 ## Licence and sign-off (DCO)
 
 signxline is licensed under the [Apache License 2.0](LICENSE). Under section 5

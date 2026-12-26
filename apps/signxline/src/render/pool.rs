@@ -418,7 +418,7 @@ impl RenderPool {
     fn file_slot(&self, download: bool) -> Slot {
         if download {
             Slot::Image
-        } else if self.job.is_some() {
+        } else if self.job.is_some() && !signxline_api::render::trying_completion() {
             Slot::Job
         } else {
             Slot::Send
@@ -799,6 +799,10 @@ impl RenderPool {
 
 #[async_trait]
 impl Renderer for RenderPool {
+    fn send_workers(&self) -> usize {
+        self.config.send_workers as usize
+    }
+
     fn completion_enabled(&self) -> bool {
         true
     }

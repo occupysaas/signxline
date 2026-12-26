@@ -132,15 +132,27 @@ impl PgStore {
         let rows = sqlx::query("SELECT version, name, checksum FROM schema_migration")
             .fetch_all(&mut *conn)
             .await?;
-        rows.iter()
+        let mut applied = rows
+            .iter()
             .map(|r| {
                 Ok(Applied {
                     version: r.try_get("version")?,
                     name: r.try_get("name")?,
                     checksum: r.try_get("checksum")?,
+                    oldest_server: None,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass('schema_support') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+        if exists {
+            let support = sqlx::query_as("SELECT version, oldest_server FROM schema_support")
+                .fetch_all(&mut *conn)
+                .await?;
+            migrate::with_support(&mut applied, &support);
+        }
+        Ok(applied)
     }
 
     /// The body of `migrate_with`, run while `conn` holds the advisory lock.
@@ -154,6 +166,14 @@ impl PgStore {
                 name TEXT NOT NULL,
                 checksum TEXT NOT NULL,
                 applied_at TIMESTAMPTZ NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_support (
+                version BIGINT PRIMARY KEY,
+                oldest_server BIGINT NOT NULL
             )",
         )
         .execute(&mut *conn)
@@ -175,6 +195,11 @@ impl PgStore {
             .bind(OffsetDateTime::now_utc())
             .execute(&mut *tx)
             .await?;
+            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES ($1, $2)")
+                .bind(m.version)
+                .bind(m.oldest_server())
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             count += 1;
         }
