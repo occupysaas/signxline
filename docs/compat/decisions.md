@@ -2052,6 +2052,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   B-T when a timestamp authority is configured. Compare two workers’ signature
   offsets and check the byte ranges and empty space before signing. Double
   insufficient space up to 128 KiB.
+  Before accepting a send, try completion with the longest values and
+  compare the drawn pages. Document checks can run together. Report the
+  first refusal in document order and use that same order for hashes in
+  the certificate and pages in the combined files.
 - **Rationale:** The seal attests to server output. It cannot identify a human
   signer or withstand compromise of both workers.
 

@@ -163,6 +163,8 @@ pub struct LocalRenderer {
     pub entered: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
     pub failure: Mutex<Option<RenderFailure>>,
+    /// Each file of one document waits here, if there is one.
+    pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     log: Log,
 }
 
@@ -207,6 +209,10 @@ impl Renderer for LocalRenderer {
         }
         use signxline_api::render::{Meta, Part};
         use signxline_pdf::{Document, merge};
+        let together = self.together.lock().unwrap().clone();
+        if let ([Part::Document { .. }], Some(together)) = (&j.parts[..], together) {
+            together.wait().await;
+        }
         let f = signxline_api::render::Fonts::load(None)
             .unwrap()
             .with(j.fonts.clone())
@@ -245,6 +251,10 @@ impl Renderer for LocalRenderer {
             .map_err(failed)?
         };
         doc.with_space(j.space, j.at).map_err(failed)
+    }
+
+    fn send_workers(&self) -> usize {
+        2
     }
 
     fn completion_enabled(&self) -> bool {
