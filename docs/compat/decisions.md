@@ -2747,3 +2747,17 @@ explicit opt-out.
 - **Rationale:** A name for programs, such as `ref_2`, says nothing to a signer.
 - **Sources:** `esignature.rest.swagger-v2.1.json` in
   `docusign/OpenAPI-Specifications`, read on 2026-12-26.
+
+## D-0257 Document visibility
+
+All local accounts can enable signer visibility when creating an envelope.
+Following the document visibility guide, signers see their assigned documents
+and documents without recipient tabs. Placement includes converted fields and
+expanded anchors. A true override cannot grant another signer's document.
+
+The visibility PUT operations protect assigned documents and keep copies and
+certified deliveries visible. We honour explicit creation exclusions for those
+roles because their recipient definitions allow them. Draft patches are atomic.
+GET reports effective access. Send freezes the matrix and missing pairs deny
+access. Restricted recipients receive individual sealed files only. Managers
+retain the full evidence. Senders must keep shared text free of private details.

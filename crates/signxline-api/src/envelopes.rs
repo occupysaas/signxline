@@ -162,6 +162,7 @@ pub async fn create_envelope(
         Some(input) => input.into_settings(state.connect.allow_private_targets)?,
         None => None,
     };
+    let visibility = crate::visibility::definition(&definition)?;
     let checked = check_definition(definition, &*state.converter)?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
@@ -195,6 +196,7 @@ pub async fn create_envelope(
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
+        visibility,
         deadline: None,
         envelope_id,
         now,
@@ -487,6 +489,7 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    visibility: Option<Vec<(u32, u32)>>,
     deadline: Option<Instant>,
     /// Its new ID, which its tab rows name already.
     envelope_id: EnvelopeId,
@@ -705,6 +708,17 @@ async fn commit_new(
             connect::store_notification(&mut *tx, &target, settings).await?;
         }
         crate::complete::save_budget(&mut *tx, &target, &prep).await?;
+    }
+    if let Some(excluded) = &new.visibility {
+        crate::visibility::initialize(
+            &mut *tx,
+            &target,
+            &rows.envelope,
+            &rows.documents,
+            &rows.recipients,
+            excluded,
+        )
+        .await?;
     }
     if after.all_acted() {
         crate::jobs::schedule_completion(&mut *tx, envelope_id, rows.envelope.version)
@@ -1737,23 +1751,15 @@ async fn send_draft(
     Err(ApiError::EnvelopeInvalidStatus)
 }
 
-/// One run of a send: reads the envelope and its documents, refuses what
-/// cannot be sent before anything is prepared, prepares the documents with no
-/// transaction open, then writes if the envelope has not changed since. The
-/// write has the time after the preparation.
-async fn send_once(
+async fn prepare_send(
     target: &Target<'_>,
-    update: &Update,
+    gathered: &Gathered,
     start: Instant,
-) -> Result<EnvelopeUpdateSummary, WriteError> {
+) -> Result<(PrepareWork, Preparation, Vec<Option<Bytes>>, Instant), WriteError> {
     let state = target.state;
     let account = target.account();
-    let envelope_id = target.envelope_id;
-    let gathered = Gathered::read(target).await?;
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
-    update.change(fresh, target.now)?;
-
     let plans = gathered.documents(state.build.as_str());
     let mut documents = Vec::with_capacity(plans.len());
     for plan in plans {
@@ -1789,6 +1795,47 @@ async fn send_once(
         blocked,
     );
     let prepared = prepare(state, &work, deadline).await?;
+    Ok((work, prepared, pdfs, deadline))
+}
+
+/// Use the send's conversion and placement rules without storing preview files.
+pub(crate) async fn preview(
+    target: &Target<'_>,
+    gathered: &Gathered,
+) -> Result<PreparationWrite, ApiError> {
+    let (work, mut prepared, _, _) = prepare_send(target, gathered, Instant::now()).await?;
+    for (_, copy) in &mut prepared.working_copies {
+        *copy = None;
+    }
+    let input = WriteInput {
+        envelope_id: target.envelope_id,
+        build: &target.state.build,
+        preps: &gathered.preps,
+        tabs: &gathered.tabs,
+        sources: &gathered.sources,
+        working: &[],
+    };
+    plan_write(&input, &work, &prepared).map_err(|(error, _)| error)
+}
+
+/// One run of a send: reads the envelope and its documents, refuses what
+/// cannot be sent before anything is prepared, prepares the documents with no
+/// transaction open, then writes if the envelope has not changed since. The
+/// write has the time after the preparation.
+async fn send_once(
+    target: &Target<'_>,
+    update: &Update,
+    start: Instant,
+) -> Result<EnvelopeUpdateSummary, WriteError> {
+    let state = target.state;
+    let account = target.account();
+    let envelope_id = target.envelope_id;
+    let gathered = Gathered::read(target).await?;
+    let fresh = &gathered.fresh;
+    let version = fresh.envelope.version;
+    update.change(fresh, target.now)?;
+
+    let (work, prepared, pdfs, deadline) = prepare_send(target, &gathered, start).await?;
     let pdfs = put_pdfs(state, account, pdfs).await?;
     let copies = match crate::prepare::put_working_copies(state, account, &prepared).await {
         Ok(copies) => copies,

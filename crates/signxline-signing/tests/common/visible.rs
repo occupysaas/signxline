@@ -18,16 +18,45 @@ pub async fn setup() -> (Signing, Browser, signxline_core::EnvelopeId) {
 pub async fn prepared() -> (Signing, signxline_core::EnvelopeId) {
     let s = signing().await;
     let mut who = signer(1, 1);
+    who["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","required":"false","xPosition":"10","yPosition":"10"}]});
+    let bytes = pdf(&[Page::empty([0., 0., 612., 792.])]);
+    let made=s.rest(Method::POST,"/envelopes",&json!({"status":"created","enforceSignerVisibility":true,"emailSubject":"Lease","documents":[inline_doc(1,&bytes),inline_doc(2,&bytes)],"recipients":{"signers":[who]}})).await;
+    let path = format!("/envelopes/{}", made["envelopeId"].as_str().unwrap());
+    s.rest(
+        Method::PUT,
+        &format!("{path}/recipients/1/document_visibility"),
+        &json!({"DocumentVisibility":[{"DocumentId":2,"VISIBLE":false}]}),
+    )
+    .await;
+    s.rest(Method::PUT, &path, &json!({"status":"sent"})).await;
+    (s, made["envelopeId"].as_str().unwrap().parse().unwrap())
+}
+#[allow(dead_code)]
+pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::EnvelopeId) {
+    let s = signing().await;
+    let mut who = signer(1, 1);
     who["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]});
+    let mut people = vec![who];
+    if two || missing {
+        let mut second = signer(2, 1);
+        second["tabs"] = json!({"signHereTabs":[{"documentId":"2","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+        if two {
+            people[0]["tabs"]["signHereTabs"] = second["tabs"]["signHereTabs"].clone();
+            people[0]["tabs"]["signHereTabs"][0]["documentId"] = json!("1");
+            people.push(second);
+        } else {
+            people[0]["tabs"]["signHereTabs"] = second["tabs"]["signHereTabs"].clone();
+        }
+    }
     let bytes = pdf(&[Page::empty([0., 0., 612., 792.])]);
     let body = json!({
         "status":"sent","emailSubject":"Lease",
         "documents":[inline_doc(1,&bytes),inline_doc(2,&bytes)],
-        "recipients":{"signers":[who]}
+        "recipients":{"signers":people}
     });
     let made = s.rest(Method::POST, "/envelopes", &body).await;
     let id = made["envelopeId"].as_str().unwrap().parse().unwrap();
-    let g = s.recipients(id).await[0].recipient_id_guid;
+    let recipients = s.recipients(id).await;
     let e = &s.env;
     let row = WorkflowRow {
         account_id: e.a.id,
@@ -61,13 +90,19 @@ pub async fn prepared() -> (Signing, signxline_core::EnvelopeId) {
     tx.replace_access(
         e.a.id,
         id,
-        &[1, 2].map(|document_id| AccessPair {
-            recipient_guid: g,
-            document_id,
-            allowed: document_id == 1,
-            excluded: document_id == 2,
-            explicit_visible: None,
-        }),
+        1,
+        &recipients
+            .iter()
+            .flat_map(|r| {
+                (1..=if missing { 1 } else { 2 }).map(move |document_id| AccessPair {
+                    recipient_guid: r.recipient_id_guid,
+                    document_id,
+                    allowed: document_id == r.recipient_id,
+                    excluded: !two && document_id == 2,
+                    explicit_visible: None,
+                })
+            })
+            .collect::<Vec<_>>(),
     )
     .await
     .unwrap();

@@ -51,6 +51,14 @@ pub(crate) fn opt_str_or_num<'de, D: Deserializer<'de>>(
     Ok(Option::<StrOrNum>::deserialize(deserializer)?.map(|StrOrNum(s)| s))
 }
 
+/// [`opt_str_or_num`] of each item of a list.
+pub(crate) fn opt_strs_or_nums<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let list = Option::<Vec<StrOrNum>>::deserialize(deserializer)?;
+    Ok(list.map(|list| list.into_iter().map(|StrOrNum(s)| s).collect()))
+}
+
 /// An optional field the contract types as a string that holds a boolean:
 /// absent or `null` is `None`.
 pub(crate) fn opt_str_or_bool<'de, D: Deserializer<'de>>(
@@ -128,6 +136,8 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub enforce_signer_visibility: Option<bool>,
     /// `created` (the default) or `sent`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,

@@ -350,11 +350,19 @@ async fn read_document(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     raw: &str,
-    grant: Option<signxline_store::RecipientAt>,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<DocumentState, ApiError> {
+    if let Some(g) = grant {
+        crate::write::check_session(tx, target, &g)
+            .await
+            .map_err(|e| match e {
+                crate::write::WriteError::Refused(error) => error,
+                _ => ApiError::ResourceNotFound,
+            })?;
+    }
     let fresh = Fresh::read(&mut *tx, target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
-    let audience = match grant {
+    let audience = match grant.map(|g| g.at) {
         None => crate::visibility::Audience::Manager,
         Some(at)
             if at.account == fresh.envelope.account_id
@@ -740,7 +748,7 @@ async fn read_page_image(
     raw_document: &str,
     raw_page: &str,
     rule: &ImageRule,
-    grant: Option<signxline_store::RecipientAt>,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<Response, Failed> {
     for _ in 0..ATTEMPTS {
         if let Some(response) = page_image_once(target, raw_document, raw_page, rule, grant).await?
@@ -761,7 +769,7 @@ async fn page_image_once(
     raw_document: &str,
     raw_page: &str,
     rule: &ImageRule,
-    grant: Option<signxline_store::RecipientAt>,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<Option<Response>, Failed> {
     let state = target.state;
     let account = target.account().id;
@@ -1095,7 +1103,7 @@ fn page_images_answer(
 
 /// Signing callers supply their checked grant. A bare envelope is for trusted
 /// account reads only.
-pub struct PageScope(EnvelopeId, Option<signxline_store::RecipientAt>);
+pub struct PageScope(EnvelopeId, Option<signxline_store::SessionGrant>);
 impl PageScope {
     pub fn full_account_view(id: EnvelopeId) -> Self {
         Self(id, None)
@@ -1103,7 +1111,7 @@ impl PageScope {
 }
 impl From<signxline_store::SessionGrant> for PageScope {
     fn from(g: signxline_store::SessionGrant) -> Self {
-        Self(g.at.envelope, Some(g.at))
+        Self(g.at.envelope, Some(g))
     }
 }
 

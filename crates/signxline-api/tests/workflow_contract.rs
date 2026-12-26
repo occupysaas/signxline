@@ -16,7 +16,6 @@ async fn refuses_every_entry() {
         json!({"NOTIFICATION":{"useAccountDefaults":"true"}}),
         json!({"workflow":{"scheduledSending":{"rules":[{}]}}}),
         json!({"recipients":{"inPersonSigners":null}}),
-        json!({"recipients":{"signers":[{"excludedDocuments":["1"]}]}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
         json!({"customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
     ] {
@@ -196,21 +195,6 @@ async fn refuses_every_entry() {
             "/envelopes/{envelopeId}/notification",
         ),
         (
-            "Recipients_GetRecipientDocumentVisibility",
-            Method::GET,
-            "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
-        ),
-        (
-            "Recipients_PutRecipientDocumentVisibility",
-            Method::PUT,
-            "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
-        ),
-        (
-            "Recipients_PutRecipientsDocumentVisibility",
-            Method::PUT,
-            "/envelopes/{envelopeId}/recipients/document_visibility",
-        ),
-        (
             "EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition",
             Method::GET,
             "/envelopes/{envelopeId}/workflow",
@@ -376,4 +360,16 @@ async fn delete_echo(fields: bool) {
         .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(e.read_envelope(id).await.version, 2);
+}
+
+#[test]
+fn active_visibility_operations() {
+    use signxline_api::{fields::refused_feature, routes::Operation::*};
+    for op in [
+        RecipientsGetRecipientDocumentVisibility,
+        RecipientsPutRecipientDocumentVisibility,
+        RecipientsPutRecipientsDocumentVisibility,
+    ] {
+        assert_eq!(refused_feature(b"{}", op), None);
+    }
 }

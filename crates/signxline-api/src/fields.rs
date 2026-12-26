@@ -251,7 +251,21 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 
 /// [`check_fields`] of a body that is parsed too.
 pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
-    let probe: DefinitionProbe = body.parse()?;
+    let mut probe: DefinitionProbe = body.parse()?;
+    probe.enforce_signer_visibility = false;
+    if let Some(r) = &mut probe.recipients {
+        for item in [
+            &mut r.signers,
+            &mut r.carbon_copies,
+            &mut r.certified_deliveries,
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
+            item.excluded_documents = false;
+        }
+    }
     check_mailing(probe.custom_fields.as_ref())?;
     let refused = probe
         .refused()
@@ -512,7 +526,7 @@ impl RequestBody for ViewProbe {
 }
 
 /// True whenever the key is there, whatever its value (`null` included).
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
@@ -1281,7 +1295,6 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
                 id if id.starts_with("BulkSendV2") => Some(Feature::Bulk),
                 id if id.starts_with("Notification") => Some(Feature::Notice),
                 id if id.starts_with("EnvelopeWorkflow") => Some(Feature::Workflow),
-                id if id.ends_with("DocumentVisibility") => Some(Feature::Visibility),
                 _ => None,
             };
         }
@@ -1631,7 +1644,9 @@ mod tests {
         ];
         for field in TOP {
             let body = json!({ field: value });
-            out.push((field, check(body.clone()).err()));
+            if field != "enforceSignerVisibility" {
+                out.push((field, check(body.clone()).err()));
+            }
             out.push((field, check_update(body.clone()).err()));
             out.push((field, check_documents(body).err()));
         }
@@ -1648,7 +1663,9 @@ mod tests {
         for (list, field) in on_recipient {
             let recipients = json!({ list: [{}, { field: value }] });
             let body = json!({ "recipients": recipients });
-            out.push((field, check(body).err()));
+            if field != "excludedDocuments" {
+                out.push((field, check(body).err()));
+            }
             out.push((field, check_recipients(recipients).err()));
         }
         out
@@ -1729,8 +1746,9 @@ mod tests {
         let order: Vec<_> = top
             .chain(on_document)
             .chain(on_recipient.map(|f| ("signers", f)))
+            .filter(|(_, f)| !matches!(*f, "enforceSignerVisibility" | "excludedDocuments"))
             .collect();
-        assert_eq!(order.len(), 24);
+        assert_eq!(order.len(), 22);
         for (i, &(_, expected)) in order.iter().enumerate() {
             let mut body = json!({});
             let (mut documents, mut signers) = (Vec::new(), Vec::new());

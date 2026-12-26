@@ -514,6 +514,32 @@ impl Fresh {
                 ),
                 None => (Vec::new(), Vec::new(), Vec::new()),
             };
+            let access = if marker != 0 {
+                tx.read_access(account, target.envelope_id)
+                    .await
+                    .map_err(store_error)?
+            } else {
+                Vec::new()
+            };
+            let workflow = match tx
+                .workflow_at(account, target.envelope_id, Some(marker))
+                .await
+            {
+                Err(signxline_store::StoreError::Conflict(_)) => continue,
+                result => result.map_err(store_error)?,
+            };
+            let allowed = target
+                .writer
+                .signer
+                .filter(|_| workflow.as_ref().is_some_and(|w| w.visibility_enabled))
+                .map(|g| {
+                    access
+                        .iter()
+                        .filter(|p| p.recipient_guid == g.at.guid && p.allowed)
+                        .map(|p| p.document_id)
+                        .collect::<std::collections::HashSet<_>>()
+                });
+            let visible = |id| allowed.as_ref().is_none_or(|ids| ids.contains(&id));
             let mut working_hashes = BTreeMap::new();
             if target.writer.signer.is_some() {
                 for doc in tx
@@ -521,7 +547,9 @@ impl Fresh {
                     .await
                     .map_err(store_error)?
                 {
-                    if let Some(id) = doc.working_blob_id {
+                    if visible(doc.document_id)
+                        && let Some(id) = doc.working_blob_id
+                    {
                         let meta = tx
                             .get_blob_meta(account, id)
                             .await
@@ -552,7 +580,7 @@ impl Fresh {
                     .tabs(account, &viewer, target.envelope_id, &Default::default())
                     .await
                     .map_err(store_error)?;
-                for doc in &documents {
+                for doc in documents.iter().filter(|d| visible(d.document_id)) {
                     let pages = tx
                         .pages(account, &viewer, target.envelope_id, doc.document_id)
                         .await
@@ -565,21 +593,17 @@ impl Fresh {
                 }
             }
 
-            let access = if marker != 0 {
-                tx.read_access(account, target.envelope_id)
+            if target.writer.signer.is_some() {
+                match tx
+                    .workflow_at(account, target.envelope_id, Some(marker))
                     .await
-                    .map_err(store_error)?
-            } else {
-                Vec::new()
-            };
-            // Check the marker last, after all reads under READ COMMITTED.
-            let workflow = match tx
-                .workflow_at(account, target.envelope_id, Some(marker))
-                .await
-            {
-                Err(signxline_store::StoreError::Conflict(_)) => continue,
-                result => result.map_err(store_error)?,
-            };
+                {
+                    Err(signxline_store::StoreError::Conflict(_)) => continue,
+                    result => {
+                        result.map_err(store_error)?;
+                    }
+                }
+            }
             return Ok(Fresh {
                 workflow,
                 access,
@@ -794,6 +818,7 @@ pub enum SessionChange {
 /// What a write does to an envelope. One without events writes nothing: the
 /// envelope keeps its version.
 pub struct Change<T> {
+    pub(crate) access: Option<Vec<crate::visibility::AccessPair>>,
     /// The effects in order, each with the envelope's status after it.
     pub events: Vec<(Effect, EnvelopeStatus)>,
     /// Whether [`take`](Self::take) made it of several transitions. Their
@@ -918,6 +943,7 @@ impl<T> Change<T> {
         let Transition { state, effects } = transition;
         let status = state.status;
         Change {
+            access: None,
             events: effects.into_iter().map(|e| (e, status)).collect(),
             several: false,
             state,
@@ -945,6 +971,7 @@ impl<T> Change<T> {
     /// The same change with another value.
     pub fn with<U>(self, value: U) -> Change<U> {
         Change {
+            access: self.access,
             events: self.events,
             several: self.several,
             state: self.state,
@@ -1107,7 +1134,8 @@ impl<T> Change<T> {
         if target.is_caller() {
             return self.signing.is_none();
         }
-        if self.email_subject.is_some()
+        if self.access.is_some()
+            || self.email_subject.is_some()
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
             || self.envelope_id_stamping.is_some()
@@ -1499,8 +1527,27 @@ where
         return Ok(Pass::Done(change.value));
     }
 
+    let enforced = fresh
+        .workflow
+        .as_ref()
+        .is_some_and(|w| w.visibility_enabled);
+    let sending = fresh.envelope.sent_at.is_none() && envelope.sent_at.is_some();
+    let policy = if enforced && sending {
+        Some(
+            crate::visibility::freeze(&mut *tx, target, &fresh, change.preparation.as_ref())
+                .await?,
+        )
+    } else {
+        None
+    };
     let won = tx
-        .update_envelope_if_version(account, &viewer, &envelope, fresh.envelope.version)
+        .update_with_policy(
+            account,
+            &viewer,
+            &envelope,
+            fresh.envelope.version,
+            policy.as_ref(),
+        )
         .await
         .map_err(store_error)?;
     if !won {
@@ -1597,6 +1644,23 @@ where
     if let Some(preparation) = &change.preparation {
         discard
             .extend(write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?);
+    }
+    if let Some(pairs) = &change.access {
+        let policy = fresh
+            .workflow
+            .as_ref()
+            .ok_or(ApiError::EnvelopeInvalidStatus)?;
+        tx.replace_access(account, envelope_id, policy.generation + 1, pairs)
+            .await
+            .map_err(store_error)?;
+    } else if enforced
+        && (sending
+            || change.writes_items()
+            || !change.recipients_added.is_empty()
+            || !change.recipients_removed.is_empty()
+            || !change.recipients_changed.is_empty())
+    {
+        crate::visibility::after_edit(&mut *tx, target, &fresh, envelope.sent_at.is_none()).await?;
     }
     if let Some(signing) = &change.signing {
         write_signing(&mut *tx, target, signing).await?;

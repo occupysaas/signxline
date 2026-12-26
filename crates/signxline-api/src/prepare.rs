@@ -1677,7 +1677,18 @@ pub fn document_access(
     exclusions: &[(u32, u32)],
     overrides: &[(u32, u32, bool)],
 ) -> Result<Vec<signxline_core::visibility::AccessPair>, ApiError> {
-    use signxline_core::visibility::{AccessError, Placed, matrix};
+    placement_access(documents, recipients, tabs, exclusions, overrides, false)
+}
+
+pub(crate) fn placement_access(
+    documents: &[u32],
+    recipients: &[signxline_store::RecipientRow],
+    tabs: &[TabRow],
+    exclusions: &[(u32, u32)],
+    overrides: &[(u32, u32, bool)],
+    draft: bool,
+) -> Result<Vec<signxline_core::visibility::AccessPair>, ApiError> {
+    use signxline_core::visibility::{AccessError, Placed, placement_matrix};
     let ids: BTreeMap<_, _> = recipients
         .iter()
         .map(|r| (r.recipient_id, r.recipient_id_guid))
@@ -1722,7 +1733,7 @@ pub fn document_access(
         .iter()
         .map(|&(r, d, v)| Ok((guid(r)?, document(d)?, v)))
         .collect::<Result<Vec<_>, ApiError>>()?;
-    matrix(
+    placement_matrix(
         &Placed {
             documents,
             recipients: &roles,
@@ -1731,6 +1742,7 @@ pub fn document_access(
         },
         &exclusions,
         &overrides,
+        draft,
     )
     .map_err(|e| match e {
         AccessError::Invalid => ApiError::InvalidRequestParameter,

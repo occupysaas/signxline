@@ -726,7 +726,6 @@ fn handler_for(
         | Operation::BulkSendV2CRUDGetBulkSendLists
         | Operation::BulkSendV2CRUDGetBulkSendList
         | Operation::NotificationGetEnvelopesEnvelopeIdNotification
-        | Operation::RecipientsGetRecipientDocumentVisibility
         | Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition
         | Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition
         | Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
@@ -772,11 +771,14 @@ fn handler_for(
                 .route_layer(small)
                 .layer(axum::Extension(op))
         }
-        Operation::RecipientsPutRecipientDocumentVisibility
-        | Operation::RecipientsPutRecipientsDocumentVisibility => {
-            put(unsupported_body::<crate::names::DocumentVisibilityList>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+        Operation::RecipientsGetRecipientDocumentVisibility => {
+            get(crate::visibility::get_visibility)
+        }
+        Operation::RecipientsPutRecipientDocumentVisibility => {
+            put(crate::visibility::put_visibility).layer(small)
+        }
+        Operation::RecipientsPutRecipientsDocumentVisibility => {
+            put(crate::visibility::put_all_visibility).layer(small)
         }
         Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => {
             put(unsupported_body::<crate::names::Workflow>)

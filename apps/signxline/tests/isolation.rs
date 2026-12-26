@@ -1460,6 +1460,17 @@ impl Case {
     }
 }
 
+/// [`draft_definition`], with document visibility on.
+fn visibility_definition() -> Value {
+    let mut definition = draft_definition();
+    definition["enforceSignerVisibility"] = "true".into();
+    definition
+}
+
+fn visibility_body(_: &str) -> Value {
+    json!({"documentVisibility": [{"recipientId": "1", "documentId": "1", "visible": "true"}]})
+}
+
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
@@ -1538,20 +1549,22 @@ fn case(op: Operation) -> Case {
         Operation::RecipientsGetRecipientDocumentVisibility => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
-            Kind::Refused,
+            Envelope,
         ),
         Operation::RecipientsPutRecipientDocumentVisibility => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
-            Kind::Refused,
+            Envelope,
         )
-        .body(|_| json!({})),
+        .on(visibility_definition)
+        .body(visibility_body),
         Operation::RecipientsPutRecipientsDocumentVisibility => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/recipients/document_visibility",
-            Kind::Refused,
+            Envelope,
         )
-        .body(|_| json!({})),
+        .on(visibility_definition)
+        .body(visibility_body),
         Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/workflow",

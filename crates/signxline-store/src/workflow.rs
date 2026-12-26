@@ -82,10 +82,17 @@ pub trait WorkflowTx: Send {
         account: AccountId,
         id: EnvelopeId,
     ) -> Result<Vec<signxline_core::visibility::AccessPair>, StoreError>;
+    /// Install the first policy and its matrix together. Only generation one can win.
+    async fn start_visibility(
+        &mut self,
+        row: &WorkflowRow,
+        pairs: &[signxline_core::visibility::AccessPair],
+    ) -> Result<(), StoreError>;
     async fn replace_access(
         &mut self,
         account: AccountId,
         id: EnvelopeId,
+        generation: u64,
         pairs: &[signxline_core::visibility::AccessPair],
     ) -> Result<(), StoreError>;
     async fn workflow(

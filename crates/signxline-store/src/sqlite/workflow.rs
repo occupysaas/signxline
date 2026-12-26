@@ -158,10 +158,11 @@ impl WorkflowTx for SqliteTx {
         &mut self,
         account: AccountId,
         id: EnvelopeId,
+        generation: u64,
         pairs: &[AccessPair],
     ) -> Result<(), StoreError> {
         if !self
-            .workflow(account, id)
+            .workflow_at(account, id, Some(generation))
             .await?
             .is_some_and(|w| w.phase == "draft")
         {
@@ -171,6 +172,27 @@ impl WorkflowTx for SqliteTx {
             .bind(id.to_string())
             .execute(&mut *self.tx)
             .await?;
+        self.insert_pairs(id, pairs).await
+    }
+    async fn start_visibility(
+        &mut self,
+        row: &WorkflowRow,
+        pairs: &[AccessPair],
+    ) -> Result<(), StoreError> {
+        if row.generation != 1 || !row.visibility_enabled {
+            return Err(StoreError::Conflict("initial visibility".into()));
+        }
+        self.put_workflow(row).await?;
+        self.insert_pairs(row.envelope_id, pairs).await
+    }
+}
+
+impl SqliteTx {
+    async fn insert_pairs(
+        &mut self,
+        id: EnvelopeId,
+        pairs: &[AccessPair],
+    ) -> Result<(), StoreError> {
         for pair in pairs {
             sqlx::query(
                 "INSERT INTO document_access

@@ -80,6 +80,9 @@ fn answers(
     r: &mut RecipientRow,
     grant: signxline_store::SessionGrant,
 ) -> Result<Answers, Problem> {
+    if !f.signing_access_complete() {
+        return Err(Error::Conflict.into());
+    }
     let (revision, fields) = fields_of(f, grant)?;
     if body.revision != hex(revision) {
         return Err(Error::Conflict.into());

@@ -80,7 +80,7 @@ use crate::guard::Caller;
 use crate::json::Body;
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
-    shown_id,
+    opt_strs_or_nums, shown_id,
 };
 use crate::names::{ContractType, RequestBody};
 use crate::state::ApiState;
@@ -150,6 +150,8 @@ pub struct RecipientRef {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
+    #[serde(default, deserialize_with = "opt_strs_or_nums")]
+    pub excluded_documents: Option<Vec<String>>,
     #[serde(default, deserialize_with = "opt_str_or_num")]
     pub recipient_id: Option<String>,
     #[serde(default)]

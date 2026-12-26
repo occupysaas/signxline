@@ -104,7 +104,10 @@ impl RequestBody for EnvelopeNotificationRequest {
     const CONTRACT: ContractType = ContractType::EnvelopeNotificationRequest;
 }
 #[derive(serde::Deserialize)]
-pub(crate) struct DocumentVisibilityList {}
+pub(crate) struct DocumentVisibilityList {
+    #[serde(default, rename = "documentVisibility")]
+    pub pairs: Vec<crate::visibility::VisibilityPatch>,
+}
 impl RequestBody for DocumentVisibilityList {
     const CONTRACT: ContractType = ContractType::DocumentVisibilityList;
 }

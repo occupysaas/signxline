@@ -4,7 +4,7 @@ use serde_json::json;
 use signxline_api::write::{Fresh, Target, Writer};
 use signxline_core::{RecipientIdGuid as Guid, envelope::RecipientKind::*, visibility::*};
 use signxline_store::WorkflowRow;
-on_both_databases! {pair_integrity,}
+on_both_databases! {pair_integrity,placed_rows,}
 
 #[test]
 fn placed_rights() {
@@ -95,6 +95,8 @@ async fn pair_integrity() {
     };
     let mut tx = e.store.begin().await.unwrap();
     tx.put_workflow(&row).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = e.store.begin().await.unwrap();
     let pair = AccessPair {
         recipient_guid: g,
         document_id: 1,
@@ -102,9 +104,31 @@ async fn pair_integrity() {
         excluded: false,
         allowed: true,
     };
-    tx.replace_access(e.a.id, id, &[pair]).await.unwrap();
+    assert!(tx.replace_access(e.a.id, id, 2, &[]).await.is_err());
+    tx.rollback().await.unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.replace_access(e.a.id, id, 1, &[pair]).await.unwrap();
     assert_eq!(tx.read_access(e.a.id, id).await.unwrap(), vec![pair]);
     assert!(tx.read_access(e.b.id, id).await.unwrap().is_empty());
+    if let Ok(url) = common::POSTGRES.try_with(String::clone) {
+        // A concurrent send must wait for the replacement to commit.
+        use sqlx::Connection;
+        let mut send = sqlx::PgConnection::connect(&url).await.unwrap();
+        let err = sqlx::query(
+            "WITH draft AS (
+                SELECT id FROM envelope WHERE id=$1 FOR UPDATE NOWAIT
+            ) UPDATE envelope SET sent_at=created_at, status='sent', version=version+1
+              WHERE id IN (SELECT id FROM draft)",
+        )
+        .bind(id.to_string())
+        .execute(&mut send)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+    }
     tx.commit().await.unwrap();
     for (account, guid) in [(e.b.id, g), (e.a.id, Guid::new())] {
         let mut tx = e.store.begin().await.unwrap();
@@ -112,6 +136,7 @@ async fn pair_integrity() {
             tx.replace_access(
                 account,
                 id,
+                1,
                 &[AccessPair {
                     recipient_guid: guid,
                     ..pair
@@ -132,4 +157,73 @@ async fn pair_integrity() {
     ] {
         assert!(f.visible_documents(a).is_empty());
     }
+}
+
+async fn placed_rows() {
+    use signxline_core::{TabId, tabs::TabType};
+    use signxline_store::{TabKind, TabOrigin, TabPosition, TabRow};
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"status":"created","recipients":{"signers":[common::person(1,1),common::person(2,1)]}})).await;
+    let people = e.read_recipients(id).await;
+    let anchor = TabOrigin::Anchor {
+        source_id: TabId::new(),
+    };
+    let row = |recipient_id, d, origin| TabRow {
+        envelope_id: id,
+        tab_id: TabId::new(),
+        recipient_id,
+        tab_type: TabKind::Tab(TabType::Text),
+        parent_tab_id: None,
+        origin,
+        document_id: Some(d),
+        position: Some(TabPosition {
+            page: 1,
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 20,
+        }),
+        label: String::new(),
+        value: String::new(),
+        original_value: None,
+        locked: None,
+        required: None,
+        tab_order: None,
+        props: Default::default(),
+        seq: 0,
+    };
+    let mut tabs = vec![
+        row(1, 1, anchor),
+        row(1, 2, anchor),
+        row(2, 3, TabOrigin::Transform { document_id: 3 }),
+    ];
+    let compute = |tabs: &[TabRow]| {
+        signxline_api::prepare::document_access(&[1, 2, 3], &people, tabs, &[], &[])
+    };
+    let pairs = compute(&tabs).unwrap();
+    for r in &people {
+        let docs = pairs
+            .iter()
+            .filter(|p| p.allowed && p.recipient_guid == r.recipient_id_guid)
+            .map(|p| p.document_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            docs,
+            if r.recipient_id == 1 {
+                vec![1, 2]
+            } else {
+                vec![3]
+            }
+        );
+    }
+    let group = TabId::new();
+    for d in [1, 3] {
+        tabs.push(TabRow {
+            tab_type: TabKind::Radio,
+            parent_tab_id: Some(group),
+            ..row(1, d, TabOrigin::Fixed)
+        });
+    }
+    assert!(compute(&tabs).is_err());
 }

@@ -196,7 +196,10 @@ fn refused_fields_in_any_case() {
     for field in on_recipient {
         let recipients = json!({"signers": [{}, { field: "x" }]});
         assert_refused(check_recipients, &recipients, field);
-        assert_refused(check_fields, &json!({ "recipients": recipients }), field);
+        // A create reads it (D-0257).
+        if field != "excludedDocuments" {
+            assert_refused(check_fields, &json!({ "recipients": recipients }), field);
+        }
         looked_at.push(field);
     }
     // The fields of a recipient on the lists of the other two types.
@@ -216,8 +219,12 @@ fn refused_fields_in_any_case() {
         "recipients",
     );
     for field in ASKED_TOP {
-        for check in [check_fields, check_update_fields, check_documents_fields] {
+        for check in [check_update_fields, check_documents_fields] {
             assert_refused(check, &json!({ field: "x" }), field);
+        }
+        // A create reads it (D-0257).
+        if field != "enforceSignerVisibility" {
+            assert_refused(check_fields, &json!({ field: "x" }), field);
         }
     }
     for field in ["envelopeId", "envelopeDocuments"] {

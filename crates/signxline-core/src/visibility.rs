@@ -35,6 +35,15 @@ pub fn matrix(
     exclusions: &[(Guid, u32)],
     overrides: &[(Guid, u32, bool)],
 ) -> Result<Vec<AccessPair>, AccessError> {
+    placement_matrix(p, exclusions, overrides, false)
+}
+
+pub fn placement_matrix(
+    p: &Placed<'_>,
+    exclusions: &[(Guid, u32)],
+    overrides: &[(Guid, u32, bool)],
+    draft: bool,
+) -> Result<Vec<AccessPair>, AccessError> {
     use AccessError::*;
     let roles: HashMap<_, _> = p.recipients.iter().copied().collect();
     let docs: HashSet<_> = p.documents.iter().copied().collect();
@@ -97,7 +106,7 @@ pub fn matrix(
                 allowed,
             });
         }
-        if visible.is_empty()
+        if (!draft && visible.is_empty())
             || p.dependencies
                 .iter()
                 .any(|(a, b)| visible.contains(a) != visible.contains(b))
