@@ -123,7 +123,6 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         .map_err(store_error)?
         .ok_or(ApiError::Internal)?;
     if policy.failure_code.is_none() {
-        // No enabled transition owns this deadline. Keep the gate closed.
         let account = tx
             .get_account(k.account)
             .await
@@ -136,6 +135,14 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             .await
             .map_err(store_error)?
             .ok_or(ApiError::Internal)?;
+        use signxline_core::envelope::EnvelopeStatus::{Completed, Declined, Voided};
+        if matches!(envelope.status, Completed | Voided | Declined)
+            || expire_if_due(&mut *tx, state, k.account, k.envelope).await? == Gate::Expired
+            || (k.kind == "expiry" && policy.expires_at.is_some())
+        {
+            return tx.commit().await.map_err(store_error);
+        }
+        // No enabled transition owns this deadline. Keep the gate closed.
         let code = "WORKFLOW_INVALID_TIMER";
         policy.failure_code = Some(code.into());
         policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
@@ -145,4 +152,93 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         append_audit(&mut *tx, &target, vec![(event, envelope.status)]).await?;
     }
     tx.commit().await.map_err(store_error)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate {
+    Live,
+    Blocked,
+    Expired,
+}
+
+/// Call with the envelope locked. Commit Expired even when refusing the request.
+pub async fn expire_if_due(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: signxline_core::AccountId,
+    id: signxline_core::EnvelopeId,
+) -> Result<Gate, ApiError> {
+    let Some(policy) = tx.workflow(account, id).await.map_err(store_error)? else {
+        return Ok(Gate::Live);
+    };
+    if policy.failure_code.is_some() {
+        return Ok(Gate::Blocked);
+    }
+    let Some(at) = policy.expires_at else {
+        return Ok(Gate::Live);
+    };
+    if now(state) < at {
+        return Ok(Gate::Live);
+    }
+    let writer = Writer::system(
+        tx.get_account(account)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::Internal)?,
+    );
+    let target = Target::new(state, &writer, id, None);
+    crate::write::expire_locked(tx, &target, policy).await
+}
+
+pub(crate) async fn cancel_expiry(
+    tx: &mut dyn Tx,
+    p: &signxline_store::WorkflowRow,
+) -> Result<(), ApiError> {
+    let key = DueKey {
+        account: p.account_id,
+        envelope: p.envelope_id,
+        kind: "expiry".into(),
+        subject: "envelope".into(),
+    };
+    replace_due(tx, &key, None).await.map_err(store_error)?;
+    Ok(())
+}
+
+/// The transaction to go on with. An envelope that is due is voided first, so
+/// what follows meets it as if the sender had voided it a moment ago. The
+/// grant may have been read before waiting for the envelope lock.
+pub async fn require_live<'a>(
+    mut tx: Box<dyn Tx + 'a>,
+    state: &'a ApiState,
+    at: &signxline_store::RecipientAt,
+) -> Result<Box<dyn Tx + 'a>, crate::write::WriteError> {
+    use crate::write::WriteError;
+    // Nothing to wait for the lock for.
+    if tx
+        .workflow(at.account, at.envelope)
+        .await
+        .map_err(store_error)?
+        .is_none()
+    {
+        return Ok(tx);
+    }
+    let viewer = signxline_store::Viewer {
+        user: signxline_core::UserId::new(),
+        admin: true,
+    };
+    if !tx
+        .lock_envelope(at.account, &viewer, at.envelope)
+        .await
+        .map_err(store_error)?
+    {
+        return Err(WriteError::SessionOver);
+    }
+    match expire_if_due(&mut *tx, state, at.account, at.envelope).await? {
+        Gate::Live => Ok(tx),
+        Gate::Blocked => Err(WriteError::SessionOver),
+        Gate::Expired => {
+            tx.commit().await.map_err(store_error)?;
+            Ok(state.store.begin().await.map_err(store_error)?)
+        }
+    }
 }

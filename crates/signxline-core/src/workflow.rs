@@ -262,3 +262,21 @@ mod tests {
         assert_eq!(s.recipients[1].status, Sent);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    Absent,
+    Live,
+    Due,
+    Sealing,
+}
+
+pub fn expiry_at(expires_at: Option<i64>, state: &EnvelopeState, now: i64) -> Expiry {
+    match expires_at {
+        None => Expiry::Absent,
+        Some(_) if !state.status.is_open() => Expiry::Absent,
+        Some(_) if state.all_acted() => Expiry::Sealing,
+        Some(at) if now >= at => Expiry::Due,
+        Some(_) => Expiry::Live,
+    }
+}

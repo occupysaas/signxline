@@ -381,6 +381,14 @@ pub trait SigningTx: Send {
         envelope: EnvelopeId,
     ) -> Result<bool, StoreError>;
 
+    /// Locate the envelope before consuming a view or creating a session.
+    /// This lookup grants no access.
+    async fn signing_place(
+        &mut self,
+        token_hash: [u8; 32],
+        view: bool,
+    ) -> Result<Option<RecipientAt>, StoreError>;
+
     async fn insert_signing_link(&mut self, link: &SigningLinkRow) -> Result<(), StoreError>;
     /// Opens a session by the link, if it has not expired, is at its
     /// recipient's `link_version`, the recipient has no `client_user_id` and

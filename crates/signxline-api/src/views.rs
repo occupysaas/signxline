@@ -115,6 +115,14 @@ pub(crate) async fn create_recipient_view(
         return Err(ApiError::EnvelopeDoesNotExist);
     }
     let fresh = Fresh::read(&mut *tx, &target).await?;
+    match crate::timers::expire_if_due(&mut *tx, &state, writer.account.id, envelope_id).await? {
+        crate::timers::Gate::Live => {}
+        crate::timers::Gate::Blocked => return Err(ApiError::EnvelopeInvalidStatus),
+        crate::timers::Gate::Expired => {
+            tx.commit().await.map_err(store_error)?;
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+    }
     let recipient = asked.person.find(&fresh)?;
     let view = RecipientViewRow {
         token_hash: random::hash(token.expose()),

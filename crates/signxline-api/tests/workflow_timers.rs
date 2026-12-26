@@ -5,7 +5,7 @@ use signxline_api::timers::*;
 use signxline_store::{DueKey, DueRow};
 use std::time::Duration;
 
-on_both_databases! {repair_failure,lost_lease,repair_pages,purged_due,}
+on_both_databases! {terminal_timer,failed_rescue,repair_failure,lost_lease,repair_pages,purged_due,}
 
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
@@ -177,4 +177,32 @@ async fn repair_failure() {
     let mut tx = e.store.begin().await.unwrap();
     assert!(tx.lock_due(&key).await.unwrap().unwrap().retry_at > NOW);
     tx.rollback().await.unwrap();
+}
+async fn terminal_timer() {
+    for sql in [
+        "UPDATE envelope SET status='voided'",
+        "UPDATE envelope SET status='declined'",
+        "UPDATE envelope SET status='completed'",
+    ] {
+        let (e, k) = setup().await;
+        let row = arm(&e, &k).await;
+        seed(&e, sql).await;
+        run_due(&e.api, &row).await.unwrap();
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(tx.lock_due(&k).await.unwrap().is_none());
+        assert!(
+            tx.workflow(k.account, k.envelope)
+                .await
+                .unwrap()
+                .unwrap()
+                .failure_code
+                .is_none()
+        );
+    }
+}
+async fn failed_rescue() {
+    let (e, _) = setup().await;
+    seed(&e,"UPDATE envelope SET status='sent'; UPDATE workflow SET phase='sealing',failure_code='failed'").await;
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.completion_candidates(10).await.unwrap().is_empty());
 }

@@ -1434,6 +1434,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
     refuse_mail(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
+    signing_place(token_hash: [u8; 32], view: bool) -> Result<Option<RecipientAt>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     saved_answers(at:&RecipientAt)->Result<Vec<(Uuid,u64,Option<Value>)>,StoreError>;

@@ -236,6 +236,16 @@ async fn serve(
         if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
+        match crate::timers::expire_if_due(&mut *tx, state, a, id).await? {
+            crate::timers::Gate::Expired => {
+                tx.commit().await.map_err(store_error)?;
+                continue;
+            }
+            crate::timers::Gate::Blocked if download.is_some() => {
+                return Err(ApiError::ResourceNotFound);
+            }
+            _ => {}
+        }
         let fresh = if let Some((session, file)) = download {
             // A permit may have taken time. Recheck the grant against the
             // same locked snapshot that supplies the file.

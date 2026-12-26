@@ -1243,11 +1243,32 @@ pub async fn get_envelope(
     let with_tabs = includes.recipients && includes_tabs(query.include.as_deref());
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let row = tx
+    let mut row = tx
         .get_envelope(caller.account.id, envelope_id, &caller.viewer)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    if row.status.is_open()
+        && tx
+            .workflow(caller.account.id, envelope_id)
+            .await
+            .map_err(store_error)?
+            .is_some_and(|p| p.expires_at.is_some())
+        && tx
+            .lock_envelope(caller.account.id, &caller.viewer, envelope_id)
+            .await
+            .map_err(store_error)?
+        && crate::timers::expire_if_due(&mut *tx, &state, caller.account.id, envelope_id).await?
+            == crate::timers::Gate::Expired
+    {
+        tx.commit().await.map_err(store_error)?;
+        tx = state.store.begin().await.map_err(store_error)?;
+        row = tx
+            .get_envelope(caller.account.id, envelope_id, &caller.viewer)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    }
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
     if row.sender_user_id == caller.viewer.user {
         response.workflow = tx
@@ -1535,11 +1556,10 @@ impl Update {
         if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
-        let state = fresh.state();
         let transition = match &self.action {
-            Some(action) => apply(&state, action, now).map_err(transition_error)?,
+            Some(action) => fresh.sender_action(action, now).map_err(transition_error)?,
             None => Transition {
-                state,
+                state: fresh.state(),
                 effects: Vec::new(),
             },
         };

@@ -41,7 +41,7 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::{Action, Folder, apply};
+use signxline_core::envelope::{Action, Folder};
 use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
@@ -388,7 +388,9 @@ async fn check_moves(
             signing_values: Vec::new(),
             adopted: Vec::new(),
         };
-        apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
+        fresh
+            .sender_action(&Action::Move(to), now)
+            .map_err(transition_error)?;
     }
     tx.rollback().await.map_err(store_error)?;
     Ok(())
@@ -402,7 +404,9 @@ fn move_change(
     to: Folder,
     now: OffsetDateTime,
 ) -> Result<Change<EnvelopeSummary>, ApiError> {
-    let transition = apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
+    let transition = fresh
+        .sender_action(&Action::Move(to), now)
+        .map_err(transition_error)?;
     let row = &fresh.envelope;
     let status = transition.state.status;
     // As the written row will have it: the time moves only with the status.

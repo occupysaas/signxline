@@ -85,6 +85,14 @@ pub async fn open(
     let (token, hash) = (random::hash(token), random::hash(secret.expose()));
     let now = now_millis(&*state.oauth.clock);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let Some(place) = tx
+        .signing_place(token, door == Door::View)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(Opening::Unknown);
+    };
+    tx = crate::timers::require_live(tx, state, &place).await?;
     let (action, session, at, view) = match door {
         Door::Link => {
             let used = tx.open_signing_link(token, id, hash, now).await;
@@ -135,6 +143,12 @@ pub async fn resume(
 ) -> Result<Writer, WriteError> {
     let now = now_millis(&*state.oauth.clock);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let (_, place) = tx
+        .session_for_redirect(id, secret_hash)
+        .await
+        .map_err(store_error)?
+        .ok_or(WriteError::SessionOver)?;
+    tx = crate::timers::require_live(tx, state, &place).await?;
     let held = tx.signing_session(id, secret_hash, state.session_idle, now);
     let (_, at) = held
         .await
@@ -214,6 +228,7 @@ async fn try_code(
     let mut target = Target::new(state, writer, grant.at.envelope, client_ip);
     let idle = state.session_idle;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    tx = crate::timers::require_live(tx, state, &grant.at).await?;
     check_session(&mut *tx, &target, &grant).await?;
     settle_lost(&mut *tx, state, &grant.at, target.now).await?;
     let attempt = tx.begin_code_attempt(&grant, idle, target.now).await;
@@ -229,6 +244,7 @@ async fn try_code(
 
     target.stamp();
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    tx = crate::timers::require_live(tx, state, &grant.at).await?;
     let settled = tx.settle_code_attempt(&grant, idle, target.now, number, &check);
     let settled = settled.await.map_err(store_error)?;
     let at = &grant.at;
@@ -427,6 +443,7 @@ async fn announce_lock(
 pub async fn leave(target: &Target<'_>) -> Result<(), WriteError> {
     let grant = grant(target.writer)?;
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
     check_session(&mut *tx, target, &grant).await?;
     let ended = tx.end_signing_session(&grant, target.state.session_idle, target.now);
     if ended.await.map_err(store_error)? == Checked::Refused {

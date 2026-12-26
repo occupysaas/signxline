@@ -280,7 +280,17 @@ async fn send(
     if !held.queued() {
         return Ok(());
     }
-    if !held.applies() {
+    let blocked = held.envelope.status.is_open()
+        && signxline_api::timers::expire_if_due(
+            &mut *tx,
+            &state.api,
+            held.account.id,
+            held.envelope.id,
+        )
+        .await
+        .map_err(|_| retry(StoreError::Db("workflow check".into())))?
+            != signxline_api::timers::Gate::Live;
+    if blocked || !held.applies() {
         // One that nobody got needs no word.
         let dropped = match held.in_doubt {
             true => {

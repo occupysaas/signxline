@@ -7,7 +7,7 @@ use signxline_core::{EnvelopeId, mail::MailKind, workflow::RoutePhase};
 use signxline_store::{CONNECT_DELIVER_KIND, DeliveryRow, DeliveryStatus};
 use std::time::Duration;
 
-on_both_databases! {fixed_version_retry,profile_retry,password_change,armed_edit,parallel_skip, lost_finalize, changed_input, losing_trial, plain_send,}
+on_both_databases! {failed_prepare, waiting_expiry, failed_controls, fixed_version_retry, profile_retry, password_change, armed_edit, parallel_skip, lost_finalize, changed_input, losing_trial, plain_send,}
 
 async fn draft(e: &Env, token: &str) -> EnvelopeId {
     let body = json!({
@@ -373,4 +373,136 @@ async fn fixed_version_retry() {
     });
     result.unwrap();
     assert_eq!(e.read_envelope(id).await.version, version + 1);
+}
+
+async fn waiting_expiry() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = draft(&e, &token).await;
+    gate(&e).await;
+    let got = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            id,
+            "",
+            &token,
+            Some(&json!({"status":"sent"})),
+        )
+        .await;
+    assert!(got.0.is_success(), "{got:?}");
+    seed(
+        &e,
+        "UPDATE workflow SET expires_at=1800000000000 WHERE phase='waiting'",
+    )
+    .await;
+    let key = signxline_store::DueKey {
+        account: e.a.id,
+        envelope: id,
+        kind: "expiry".into(),
+        subject: "envelope".into(),
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    let row = signxline_api::timers::replace_due(&mut *tx, &key, Some((1800000000000, 1)))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    signxline_api::timers::run_due(&e.api, &row).await.unwrap();
+    assert_eq!(
+        e.read_envelope(id).await.voided_reason.as_deref(),
+        Some("Expired")
+    );
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn failed_controls() {
+    for admin in [false, true] {
+        let e = env().await;
+        let sender = e.token_a(&e.sender_a).await;
+        let body = json!({
+            "status":"sent",
+            "documents":[inline_doc(1,&pdf::letter_hello())],
+            "recipients":{"signers":[person(1,1)]},
+            "eventNotification":{
+                "url":"https://own.example.test/",
+                "events":["envelope-voided"],
+                "eventData":{"version":"restv2.1"}
+            }
+        });
+        let id = e.create_envelope(&sender, &body).await;
+        seed(&e,r#"UPDATE envelope SET policy_version=1;
+INSERT INTO workflow(envelope_id,generation,definition,phase,manual_hold,schedule_ready,visibility_enabled,released_at,failure_code)
+SELECT id,1,'{"version":1}','routing',false,false,false,1,'failed' FROM envelope;"#).await;
+        let token = if admin {
+            e.token_a(&e.admin_a).await
+        } else {
+            sender
+        };
+        for suffix in [
+            "",
+            "/recipients",
+            "/documents",
+            "/documents/1",
+            "/audit_events",
+        ] {
+            let path = account_path(e.a.id, &format!("/envelopes/{id}{suffix}"));
+            let (status, _, _) = e
+                .send(REST_HOST, Method::GET, &path, Some(&token), None)
+                .await;
+            assert!(status.is_success(), "{suffix} {status}");
+        }
+        let got = e
+            .on_envelope(
+                ("Envelopes_PutEnvelope", Method::PUT),
+                id,
+                "?resend_envelope=true",
+                &token,
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(got.1["errorCode"], "ENVELOPE_INVALID_STATUS", "{got:?}");
+        let got = e
+            .on_envelope(
+                ("Envelopes_PutEnvelope", Method::PUT),
+                id,
+                "",
+                &token,
+                Some(&json!({"status":"voided","voidedReason":"Cancelled"})),
+            )
+            .await;
+        assert!(got.0.is_success(), "{got:?}");
+        assert_eq!(
+            e.read_envelope(id).await.voided_reason.as_deref(),
+            Some("Cancelled")
+        );
+        assert_eq!(drain(&e).await.len(), 1);
+        for folder in ["recyclebin", "sentitems"] {
+            let path = account_path(e.a.id, &format!("/folders/{folder}"));
+            let (status, _, bytes) = e
+                .send(
+                    REST_HOST,
+                    Method::PUT,
+                    &path,
+                    Some(&token),
+                    Some(&json!({"envelopeIds":[id.to_string()]})),
+                )
+                .await;
+            assert!(
+                status.is_success(),
+                "{status} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+}
+
+async fn failed_prepare() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = draft(&e, &token).await;
+    gate(&e).await;
+    seed(&e, "UPDATE workflow SET failure_code='failed'").await;
+    let before = e.read_envelope(id).await;
+    signxline_api::jobs::prepare_job(&e.api,&json!({"accountId":e.a.id.to_string(),"senderUserId":e.sender_a.id.to_string(),"envelopeId":id.to_string(),"version":before.version})).await.unwrap();
+    assert_eq!(e.read_envelope(id).await, before);
 }

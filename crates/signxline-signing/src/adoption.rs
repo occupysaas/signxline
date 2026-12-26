@@ -164,6 +164,7 @@ pub(crate) async fn adopt(
     let id = Uuid::new_v4();
     let prepared = async {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
+        tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
         tx.insert_blob_meta(&meta).await.map_err(fault)?;
         let now = state.api.oauth.clock.now();
         let row = AdoptedSignatureRow {
@@ -276,6 +277,12 @@ pub(crate) async fn read(
     }
     let account = s.writer.account();
     let mut tx = state.api.store.begin().await.map_err(fault)?;
+    tx = signxline_api::timers::require_live(
+        tx,
+        &state.api,
+        &s.writer.signer().ok_or(Error::SessionOver)?.at,
+    )
+    .await?;
     let meta = tx
         .get_blob_meta(account.id, a.blob)
         .await

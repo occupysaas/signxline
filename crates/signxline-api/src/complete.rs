@@ -80,7 +80,7 @@ async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
     let fresh = Fresh::read(tx, t).await?;
-    if !trial && !fresh.state().all_acted() {
+    if fresh.failed() || (!trial && !fresh.state().all_acted()) {
         return Ok(None);
     }
     Ok(Some(inputs(tx, t, fresh, trial).await?))

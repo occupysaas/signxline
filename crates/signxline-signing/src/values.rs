@@ -79,6 +79,7 @@ pub(crate) async fn save(
     }
     let grant = s.writer.signer().ok_or(Error::SessionOver)?;
     let mut tx = state.api.store.begin().await.map_err(fault)?;
+    tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
     let result = tx
         .put_signing_value(
             &grant,

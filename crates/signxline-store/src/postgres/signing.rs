@@ -281,10 +281,15 @@ impl PgTx {
                  FROM signing_session s
                  JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
                  JOIN envelope e ON e.id = r.envelope_id
-                 WHERE s.id = $1 AND s.secret_hash = $2"
+                 WHERE s.id = $1 AND s.secret_hash = $2
+                   AND NOT EXISTS (SELECT 1 FROM workflow w WHERE w.envelope_id=e.id
+                       AND (w.failure_code IS NOT NULL OR (w.expires_at IS NOT NULL
+                           AND w.phase NOT IN ('sealing','completed','voided','declined')
+                           AND w.expires_at <= $3)))"
             )))
             .bind(session.to_string())
             .bind(secret_hash.to_vec())
+            .bind((now.unix_timestamp_nanos() / 1_000_000) as i64)
             .fetch_optional(&mut *self.tx)
             .await?;
             if at.as_ref().map(at_row).transpose()?.as_ref() != Some(expected) {
@@ -449,6 +454,30 @@ impl SigningTx for PgTx {
         .fetch_optional(&mut *self.tx)
         .await?;
         Ok(found.is_some())
+    }
+
+    async fn signing_place(
+        &mut self,
+        token_hash: [u8; 32],
+        view: bool,
+    ) -> Result<Option<RecipientAt>, StoreError> {
+        let source = if view {
+            "recipient_view"
+        } else {
+            "signing_link"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {AT_COLUMNS} FROM {source} t
+             JOIN recipient r ON r.recipient_id_guid=t.recipient_guid
+             JOIN envelope e ON e.id=r.envelope_id
+             WHERE t.token_hash=$1"
+        )))
+        .bind(token_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(at_row)
+        .transpose()
     }
 
     async fn insert_signing_link(&mut self, l: &SigningLinkRow) -> Result<(), StoreError> {

@@ -122,6 +122,14 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
     if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
         return Err(gone);
     }
+    match signxline_api::timers::expire_if_due(&mut *tx, &s.api, a, id).await? {
+        signxline_api::timers::Gate::Live => {}
+        signxline_api::timers::Gate::Blocked => return Err(gone),
+        signxline_api::timers::Gate::Expired => {
+            tx.commit().await.map_err(fault)?;
+            return Err(gone);
+        }
+    }
     let e = tx
         .get_envelope(a, id, &viewer)
         .await

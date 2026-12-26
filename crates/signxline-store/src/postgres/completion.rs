@@ -78,7 +78,7 @@ impl CompletionTx for PgTx {
              AND NOT EXISTS (SELECT 1 FROM workflow_step s WHERE s.envelope_id=e.id
                  AND s.status IN ('pending','waiting'))
              AND (e.policy_version=0 OR EXISTS (SELECT 1 FROM workflow w WHERE w.envelope_id=e.id
-                 AND w.generation=e.policy_version AND w.phase IN ('routing','delivered','sealing')))
+                 AND w.failure_code IS NULL AND w.generation=e.policy_version AND w.phase IN ('routing','delivered','sealing')))
              AND NOT EXISTS (SELECT 1 FROM job j WHERE j.status IN ('queued','running')
                  AND j.dedupe_key='complete:' || e.id || ':' || CAST(e.version AS TEXT))
              ORDER BY e.last_status_at,e.id LIMIT $1",

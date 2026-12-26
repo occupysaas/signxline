@@ -775,6 +775,11 @@ async fn page_image_once(
     let account = target.account().id;
     let viewer = target.viewer();
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    if let Some(g) = grant {
+        tx = crate::timers::require_live(tx, state, &g.at)
+            .await
+            .map_err(|_| ApiError::ResourceNotFound)?;
+    }
     let doc = read_document(&mut *tx, target, raw_document, grant).await?;
     let page = page_number(raw_page)?.ok_or(ApiError::PageImageNotFound)?;
     if !doc.pdf {
@@ -1164,6 +1169,11 @@ pub async fn page_list_of(
     let target = Target::new(state, &writer, envelope_id, None);
     for _ in 0..ATTEMPTS {
         let mut tx = state.store.begin().await.map_err(store_error)?;
+        if let Some(g) = grant {
+            tx = crate::timers::require_live(tx, state, &g.at)
+                .await
+                .map_err(|_| ApiError::ResourceNotFound)?;
+        }
         let doc = read_document(&mut *tx, &target, &document_id.to_string(), grant).await?;
         tx.rollback().await.map_err(store_error)?;
         if !doc.pdf {
@@ -1195,6 +1205,11 @@ pub async fn document_text(
     let writer = Writer::system(account.clone());
     let target = Target::new(state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    if let Some(g) = grant {
+        tx = crate::timers::require_live(tx, state, &g.at)
+            .await
+            .map_err(|_| ApiError::ResourceNotFound)?;
+    }
     let doc = read_document(&mut *tx, &target, &id.to_string(), grant).await?;
     tx.rollback().await.map_err(store_error)?;
     if !doc.pdf {

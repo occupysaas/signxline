@@ -505,6 +505,25 @@ fn route_plan(steps: &[StepRow], rows: &[RecipientRow]) -> RoutePlan {
 }
 
 impl Fresh {
+    pub(crate) fn sender_action(
+        &self,
+        action: &signxline_core::envelope::Action,
+        now: OffsetDateTime,
+    ) -> Result<Transition, signxline_core::envelope::TransitionError> {
+        use signxline_core::envelope::{apply, apply_after_failure};
+        if self.failed() {
+            apply_after_failure(&self.state(), action, now)
+        } else {
+            apply(&self.state(), action, now)
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.workflow
+            .as_ref()
+            .is_some_and(|p| p.failure_code.is_some())
+    }
+
     pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
         if let Some(row) = &self.workflow {
             if row.account_id != self.envelope.account_id || row.envelope_id != self.envelope.id {
@@ -534,7 +553,8 @@ impl Fresh {
         let Some(grant) = &target.writer.signer else {
             return Err(ApiError::internal("read", &"a signer without a session").into());
         };
-        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let tx = target.state.store.begin().await.map_err(store_error)?;
+        let mut tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
         let view = match Fresh::read_for_signer(&mut *tx, target, grant).await {
             Ok(fresh) => SignerView::Envelope(Box::new(fresh)),
             Err(WriteError::Barred(Barred::Waiting)) => SignerView::Waiting,
@@ -655,7 +675,9 @@ impl Fresh {
                 Err(signxline_store::StoreError::Conflict(_)) => continue,
                 result => result.map_err(store_error)?,
             };
-            if workflow.as_ref().is_some_and(|p| p.failure_code.is_some()) {
+            if target.writer.signer.is_some()
+                && workflow.as_ref().is_some_and(|p| p.failure_code.is_some())
+            {
                 return Err(ApiError::EnvelopeInvalidStatus);
             }
             let allowed = target
@@ -1693,10 +1715,33 @@ where
             return Err(ApiError::EnvelopeInvalidStatus.into());
         }
     }
+    if let Some(grant) = &target.writer.signer {
+        tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
+    if target.writer.signer.is_none()
+        && fresh
+            .workflow
+            .as_ref()
+            .is_some_and(|p| p.expires_at.is_some())
+    {
+        if !tx
+            .lock_envelope(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(WriteError::Lost);
+        }
+        if crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?
+            == crate::timers::Gate::Expired
+        {
+            tx.commit().await.map_err(store_error)?;
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        }
+    }
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
@@ -1706,6 +1751,23 @@ where
         Held::default()
     };
     let change = f(&fresh, &held)?;
+    if fresh.failed() {
+        use signxline_core::envelope::Action;
+        let action = if fresh.envelope.folder != change.state.folder {
+            Action::Move(change.state.folder)
+        } else if let Some(reason) = &change.state.voided_reason {
+            Action::Void {
+                reason: reason.clone(),
+            }
+        } else {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        };
+        if !target.is_caller()
+            || !change.matches_transition(fresh.sender_action(&action, target.now).ok())
+        {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        }
+    }
     if !change.authorized(target, &fresh) {
         return Err(ApiError::internal("write", &"change outside writer authority").into());
     }
@@ -1811,6 +1873,12 @@ where
         })?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    if let Some(p) = &policy
+        && p.expires_at.is_some()
+        && (!envelope.status.is_open() || change.state.all_acted())
+    {
+        crate::timers::cancel_expiry(&mut *tx, p).await?;
     }
     if steps != fresh.steps {
         let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
@@ -2093,6 +2161,9 @@ pub(crate) fn set_phase(
     if state.status == EnvelopeStatus::Created {
         return Ok(());
     }
+    if state.status == EnvelopeStatus::Voided {
+        p.manual_hold = false;
+    }
     p.current_step_id = None;
     let phase = if state.all_acted() {
         "sealing"
@@ -2116,6 +2187,73 @@ pub(crate) fn set_phase(
     Ok(())
 }
 
+pub(crate) async fn expire_locked(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    mut policy: signxline_store::WorkflowRow,
+) -> Result<crate::timers::Gate, ApiError> {
+    use crate::timers::Gate;
+    use signxline_core::{
+        envelope::{Action, apply},
+        workflow::{Expiry, expiry_at},
+    };
+    let fresh = Fresh::read(tx, target).await?;
+    let old = fresh.state();
+    if expiry_at(policy.expires_at, &old, millis(target.now)) != Expiry::Due {
+        return Ok(Gate::Live);
+    }
+    let transition = apply(
+        &old,
+        &Action::Void {
+            reason: "Expired".into(),
+        },
+        target.now,
+    )
+    .map_err(|_| ApiError::Internal)?;
+    let change = Change::new(transition, ());
+    let envelope = change.envelope(&fresh.envelope, target.now);
+    policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
+    set_phase(&mut policy, &fresh.steps, &change.state)?;
+    if !tx
+        .update_with_policy(
+            target.account().id,
+            &target.viewer(),
+            &envelope,
+            fresh.envelope.version,
+            Some(&policy),
+        )
+        .await
+        .map_err(store_error)?
+    {
+        return Err(ApiError::Busy);
+    }
+    crate::timers::cancel_expiry(tx, &policy).await?;
+    let mut audit = vec![];
+    let mut events = vec![];
+    for (effect, status) in change.events {
+        match effect {
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => events.push((event, recipient_id)),
+            Effect::Audit { .. } => audit.push((effect, status)),
+            Effect::SchedulePurge { .. } => return Err(ApiError::Internal),
+        }
+    }
+    append_audit(tx, target, audit).await?;
+    commit_route(
+        tx,
+        target,
+        Some(&fresh),
+        &envelope,
+        &change.state,
+        false,
+        &events,
+    )
+    .await?;
+    Ok(Gate::Expired)
+}
+
 pub(crate) async fn commit_route(
     tx: &mut dyn Tx,
     target: &Target<'_>,
@@ -2125,6 +2263,9 @@ pub(crate) async fn commit_route(
     resend: bool,
     events: &[(signxline_core::connect::ConnectEvent, Option<u32>)],
 ) -> Result<(), ApiError> {
+    if before.is_some_and(|f| f.failed() && f.envelope.status == after.status) {
+        return Ok(());
+    }
     if after.all_acted() {
         let version = before.map_or(envelope.version, |f| f.envelope.version + 1);
         crate::jobs::schedule_completion(tx, envelope.id, version)

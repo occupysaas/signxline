@@ -405,6 +405,27 @@ pub fn apply(
     action: &Action,
     now: OffsetDateTime,
 ) -> Result<Transition, TransitionError> {
+    apply_inner(state, action, now, false)
+}
+
+/// A failed workflow cannot seal, even if everyone has acted.
+pub fn apply_after_failure(
+    state: &EnvelopeState,
+    action: &Action,
+    now: OffsetDateTime,
+) -> Result<Transition, TransitionError> {
+    if !matches!(action, Action::Move(_) | Action::Void { .. }) {
+        return Err(TransitionError::InvalidStatus);
+    }
+    apply_inner(state, action, now, true)
+}
+
+fn apply_inner(
+    state: &EnvelopeState,
+    action: &Action,
+    now: OffsetDateTime,
+    failed: bool,
+) -> Result<Transition, TransitionError> {
     // A draft in the bin is read-only until it is restored (spec §8.5).
     if state.status == EnvelopeStatus::Created
         && state.folder == Folder::RecycleBin
@@ -431,7 +452,7 @@ pub fn apply(
     match action {
         Action::Send => send(&mut next, now, &mut effects)?,
         Action::Void { reason } => {
-            if !next.status.is_open() || next.all_acted() {
+            if !next.status.is_open() || (!failed && next.all_acted()) {
                 return Err(TransitionError::CannotVoidInvalidState);
             }
             if reason.trim().is_empty() {
@@ -459,7 +480,7 @@ pub fn apply(
         Action::RemoveRecipient { recipient_id } => {
             remove_recipient(&mut next, *recipient_id, now, &mut effects)?
         }
-        Action::Move(target) => move_to(&mut next, *target, now, &mut effects)?,
+        Action::Move(target) => move_to(&mut next, *target, now, &mut effects, failed)?,
         Action::Delivered { recipient_id } => {
             delivered(&mut next, *recipient_id, now, &mut effects)?
         }
@@ -710,6 +731,7 @@ fn move_to(
     target: Folder,
     now: OffsetDateTime,
     effects: &mut Vec<Effect>,
+    failed: bool,
 ) -> Result<(), TransitionError> {
     let from = state.folder;
     if target == Folder::Draft {
@@ -720,7 +742,7 @@ fn move_to(
     }
     match target {
         Folder::RecycleBin => {
-            if state.all_acted() {
+            if !failed && state.all_acted() {
                 return Err(TransitionError::CannotVoidInvalidState);
             }
             if state.status.is_open() {

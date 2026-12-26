@@ -264,7 +264,8 @@ pub async fn prepare_job_within(
     let envelope = &fresh.envelope;
     // READING: a draft without documents has nothing to prepare; its send
     // refuses it.
-    if envelope.status != EnvelopeStatus::Created
+    if fresh.failed()
+        || envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
         || envelope.version != version
         || fresh.prep.preparation_blocked
