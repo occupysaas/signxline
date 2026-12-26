@@ -468,8 +468,16 @@ test("missing images: exit 2, with the command to run", async (t) => {
   await attempt({}, new RegExp(`Missing: the image for node\\. .*${command}`));
   // An engine that doesn't answer.
   const silent = /Docker, or Podman .* is needed: .*no end after 5 s/;
-  await attempt({ PATH: dockerInFront(folder(t), "exec sleep 60") }, silent);
-  await attempt({ PATH: dockerInFront(folder(t), 'if [ "$1" = image ]; then exec sleep 60; fi\nexec "$REAL" "$@"') }, silent);
+  // It gets minutes, for a slow machine. Only this copy waits less.
+  const program = join(harness.copy, "run.mjs");
+  let code = readFileSync(program, "utf8");
+  for (const ask of ['docker(["ps", "-q"], { timeout: 300_000 })', 'run("docker", args, { check: false, timeout: 300_000 })']) {
+    assert.equal(code.split(ask).length, 2, ask);
+    code = code.replace(ask, ask.replace("300_000", "5000"));
+  }
+  writeFileSync(program, code);
+  await attempt({ PATH: dockerInFront(folder(t), "exec sleep 600") }, silent);
+  await attempt({ PATH: dockerInFront(folder(t), 'if [ "$1" = image ]; then exec sleep 600; fi\nexec "$REAL" "$@"') }, silent);
 });
 
 // The names of the volumes of a run's containers, also of those without a label.

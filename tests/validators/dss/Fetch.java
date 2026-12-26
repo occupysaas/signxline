@@ -19,14 +19,27 @@ public final class Fetch {
             for (String line : Files.readAllLines(Path.of(args[0]))) {
                 String[] entry = line.split("  ");
                 URI uri = URI.create("https://repo1.maven.org/maven2/" + entry[1]);
-                HttpResponse<byte[]> answer =
-                        client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> answer = get(client, uri);
                 String sum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(answer.body()));
                 if (answer.statusCode() != 200 || !sum.equals(entry[0])) {
                     throw new IllegalStateException(uri + ": status " + answer.statusCode() + ", SHA-256 " + sum);
                 }
                 Files.write(Path.of(args[1], Path.of(entry[1]).getFileName().toString()), answer.body());
             }
+        }
+    }
+
+    /** Asks again, up to 6 times in all, while the server is busy: Maven Central limits requests per address. */
+    private static HttpResponse<byte[]> get(HttpClient client, URI uri) throws Exception {
+        for (int wait = 2; ; wait *= 2) {
+            HttpResponse<byte[]> answer =
+                    client.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofByteArray());
+            int status = answer.statusCode();
+            if (status != 429 && status < 500 || wait > 32) {
+                return answer;
+            }
+            System.err.println(uri + ": status " + status + ", again in " + wait + " s");
+            Thread.sleep(wait * 1000L);
         }
     }
 }
