@@ -270,7 +270,7 @@ jobs:
       group: release-publish
       cancel-in-progress: false
       queue: max
-    # What the two jobs in it may have; each takes only its part.
+    # What the jobs in it may have; each takes only its part.
     permissions:
       contents: write
       packages: write
