@@ -417,6 +417,7 @@ async fn waiting_expiry() {
 
 async fn failed_controls() {
     for admin in [false, true] {
+        apart(async {
         let e = env().await;
         let sender = e.token_a(&e.sender_a).await;
         let body = json!({
@@ -493,6 +494,8 @@ SELECT id,1,'{"version":1}','routing',false,false,false,1,'failed' FROM envelope
                 String::from_utf8_lossy(&bytes)
             );
         }
+        })
+        .await;
     }
 }
 

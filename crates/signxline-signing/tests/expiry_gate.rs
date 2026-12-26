@@ -2,7 +2,7 @@ mod common;
 #[path = "common/visible.rs"]
 mod visible;
 use axum::http::Method;
-use common::rest::{on_both_databases, on_postgres};
+use common::rest::{apart, on_both_databases, on_postgres};
 use common::{Answer, Browser, Signing};
 use serde_json::{Value, json};
 use visible::setup;
@@ -185,43 +185,50 @@ async fn failed_links() {
     for (door, key) in [("link", token), ("view", view)] {
         assert!(!s.open(door, &key).await.status.is_success());
     }
-    let (s, id) = visible::prepared().await;
-    policy(&s, id, true).await;
-    assert!(s.mails().await.is_empty());
+    apart(async {
+        let (s, id) = visible::prepared().await;
+        policy(&s, id, true).await;
+        assert!(s.mails().await.is_empty());
+    })
+    .await;
 }
 async fn expired_read() {
     for method in [Method::GET, Method::PUT] {
-        let (s, id) = visible::prepared().await;
-        policy(&s, id, false).await;
-        let op = if method == Method::GET {
-            "Envelopes_GetEnvelope"
-        } else {
-            "Envelopes_PutEnvelope"
-        };
-        let body = json!({"status":"voided","voidedReason":"Manual"});
-        let got = s
-            .env
-            .on_envelope(
-                (op, method.clone()),
-                id,
-                "",
-                &s.token,
-                (method == Method::PUT).then_some(&body),
-            )
-            .await;
-        if method == Method::GET {
-            assert_eq!(got.1["status"], "voided", "{got:?}");
-        } else {
-            assert_eq!(got.1["errorCode"], "ENVELOPE_INVALID_STATUS", "{got:?}");
-        }
-        assert_eq!(
-            s.env.read_envelope(id).await.voided_reason.as_deref(),
-            Some("Expired")
-        );
+        apart(async {
+            let (s, id) = visible::prepared().await;
+            policy(&s, id, false).await;
+            let op = if method == Method::GET {
+                "Envelopes_GetEnvelope"
+            } else {
+                "Envelopes_PutEnvelope"
+            };
+            let body = json!({"status":"voided","voidedReason":"Manual"});
+            let got = s
+                .env
+                .on_envelope(
+                    (op, method.clone()),
+                    id,
+                    "",
+                    &s.token,
+                    (method == Method::PUT).then_some(&body),
+                )
+                .await;
+            if method == Method::GET {
+                assert_eq!(got.1["status"], "voided", "{got:?}");
+            } else {
+                assert_eq!(got.1["errorCode"], "ENVELOPE_INVALID_STATUS", "{got:?}");
+            }
+            assert_eq!(
+                s.env.read_envelope(id).await.voided_reason.as_deref(),
+                Some("Expired")
+            );
+        })
+        .await;
     }
 }
 async fn download_revoked() {
     for failed in [true, false] {
+        apart(async {
         let s = common::signing().await;
         let mut one = common::signer(1, 1);
         one["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]});
@@ -274,6 +281,8 @@ async fn download_revoked() {
                 401
             );
         }
+        })
+        .await;
     }
 }
 
@@ -292,34 +301,37 @@ async fn expired_view() {
 
 async fn staged_write() {
     for failed in [false, true] {
-        let (s, b, id) = setup().await;
-        let c = fields(&s, &b).await;
-        let field = c["fields"][0]["id"].as_str().unwrap();
-        let grant = s.grant(&b).await;
-        set_policy(&s, id, false, 1_800_000_000_001).await;
-        let response = s
-            .after_commit(2, save(&s, &b, field, 1, "yes"), async {
-                if failed {
-                    policy(&s, id, true).await;
-                } else {
-                    s.env
-                        .clock
-                        .set(common::rest::t0() + time::Duration::MILLISECOND);
-                }
-            })
-            .await;
-        if failed {
-            assert_eq!(response.status, 401, "{response:?}");
-        } else {
-            assert_eq!(response.body["step"], "voided", "{response:?}");
-        }
-        let mut tx = s.env.store.begin().await.unwrap();
-        assert!(tx.saved_answers(&grant.at).await.unwrap().is_empty());
-        tx.rollback().await.unwrap();
-        assert_eq!(
-            s.env.read_envelope(id).await.voided_reason.as_deref(),
-            (!failed).then_some("Expired")
-        );
+        apart(async {
+            let (s, b, id) = setup().await;
+            let c = fields(&s, &b).await;
+            let field = c["fields"][0]["id"].as_str().unwrap();
+            let grant = s.grant(&b).await;
+            set_policy(&s, id, false, 1_800_000_000_001).await;
+            let response = s
+                .after_commit(2, save(&s, &b, field, 1, "yes"), async {
+                    if failed {
+                        policy(&s, id, true).await;
+                    } else {
+                        s.env
+                            .clock
+                            .set(common::rest::t0() + time::Duration::MILLISECOND);
+                    }
+                })
+                .await;
+            if failed {
+                assert_eq!(response.status, 401, "{response:?}");
+            } else {
+                assert_eq!(response.body["step"], "voided", "{response:?}");
+            }
+            let mut tx = s.env.store.begin().await.unwrap();
+            assert!(tx.saved_answers(&grant.at).await.unwrap().is_empty());
+            tx.rollback().await.unwrap();
+            assert_eq!(
+                s.env.read_envelope(id).await.voided_reason.as_deref(),
+                (!failed).then_some("Expired")
+            );
+        })
+        .await;
     }
 }
 

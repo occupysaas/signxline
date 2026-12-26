@@ -62,13 +62,21 @@ async fn lost_lease() {
     run_due(&e.api, &row).await.unwrap();
     assert_eq!(e.audit_records(k.envelope).await.len(), 1);
     e.clock.set(t0() + time::Duration::DAY);
-    seed(&e, "UPDATE job SET run_at=1 WHERE kind='workflow_due'").await;
+    seed(
+        &e,
+        "UPDATE job SET run_at=created_at WHERE kind='workflow_due'",
+    )
+    .await;
     let claim = || {
         e.store
             .claim_jobs("test", &[DUE_KIND], 10, Duration::from_secs(3600))
     };
     let jobs = claim().await.unwrap();
-    seed(&e, "UPDATE job SET locked_until=1 WHERE status='running'").await;
+    seed(
+        &e,
+        "UPDATE job SET locked_until=created_at WHERE status='running'",
+    )
+    .await;
     let reclaimed = claim().await.unwrap();
     assert_eq!(reclaimed.len(), 2);
     e.faults.set_commit(CommitMode::Unclear);
@@ -120,7 +128,7 @@ async fn repair_pages() {
         k.subject = n.to_string();
         arm(&e, &k).await;
     }
-    seed(&e, "UPDATE job SET run_at=1,max_attempts=1").await;
+    seed(&e, "UPDATE job SET run_at=created_at,max_attempts=1").await;
     let jobs = e
         .store
         .claim_jobs("failed", &[DUE_KIND], 10, Duration::from_secs(3600))
@@ -137,7 +145,7 @@ async fn repair_pages() {
     assert_eq!(repair_due(&e.api, 2).await.unwrap(), 0);
     e.clock.set(t0() + time::Duration::DAY);
     assert_eq!(repair_due(&e.api, 2).await.unwrap(), 5);
-    seed(&e, "UPDATE job SET run_at=1").await;
+    seed(&e, "UPDATE job SET run_at=created_at").await;
     let jobs = e
         .store
         .claim_jobs("test", &[DUE_KIND], 10, Duration::from_secs(60))
@@ -148,17 +156,16 @@ async fn repair_pages() {
 async fn purged_due() {
     let (e, k) = setup().await;
     let row = arm(&e, &k).await;
-    seed(&e, "UPDATE envelope SET folder='recyclebin',deleted_at=1").await;
-    let mut tx = e.store.begin().await.unwrap();
-    tx.purge_draft(
-        e.a.id,
-        k.envelope,
-        time::OffsetDateTime::from_unix_timestamp_nanos(1_000_000).unwrap(),
-        Duration::ZERO,
-        t0(),
+    seed(
+        &e,
+        "UPDATE envelope SET folder='recyclebin',deleted_at=created_at",
     )
-    .await
-    .unwrap();
+    .await;
+    let deleted = e.read_envelope(k.envelope).await.created_at;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.purge_draft(e.a.id, k.envelope, deleted, Duration::ZERO, t0())
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     signxline_api::jobs::sweep(&*e.store, &e.api.blobs, t0())
         .await
@@ -184,20 +191,23 @@ async fn terminal_timer() {
         "UPDATE envelope SET status='declined'",
         "UPDATE envelope SET status='completed'",
     ] {
-        let (e, k) = setup().await;
-        let row = arm(&e, &k).await;
-        seed(&e, sql).await;
-        run_due(&e.api, &row).await.unwrap();
-        let mut tx = e.store.begin().await.unwrap();
-        assert!(tx.lock_due(&k).await.unwrap().is_none());
-        assert!(
-            tx.workflow(k.account, k.envelope)
-                .await
-                .unwrap()
-                .unwrap()
-                .failure_code
-                .is_none()
-        );
+        apart(async {
+            let (e, k) = setup().await;
+            let row = arm(&e, &k).await;
+            seed(&e, sql).await;
+            run_due(&e.api, &row).await.unwrap();
+            let mut tx = e.store.begin().await.unwrap();
+            assert!(tx.lock_due(&k).await.unwrap().is_none());
+            assert!(
+                tx.workflow(k.account, k.envelope)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .failure_code
+                    .is_none()
+            );
+        })
+        .await;
     }
 }
 async fn failed_rescue() {

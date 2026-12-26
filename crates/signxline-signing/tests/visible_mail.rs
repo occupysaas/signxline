@@ -4,7 +4,7 @@ mod common;
 mod visible;
 #[path = "common/visible_seal.rs"]
 mod visible_seal;
-use common::rest::{on_both_databases, on_postgres};
+use common::rest::{apart, on_both_databases, on_postgres};
 on_both_databases! {mail_parts,}
 async fn mail_parts() {
     let (s, _) = visible::prepared().await;
@@ -17,21 +17,24 @@ async fn mail_parts() {
         assert!(!part.contains("doc1.pdf") && !part.contains("doc2.pdf"));
     }
     check(m, &token);
-    let (s, _) = visible_seal::sealed().await;
-    let mails = s.mails().await;
-    let m = mails
-        .iter()
-        .find(|m| m.to.starts_with("signer1@") && m.text.contains("/signing/d/"))
-        .unwrap();
-    let link = m
-        .text
-        .split_once("/signing/d/")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap();
-    check(m, link);
+    apart(async {
+        let (s, _) = visible_seal::sealed().await;
+        let mails = s.mails().await;
+        let m = mails
+            .iter()
+            .find(|m| m.to.starts_with("signer1@") && m.text.contains("/signing/d/"))
+            .unwrap();
+        let link = m
+            .text
+            .split_once("/signing/d/")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        check(m, link);
+    })
+    .await;
 }
 
 fn check(m: &signxline_mail::Message, token: &str) {
