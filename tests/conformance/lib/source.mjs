@@ -158,6 +158,26 @@ export async function checkSource(dir, commit, allowed, repository = dir) {
   return { ok: unexpected.length === 0, unexpected };
 }
 
+const NETWORK = new RegExp(["Failed to connect", "Could not resolve host", "Connection (reset|refused|timed out)",
+  "Operation (timed out|too slow)", "returned error: (429|5\\d\\d)", "RPC failed", "early EOF", "unexpected disconnect",
+  "SSL_ERROR_SYSCALL"].join("|"));
+
+// A machine on GitHub sometimes doesn't reach github.com for some minutes.
+// Any other error, such as a commit that isn't there, stays one at once.
+export async function overNetwork(download, wait = (ms) => new Promise((done) => setTimeout(done, ms))) {
+  for (const pause of [10_000, 60_000]) {
+    try {
+      return await download();
+    } catch (error) {
+      if (!NETWORK.test(error.message)) {
+        throw error;
+      }
+    }
+    await wait(pause);
+  }
+  return download();
+}
+
 // Puts the commit into the folder, with its repository. What is there already
 // and unchanged stays; anything else is replaced as a whole. Git's own checkout
 // could change line ends or run filters, so the files are written here.
@@ -174,7 +194,8 @@ export async function fetchSource(dir, url, commit) {
   try {
     await git(fresh, ["init", "-q", "--template="]);
     const slow = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "-c", "http.followRedirects=false"];
-    await git(fresh, [...slow, "fetch", "-q", "--depth", "1", "--no-tags", url, commit], { timeout: 600_000 });
+    await overNetwork(() =>
+      git(fresh, [...slow, "fetch", "-q", "--depth", "1", "--no-tags", url, commit], { timeout: 600_000 }));
     const all = await entries(fresh, commit);
     const files = [...all].filter(([, { mode }]) => mode !== MODULE);
     const contents = await objects(fresh, "blob", files.map(([, { id }]) => id));

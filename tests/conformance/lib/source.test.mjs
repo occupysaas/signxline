@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkSource, fetchSource } from "./source.mjs";
+import { checkSource, fetchSource, overNetwork } from "./source.mjs";
 
 // As the machine's own settings could change what a commit holds.
 const env = {
@@ -189,4 +189,24 @@ test("fetching gives the bytes of the commit, whatever git would convert", async
   writeFileSync(join(target, "added"), "");
   assert.equal(await fetchSource(target, r.dir, r.commit), "fetched");
   assert.deepEqual(await checkSource(target, r.commit, []), { ok: true, unexpected: [] });
+});
+
+test("a download is tried again when the network failed, and only then", async () => {
+  const tries = async (...errors) => {
+    const waits = [];
+    let count = 0;
+    const result = await overNetwork(async () => {
+      const error = errors[count++];
+      if (error) throw new Error(error);
+      return "here";
+    }, async (ms) => waits.push(ms)).catch((error) => error.message);
+    return [result, count, waits.length];
+  };
+  const down = "fatal: unable to access 'https://github.com/x/': Failed to connect to github.com port 443 after 135733 ms";
+  const busy = "fatal: unable to access 'https://github.com/x/': The requested URL returned error: 503";
+  const missing = "fatal: remote error: upload-pack: not our ref";
+  assert.deepEqual(await tries(), ["here", 1, 0]);
+  assert.deepEqual(await tries(down, busy), ["here", 3, 2]);
+  assert.deepEqual(await tries(down, down, down), [down, 3, 2]);
+  assert.deepEqual(await tries(missing), [missing, 1, 0]);
 });
