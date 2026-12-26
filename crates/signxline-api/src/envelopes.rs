@@ -1284,9 +1284,8 @@ pub async fn get_envelope(
             .lock_envelope(caller.account.id, &caller.viewer, envelope_id)
             .await
             .map_err(store_error)?
-        && crate::timers::expire_if_due(&mut *tx, &state, caller.account.id, envelope_id).await?
-            == crate::timers::Gate::Expired
     {
+        crate::timers::expire_if_due(&mut *tx, &state, caller.account.id, envelope_id).await?;
         tx.commit().await.map_err(store_error)?;
         tx = state.store.begin().await.map_err(store_error)?;
         row = tx

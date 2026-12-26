@@ -106,11 +106,12 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
     let Some(current) = tx.lock_due(k).await.map_err(store_error)? else {
         return Ok(());
     };
+    let decision = now_millis(&*state.oauth.clock);
     // Repair can move retry_at while a claim is running.
     if current.generation != row.generation
         || current.occurrence != row.occurrence
         || current.due_at != row.due_at
-        || now(state) < current.due_at
+        || crate::write::millis(decision) < current.due_at
     {
         return Ok(());
     }
@@ -129,7 +130,13 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             .map_err(store_error)?
             .ok_or(ApiError::Internal)?;
         let writer = Writer::system(account);
-        let target = Target::new(state, &writer, k.envelope, None);
+        let target = Target {
+            state,
+            writer: &writer,
+            envelope_id: k.envelope,
+            now: decision,
+            client_ip: None,
+        };
         let envelope = tx
             .get_envelope(k.account, k.envelope, &target.viewer())
             .await
@@ -137,10 +144,13 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             .ok_or(ApiError::Internal)?;
         use signxline_core::envelope::EnvelopeStatus::{Completed, Declined, Voided};
         if matches!(envelope.status, Completed | Voided | Declined)
-            || expire_if_due(&mut *tx, state, k.account, k.envelope).await? == Gate::Expired
-            || (k.kind == "expiry" && policy.expires_at.is_some())
+            || expire_at(&mut *tx, state, k.account, k.envelope, decision).await? == Gate::Expired
         {
             return tx.commit().await.map_err(store_error);
+        }
+        if k.kind == "expiry" && policy.expires_at.is_some() {
+            // A live envelope still needs its wakeup.
+            return tx.rollback().await.map_err(store_error);
         }
         if matches!(k.kind.as_str(), "warning" | "reminder") && policy.notification.is_some() {
             crate::notices::advance_notice(&mut *tx, &target, &policy, &current).await?;
@@ -172,6 +182,16 @@ pub async fn expire_if_due(
     account: signxline_core::AccountId,
     id: signxline_core::EnvelopeId,
 ) -> Result<Gate, ApiError> {
+    expire_at(tx, state, account, id, now_millis(&*state.oauth.clock)).await
+}
+
+async fn expire_at(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: signxline_core::AccountId,
+    id: signxline_core::EnvelopeId,
+    decision: OffsetDateTime,
+) -> Result<Gate, ApiError> {
     let Some(policy) = tx.workflow(account, id).await.map_err(store_error)? else {
         return Ok(Gate::Live);
     };
@@ -181,7 +201,7 @@ pub async fn expire_if_due(
     let Some(at) = policy.expires_at else {
         return Ok(Gate::Live);
     };
-    if now(state) < at {
+    if crate::write::millis(decision) < at {
         return Ok(Gate::Live);
     }
     let writer = Writer::system(
@@ -190,7 +210,13 @@ pub async fn expire_if_due(
             .map_err(store_error)?
             .ok_or(ApiError::Internal)?,
     );
-    let target = Target::new(state, &writer, id, None);
+    let target = Target {
+        state,
+        writer: &writer,
+        envelope_id: id,
+        now: decision,
+        client_ip: None,
+    };
     crate::write::expire_locked(tx, &target, policy).await
 }
 
@@ -211,16 +237,35 @@ pub(crate) async fn set_expiry(
     Ok(())
 }
 
-/// The transaction to go on with. An envelope that is due is voided first, so
-/// what follows meets it as if the sender had voided it a moment ago. The
-/// grant may have been read before waiting for the envelope lock.
+/// A committed expiry ends the authority of the old grant.
 pub async fn require_live<'a>(
+    tx: Box<dyn Tx + 'a>,
+    state: &'a ApiState,
+    at: &signxline_store::RecipientAt,
+) -> Result<Box<dyn Tx + 'a>, crate::write::WriteError> {
+    locked(tx, state, at)
+        .await?
+        .ok_or(crate::write::WriteError::SessionOver)
+}
+
+/// Entry can still show the terminal page after expiry. Read the session anew.
+pub(crate) async fn enter<'a>(
+    tx: Box<dyn Tx + 'a>,
+    state: &'a ApiState,
+    at: &signxline_store::RecipientAt,
+) -> Result<Box<dyn Tx + 'a>, crate::write::WriteError> {
+    match locked(tx, state, at).await? {
+        Some(tx) => Ok(tx),
+        None => Ok(state.store.begin().await.map_err(store_error)?),
+    }
+}
+
+/// Page reads already check the grant. Only lock to settle a due deadline.
+pub(crate) async fn for_page<'a>(
     mut tx: Box<dyn Tx + 'a>,
     state: &'a ApiState,
     at: &signxline_store::RecipientAt,
 ) -> Result<Box<dyn Tx + 'a>, crate::write::WriteError> {
-    use crate::write::WriteError;
-    // The session check also rejects expired grants. Lock only to settle a due deadline.
     if tx
         .workflow(at.account, at.envelope)
         .await
@@ -229,6 +274,15 @@ pub async fn require_live<'a>(
     {
         return Ok(tx);
     }
+    require_live(tx, state, at).await
+}
+
+async fn locked<'a>(
+    mut tx: Box<dyn Tx + 'a>,
+    state: &'a ApiState,
+    at: &signxline_store::RecipientAt,
+) -> Result<Option<Box<dyn Tx + 'a>>, crate::write::WriteError> {
+    use crate::write::WriteError;
     let viewer = signxline_store::Viewer {
         user: signxline_core::UserId::new(),
         admin: true,
@@ -241,11 +295,11 @@ pub async fn require_live<'a>(
         return Err(WriteError::SessionOver);
     }
     match expire_if_due(&mut *tx, state, at.account, at.envelope).await? {
-        Gate::Live => Ok(tx),
+        Gate::Live => Ok(Some(tx)),
         Gate::Blocked => Err(WriteError::SessionOver),
         Gate::Expired => {
             tx.commit().await.map_err(store_error)?;
-            Ok(state.store.begin().await.map_err(store_error)?)
+            Ok(None)
         }
     }
 }

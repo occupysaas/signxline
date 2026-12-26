@@ -129,6 +129,29 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 
 // ------------------------------------------------------------- requests
 
+fn optional_notification<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::notices::NotificationInput>, D::Error> {
+    fn requested(v: &serde_json::Value) -> Result<bool, serde_json::Error> {
+        if let Some(object) = v.as_object() {
+            for field in object.values() {
+                if requested(field)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        crate::fields::asks(v)
+    }
+    let value = serde_json::Value::deserialize(d)?;
+    if !requested(&value).map_err(serde::de::Error::custom)? {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// The body of `POST /envelopes` (the contract's `envelopeDefinition`): the
 /// fields signxline reads (design §2.3, spec §8.2). Every other field is
 /// ignored here; [`crate::fields`] refuses or logs, before this type is
@@ -136,6 +159,7 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub enforce_signer_visibility: Option<bool>,
@@ -260,6 +284,7 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
+    #[serde(default, deserialize_with = "optional_notification")]
     pub notification: Option<crate::notices::NotificationInput>,
     /// `created`, `sent` or `voided`, in any case (D-0181).
     #[serde(default)]

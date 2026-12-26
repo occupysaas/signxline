@@ -5,7 +5,7 @@ use signxline_api::timers::*;
 use signxline_store::{DueKey, DueRow};
 use std::time::Duration;
 
-on_both_databases! {terminal_timer,failed_rescue,repair_failure,lost_lease,repair_pages,purged_due,}
+on_both_databases! {live_timer,terminal_timer,failed_rescue,repair_failure,lost_lease,repair_pages,purged_due,}
 
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
@@ -215,4 +215,22 @@ async fn failed_rescue() {
     seed(&e,"UPDATE envelope SET status='sent'; UPDATE workflow SET phase='sealing',failure_code='failed'").await;
     let mut tx = e.store.begin().await.unwrap();
     assert!(tx.completion_candidates(10).await.unwrap().is_empty());
+}
+
+async fn live_timer() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}})).await;
+    let k = DueKey {
+        account: e.a.id,
+        envelope: id,
+        kind: "expiry".into(),
+        subject: "envelope".into(),
+    };
+    // The wakeup is early relative to the stored deadline.
+    let row = arm(&e, &k).await;
+    run_due(&e.api, &row).await.unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(tx.lock_due(&k).await.unwrap(), Some(row));
+    tx.rollback().await.unwrap();
 }

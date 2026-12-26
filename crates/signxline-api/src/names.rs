@@ -634,8 +634,13 @@ pub(crate) mod walk {
     impl<'de> Deserializer<'de> for Walk<'_> {
         type Error = Error;
 
+        /// A reader that takes any JSON gets an object as an empty one: the names
+        /// in it are compared where its own type is read.
         fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-            visitor.visit_str("true")
+            match self.0 {
+                Shape::Object(_) => self.deserialize_map(visitor),
+                Shape::Value | Shape::List(_) => visitor.visit_str("true"),
+            }
         }
 
         fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -721,6 +726,15 @@ mod tests {
     fn read(body: &str) -> Option<String> {
         let read = canonical(body.as_bytes(), ContractType::EnvelopeDefinition).ok()?;
         Some(String::from_utf8(read.into_owned()).unwrap())
+    }
+
+    /// `notification` in an envelope's body is read as any JSON first, so its
+    /// names are only compared as the body of its own operation.
+    #[test]
+    fn both_notification_types_have_the_same_fields() {
+        let same = ContractType::Notification.fields();
+        assert!(!same.is_empty());
+        assert_eq!(ContractType::EnvelopeNotificationRequest.fields(), same);
     }
 
     /// Every operation with a JSON body, with the type its body is read into.

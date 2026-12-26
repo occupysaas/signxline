@@ -12,7 +12,7 @@ use signxline_core::EnvelopeId;
 use signxline_oauth::Clock;
 use time::Duration;
 
-on_both_databases! {zero_and_late,old_address,no_echo,one_shot,late_warning,correction_during_smtp,removed,deadline,challenge,rollback,backlog,}
+on_both_databases! {clock_reversal,repeat_put,empty_notification,late_resend,zero_and_late,old_address,no_echo,one_shot,late_warning,correction_during_smtp,removed,deadline,challenge,rollback,backlog,}
 
 fn now(s: &Signing) -> i64 {
     (s.env.clock.now().unix_timestamp_nanos() / 1_000_000) as i64
@@ -94,7 +94,7 @@ async fn late_warning() {
     r["email"] = json!("new@example.test");
     s.change(id, r).await;
     let mails = s.mails().await;
-    assert_eq!(mails.len(), 2);
+    assert_eq!(mails.len(), 1);
     assert_eq!(mails.iter().filter(|m| m.text.contains("UTC")).count(), 1);
 }
 async fn no_echo() {
@@ -302,4 +302,79 @@ async fn backlog() {
     let mails = s.mails().await;
     assert_eq!(mails.len(), 1);
     assert!(mails[0].text.contains("UTC"));
+}
+async fn empty_notification() {
+    let (s, id) = setup(1, 0, 1).await;
+    for v in [
+        json!({}),
+        json!(false),
+        json!("false"),
+        json!(""),
+        json!([]),
+        json!({"reminders":{"reminderEnabled":false}}),
+    ] {
+        s.rest(
+            Method::PUT,
+            &format!("/envelopes/{id}?resend_envelope=true"),
+            &json!({"notification":v}),
+        )
+        .await;
+    }
+}
+async fn late_resend() {
+    let (mut s, id) = setup(1, 0, 1).await;
+    s.mails().await;
+    s.advance(Duration::days(4));
+    renew(&mut s).await;
+    fire(&s, 1).await;
+    resend(&s, id).await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 1);
+    assert!(mails[0].text.contains("UTC"));
+}
+async fn repeat_put() {
+    let (mut s, id) = setup(1, 0, 1).await;
+    s.mails().await;
+    let mut body = json!({"reminders":{"reminderEnabled":"true","reminderDelay":"1","reminderFrequency":0},"expirations":{"expireEnabled":true,"expireAfter":5,"expireWarn":1}});
+    for days in [1, 3] {
+        s.advance(Duration::days(days));
+        renew(&mut s).await;
+        fire(&s, 1).await;
+        for n in [1, 0] {
+            s.rest(Method::PUT, &format!("/envelopes/{id}/notification"), &body)
+                .await;
+            assert_eq!(s.mails().await.len(), n);
+        }
+    }
+    let path = format!("/envelopes/{id}/notification");
+    body["reminders"]["reminderDelay"] = json!(2);
+    s.rest(Method::PUT, &path, &body).await;
+    assert!(s.mails().await.is_empty());
+    body["expirations"]["expireWarn"] = json!("2");
+    for expected in [1, 0] {
+        s.rest(Method::PUT, &path, &body).await;
+        assert_eq!(s.mails().await.len(), expected);
+    }
+}
+async fn clock_reversal() {
+    let (s, id) = setup(0, 0, 0).await;
+    s.advance(Duration::days(5));
+    let mut tx = s.env.store.begin().await.unwrap();
+    let due = tx
+        .scan_due(now(&s), None, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.key.kind == "expiry")
+        .unwrap();
+    tx.rollback().await.unwrap();
+    s.waiting(vec!["take_due"], run_due(&s.state.api, &due), async {
+        s.advance(-Duration::SECOND)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s.env.read_envelope(id).await.voided_reason.as_deref(),
+        Some("Expired")
+    );
 }

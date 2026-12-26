@@ -294,6 +294,20 @@ async fn send(
     let mut expires = None;
     let notice = matches!(held.mail.kind, MailKind::Reminder | MailKind::Warning);
     let mut applies = !blocked && held.applies();
+    if applies
+        && held.mail.kind == MailKind::Invitation
+        && let Some(w) = tx
+            .workflow(held.account.id, held.envelope.id)
+            .await
+            .map_err(retry)?
+    {
+        expires = signxline_api::notices::invitation_expiry(&w, now)
+            .map_err(retry)?
+            .and_then(|at| {
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).ok()
+            })
+            .map(|time| time.date().to_string());
+    }
     if notice && applies {
         applies = false;
         if let MailTarget::Recipient(guid) = held.mail.to

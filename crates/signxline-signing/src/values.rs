@@ -58,7 +58,6 @@ pub(crate) async fn save(
         return Err(Error::WrongStep);
     }
     let Json(body) = body.map_err(|_| Error::InvalidValue)?;
-    let now = state.api.oauth.clock.now();
     let (_, fields) = fields_of(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
     let invalid = || Error::InvalidFields(vec![path.field]);
     let field = fields
@@ -79,7 +78,14 @@ pub(crate) async fn save(
     }
     let grant = s.writer.signer().ok_or(Error::SessionOver)?;
     let mut tx = state.api.store.begin().await.map_err(fault)?;
-    tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
+    tx = match signxline_api::timers::require_live(tx, &state.api, &grant.at).await {
+        Ok(tx) => tx,
+        Err(signxline_api::write::WriteError::SessionOver) => {
+            return crate::session::after_refusal(&state, s.writer, &headers).await;
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let now = state.api.oauth.clock.now();
     let result = tx
         .put_signing_value(
             &grant,

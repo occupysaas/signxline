@@ -1060,6 +1060,8 @@ pub struct Faults {
     pub deliveries: AtomicUsize,
     /// Calls of `lock_connect_config`.
     pub config_locks: AtomicUsize,
+    pub pause_at: Mutex<Vec<&'static str>>,
+    pub reached: Notify,
     pub envelope_locks: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
@@ -1075,6 +1077,21 @@ pub struct Faults {
 }
 
 impl Faults {
+    async fn pause(&self, method: &str) {
+        let pause = {
+            let mut at = self.pause_at.lock().unwrap();
+            let hit = at.contains(&method);
+            if hit {
+                at.clear();
+            }
+            hit
+        };
+        if pause {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
+
     fn writing(&self) -> Result<(), StoreError> {
         if self
             .fail_write
@@ -1103,6 +1120,8 @@ impl Faults {
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
             config_locks: AtomicUsize::new(0),
+            pause_at: Mutex::default(),
+            reached: Notify::new(),
             envelope_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
@@ -1194,6 +1213,7 @@ macro_rules! fault_store {
             }
 
             async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                self.faults.pause("begin").await;
                 let inner = self.inner.begin().await?;
                 Ok(Box::new(FaultTx {
                     read_version: false,
@@ -1433,6 +1453,7 @@ macro_rules! fault_signing_tx {
 
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.faults.pause(stringify!($name)).await;
                     if stringify!($name)=="lock_envelope"{ self.faults.envelope_locks.fetch_add(1,Ordering::SeqCst); }
                     if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
@@ -1491,6 +1512,7 @@ macro_rules! forward_tx {
             $($extra)?
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.faults.pause(stringify!($name)).await;
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }

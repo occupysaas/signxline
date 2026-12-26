@@ -277,12 +277,31 @@ pub(crate) async fn read(
     }
     let account = s.writer.account();
     let mut tx = state.api.store.begin().await.map_err(fault)?;
-    tx = signxline_api::timers::require_live(
-        tx,
-        &state.api,
-        &s.writer.signer().ok_or(Error::SessionOver)?.at,
-    )
-    .await?;
+    let grant = s.writer.signer().ok_or(Error::SessionOver)?;
+    tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
+    tx.granted_session(&grant, state.api.session_idle, state.api.oauth.clock.now())
+        .await
+        .map_err(fault)?
+        .ok_or(Error::SessionOver)?;
+    // Visibility and the signed fields came from this version. Somebody else's
+    // change isn't the end of this session: the page can ask again.
+    if tx
+        .get_envelope(account.id, grant.at.envelope, &s.writer.viewer())
+        .await
+        .map_err(fault)?
+        .is_none_or(|row| row.version != s.fresh.envelope.version)
+    {
+        return Err(Error::Busy);
+    }
+    if !tx
+        .adopted_signatures(&grant.at)
+        .await
+        .map_err(fault)?
+        .iter()
+        .any(|row| row.id == a.id && row.blob == a.blob && row.sha256 == a.sha256)
+    {
+        return Err(missing());
+    }
     let meta = tx
         .get_blob_meta(account.id, a.blob)
         .await

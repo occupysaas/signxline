@@ -554,7 +554,7 @@ impl Fresh {
             return Err(ApiError::internal("read", &"a signer without a session").into());
         };
         let tx = target.state.store.begin().await.map_err(store_error)?;
-        let mut tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
+        let mut tx = crate::timers::enter(tx, target.state, &grant.at).await?;
         let view = match Fresh::read_for_signer(&mut *tx, target, grant).await {
             Ok(fresh) => SignerView::Envelope(Box::new(fresh)),
             Err(WriteError::Barred(Barred::Waiting)) => SignerView::Waiting,
@@ -2094,12 +2094,7 @@ where
         &connect_events,
     )
     .await?;
-    if reset
-        && policy
-            .as_ref()
-            .and_then(|p| p.expires_at)
-            .is_some_and(|at| at <= millis(target.now))
-    {
+    if reset && policy.as_ref().and_then(|p| p.expires_at).is_some() {
         crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?;
     }
     tx.commit()
@@ -2311,7 +2306,7 @@ pub(crate) async fn check_session(
         return Err(WriteError::SessionOver);
     }
     let idle = target.state.session_idle;
-    tx.granted_session(grant, idle, target.now)
+    tx.granted_session(grant, idle, now_millis(&*target.state.oauth.clock))
         .await
         .map_err(store_error)?
         .ok_or(WriteError::SessionOver)
@@ -2384,7 +2379,10 @@ async fn write_signing(
         .ok_or_else(|| ApiError::internal("write", &"a signing change of someone else"))?;
     // Each checks the session once more. It still holds: `attempt` has checked
     // it in this transaction, and its row is locked.
-    let (idle, now) = (target.state.session_idle, target.now);
+    let (idle, now) = (
+        target.state.session_idle,
+        now_millis(&*target.state.oauth.clock),
+    );
     let mut done = Vec::new();
     if let Some(values) = &signing.values {
         if !values.is_empty() {
@@ -2468,7 +2466,13 @@ pub(crate) async fn queue_mails(
         state: after,
         recipients: &now,
     };
+    let mut invitations = Vec::new();
     for mail in mail::mails(old, new, resend) {
+        if mail.kind == mail::MailKind::Invitation
+            && let MailTo::Recipient(id) = mail.to
+        {
+            invitations.push(id);
+        }
         let to = match mail.to {
             MailTo::Sender => MailTarget::Sender(envelope_id),
             MailTo::Recipient(id) => rows
@@ -2492,7 +2496,16 @@ pub(crate) async fn queue_mails(
         .map_err(store_error)?
         && policy.notification.is_some()
     {
-        crate::notices::sync(tx, target, &policy, &rows, after).await?;
+        crate::notices::sync(
+            tx,
+            target,
+            &policy,
+            &rows,
+            after,
+            before.and_then(|f| f.workflow.as_ref()),
+            &invitations,
+        )
+        .await?;
     }
     Ok(())
 }

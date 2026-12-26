@@ -4,7 +4,7 @@ use common::*;
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use time::Duration;
-on_both_databases! {default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,}
+on_both_databases! {neutral_input,default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,}
 
 fn send() -> Value {
     json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}})
@@ -229,4 +229,38 @@ async fn legacy() {
         let v = settings(&e, id, &t, input).await;
         assert_eq!(v["expirations"]["expireEnabled"], "false", "{v}");
     }
+}
+
+async fn neutral_input() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    for v in [
+        json!(null),
+        json!(false),
+        json!("false"),
+        json!(""),
+        json!([]),
+        json!({}),
+        json!({"expirations":{"expireEnabled":false}}),
+    ] {
+        let mut body = send();
+        body["notification"] = v;
+        let id = e.create_envelope(&t, &body).await;
+        assert_eq!(
+            settings(&e, id, &t, None).await["expirations"]["expireAfter"],
+            "120"
+        );
+    }
+    let id = e.create_envelope(&t, &send()).await;
+    settings(
+        &e,
+        id,
+        &t,
+        Some(json!({"expirations":{"expireEnabled":true,"expireAfter":2}})),
+    )
+    .await;
+    assert_eq!(
+        settings(&e, id, &t, Some(json!({}))).await["expirations"]["expireAfter"],
+        "120"
+    );
 }

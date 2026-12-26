@@ -20,7 +20,7 @@ use signxline_core::{
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
+use sqlx::{Connection, QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -140,6 +140,11 @@ pub static MIGRATIONS: &[Migration] = &[
 /// queue on `busy_timeout` instead of failing when one upgrades a read.
 const BEGIN: &str = "BEGIN IMMEDIATE";
 
+/// How long a statement waits for another writer.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// How long `migrate` does, for another process that is migrating too.
+const MIGRATE_WAIT: Duration = Duration::from_secs(300);
+
 pub struct SqliteStore {
     pool: SqlitePool,
 }
@@ -152,7 +157,7 @@ impl SqliteStore {
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_millis(5000));
+            .busy_timeout(BUSY_WAIT);
         // Switching a new file to WAL needs an exclusive lock that
         // busy_timeout doesn't wait for, so a second process opening the
         // same new file at once gets SQLITE_BUSY: retry for up to 5 s.
@@ -171,6 +176,67 @@ impl SqliteStore {
             }
         };
         Ok(SqliteStore { pool })
+    }
+
+    async fn wait_for_lock(conn: &mut SqliteConnection, wait: Duration) -> Result<(), StoreError> {
+        let sql = format!("PRAGMA busy_timeout = {}", wait.as_millis());
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(conn).await?;
+        Ok(())
+    }
+
+    async fn migrate_on(
+        conn: &mut SqliteConnection,
+        migrations: &[Migration],
+    ) -> Result<u32, StoreError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_migration (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_support (
+                version INTEGER PRIMARY KEY,
+                oldest_server INTEGER NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let applied = Self::applied(&mut *conn).await?;
+        migrate::check(&applied, migrations)?;
+        let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
+        let mut count = 0;
+        for m in migrate::pending(migrations, db) {
+            let mut tx = conn.begin_with(BEGIN).await?;
+            // Another process may have applied it since the check, or another one
+            // of this number.
+            let applied = Self::applied(&mut tx).await?;
+            migrate::check(&applied, migrations)?;
+            if applied.iter().any(|a| a.version >= m.version) {
+                tx.rollback().await?;
+                continue;
+            }
+            sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migration (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+                .bind(m.version)
+                .bind(m.name)
+                .bind(crate::migration_checksum(m.sql))
+                .bind(format(time::OffsetDateTime::now_utc()))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES (?, ?)")
+                .bind(m.version)
+                .bind(m.oldest_server())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     async fn applied(conn: &mut SqliteConnection) -> Result<Vec<Applied>, StoreError> {
@@ -248,57 +314,14 @@ impl Store for SqliteStore {
     }
 
     async fn migrate_with(&self, migrations: &[Migration]) -> Result<u32, StoreError> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_migration (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                checksum TEXT NOT NULL,
-                applied_at TEXT NOT NULL
-            )",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_support (
-                version INTEGER PRIMARY KEY,
-                oldest_server INTEGER NOT NULL
-            )",
-        )
-        .execute(&self.pool)
-        .await?;
+        // SQLite's lock isn't fair: a second process that migrates can miss its
+        // turn until the first has applied everything, which on a busy disk
+        // takes longer than a write may wait.
         let mut conn = self.pool.acquire().await?;
-        let applied = Self::applied(&mut conn).await?;
-        drop(conn);
-        migrate::check(&applied, migrations)?;
-        let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
-        let mut count = 0;
-        for m in migrate::pending(migrations, db) {
-            let mut tx = self.pool.begin_with(BEGIN).await?;
-            // Another process may have applied it since the check, or another one
-            // of this number.
-            let applied = Self::applied(&mut tx).await?;
-            migrate::check(&applied, migrations)?;
-            if applied.iter().any(|a| a.version >= m.version) {
-                tx.rollback().await?;
-                continue;
-            }
-            sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO schema_migration (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
-                .bind(m.version)
-                .bind(m.name)
-                .bind(crate::migration_checksum(m.sql))
-                .bind(format(time::OffsetDateTime::now_utc()))
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES (?, ?)")
-                .bind(m.version)
-                .bind(m.oldest_server())
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            count += 1;
-        }
-        Ok(count)
+        Self::wait_for_lock(&mut conn, MIGRATE_WAIT).await?;
+        let done = Self::migrate_on(&mut conn, migrations).await;
+        Self::wait_for_lock(&mut conn, BUSY_WAIT).await?;
+        done
     }
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {

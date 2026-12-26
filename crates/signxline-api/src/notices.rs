@@ -137,9 +137,16 @@ pub(crate) async fn sync(
     w: &WorkflowRow,
     rows: &[RecipientRow],
     state: &EnvelopeState,
+    previous: Option<&WorkflowRow>,
+    invitations: &[u32],
 ) -> Result<(), ApiError> {
     let p = Policy::read(w).map_err(store_error)?;
-    let now = millis(t.now);
+    let now = millis(t.state.oauth.clock.now());
+    let prior = previous
+        .filter(|w| w.notification.is_some())
+        .map(Policy::read)
+        .transpose()
+        .map_err(store_error)?;
     for r in rows {
         let old = tx
             .notice_cursor(w.account_id, w.envelope_id, r.recipient_id_guid)
@@ -156,24 +163,37 @@ pub(crate) async fn sync(
             continue;
         }
         let version = i64::from(r.link_version);
-        if old
-            .as_ref()
-            .is_some_and(|c| c.address_version == version && c.generation >= p.generation)
+        let combined =
+            invitations.contains(&r.recipient_id) && p.warning_at().is_some_and(|at| at <= now);
+        if !combined
+            && old
+                .as_ref()
+                .is_some_and(|c| c.address_version == version && c.generation >= p.generation)
         {
             continue;
         }
         // Keep the anchor even while reminders are disabled.
         let mut anchor = now;
+        let mut warned_at = combined.then_some(now);
+        let mut next_index = i64::from(p.delay == Some(0));
         if let Some(c) = old {
             if c.address_version == version {
                 anchor = c.activated_at;
+                if let Some(previous) = &prior {
+                    if previous.warning_at() == p.warning_at() {
+                        warned_at = warned_at.or(c.warned_at);
+                    }
+                    if previous.delay == p.delay && previous.frequency == p.frequency {
+                        next_index = c.next_index;
+                    }
+                }
             }
             cancel(tx, t, r).await?;
         }
         let mut c = NoticeCursor {
             activated_at: anchor,
-            next_index: i64::from(p.delay == Some(0)),
-            warned_at: None,
+            next_index,
+            warned_at,
             address_version: version,
             generation: w.generation.try_into().map_err(|_| ApiError::Internal)?,
         };
@@ -499,7 +519,18 @@ pub(crate) fn start_clocks(
     let w = policy.get_or_insert_with(|| new_policy(t));
     let mut value = json!(settings);
     value["version"] = json!(1);
-    value["generation"] = json!(w.generation);
+    // Keep queued occurrences valid across a repeated settings update.
+    let generation = w
+        .notification
+        .as_ref()
+        .filter(|old| {
+            ["delay", "frequency", "warning", "lifetime"]
+                .iter()
+                .all(|key| old[*key] == value[*key])
+        })
+        .and_then(|old| old["generation"].as_u64())
+        .unwrap_or(w.generation);
+    value["generation"] = json!(generation);
     w.notification = Some(value);
     w.released_at = sent.map(millis);
     w.expires_at = w
@@ -586,4 +617,16 @@ pub(crate) async fn put_notification(
         })
         .await?,
     )
+}
+
+pub fn invitation_expiry(
+    w: &WorkflowRow,
+    now: time::OffsetDateTime,
+) -> Result<Option<i64>, StoreError> {
+    if w.notification.is_none() {
+        return Ok(None);
+    }
+    let p = Policy::read(w)?;
+    Ok(p.expiry
+        .filter(|_| p.warning_at().is_some_and(|at| at <= millis(now))))
 }

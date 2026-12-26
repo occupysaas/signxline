@@ -34,7 +34,7 @@ async fn fields(s: &Signing, b: &Browser) -> Value {
     assert_eq!(res.body["step"], "fields", "{res:?}");
     call(s, b, "/content", None).await.body
 }
-on_both_databases! {staged_write, expired_view, download_revoked, failed_links, failed_seal, expired_read, failed_access, deadline_wins, sealing_wins, stale_grants, voided_page,}
+on_both_databases! {waiting_session,waiting_link,waiting_requests,waiting_view,shorten,staged_write, expired_view, download_revoked, failed_links, failed_seal, expired_read, failed_access, deadline_wins, sealing_wins, stale_grants, voided_page,}
 async fn policy(s: &Signing, id: signxline_core::EnvelopeId, failed: bool) {
     set_policy(s, id, failed, 1_800_000_000_000).await;
 }
@@ -322,4 +322,163 @@ async fn voided_page() {
     assert_eq!(s.look(&b).await.body["step"], "voided");
     s.env.clock.set(common::rest::t0() + time::Duration::SECOND);
     assert_eq!(s.look(&b).await.body["step"], "voided");
+}
+async fn waiting_requests() {
+    for op in ["finish", "void", "get"] {
+        apart(async {
+            let (s, b, id) = setup().await;
+            let c = fields(&s, &b).await;
+            set_policy(&s, id, false, 1_800_000_000_001).await;
+            let request = async {
+                if op == "finish" {
+                    let r = call(
+                        &s,
+                        &b,
+                        "/finish",
+                        Some(json!({"revision":c["revision"],"values":{}})),
+                    )
+                    .await;
+                    assert!(
+                        r.body["step"] == "voided" || !r.status.is_success(),
+                        "{r:?}"
+                    );
+                } else {
+                    let put = op == "void";
+                    let body = json!({"status":"voided","voidedReason":"Manual"});
+                    let r = s
+                        .env
+                        .on_envelope(
+                            if put {
+                                ("Envelopes_PutEnvelope", Method::PUT)
+                            } else {
+                                ("Envelopes_GetEnvelope", Method::GET)
+                            },
+                            id,
+                            "",
+                            &s.token,
+                            put.then_some(&body),
+                        )
+                        .await;
+                    if put {
+                        assert_eq!(r.1["errorCode"], "ENVELOPE_INVALID_STATUS")
+                    } else {
+                        assert_eq!(r.1["status"], "voided")
+                    }
+                }
+            };
+            let faults = &s.env.faults;
+            tokio::pin!(request);
+            if op == "finish" {
+                // Pass resume and the initial read. Stop at the write.
+                use common::rest::CommitMode;
+                faults.set_commit(CommitMode::CommitThenHold);
+                for _ in 0..2 {
+                    tokio::select! {
+                        _=&mut request=>panic!("finish skipped initial read"),
+                        ()=faults.committed.notified()=>{}
+                    }
+                    faults.release.notify_one();
+                }
+                faults.set_commit(CommitMode::Pass);
+            }
+            // SQLite takes the write lock at BEGIN IMMEDIATE.
+            let pg = common::rest::POSTGRES.try_with(|_| ()).is_ok();
+            *faults.pause_at.lock().unwrap() = if pg {
+                vec!["lock_envelope", "granted_session"]
+            } else {
+                vec!["begin"]
+            };
+            tokio::select! {
+                _=&mut request=>panic!("request missed lock"),
+                ()=faults.reached.notified()=>{}
+            }
+            let mut holder = s.env.store.begin().await.unwrap();
+            assert!(
+                holder
+                    .lock_envelope(s.env.a.id, &s.env.admin_viewer(), id)
+                    .await
+                    .unwrap()
+            );
+            faults.release.notify_one();
+            // Poll the request into the locked database before advancing time.
+            tokio::select! {
+                biased;
+                _=&mut request=>panic!("request passed held lock"),
+                ()=std::future::ready(())=>{}
+            }
+            s.advance(time::Duration::MILLISECOND);
+            if op == "get" {
+                signxline_api::timers::expire_if_due(&mut *holder, &s.state.api, s.env.a.id, id)
+                    .await
+                    .unwrap();
+            }
+            holder.commit().await.unwrap();
+            request.await;
+            assert_eq!(
+                s.env.read_envelope(id).await.voided_reason.as_deref(),
+                Some("Expired")
+            );
+            assert_eq!(s.count(id, "void").await, 1);
+            assert_eq!(s.mails().await.len(), 1);
+        })
+        .await;
+    }
+}
+async fn waiting_view() {
+    let (s, id) = visible::prepared().await;
+    let v = s.view(id, &[]).await;
+    use signxline_api::entry::{self, Door, Opening};
+    let r = s
+        .waiting(
+            vec!["lock_envelope", "open_recipient_view"],
+            entry::open(&s.state.api, Door::View, &v, None),
+            async { s.advance(time::Duration::hours(1)) },
+        )
+        .await;
+    assert!(matches!(r, Ok(Opening::Spent(_))));
+}
+async fn shorten() {
+    let (s, id) = visible::prepared().await;
+    let path = format!("/envelopes/{id}/notification");
+    let body = json!({"expirations":{"expireEnabled":true,"expireAfter":1}});
+    s.waiting(
+        vec!["lock_envelope"],
+        s.rest(Method::PUT, &path, &body),
+        async { s.advance(time::Duration::DAY) },
+    )
+    .await;
+    assert_eq!(
+        s.env.read_envelope(id).await.voided_reason.as_deref(),
+        Some("Expired")
+    );
+}
+
+async fn waiting_link() {
+    use signxline_api::entry::{self, Door, Opening};
+    let (s, id) = visible::prepared().await;
+    let token = s.invitation().await;
+    set_policy(&s, id, false, 1_800_000_000_000 + 200 * 86_400_000).await;
+    let r = s
+        .waiting(
+            vec!["lock_envelope", "open_signing_link"],
+            entry::open(&s.state.api, Door::Link, &token, None),
+            async { s.advance(time::Duration::days(120)) },
+        )
+        .await;
+    assert!(matches!(r, Ok(Opening::Unknown)));
+}
+async fn waiting_session() {
+    let (s, b, _) = setup().await;
+    let g = s.grant(&b).await;
+    let r = s
+        .waiting(
+            vec!["lock_envelope", "signing_session"],
+            signxline_api::entry::resume(&s.state.api, g.session, g.secret_hash),
+            async { s.advance(time::Duration::hours(1)) },
+        )
+        .await;
+    assert!(matches!(
+        r,
+        Err(signxline_api::write::WriteError::SessionOver)
+    ));
 }

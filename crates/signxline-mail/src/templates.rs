@@ -34,7 +34,7 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
     render_with_expiry(kind, to, vars, message_id, None)
 }
 
-/// The UTC expiry date is shown only in warnings.
+/// The UTC expiry date is shown in warnings and late invitations.
 pub fn render_with_expiry(
     kind: MailKind,
     to: (&str, &str),
@@ -158,6 +158,11 @@ fn blocks<'a>(
                 "{sender} ({account}) has sent you {what} and is waiting for you to go \
                  through it."
             )));
+            if let Some(date) = expires {
+                out.push(Paragraph(format!(
+                    "Please finish before the envelope expires on {date} UTC."
+                )));
+            }
             out.extend(quote(format!("Message from {sender}:"), Some(vars.body)));
             if let Some(link) = vars.link {
                 out.push(Paragraph(
