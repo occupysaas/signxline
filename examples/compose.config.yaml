@@ -29,6 +29,9 @@ signing:
 email:
   driver: log
   dir: /data/mail
+# Fonts of the image for scripts that the program's own lack, such as Chinese.
+completion:
+  font_dir: /usr/share/fonts/signxline
 # Set the public address before issuing seal certificates. Keep the authority
 # certificate and revocation list reachable there. For B-T also mount the
 # timestamp authority's PEM roots and set both tsa options.

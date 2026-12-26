@@ -333,7 +333,10 @@ it.
   shipped that way), has no outlines to draw, or is larger than 128 MiB, or with
   more than 512 MiB of them. Every process keeps all of these files in memory, so
   put only the fonts there that you need. Coloured and picture glyphs, such as
-  emoji, aren't used. All processes of a deployment need the same folder.
+  emoji, aren't used. All processes of a deployment need the same folder. The
+  image has Noto fonts for Chinese, Japanese, Korean, Arabic, Indic and more
+  scripts in `/usr/share/fonts/signxline`: a configuration of your own must name
+  that folder.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

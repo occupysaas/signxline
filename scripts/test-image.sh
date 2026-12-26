@@ -360,13 +360,28 @@ api() {
 	status=$(curl -sS --cacert "$secrets/ca.crt" --max-time 300 -o "$tmp/answer.json" -w '%{http_code}' "$@") || code=$?
 	[ "$code" -ne 28 ] || timed_out "the server answers" "nothing after 5 minutes"
 }
+# The HTML starts the app. Its script exchanges the made-up link for
+# unknown_link and displays the corresponding message.
+fake=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+api "$base/s/$fake"
+same "the signing page opens" "$status" 200
+asset=$(sed -n 's|.*src="\(/signing/assets/[a-zA-Z0-9_.-]*\.js\)".*|\1|p' "$tmp/answer.json")
+[ -n "$asset" ] || stop "the signing page names its script"
+api "$base$asset"
+same "the signing script loads" "$status" 200
+grep -qF 'This link doesn' "$tmp/answer.json" || stop "the signing script explains an invalid link"
+api "$base/signing/api/sessions" -H 'Origin: https://localhost:8443' -H 'X-Signxline-Signing: 1' \
+	-H 'Content-Type: application/json' -d "{\"kind\":\"link\",\"token\":\"$fake\"}"
+same "the made-up link does not work" "$status" 404
+grep -qF unknown_link "$tmp/answer.json" || stop "the signing API reports an unknown link"
+
 api "$base/oauth/token" --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
 	--data-urlencode "assertion=$assertion"
 token=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["access_token"])' "$tmp/answer.json" 2>/dev/null) \
 	|| stop "a program gets a token" "$status $(cat "$tmp/answer.json" 2>&1)"
 ok "a program gets a token"
 
-# Writes the requests plain.json, html.json, hostile.json and small.json.
+# Writes the requests plain.json, html.json, chinese.json, hostile.json and small.json.
 python3 - "$tmp" <<'PY'
 import base64, json, sys, zlib
 def pdf(content, filters):
@@ -384,13 +399,14 @@ def pdf(content, filters):
 # of it fills the whole page.
 def drawing(lines):
     return pdf(zlib.compress(b"0 0 612 792 re f\n" * lines, 9), b"/Filter/FlateDecode")
-def request(name, extension, content):
+def request(name, extension, content, signer="A Signer"):
     return {"emailSubject": name, "status": "sent",
             "documents": [{"documentId": "1", "name": name, "fileExtension": extension,
                            "documentBase64": base64.b64encode(content).decode()}],
             "recipients": {"signers": [{"recipientId": "1", "routingOrder": "1",
-                                        "name": "A Signer", "email": "signer@example.test"}]}}
+                                        "name": signer, "email": "signer@example.test"}]}}
 for name, body in {"plain": request("plain", "pdf", pdf(b"0 0 m 100 100 l S", b"")),
+                   "chinese": request("chinese", "pdf", pdf(b"0 0 m 100 100 l S", b""), "李"),
                    "html": request("html", "html", b"<p>Hello</p>"),
                    "hostile": request("hostile", "pdf", drawing(500000)),
                    "small": request("small", "pdf", drawing(10))}.items():
@@ -409,6 +425,9 @@ create plain
 same "an envelope can be sent" "$status" 201
 same "it is a row in that PostgreSQL" \
 	"$(sql "SELECT count(*) FROM envelope WHERE id::text = '$envelope'")" 1
+# A send tries out the finished files, and is refused if a name can't be written.
+create chinese
+same "a name in Chinese can be written" "$status" 201
 create html
 same "Gotenberg converts a document for it" "$status" 201
 

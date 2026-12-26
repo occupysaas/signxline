@@ -75,14 +75,33 @@ store:
 blobs:
   kind: disk
   path: /data/blobs
+completion:
+  font_dir: /usr/share/fonts/signxline
 EOF
+
+# --- Fonts for what the program's own can't write
+FROM --platform=$BUILDPLATFORM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS fonts
+RUN set -eu; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends fonts-noto-core fonts-noto-cjk; \
+	mkdir -p /image/usr/share/fonts/signxline /image/usr/share/doc; \
+	cd /usr/share/fonts; \
+	for script in Arabic Armenian Bengali Devanagari Ethiopic Georgian Gujarati Gurmukhi Kannada Khmer Lao \
+		Malayalam Myanmar Sinhala Tamil Telugu Thai; do \
+		cp "truetype/noto/NotoSans$script-Regular.ttf" "truetype/noto/NotoSans$script-Bold.ttf" /image/usr/share/fonts/signxline/; \
+	done; \
+	cp opentype/noto/NotoSansCJK-Regular.ttc opentype/noto/NotoSansCJK-Bold.ttc /image/usr/share/fonts/signxline/; \
+	for package in fonts-noto-core fonts-noto-cjk; do \
+		mkdir "/image/usr/share/doc/$package"; \
+		cp "/usr/share/doc/$package/copyright" "/image/usr/share/doc/$package/"; \
+	done
 
 # --- The image
 FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 LABEL org.opencontainers.image.title="signxline" \
 	org.opencontainers.image.source="https://github.com/occupysaas/signxline" \
 	org.opencontainers.image.licenses="Apache-2.0"
-# The fonts for sealed documents join these files with Plan 1.8, Task 12.
+COPY --from=fonts /image/ /
 COPY --from=server /image/ /
 USER 10001:10001
 WORKDIR /data

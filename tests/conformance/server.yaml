@@ -24,3 +24,5 @@ signing:
 email:
   driver: log
   dir: /data/mail
+completion:
+  font_dir: /usr/share/fonts/signxline
