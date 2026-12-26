@@ -35,6 +35,7 @@ pub(crate) struct Line {
     pub baseline: f32,
     pub pieces: Vec<Piece>,
 }
+#[derive(Clone)]
 pub(crate) struct Piece {
     pub x: f32,
     pub width: f32,
@@ -112,11 +113,21 @@ pub(crate) fn lines(
     let seg = icu_segmenter::LineSegmenter::new_auto(Default::default());
     let mut breaks = seg.segment_str(&text).peekable();
     let mut span = 0;
-    let mut result = vec![];
-    let mut pending = vec![];
-    let mut used = 0.;
-    let mut last = 0;
-    let mut spots = 0usize;
+    let mut row = Row {
+        lines: vec![],
+        parts: vec![],
+        cuts: vec![],
+        used: 0.,
+        width,
+        style: s,
+        base: bidi.paragraph_level,
+        fonts,
+    };
+    // What comes before the next place where a line may end. Of a very long
+    // word only the start: it is broken between letters anyway.
+    let mut word = vec![];
+    let mut estimate = 0.;
+    let mut long = false;
     let mut hard = false;
     let mut at = 0;
     let mut cache = std::collections::HashMap::new();
@@ -141,20 +152,13 @@ pub(crate) fn lines(
         }
         let allowed = breaks.peek() == Some(&end);
         hard = g == "\u{2028}";
-        if result.len() > 50000 {
+        if row.lines.len() > 50000 {
             return Err(RenderError::Pages);
         }
         if hard {
-            result.push(finish(
-                std::mem::take(&mut pending),
-                width,
-                s,
-                bidi.paragraph_level,
-                fonts,
-            )?);
-            last = 0;
-            spots = 0;
-            used = 0.;
+            row.word(std::mem::take(&mut word), long)?;
+            (estimate, long) = (0., false);
+            row.end()?;
             continue;
         }
         let level = bidi.levels[i];
@@ -226,83 +230,174 @@ pub(crate) fn lines(
         if p.width > width {
             return Err(Invalid);
         }
-        // Visual order can put a fractional pen position before each spot.
-        // Adjacent spots on a line with no text already have integer edges.
-        while !pending.is_empty() && {
-            let count = spots + usize::from(p.spot.is_some());
-            let reserve = if count == pending.len() + 1 {
-                0.
-            } else {
-                count as f32
-            };
-            used + p.width + reserve > width
-        } {
-            let tail = if last > 0 {
-                pending.split_off(last)
-            } else {
-                vec![]
-            };
-            result.push(finish(
-                std::mem::replace(&mut pending, tail),
-                width,
-                s,
-                bidi.paragraph_level,
-                fonts,
-            )?);
-            spots = pending.iter().filter(|p| p.spot.is_some()).count();
-            used = pending.iter().map(|p| p.width).sum();
-            last = 0;
+        estimate += p.width;
+        word.push(p);
+        let cut = estimate > 2. * width || word.len() >= 1024;
+        if allowed || cut {
+            long |= !allowed;
+            row.word(std::mem::take(&mut word), long)?;
+            estimate = 0.;
         }
-        spots += usize::from(p.spot.is_some());
-        used += p.width;
-        pending.push(p);
         if allowed {
-            last = pending.len()
+            row.cuts.push(row.parts.len());
+            long = false;
         }
     }
-    if hard || !pending.is_empty() || result.is_empty() {
-        result.push(finish(pending, width, s, bidi.paragraph_level, fonts)?)
+    row.word(word, long)?;
+    if hard || !row.parts.is_empty() || row.lines.is_empty() {
+        row.end()?;
     }
-    Ok(result)
+    Ok(row.lines)
 }
 
-// Shape adjacent letters together after choosing line ends. Keep logical order
-// for tagging and assign positions in visual order, without copying the
-// paragraph's bidi levels for each line.
-fn finish(
-    mut parts: Vec<Piece>,
+/// The line that is being filled, and those before it.
+struct Row<'a> {
+    lines: Vec<Line>,
+    parts: Vec<Piece>,
+    /// Where in `parts` the line may end.
+    cuts: Vec<usize>,
+    used: f32,
     width: f32,
-    s: &Style,
+    style: &'a Style,
     base: Level,
-    fonts: &Fonts,
-) -> Result<Line, RenderError> {
-    for p in parts
-        .iter_mut()
-        .rev()
-        .take_while(|p| p.spot.is_none() && p.text.trim().is_empty())
-    {
-        p.level = base
+    fonts: &'a Fonts,
+}
+
+impl Row<'_> {
+    /// Visual order can put a fractional pen position before each spot, which
+    /// is then moved to a whole point. Not on a line of nothing but spots.
+    fn fits(&self, more: &[Piece], width: f32) -> bool {
+        let all = self.parts.iter().chain(more);
+        let spots = all.clone().filter(|p| p.spot.is_some()).count();
+        let only = all.count() == spots;
+        self.used + width + if only { 0. } else { spots as f32 } <= self.width
     }
-    let mut pieces = Vec::new();
-    let mut it = parts.into_iter().peekable();
-    while let Some(mut p) = it.next() {
-        if p.font.is_some() {
-            let mut text = std::mem::take(&mut p.text);
-            while let Some(q) = it.next_if(|q| {
-                text.len() + q.text.len() <= 1024
+
+    fn word(&mut self, word: Vec<Piece>, long: bool) -> Result<(), RenderError> {
+        let (inked, all) = width(self.fonts, &word)?;
+        if !long && self.fits(&word, inked) {
+            self.used += all;
+            self.parts.extend(word);
+            return Ok(());
+        }
+        if !long && !self.parts.is_empty() {
+            self.line()?;
+            // Some of the line before may still be there, if its letters
+            // turned out wider together.
+            return self.word(word, false);
+        }
+        for p in word {
+            while !blank(&p)
+                && !self.parts.is_empty()
+                && !self.fits(std::slice::from_ref(&p), p.width)
+            {
+                self.line()?;
+            }
+            self.used += p.width;
+            self.parts.push(p);
+        }
+        Ok(())
+    }
+
+    /// Closes the line. Letters can be wider together than one by one: then it
+    /// ends earlier, and the rest begins the next one.
+    fn line(&mut self) -> Result<(), RenderError> {
+        let mut end = self.parts.len();
+        for attempt in 0.. {
+            if let Some(line) = finish(
+                &self.parts[..end],
+                self.width,
+                self.style,
+                self.base,
+                self.fonts,
+            )? {
+                self.lines.push(line);
+                break;
+            }
+            if end <= 1 {
+                return Err(Invalid);
+            }
+            let cut = self.cuts.iter().rev().find(|c| **c < end && **c > 0);
+            // By halves after a few, so that the work stays bounded.
+            end = match cut {
+                Some(&cut) if attempt < 3 => cut,
+                _ => end.div_ceil(2).min(end - 1),
+            };
+        }
+        self.parts.drain(..end);
+        self.cuts.retain(|c| *c > end);
+        self.cuts.iter_mut().for_each(|c| *c -= end);
+        self.used = width(self.fonts, &self.parts)?.1;
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), RenderError> {
+        self.line()?;
+        while !self.parts.is_empty() {
+            self.line()?;
+        }
+        Ok(())
+    }
+}
+
+fn blank(p: &Piece) -> bool {
+    p.spot.is_none() && p.text.trim().is_empty()
+}
+
+/// Without the spaces at the end, which may hang over the edge.
+fn inked(parts: &[Piece]) -> usize {
+    parts.iter().rposition(|p| !blank(p)).map_or(0, |i| i + 1)
+}
+
+/// How wide these are, without and with the spaces at the end.
+fn width(fonts: &Fonts, parts: &[Piece]) -> Result<(f32, f32), RenderError> {
+    let (text, spaces) = parts.split_at(inked(parts));
+    let text = joined(fonts, text)?.iter().map(|p| p.width).sum::<f32>();
+    Ok((text, text + spaces.iter().map(|p| p.width).sum::<f32>()))
+}
+
+/// Neighbours that look the same become one piece, shaped as a whole.
+fn joined(fonts: &Fonts, parts: &[Piece]) -> Result<Vec<Piece>, RenderError> {
+    let mut pieces: Vec<Piece> = vec![];
+    let mut parts = parts.iter().peekable();
+    while let Some(first) = parts.next() {
+        let mut p = first.clone();
+        let mut letters = 1;
+        while p.font.is_some()
+            && let Some(q) = parts.next_if(|q| {
+                p.text.len() + q.text.len() <= 1024
                     && q.font == p.font
                     && q.level == p.level
                     && q.underline == p.underline
-            }) {
-                text.push_str(&q.text)
-            }
+            })
+        {
+            p.text.push_str(&q.text);
+            letters += 1;
+        }
+        if letters > 1 {
+            let text = std::mem::take(&mut p.text);
             if !measure(fonts, &mut p, &text) {
                 return Err(Invalid);
             }
             p.text = text;
         }
-        pieces.push(p)
+        pieces.push(p);
     }
+    Ok(pieces)
+}
+
+/// Keeps the logical order, for the tags, and assigns the places in visual
+/// order, without copying the paragraph's bidi levels for each line. `None` if
+/// it is wider than the line.
+fn finish(
+    parts: &[Piece],
+    width: f32,
+    s: &Style,
+    base: Level,
+    fonts: &Fonts,
+) -> Result<Option<Line>, RenderError> {
+    let (text, spaces) = parts.split_at(inked(parts));
+    let mut pieces = joined(fonts, text)?;
     let levels: Vec<_> = pieces.iter().map(|p| p.level).collect();
     let order = BidiInfo::reorder_visual(&levels);
     let mut x = 0f32;
@@ -321,7 +416,7 @@ fn finish(
         below = below.max(p.descent);
     }
     if x > width + 0.001 {
-        return Err(Invalid);
+        return Ok(None);
     }
     let mut shift = match s.align.unwrap_or(if base.is_rtl() {
         Align::Right
@@ -339,11 +434,21 @@ fn finish(
     for p in &mut pieces {
         p.x += shift
     }
-    Ok(Line {
+    // One space stays, so that a reader keeps the words of two lines apart. It
+    // takes no room.
+    if let (Some(space), false) = (spaces.first(), pieces.is_empty()) {
+        let mut space = space.clone();
+        space.level = base;
+        space.underline = false;
+        space.x = shift + if base.is_rtl() { -space.width } else { x };
+        space.width = 0.;
+        pieces.push(space);
+    }
+    Ok(Some(Line {
         height: baseline + below,
         baseline,
         pieces,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -380,7 +485,7 @@ mod tests {
             ("ééé", 7., "é"),
         ] {
             let l = wrap(s, w).unwrap();
-            assert_eq!(l[0].pieces[0].text, first);
+            assert_eq!(text(&l[0]), first);
         }
         for s in ["O’Neil علي André", "علي André علي"] {
             let l = wrap(s, 200.).unwrap();
@@ -438,5 +543,92 @@ mod tests {
             CALLS.get()
         };
         assert!(count(200) <= 2 * count(100) + 4);
+    }
+
+    fn text(line: &Line) -> String {
+        line.pieces.iter().map(|p| p.text.as_str()).collect()
+    }
+
+    fn test_fonts() -> Fonts {
+        Fonts::load(Some(std::path::Path::new(
+            "../signxline-fonts/tests/fixtures",
+        )))
+        .unwrap()
+    }
+
+    fn style(align: Align) -> Style {
+        Style {
+            size: 11.,
+            family: "serif",
+            bold: false,
+            align: Some(align),
+        }
+    }
+
+    fn plain(text: &str) -> [FilledInline; 1] {
+        [FilledInline::Text {
+            text: text.into(),
+            marks: vec![],
+        }]
+    }
+
+    #[test]
+    fn spaces_hang_at_the_end_of_a_line() {
+        let fonts = test_fonts();
+        let one = &lines(&plain("one two"), 200., &style(Align::Left), &fonts).unwrap()[0];
+        let exact = one.pieces[0].width;
+        for align in [Align::Left, Align::Right] {
+            // Two words fit exactly, their space is over the edge.
+            let l = lines(&plain("one two   one two"), exact, &style(align), &fonts).unwrap();
+            assert_eq!(l.len(), 2);
+            assert_eq!(text(&l[0]), "one two ");
+            assert_eq!(text(&l[1]), "one two");
+            for line in &l {
+                assert!(line.pieces[0].x.abs() < 0.01, "{}", line.pieces[0].x);
+            }
+        }
+        let l = lines(&plain("one two"), 40., &style(Align::Right), &fonts).unwrap();
+        let p = &l[0].pieces[0];
+        assert!((p.x + p.width - 40.).abs() < 0.01);
+    }
+
+    #[test]
+    fn joined_letters_fill_the_line() {
+        let fonts = test_fonts();
+        // Alone each letter has its wide form.
+        let words = "علي ".repeat(60);
+        for width in [30u8, 41, 77, 120, 200] {
+            let width = f32::from(width);
+            let l = lines(&plain(&words), width, &style(Align::Right), &fonts).unwrap();
+            let word = lines(&plain("علي "), 200., &style(Align::Left), &fonts).unwrap()[0].pieces
+                [0]
+            .width;
+            assert_eq!(l.iter().map(text).collect::<String>().trim(), words.trim());
+            for line in &l[..l.len() - 1] {
+                // The last piece is the space over the edge.
+                let words = &line.pieces[..line.pieces.len() - 1];
+                let left = words.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+                assert!(words.iter().all(|p| p.x + p.width <= width + 0.001));
+                assert!(left >= -0.001 && left < word + 4., "{left} at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_paragraphs_take_bounded_work() {
+        let fonts = test_fonts();
+        for part in ["a", "علي", "é", "i\u{200d}", " ", "a-"] {
+            let work = |n| {
+                CALLS.set(0);
+                let l = lines(&plain(&part.repeat(n)), 65., &style(Align::Left), &fonts).unwrap();
+                assert!(
+                    l.iter()
+                        .flat_map(|l| &l.pieces)
+                        .all(|p| p.x + p.width <= 65.001)
+                );
+                CALLS.get()
+            };
+            assert!(work(8000) <= 2 * work(4000) + 8, "{part:?}");
+        }
     }
 }
