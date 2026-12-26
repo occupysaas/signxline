@@ -42,9 +42,16 @@ jobs:
           const lines = ["Weekly conformance failed in run " + process.env.GITHUB_RUN_ID, ""];
           for (const language of ["node","python","java","csharp"]) {
             const file = "results/cells-" + language + "/cells.json";
-            const cells = existsSync(file) ? JSON.parse(readFileSync(file)) : [];
-            validate(cells);
-            if (cells.some(c => c.language !== language)) throw Error("wrong language");
+            let cells;
+            try {
+              cells = existsSync(file) ? JSON.parse(readFileSync(file)) : [];
+              validate(cells);
+              if (cells.some(c => c.language !== language) ||
+                  new Set(cells.map(c => c.scenario)).size !== cells.length) throw Error("invalid report");
+            } catch {
+              lines.push("- " + language + " invalid report");
+              continue;
+            }
             if (new Set(cells.map(c => c.scenario)).size !== 13) lines.push("- " + language + " incomplete");
             for (const c of cells) {
               if (c.result !== "pass") lines.push("- " + language + " " + c.scenario + " " + c.result);

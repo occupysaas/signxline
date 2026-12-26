@@ -103,7 +103,12 @@ export async function checkNetworks(project) {
 // needs only bash and what Debian and Ubuntu always have, so it runs in every
 // image of a run.
 const QUESTIONS = `
-can() { timeout "\${3:-300}" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null && echo yes || echo no; }
+can() { timeout "\${3:-300}" bash -c '
+  if : <>"/dev/tcp/$0/$1"; then echo yes; else echo no; fi
+' "$1" "$2" 2>/dev/null || {
+    if [ "$?" = 124 ]; then echo no; else echo error; fi
+  }
+}
 echo "inside $(can "$1" 443)"
 shift
 while [ "$1" != -- ]; do
@@ -150,26 +155,29 @@ async function ask(container, server, targets, names) {
 // each of them, the others' failure would say nothing, and this is an error.
 // Each must also reach signxline in the same way, which shows that the way
 // works there.
-export async function probeAgainst(project, servers, control) {
-  const all = (await containers(project)).filter((container) => container.running && container.mode !== "none");
+export async function probeAgainst(project, servers, control, list = containers, query = ask) {
+  const all = (await list(project)).filter((container) => container.running && container.mode !== "none");
   const server = all.find((container) => container.service === "server");
   if (!server) {
     throw new Error("signxline doesn't run");
   }
-  for (const addresses of servers) {
-    // Again if it was only slow: that must not fail a run.
-    let reached = [];
-    for (let i = 0; i < 3 && reached.length === 0; i++) {
-      ({ reached } = await ask(control, "127.0.0.1", addresses, []));
+  const checkControl = async () => {
+    for (const addresses of servers) {
+      // Again if it was only slow: that must not fail a run.
+      let reached = [];
+      for (let i = 0; i < 3 && reached.length === 0; i++) {
+        ({ reached } = await query(control, "127.0.0.1", addresses, []));
+      }
+      if (reached.length === 0) {
+        const tried = addresses.map(({ address }) => address).join(", ");
+        throw new Error(
+          `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}\n` +
+            "Likely causes: no address on this machine, as while its network is down, a firewall on this machine, or an older Podman.",
+        );
+      }
     }
-    if (reached.length === 0) {
-      const tried = addresses.map(({ address }) => address).join(", ");
-      throw new Error(
-        `a server outside can't be reached by a container that has a way out, so nothing is shown. Tried: ${tried}\n` +
-          "Likely causes: no address on this machine, as while its network is down, a firewall on this machine, or an older Podman.",
-      );
-    }
-  }
+  };
+  await checkControl();
   // All at once, as a name that nobody knows can take seconds.
   const isOpen = async ({ name, networks }) => {
     const shared = Object.keys(networks).find((network) => server.networks[network]);
@@ -179,13 +187,14 @@ export async function probeAgainst(project, servers, control) {
     const address = server.networks[shared].IPAddress;
     // Only the examples' network has the names.
     const names = shared === `${project}_examples` ? HOSTS : [];
-    const answer = await ask(name, address, servers.flat(), names);
+    const answer = await query(name, address, servers.flat(), names);
     if (!answer.inside) {
       throw new Error(`${name} can't reach signxline on port 443, so nothing is shown`);
     }
     return answer.reached.length > 0 || names.some((host) => !answer.has(host, address));
   };
   const answers = await Promise.all(all.map(isOpen));
+  await checkControl();
   const open = all.filter((_, i) => answers[i]).map(({ name }) => name);
   return { ok: open.length === 0, open: open.sort() };
 }

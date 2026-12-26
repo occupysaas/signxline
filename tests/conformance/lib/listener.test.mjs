@@ -16,10 +16,10 @@ const alive = (pid) => {
   }
 };
 
-// Whether the process has ended within 10 s. It ends it if not, so that a
-// failing test leaves nothing.
+// Whether the process ends. After five minutes it counts as hanging and is
+// ended, so that a failing test leaves nothing.
 async function gone(pid) {
-  for (let i = 0; i < 100 && alive(pid); i++) {
+  for (let i = 0; i < 3000 && alive(pid); i++) {
     await sleep(100);
   }
   if (!alive(pid)) {
@@ -61,9 +61,9 @@ test("the listener ends with a harness that is killed", async (t) => {
   assert.ok(await gone(pid), "the listener still runs");
 });
 
-// The minutes pass a thousand times as fast here.
-test("the listener ends after a few minutes in any case", async (t) => {
-  const fast = "const later = setTimeout; globalThis.setTimeout = (act, ms) => later(act, ms / 1000);";
+// Time passes ten thousand times as fast here.
+test("the listener ends after an hour in any case", async (t) => {
+  const fast = "const later = setTimeout; globalThis.setTimeout = (act, ms) => later(act, ms / 10000);";
   const child = await start(t, "--import", `data:text/javascript,${encodeURIComponent(fast)}`);
   assert.ok(await gone(child.pid), "it has no end of its own");
 });

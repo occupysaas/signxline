@@ -2,7 +2,7 @@ import { mkdir, writeFile, copyFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { docker, run } from "./command.mjs";
-import { required, USES } from "./results.mjs";
+import { required, USES, validSeal } from "./results.mjs";
 
 export function orderOf(scenario, prod) {
   if (scenario) return [USES[scenario], Number(scenario)].filter(Boolean);
@@ -90,23 +90,37 @@ export async function validate(pdf, dir, level, log, execute = run) {
   } catch (error) {
     throw Object.assign(error, { verapdf });
   }
-  if (answer.status !== 0 || validators.length !== 2 || ["pyhanko", "dss"].some(name =>
-    !validators.some(row => row.validator === name && row.verdict === "pass" && row.level === level))) {
+  if (answer.status !== 0 || !validSeal(validators, level)) {
     throw Object.assign(new Error("combined file failed validation at " + level), { verapdf });
   }
   return { validators, verapdf };
 }
 
+export function checkPages(pages, ids, envelopeId) {
+  const compact = text => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const documents = ids.flatMap(id => pages[id]);
+  if (!compact(documents.join("")) || !compact(pages.certificate.join("")).includes(compact(envelopeId)) ||
+      JSON.stringify(pages.combined.map(compact)) !== JSON.stringify([...documents, ...pages.certificate].map(compact))) {
+    throw new Error("wrong sealed envelope");
+  }
+}
+
 // Export from the server that actually sealed this file. Only public material
 // belongs in the validator mounts, never the examples' trust folder.
-export async function checkSeal(project, dir, api, envelopeId, level, log) {
+export async function checkSeal(project, dir, api, envelopeId, level, log, inspect) {
   const folder = join(dir, "validation");
   const pdf = join(folder, "combined.pdf");
   const keys = what => docker(["exec", project + "-server-1", "signxline", "--config",
     "/etc/signxline/config.yaml", "keys", "export-" + what]);
   await mkdir(join(folder, "trust"), { recursive: true });
   await mkdir(join(folder, "crl"), { recursive: true });
-  await writeFile(pdf, Buffer.from(await api.file("/envelopes/" + envelopeId + "/documents/combined"), "base64"));
+  const path = "/envelopes/" + envelopeId + "/documents";
+  const { envelopeDocuments } = await api.get(path);
+  const ids = envelopeDocuments.map(doc => doc.documentId).filter(id => id !== "certificate");
+  const files = { combined: await api.file(path + "/combined?certificate=true") };
+  for (const id of [...ids, "certificate"]) files[id] = await api.file(path + "/" + id);
+  checkPages(await inspect("inspect", { files }), ids, envelopeId);
+  await writeFile(pdf, Buffer.from(files.combined, "base64"));
   await writeFile(join(folder, "trust/seal.pem"), await keys("ca") + "\n");
   await writeFile(join(folder, "crl/seal.crl"), Buffer.from((await keys("crl")).split("-----")[2], "base64"));
   if (level === "B-T") {

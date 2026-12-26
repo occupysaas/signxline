@@ -17,6 +17,14 @@ export function joinReports(reports) {
   return { ...first, sources: reports.flatMap(r => r.sources), cells: reports.flatMap(r => r.cells) };
 }
 
+export function checkProduction(report, image) {
+  assert.equal(report.mode, "prod");
+  assert.equal(report.image, image);
+  const cells = verdicts(report);
+  assert.deepEqual(cells.map(c => c.scenario), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.ok(cells.every(c => c.language === "node" && c.result === "pass"));
+}
+
 if (import.meta.main) {
   const [command, ...languages] = process.argv.slice(2);
   if (command === "compare") {
@@ -25,6 +33,7 @@ if (import.meta.main) {
     assert.deepEqual(problems, []);
     assert.equal(compared, 13 * languages.length);
     assert.ok(verdicts(report).every(cell => cell.result === "pass"));
+    if (languages.length === 4) checkProduction(read("reports/report-prod/report.json"), report.image);
     console.log("Compared", compared, "cells");
   } else {
     const folder = "tests/conformance/.cache/report";

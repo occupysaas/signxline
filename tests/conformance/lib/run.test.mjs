@@ -399,6 +399,8 @@ test("an image of another program than the checkout is refused, unless it is nam
   const named = await run({ SIGNXLINE_IMAGE: signxlineImage() });
   assert.equal(named.status, 0, named.out);
   assert.match(named.out, /signxline .*SIGNXLINE_IMAGE=\S+, which may be another program than this checkout/);
+  const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
+  assert.equal(report.namedImage, signxlineImage());
 
   const during = await start(harness, { PATH: build(`echo more >> '${file}'`) }, "prepare").ended;
   assert.match(during.out, /changed while the image was built/);

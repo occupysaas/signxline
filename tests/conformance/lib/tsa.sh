@@ -54,4 +54,5 @@ default_policy = 1.3.6.1.4.1.55555.1
 digests = sha256
 ess_cert_id_alg = sha256
 END
+chmod 755 tsa
 chmod 644 tsa/key server/tsa.pem

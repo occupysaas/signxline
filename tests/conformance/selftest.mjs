@@ -55,6 +55,16 @@ export const cases = [
   bytes[7] ^= 1;
   await writeFile(pdf, bytes);
   $&`],
+  ["swapped seal", 1, /node 1 .*FAILED: wrong sealed envelope/,
+    "run.mjs", "if (level) Object.assign(entry, await checkSeal", `if (level) {
+        const other = await runScenario(scenario, call, api, undefined, browser, returnUrl);
+        if (other.envelopeId === made.envelopeId) throw new Error("same envelope");
+        await checkSeal(project, dir, api, other.envelopeId, level, log, browser);
+        const file = api.file;
+        api.file = path => file(path.endsWith("/combined?certificate=true")
+          ? path.replace(made.envelopeId, other.envelopeId) : path);
+      }
+      $&`],
 ];
 
 async function change(file, before, after) {

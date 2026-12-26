@@ -2,7 +2,7 @@
 // example takes its settings from there and from nowhere else. pins.toml lists
 // them. None holds more than this run's own key.
 
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const MAKERS = {
@@ -20,5 +20,6 @@ export async function addSettings(source, added, trust) {
       throw new Error(`pins.toml lists ${file}, which nothing here makes`);
     }
     await writeFile(join(source, file), await MAKERS[file](source, trust), { flag: "wx", mode: 0o644 });
+    await chmod(join(source, file), 0o644);
   }
 }

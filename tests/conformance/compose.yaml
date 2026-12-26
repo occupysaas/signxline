@@ -23,6 +23,10 @@ x-runner: &runner
   init: true
   entrypoint: [sleep, infinity]
   working_dir: /build
+  environment:
+    HOME: /build
+    XDG_CACHE_HOME: /build/.cache
+    DOTNET_CLI_HOME: /build
   networks: [examples]
 
 services:

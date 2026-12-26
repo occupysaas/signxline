@@ -63,3 +63,12 @@ test("a failure on the first server blocks dependents even when the second signs
   assert.deepEqual(calls, [[1, "driver", "B-B"], [1, "suite", null], [1, "driver", "B-T"]]);
   assert.deepEqual(cells.map(item => item.cell.result), ["fail", "not_run"]);
 });
+
+test("the combined pages must contain this envelope's documents and certificate", async () => {
+  const { checkPages } = await import("./sealed.mjs");
+  const pages = { combined: ["Agreement", "ID ab-cd"], certificate: ["ID ab-cd"], 1: ["Agreement"] };
+  checkPages(pages, ["1"], "ab-cd");
+  for (const combined of [["Other", "ID ab-cd"], ["Agreement", "ID ef-gh"]]) {
+    assert.throws(() => checkPages({ ...pages, combined }, ["1"], "ab-cd"), /wrong sealed envelope/);
+  }
+});

@@ -1350,7 +1350,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     - `prefillFormData` is never answered, as prefill tabs are refused.
       `errorDetails` is never set on an item. `SentTime`, `DeliveredTime`,
       `SignedTime` and `DeclinedTime` come only from the times signxline
-      stores, so the last three are missing until the recipient acts.
+      stores. The last three are missing until the recipient acts, except
+      that carbon copies get `SignedTime` when the envelope completes.
     - The pages are silent on all of these points, except the statuses
       above.
   - **Tabs in Connect messages.** `includeData` `tabs` puts each signer's

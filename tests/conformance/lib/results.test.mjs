@@ -30,6 +30,7 @@ function cell(scenario, language) {
     level,
     result: "pass",
     seconds: 3,
+    validators: level ? ["pyhanko", "dss"].map(validator => ({ validator, verdict: "pass", level })) : [],
     tests: part === "suite" ? [...pins.sources[language].tests[scenario]] : [],
     log: `logs/${scenario}-${language}-${part}-${level}.txt`,
   }));
@@ -467,7 +468,7 @@ test("each run has a log beside the report, and it is redacted", (t) => {
   assert.equal(checkLogs(made, dir).length, 2);
 });
 
-test("make conformance-matrix writes the table from a full run only", (t) => {
+test("make conformance-matrix writes the table from a full run only", async (t) => {
   const dir = folder(t);
   const target = join(dir, "matrix.md");
   writeFileSync(target, matrixText);
@@ -485,6 +486,9 @@ test("make conformance-matrix writes the table from a full run only", (t) => {
   made.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
   assert.throws(() => write({ ...made, kind: "partial" }), /not a full run/);
   assert.equal(readFileSync(target, "utf8"), matrixText);
+  assert.throws(() => write({ ...made, content: "0".repeat(64) }), /checkout/);
+  const { readCheckout } = await import("./checkout.mjs");
+  made.content = (await readCheckout(fileURLToPath(new URL("../../..", import.meta.url)), true)).content;
   write(made);
   assert.match(readFileSync(target, "utf8"), /^\| 3 \| Send binary documents \| pass \| pass \| pass \| pass \|$/m);
   assert.match(readFileSync(target, "utf8"), /^\| 1 \| Embedded signing \| fail \| fail \| fail \| fail \|$/m);
@@ -781,4 +785,34 @@ test("a driver-only report cannot bypass the suites and levels", () => {
   for (const item of made.cells) item.runs = [{ ...item.runs.at(-1), level: null }];
   assert.equal(verdict(made, 1).result, "fail");
   assert.equal(verdict(made, 5).result, "not_run");
+});
+
+test("signed runs need both passing validators at their own level", () => {
+  for (const change of [
+    run => delete run.validators,
+    run => run.validators.pop(),
+    run => run.validators.push(run.validators[0]),
+    run => run.validators[1] = run.validators[0],
+    run => run.validators[0].verdict = "fail",
+    run => run.validators[1].level = "B-B",
+  ]) {
+    const made = report();
+    change(find(made, 1, "node").runs[1]);
+    assert.equal(verdict(made, 1).result, "fail");
+  }
+});
+
+test("production checks cover Node scenarios 1 to 8 on the compared image", async () => {
+  const { checkProduction } = await import("./ci.mjs");
+  const prod = report(["node"], { mode: "prod", pins: parsePins(read("../pins.toml")) });
+  prod.cells = prod.cells.slice(0, 8);
+  for (const c of prod.cells) {
+    for (const run of c.runs.filter(r => r.part === "suite")) run.tests = prod.pins.sources.node.tests[c.scenario];
+  }
+  checkProduction(prod, prod.image);
+  for (const change of [{ image: "other" }, { mode: "dev" }, { cells: [] }]) {
+    assert.throws(() => checkProduction({ ...prod, ...change }, prod.image));
+  }
+  delete prod.cells[0].runs[1].validators;
+  assert.throws(() => checkProduction(prod, prod.image));
 });

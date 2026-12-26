@@ -5,6 +5,9 @@ For the maintainer. A push to the branch `release` starts
 it, waits for an approval and publishes. Nothing is published from `main`. The
 desktop app has [releases of its own](desktop-release.md).
 
+Before approval, the release images must pass full conformance and production
+checks on amd64 and Node signing scenario 1 on arm64.
+
 ## Set up once
 
 1. **The environment `production`** (Settings, Environments), with a required

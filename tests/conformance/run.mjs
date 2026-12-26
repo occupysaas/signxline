@@ -265,7 +265,7 @@ async function checkedCopy(language, pin, dir) {
   await cp(source, copy, { recursive: true, verbatimSymlinks: true, filter });
   // The folder it was fetched into is for its owner only. In Docker the
   // examples run as somebody else, and root there has no special rights.
-  await chmod(copy, 0o755);
+  await run("chmod", ["-R", "a+rX", copy]);
   await needSource(language, pin, copy, []);
   console.log(`${language}: the source is commit ${pin.commit}, unchanged`);
   return { language, commit: pin.commit, added: pin.added };
@@ -334,6 +334,7 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   // The containers' users are others than the one who runs this. The folder
   // above is closed to everybody else on this machine.
   for (const folder of [server, trust]) {
+    await chmod(folder, 0o755);
     for (const file of await readdir(folder)) {
       await chmod(join(folder, file), 0o644);
     }
@@ -474,7 +475,7 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
       }
     } else {
       const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser, returnUrl);
-      if (level) Object.assign(entry, await checkSeal(project, dir, api, made.envelopeId, level, log));
+      if (level) Object.assign(entry, await checkSeal(project, dir, api, made.envelopeId, level, log, browser));
       if (made) envelopes.set(scenario, made);
     }
     log("Every check passed.");
@@ -533,6 +534,8 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   if (process.platform !== "linux") {
     throw new CannotStart("A run needs Linux: it proves the isolation with an address of the containers' host.");
   }
+  const kind = kindOf({ languages, scenario, named: process.env.SIGNXLINE_IMAGE });
+  const content = kind === "full" ? (await readCheckout(root, true)).content : undefined;
   const pins = await readPins();
   const images = await findImages(languages, pins);
   const order = orderOf(scenario, prod);
@@ -566,9 +569,12 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   sources.sort((a, b) => languages.indexOf(a.language) - languages.indexOf(b.language));
   const found = {
     pins, sources, image: images.server, mode: prod ? "prod" : "dev",
-    kind: kindOf({ languages, scenario, named: process.env.SIGNXLINE_IMAGE }),
+    kind, content, namedImage: process.env.SIGNXLINE_IMAGE || undefined,
     cells: cells.map(({ cell }) => cell),
   };
+  if (content && (await readCheckout(root, true)).content !== content) {
+    throw new Error("The checkout changed during this run. Run full conformance again.");
+  }
   await keepReport(found, cells);
   return tell(found, languages, images.program);
 }

@@ -57,10 +57,10 @@ test("weekly recipes use the selected SDK and commit for every language", async 
   assert.ok(readFileSync("csharp/Driver/Driver.csproj", "utf8").includes("[99.1.2]"));
 });
 
-test("all seven faults still apply to the current harness", async t => {
+test("all eight faults still apply to the current harness", async t => {
   const { cases, inject } = await import("../selftest.mjs");
   const { cpSync, mkdtempSync, rmSync } = await import("node:fs");
-  assert.equal(cases.length, 7);
+  assert.equal(cases.length, 8);
   for (const fault of cases) {
     const dir = mkdtempSync("fault-test-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -73,4 +73,30 @@ test("all seven faults still apply to the current harness", async t => {
       assert.deepEqual(required(1), [{ part: "suite", level: null }]);
     }
   }
+});
+
+test("one invalid weekly report leaves the other failures visible", () => {
+  const script = read("../../../.github/workflows/conformance-weekly.yml");
+  const body = script.slice(script.indexOf("function validate"), script.indexOf("const gh ="));
+  const lines = Function("existsSync", "readFileSync", body + "\nreturn lines")(() => true, file =>
+    file.includes("node") ? "{" : file.includes("java") ? "[{}]" :
+      JSON.stringify([{ language: "python", scenario: 1, result: "fail" }]));
+  assert.ok(lines.includes("- python 1 fail"));
+  for (const lang of ["node", "java", "csharp"]) assert.ok(lines.includes("- " + lang + " invalid report"));
+});
+
+test("approval requires both release image checks", () => {
+  const release = read("../../../.github/workflows/release.yml");
+  for (const arch of ["amd64", "arm64"]) {
+    assert.ok(release.includes("image-artifact: image-" + arch));
+    assert.ok(release.split("  approve:\n")[1].split("\n")[0].includes("conformance-" + arch));
+  }
+});
+
+test("runner homes and caches live on the writable build volume", () => {
+  const runner = read("../compose.yaml").split("x-runner:")[1].split("services:")[0];
+  assert.ok(runner.includes("HOME: /build"));
+  assert.ok(runner.includes("XDG_CACHE_HOME: /build/.cache"));
+  assert.ok(runner.includes("DOTNET_CLI_HOME: /build"));
+  assert.ok(read("../java/build.sh").includes("-Duser.home=/build"));
 });
