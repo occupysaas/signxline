@@ -15,6 +15,7 @@ fn sample() -> Facts {
         audit_hash: [0xab; 32],
         documents: vec![DocumentFacts {
             name: "Lease.pdf".into(),
+            all_letter: false,
             pages: 17,
             original: [0xcd; 32],
             sealed: Some([0xef; 32]),
@@ -29,9 +30,15 @@ fn sample() -> Facts {
                 Identification::AccessCode,
                 Identification::Application("Member login".into()),
             ],
-            addresses: vec!["192.0.2.8".into()],
+            delivery_ip: Some("192.0.2.8".into()),
+            signing_ip: Some("192.0.2.10".into()),
             browser: "Browser/42".into(),
-            disclosure: "Accepted revision 7".into(),
+            disclosure: Disclosure {
+                time: Some("2026-09-02T12:01:02.123Z".into()),
+                language: Some("fr".into()),
+                ip: Some("192.0.2.9".into()),
+                hash: Some("da".repeat(32)),
+            },
             times: vec!["Signed 2026-09-02 12:10 UTC".into()],
             signature: Some(Signature {
                 width: 120,
@@ -112,7 +119,8 @@ fn evidence() {
         "Member login",
         "192.0.2.8",
         "Browser/42",
-        "Accepted revision 7",
+        "Signed from IP",
+        "192.0.2.10",
         "12:10 UTC",
         "server",
         "signature",
@@ -173,17 +181,17 @@ fn previews() {
         let Ok(path) = std::env::var("CERT_PREVIEW") else {
             continue;
         };
-        let mut enc = png::Encoder::new(
-            std::fs::File::create(format!("{path}/certificate-{n}.png")).unwrap(),
-            p.width,
-            p.height,
-        );
-        enc.set_color(png::ColorType::Rgba);
-        enc.write_header()
-            .unwrap()
-            .write_image_data(&p.rgba)
-            .unwrap();
+        write_preview(&p, &format!("{path}/certificate-{n}.png"));
     }
+}
+
+fn write_preview(p: &signxline_pdf::PageImage, file: &str) {
+    let mut enc = png::Encoder::new(std::fs::File::create(file).unwrap(), p.width, p.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&p.rgba)
+        .unwrap();
 }
 
 #[test]
@@ -216,10 +224,75 @@ fn any_text_of_a_person_can_be_shown() {
         }
         facts.documents[0].name = text.into();
         let person = &mut facts.recipients[0];
-        for field in [&mut person.name, &mut person.email, &mut person.disclosure] {
+        for field in [
+            &mut person.name,
+            &mut person.email,
+            person.disclosure.language.get_or_insert_default(),
+        ] {
             *field = text.into();
         }
         let shown = render(&facts, &Fonts::load(None).unwrap());
         assert!(shown.is_ok(), "{text:?}: {:?}", shown.err());
+    }
+}
+
+#[test]
+fn readable_evidence() {
+    let mut a = sample();
+    let r = &mut a.recipients[0];
+    r.browser = "W".repeat(256);
+    let t = pages(render(&a, &Fonts::load(None).unwrap()).unwrap()).concat();
+    assert!(!t.contains('{'), "{t}");
+    assert_eq!(t.matches("Browser").count(), 1);
+    assert!(t.replace("Continued", "").contains(&"W".repeat(256)));
+    for field in [
+        "Opened from IP",
+        "Continued",
+        "Disclosure accepted",
+        "2026-09-02 12:01:02.123 UTC",
+        "Disclosure language",
+        "fr",
+        "Disclosure IP",
+        "192.0.2.9",
+        "Disclosure SHA-256",
+        &"da".repeat(32),
+    ] {
+        assert!(t.contains(field), "{field}: {t}");
+    }
+}
+
+#[test]
+fn paper_and_margins() {
+    let fonts = Fonts::load(None).unwrap();
+    let mut a = sample();
+    a.documents.push(a.documents[0].clone());
+    a.documents[0].all_letter = true;
+    a.recipients[0].name = "Tenant".into();
+    a.recipients[0].browser = "ExampleBrowser/42 (Desktop) ".repeat(6);
+    a.documents[1].name = "Schedule.pdf".into();
+    for (name, letter, width, height) in [("a4", false, 595., 842.), ("letter", true, 612., 792.)] {
+        a.documents[1].all_letter = letter;
+        let bytes = render(&a, &fonts).unwrap();
+        assert_eq!(bytes, render(&a, &fonts).unwrap());
+        let doc = Document::open(bytes.clone()).unwrap();
+        assert!(doc.pages().len() > 1);
+        for p in doc.pages() {
+            assert_eq!((p.width, p.height), (width, height));
+        }
+        for page in doc.text().unwrap() {
+            for glyph in page.glyphs {
+                let b = glyph.bounds;
+                assert!(b.x + b.width <= width - 38. && b.y + b.height <= height - 38.);
+            }
+        }
+        if let Ok(path) = std::env::var("CERT_PREVIEW") {
+            for page in doc.pages() {
+                write_preview(
+                    &doc.render(page.number, RenderSize::Width(900)).unwrap(),
+                    &format!("{path}/i84-{name}-{}.png", page.number),
+                );
+            }
+            std::fs::write(format!("{path}/i84-{name}.pdf"), bytes).unwrap();
+        }
     }
 }

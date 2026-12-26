@@ -72,13 +72,25 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
                 },
             ));
         }
-        for ip in &r.addresses {
-            v.push(Row("IP address", ip.clone()));
+        let browser = Some(recorded(&r.browser, fonts));
+        // As the other times look, and nothing of it lost: 2026-09-02 12:01:02.123 UTC.
+        let accepted = r.disclosure.time.as_ref().map(|t| {
+            t.strip_suffix('Z')
+                .map_or_else(|| t.clone(), |t| t.replacen('T', " ", 1) + " UTC")
+        });
+        for (label, value) in [
+            ("Opened from IP", &r.delivery_ip),
+            ("Signed from IP", &r.signing_ip),
+            ("Browser", &browser),
+            ("Disclosure accepted", &accepted),
+            ("Disclosure language", &r.disclosure.language),
+            ("Disclosure IP", &r.disclosure.ip),
+            ("Disclosure SHA-256", &r.disclosure.hash),
+        ] {
+            if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
+                v.push(Row(label, value.clone()));
+            }
         }
-        v.extend([
-            Row("Browser", recorded(&r.browser, fonts)),
-            Row("Disclosure", r.disclosure.clone()),
-        ]);
         for t in &r.times {
             v.push(Row("Event", t.clone()));
         }

@@ -17,6 +17,7 @@ pub struct Facts {
 #[derive(Clone)]
 pub struct DocumentFacts {
     pub name: String,
+    pub all_letter: bool,
     pub pages: u32,
     pub original: [u8; 32],
     pub sealed: Option<[u8; 32]>,
@@ -28,9 +29,10 @@ pub struct Recipient {
     pub email: String,
     pub role: String,
     pub identification: Vec<Identification>,
-    pub addresses: Vec<String>,
+    pub delivery_ip: Option<String>,
+    pub signing_ip: Option<String>,
     pub browser: String,
-    pub disclosure: String,
+    pub disclosure: Disclosure,
     pub times: Vec<String>,
     pub signature: Option<Signature>,
 }
@@ -46,4 +48,12 @@ pub struct Signature {
     pub height: u32,
     /// Rows from the top, four bytes per pixel, straight alpha.
     pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub struct Disclosure {
+    pub time: Option<String>,
+    pub language: Option<String>,
+    pub ip: Option<String>,
+    pub hash: Option<String>,
 }
