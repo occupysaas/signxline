@@ -263,6 +263,9 @@ async function checkedCopy(language, pin, dir) {
   const copy = copyOf(dir, language);
   const filter = (path) => path !== join(source, ".git");
   await cp(source, copy, { recursive: true, verbatimSymlinks: true, filter });
+  // The folder it was fetched into is for its owner only. In Docker the
+  // examples run as somebody else, and root there has no special rights.
+  await chmod(copy, 0o755);
   await needSource(language, pin, copy, []);
   console.log(`${language}: the source is commit ${pin.commit}, unchanged`);
   return { language, commit: pin.commit, added: pin.added };

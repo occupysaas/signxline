@@ -80,8 +80,13 @@ impl Env {
         self.workers.unwrap().await.unwrap().unwrap();
     }
 
-    /// Its `connectId`.
+    /// Its `connectId`. The account gets a key if it has none: without one
+    /// nothing is sent (D-0173).
     async fn configure(&self, url: &str) -> Value {
+        let keys = self.call(Method::GET, "/connect/secret", Value::Null).await;
+        if keys["secrets"].as_array().unwrap().is_empty() {
+            self.call(Method::POST, "/connect/secret", json!({})).await;
+        }
         let body = json!({
             "configurationType": "custom",
             "name": "x",
@@ -126,9 +131,9 @@ impl Env {
     }
 }
 
-/// Waits up to 20 s for `r` to have `n` requests.
+/// Waits for `r` to have `n` requests. The limit only ends a test that hangs.
 async fn wait_for(r: &Receiver, n: usize) -> Vec<Got> {
-    for _ in 0..400 {
+    for _ in 0..6000 {
         let got = r.requests();
         if got.len() >= n {
             return got;
@@ -291,10 +296,11 @@ async fn waiting_events_end(steps: &[Value], url: Option<String>) {
 async fn hanging_receivers_leave_room_for_others() {
     let mut e = env_with(|config| {
         config.connect.workers = 2;
-        config.connect.timeout_secs = 8;
+        // Longer than the test: no attempt ends by itself.
+        config.connect.timeout_secs = 120;
     })
     .await;
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", silent.local_addr().unwrap());
     for _ in 0..12 {
         e.send(json!({
@@ -305,19 +311,16 @@ async fn hanging_receivers_leave_room_for_others() {
         .await;
     }
     e.work();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let hanging = silent.accept().await.unwrap();
     let good = Receiver::start(StatusCode::OK).await;
     e.configure(&good.url("/")).await;
-    let sent = std::time::Instant::now();
     e.send(Value::Null).await;
     wait_for(&good, 2).await;
-    // One of the two workers was free all along: no wait for an attempt to end.
-    assert!(
-        sent.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        sent.elapsed()
-    );
-    e.finish().await;
+    // One of the two workers was free all along: the other still waits.
+    let more = tokio::time::timeout(Duration::from_millis(1), silent.accept()).await;
+    assert!(more.is_err(), "both workers waited for the one that hangs");
+    drop(hanging);
+    e.workers.take().unwrap().abort();
 }
 
 /// One worker, so the second receiver waits until the first one's time is up.
