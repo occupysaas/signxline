@@ -31,3 +31,15 @@ test("a file that nothing makes, or that is there already, is an error", async (
   await assert.rejects(addSettings(source, ["app/private.key"], trust), /EEXIST/);
   assert.equal(readFileSync(join(source, "app/private.key"), "utf8"), "somebody's own");
 });
+
+test("runner settings stay readable in Docker even with a private umask", async t => {
+  const { statSync } = await import("node:fs");
+  const { source, trust } = folders(t);
+  const old = process.umask(0o077);
+  try {
+    await addSettings(source, pins.sources.python.added, trust);
+    for (const file of pins.sources.python.added) assert.ok(statSync(join(source, file)).mode & 4);
+  } finally {
+    process.umask(old);
+  }
+});

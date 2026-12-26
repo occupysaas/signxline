@@ -107,3 +107,19 @@ test("the list of a language's packages is a part of its image", async (t) => {
   assert.equal(new Set(seen).size, 4);
   assert.equal(await recipeOf(file, "commit"), seen[3]);
 });
+
+test("a full report covers product, harness and validators but excludes its own cache", async t => {
+  const root = join(folder(t), "checkout");
+  checkout(root);
+  const content = async () => (await readCheckout(root, true)).content;
+  const seen = [await content()];
+  for (const file of ["crates/one/lib.rs", "tests/conformance/run.mjs", "tests/validators/validate.sh"]) {
+    mkdirSync(join(root, file, ".."), { recursive: true });
+    writeFileSync(join(root, file), "changed");
+    seen.push(await content());
+  }
+  assert.equal(new Set(seen).size, seen.length);
+  mkdirSync(join(root, "tests/conformance/.cache"));
+  writeFileSync(join(root, "tests/conformance/.cache/report.json"), "new");
+  assert.equal(await content(), seen.at(-1));
+});

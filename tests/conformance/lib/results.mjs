@@ -6,10 +6,13 @@
 // The report is JSON, with the logs of its runs beside it:
 //
 //   {"pins": <parsePins>, "sources": [{"language", "commit", "added": [file]}],
-//    "image": "sha256:…", "mode": "dev", "kind": "full|partial|weekly|drivers|stand_in",
+//    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
 //    "cells": [{"scenario", "language", "result": "pass|fail|not_run", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
 //        "result": "pass|fail|not_run", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
+//
+// Sealed driver runs also record both validators and the informational
+// verapdf verdict (pass, fail or unavailable).
 //
 // No log is written for two runs. `writeLog` and `writeReport` are given the
 // secrets of the run, which `redact` then describes.
@@ -96,6 +99,11 @@ function sourceIsPinned(report, language, pins) {
   return more.length === 0 && source?.commit === commit && listed;
 }
 
+export function validSeal(rows, level) {
+  return Array.isArray(rows) && rows.length === 2 && ["pyhanko", "dss"].every(name =>
+    rows.some(row => row?.validator === name && row.verdict === "pass" && row.level === level));
+}
+
 // Why this run is no pass, or nothing.
 function fault(run, scenario, language, pins) {
   if (run.result !== "pass") {
@@ -106,6 +114,9 @@ function fault(run, scenario, language, pins) {
   }
   if (!(Number.isFinite(run.seconds) && run.seconds >= 0)) {
     return "has no time";
+  }
+  if (run.level && !validSeal(run.validators, run.level)) {
+    return "has no matching pair of passing seal validators";
   }
   if (run.part === "suite") {
     const pinned = pins.sources[language].tests?.[scenario] ?? [];
@@ -143,7 +154,7 @@ function judge(report, scenario, language, pins) {
   if (runs.every((run) => run?.result === "not_run")) {
     return cell.result === "fail" ? answer("fail", "the report says that it failed") : answer("not_run", "nothing was run");
   }
-  const needed = report.kind === "drivers" ? [{ part: "driver", level: null }] : required(scenario);
+  const needed = required(scenario);
   for (const need of needed) {
     const found = runs.filter((run) => run?.part === need.part && run?.level === need.level);
     if (found.length !== 1) {
@@ -672,7 +683,7 @@ export function checkLogs(report, folder) {
   );
 }
 
-function main([command, file, target = MATRIX, ...rest]) {
+async function main([command, file, target = MATRIX, ...rest]) {
   if (command !== "matrix" || !file || rest.length > 0) {
     throw new Error("usage: node results.mjs matrix <report.json> [<matrix.md>]");
   }
@@ -687,15 +698,18 @@ function main([command, file, target = MATRIX, ...rest]) {
   if (problems.length > 0) {
     throw new Error(problems.join("\n"));
   }
-  writeFileSync(target, intoMatrix(readFileSync(target, "utf8"), toMatrix(report)));
+  const table = toMatrix(report);
+  const { readCheckout } = await import("./checkout.mjs");
+  if (report.namedImage || report.content !== (await readCheckout(here("../../.."), true)).content) {
+    throw new Error("Run full conformance again for this checkout.");
+  }
+  writeFileSync(target, intoMatrix(readFileSync(target, "utf8"), table));
   console.log("The table is written.");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main(process.argv.slice(2));
-  } catch (error) {
+  main(process.argv.slice(2)).catch(error => {
     console.error(error.message);
     process.exitCode = 1;
-  }
+  });
 }

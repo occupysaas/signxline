@@ -8,9 +8,9 @@ import { keep, keepLink } from "./secrets.mjs";
 // Gives the function that runs the driver of `container` for one scenario. `log`
 // omits downloads, and `writeLog` removes the secrets from it. Those that
 // only turn up here are kept for that.
-export function driverOf(container, scenario, { account, token, log, timeout = 300_000 }) {
+export function driverOf(container, scenario, { account, token, log, returnUrl = RETURN, timeout = 300_000 }) {
   return async (input) => {
-    const page = { account, basePath: BASE_PATH, returnUrl: RETURN };
+    const page = { account, basePath: BASE_PATH, returnUrl };
     const all = { ...page, ...PEOPLE, ...input };
     log(`driver ${scenario}`);
     if (input.accessCode) {

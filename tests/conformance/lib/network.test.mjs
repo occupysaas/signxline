@@ -186,7 +186,7 @@ test("the probe is an error if it can't show anything", async (t) => {
   await assert.rejects(probeAgainst(run.name, [nobody], free), /can't be reached by a container that has a way out.*no address on this machine.*firewall on this machine, or an older Podman/s);
   // A container in which the question itself fails.
   docker("exec", node, "rm", "/usr/bin/timeout");
-  await assert.rejects(probe(run.name, signxlineImage()), /can't reach signxline on port 443/);
+  await assert.rejects(probe(run.name, signxlineImage()), /no clear answer: inside error/);
   docker("exec", node, "rm", "/bin/bash");
   await assert.rejects(probe(run.name, signxlineImage()), /bash/);
 });

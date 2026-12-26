@@ -21,7 +21,7 @@ CLIENT_ID="$(app integrationKey)"
 USER_ID="$(app user)"
 PRIVATE_KEY="$(cat /trust/app.key)"
 export CLIENT_ID USER_ID PRIVATE_KEY
-export SIGNER_EMAIL=signer@example.test SIGNER_NAME='Conformance Signer' APP_URL=http://localhost:3000
+export SIGNER_EMAIL=suite@example.test SIGNER_NAME='Conformance Signer' APP_URL="${APP_URL:-http://localhost:3000}"
 
 # The tests name their files from the root of the repository. `json-stream` is
 # Mocha's own reporter: `["pass", {…}]` for each test.

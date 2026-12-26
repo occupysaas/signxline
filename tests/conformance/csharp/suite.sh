@@ -14,7 +14,7 @@ CLIENT_ID="$(app integrationKey)"
 IMPERSONATED_USER_ID="$(app user)"
 PRIVATE_KEY="$(cat /trust/app.key)"
 export CLIENT_ID IMPERSONATED_USER_ID PRIVATE_KEY
-export SIGNER_EMAIL=signer@example.test SIGNER_NAME='Conformance Signer'
+export SIGNER_EMAIL=suite@example.test SIGNER_NAME='Conformance Signer'
 
 cd /build/suite/bin/Release/net8.0
 exec dotnet /build/out/Driver.dll suite "$name"

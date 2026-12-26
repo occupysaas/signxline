@@ -1,0 +1,203 @@
+name: Conformance
+on:
+  workflow_call:
+    inputs:
+      image-artifact:
+        type: string
+        default: ""
+  pull_request:
+  push:
+    branches: [main, "plan-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Compare the pull request merge with its base, or a plan push with its previous tip.
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: paths
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            BEFORE=$(git rev-parse HEAD^1)
+          elif [[ "$GITHUB_REF" == refs/heads/plan-* ]]; then
+            if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+              BEFORE=$(git merge-base HEAD origin/main)
+            fi
+          else
+            BEFORE=
+          fi
+          paths=(crates apps api tests/conformance tests/validators Dockerfile Dockerfile.dockerignore .dockerignore
+                 scripts LICENSE NOTICE
+                 Cargo.toml Cargo.lock rust-toolchain.toml Makefile .github/workflows)
+          if [[ -n "$BEFORE" ]] && git diff --quiet "$BEFORE" HEAD -- "${paths[@]}"; then
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  licences:
+    needs: select
+    if: needs.select.outputs.run == 'true' && !inputs.image-artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: cargo fetch --locked
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: make signing-ui
+      - run: node scripts/notices.mjs licences
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences
+          path: licences/
+          if-no-files-found: error
+
+  server:
+    needs: licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: licences
+          path: licences
+      - run: |
+          docker build --build-arg LICENCES=required -t conformance-server:ci .
+          docker save -o server.tar conformance-server:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server
+          path: server.tar
+          retention-days: 1
+          compression-level: 0
+
+  examples:
+    needs: [select, server]
+    if: >-
+      !cancelled() && needs.select.outputs.run == 'true' &&
+      (inputs.image-artifact || needs.server.result == 'success')
+    runs-on: ${{ inputs.image-artifact == 'image-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        task: >-
+          ${{ fromJSON(inputs.image-artifact == 'image-arm64' && '["arm"]' ||
+              github.event_name == 'schedule' && '["node","python","java","csharp"]' ||
+              github.event_name == 'pull_request' && '["node","selftest"]' ||
+              inputs.image-artifact && '["node","python","java","csharp","prod"]' ||
+              '["node","python","java","csharp","prod","selftest"]') }}
+    env:
+      TASK: ${{ matrix.task }}
+      SIGNXLINE_IMAGE: conformance-server:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.image-artifact || 'server' }}
+      - env:
+          ARTIFACT: ${{ inputs.image-artifact }}
+        run: |
+          if [[ -n "$ARTIFACT" ]]; then
+            command -v skopeo || { sudo apt-get update && sudo apt-get install -y skopeo; }
+            skopeo copy "oci-archive:$ARTIFACT.tar" docker-archive:server.tar:conformance-server:ci
+          fi
+          docker load -i server.tar
+          if [[ -n "$ARTIFACT" ]]; then
+            test "$(docker image inspect --format '{{.Architecture}}' "$SIGNXLINE_IMAGE")" = "${ARTIFACT#image-}"
+            echo "DOCKER_DEFAULT_PLATFORM=linux/${ARTIFACT#image-}" >> "$GITHUB_ENV"
+          fi
+      - if: github.event_name == 'schedule'
+        working-directory: tests/conformance
+        run: node lib/weekly.mjs "$TASK"
+      # No shared layers or runner images. C# packages stay on this machine.
+      - run: |
+          language="$TASK"
+          case "$TASK" in arm|prod|selftest) language=node ;; esac
+          make conformance-prepare LANG="$language"
+          case "$TASK" in
+            arm)
+              # Check every required harness image, including digest-only pulls.
+              pins=$(node --input-type=module -e '
+                import { readFileSync } from "node:fs";
+                import { parsePins } from "./tests/conformance/lib/pins.mjs";
+                const { images } = parsePins(readFileSync("tests/conformance/pins.toml", "utf8"));
+                console.log(Object.values(images).join("\n"));')
+              mapfile -t images <<< "$pins"
+              for validator in pyhanko dss; do
+                images+=("$(VALIDATORS_OFFLINE=1 tests/validators/image.sh "$validator")")
+              done
+              for image in signxline-conformance-node signxline-conformance-signer "${images[@]}"; do
+                echo "Checking $image for arm64"
+                test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+              done
+              node tests/conformance/run.mjs run --lang node --scenario 1 ;;
+            prod) node tests/conformance/run.mjs run --prod ;;
+            selftest) make conformance-selftest ;;
+            *) make conformance LANG="$language" ;;
+          esac
+      - id: sanitized
+        if: "!cancelled() && matrix.task != 'selftest'"
+        run: |
+          mode=pinned
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then mode=weekly; fi
+          node tests/conformance/lib/ci.mjs "$mode"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && steps.sanitized.outcome == 'success'"
+        with:
+          name: report-${{ matrix.task }}
+          path: report.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && github.event_name == 'schedule' && steps.sanitized.outcome == 'success'"
+        with:
+          name: cells-${{ matrix.task }}
+          path: cells.json
+
+  compare:
+    needs: examples
+    if: "!cancelled() && needs.examples.result != 'skipped' && github.event_name != 'schedule' && inputs.image-artifact != 'image-arm64'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: report-*
+          path: reports
+      - run: |
+          languages=(node)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            languages+=(python java csharp)
+          fi
+          node tests/conformance/lib/ci.mjs compare "${languages[@]}"

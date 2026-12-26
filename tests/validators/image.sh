@@ -10,6 +10,7 @@ cd "$here/$1"
 tag="$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)"
 image="localhost/signxline-validator-$1:$tag"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
+  if [ "${VALIDATORS_OFFLINE:-}" = 1 ]; then echo "Missing prepared image $image" >&2; exit 2; fi
   echo "building $image" >&2
   docker build -t "$image" . >&2
 fi

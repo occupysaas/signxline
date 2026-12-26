@@ -125,10 +125,10 @@ test("the driver report keeps no secrets and cannot populate the matrix", async 
 
   const folder = join(harness.cache, "report");
   const report = JSON.parse(readFileSync(join(folder, "report.json"), "utf8"));
-  assert.deepEqual([report.kind, report.mode, report.sources[0].added], ["drivers", "dev", []]);
+  assert.deepEqual([report.kind, report.mode, report.sources[0].added], ["partial", "dev", []]);
   assert.equal(report.cells.length, 1);
   assert.equal(report.cells[0].result, "pass");
-  assert.throws(() => toMatrix(report, report.pins), /its kind is drivers/);
+  assert.throws(() => toMatrix(report, report.pins), /its kind is partial/);
   assert.deepEqual(checkLogs(report, folder), []);
   const log = readFileSync(join(folder, report.cells[0].runs[0].log), "utf8");
   assert.match(log, /^token <\[removed\]>, key <\[removed\]\n?>$/m, log);
@@ -150,7 +150,7 @@ test("a wrong answer of an example fails the run, and the other cells are still 
   const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
   assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 13 }, (_, i) => i + 1));
   assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
-  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 6);
+  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 13);
 });
 
 test("a mistake of the harness in a scenario ends the run, and is no failure of the example", async (t) => {
@@ -309,7 +309,7 @@ for (const [what, build, expected, status] of [
   });
 }
 
-test("Podman's service without a socket is stopped, and the run with it", async (t) => {
+test("a Podman service that ends without a socket stops the run", async (t) => {
   const harness = await harnessWith(t, "node", "true");
   // Docker becomes Podman for this test. The run ends before that matters.
   const PATH = dockerInFront(harness.dir, `case "$1" in
@@ -319,10 +319,10 @@ test("Podman's service without a socket is stopped, and the run with it", async 
   writeFileSync(join(harness.dir, "bin/podman"), `#!/bin/sh
     if [ "$1" = unshare ]; then exit; fi
     echo $$ > '${pid}'
-    exec sleep 300\n`, { mode: 0o755 });
+    exit 1\n`, { mode: 0o755 });
   const run = start(harness, { PATH });
   const { status, out } = await run.ended;
-  assert.match(out, /Podman's service .* no socket after 10 s/);
+  assert.match(out, /Podman's service .* no socket/);
   assert.equal(status, 2, out);
   assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), /ESRCH/);
   assertGone(run, harness);
@@ -399,6 +399,8 @@ test("an image of another program than the checkout is refused, unless it is nam
   const named = await run({ SIGNXLINE_IMAGE: signxlineImage() });
   assert.equal(named.status, 0, named.out);
   assert.match(named.out, /signxline .*SIGNXLINE_IMAGE=\S+, which may be another program than this checkout/);
+  const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
+  assert.equal(report.namedImage, signxlineImage());
 
   const during = await start(harness, { PATH: build(`echo more >> '${file}'`) }, "prepare").ended;
   assert.match(during.out, /changed while the image was built/);
@@ -466,8 +468,16 @@ test("missing images: exit 2, with the command to run", async (t) => {
   await attempt({}, new RegExp(`Missing: the image for node\\. .*${command}`));
   // An engine that doesn't answer.
   const silent = /Docker, or Podman .* is needed: .*no end after 5 s/;
-  await attempt({ PATH: dockerInFront(folder(t), "exec sleep 60") }, silent);
-  await attempt({ PATH: dockerInFront(folder(t), 'if [ "$1" = image ]; then exec sleep 60; fi\nexec "$REAL" "$@"') }, silent);
+  // It gets minutes, for a slow machine. Only this copy waits less.
+  const program = join(harness.copy, "run.mjs");
+  let code = readFileSync(program, "utf8");
+  for (const ask of ['docker(["ps", "-q"], { timeout: 300_000 })', 'run("docker", args, { check: false, timeout: 300_000 })']) {
+    assert.equal(code.split(ask).length, 2, ask);
+    code = code.replace(ask, ask.replace("300_000", "5000"));
+  }
+  writeFileSync(program, code);
+  await attempt({ PATH: dockerInFront(folder(t), "exec sleep 600") }, silent);
+  await attempt({ PATH: dockerInFront(folder(t), 'if [ "$1" = image ]; then exec sleep 600; fi\nexec "$REAL" "$@"') }, silent);
 });
 
 // The names of the volumes of a run's containers, also of those without a label.

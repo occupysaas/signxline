@@ -69,6 +69,11 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   `delivered` until the worker has stored every sealed PDF. It then becomes
   `completed`. The sender and email signers get download links valid for
   90 days. The sender's app handles embedded signers.
+- Plan 1.8 tests the whole server with DocuSign's own example programs for Node,
+  Python, Java and C#, unchanged. A browser signs, and two independent
+  validators check the sealed files. The results are in
+  [the matrix](docs/compat/matrix.md). A release needs the same run on its own
+  image. `make conformance-prepare` and `make conformance` run it locally.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and

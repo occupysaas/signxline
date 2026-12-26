@@ -40,7 +40,7 @@ status=0
 for name in pyhanko dss; do
   image="$("$here/image.sh" "$name")" || exit 2
   code=0
-  line="$(docker run --rm --network none \
+  line="$(docker run --rm --pull never --network none \
     -v "$pdf:/in/file.pdf:ro" -v "$trust:/in/trust:ro" -v "$crl:/in/crl:ro" \
     "$image" "$level")" || code=$?
   # Only a validator that ran prints its line, and the line and code must agree.

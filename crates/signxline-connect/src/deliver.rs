@@ -316,7 +316,10 @@ impl Deliverer {
                 secrets.push(secret);
             }
             if secrets.is_empty() {
-                self.warn_unsigned(delivery);
+                // Never unsigned (D-0173): it waits like any failed attempt, so
+                // a key that is added in time still gets it delivered.
+                self.warn_no_key(delivery);
+                return Err("the account has no HMAC key to sign with".to_owned().into());
             }
         }
         let mut documents = None;
@@ -447,7 +450,7 @@ impl Deliverer {
         Ok(ended)
     }
 
-    fn warn_unsigned(&self, delivery: &DeliveryRow) {
+    fn warn_no_key(&self, delivery: &DeliveryRow) {
         let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
         let receiver = (delivery.account_id, delivery.target);
         if warned.len() < MAX_WARNED && warned.insert(receiver) {
@@ -455,7 +458,7 @@ impl Deliverer {
                 account = %delivery.account_id,
                 target = ?delivery.target,
                 "a Connect receiver asks for HMAC signatures, but the account has no key; \
-                 its messages go unsigned"
+                 nothing is sent to it until there is one"
             );
         }
     }

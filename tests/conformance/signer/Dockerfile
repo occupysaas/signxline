@@ -7,6 +7,6 @@ RUN groupadd -g 10001 signer && useradd -m -u 10001 -g signer signer \
     && npm ci --ignore-scripts --no-audit --no-fund \
     && node -e 'const shell = require("./node_modules/playwright-core/browsers.json").browsers.find(b => b.name === "chromium-headless-shell"); if (shell.revision !== "1260" || shell.browserVersion !== "161.0.8219.4") process.exit(1)' \
     && node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
-    && apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
+    && apt-get update && apt-get install -y --no-install-recommends libnss3-tools openssl \
     && rm -rf /var/lib/apt/lists/*
 USER 10001:10001

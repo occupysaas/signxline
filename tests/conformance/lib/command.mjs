@@ -71,7 +71,7 @@ const guard = (failed) => (handler) => (...args) => {
 // other than 0 is an error, unless `check` is false; a program that can't be
 // started or takes longer than `timeout` always is one. The error for the time
 // has what was said until then, as it was said, in `stdout` and `stderr`.
-export function run(program, args, { input = "", timeout = 60_000, check = true, ...options } = {}) {
+export function run(program, args, { input = "", timeout = 300_000, check = true, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const child = start(program, args, options);
     const name = hide([program, ...args.slice(0, 3)].join(" "));
@@ -137,7 +137,7 @@ export function serve(program, args, options = {}) {
       }
       reject(error);
     });
-    const timer = setTimeout(guarded(() => fail("no answer after 10 s")), 10_000);
+    const timer = setTimeout(guarded(() => fail("no answer after five minutes")), 300_000);
     child.stderr.on("data", guarded((data) => (err += data)));
     child.stdout.on("data", guarded((data) => {
       out += data;
@@ -156,12 +156,14 @@ export function serve(program, args, options = {}) {
 }
 
 // Starts a program that `stopAll` leaves alone, as cleaning up needs it. Gives
-// the function that ends it.
+// its stop function and whether it has already ended.
 export function keepRunning(program, args) {
   const child = spawn(program, args, { detached: true, stdio: "ignore" });
-  child.on("error", () => {});
+  let ended = false;
+  child.once("close", () => { ended = true; });
+  child.once("error", () => { ended = true; });
   child.unref();
-  return () => end(child, "SIGTERM");
+  return { stop: () => end(child, "SIGTERM"), ended: () => ended };
 }
 
 // What `docker` prints, without the line break at the end.

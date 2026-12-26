@@ -25,6 +25,7 @@ compile /build/driver "/build/main:$packages:/deps/junit-platform-console-standa
 keytool -importcert -noprompt -alias signxline -file /trust/ca.crt \
   -keystore /build/trust.p12 -storetype PKCS12 -storepass changeit
 cat > /build/options <<OPTIONS
+-Duser.home=/build
 -Djavax.net.ssl.trustStore=/build/trust.p12
 -Djavax.net.ssl.trustStorePassword=changeit
 -Djavax.net.ssl.trustStoreType=PKCS12

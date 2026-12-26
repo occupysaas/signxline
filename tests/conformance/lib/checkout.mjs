@@ -53,8 +53,12 @@ async function filesOfImage(root) {
 // differ from it, and a hash of all these files. Only `content` decides what is
 // the same program: two changed trees can differ, and a commit may change
 // nothing but texts. Files that Git ignores count, as Docker takes them too.
-export async function readCheckout(root) {
+export async function readCheckout(root, harness = false) {
   const files = await filesOfImage(root);
+  if (harness) {
+    files.push("tests/conformance", "tests/validators", "Makefile", "rust-toolchain.toml",
+      ":(exclude)tests/conformance/.cache", ":(exclude,glob)tests/conformance/**/node_modules/**");
+  }
   const ask = async (...args) => (await git(root, ["--no-optional-locks", ...args])).stdout.toString();
   const commit = (await ask("rev-parse", "--verify", "HEAD")).trim();
   const changed = (await ask("status", "--porcelain", "--untracked-files=all", "--ignored", "--", ...files)) !== "";

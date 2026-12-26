@@ -145,6 +145,9 @@ export async function harnessWith(t, language, build, files = {}) {
   const dir = folder(t);
   const root = join(dir, "checkout");
   const copy = join(root, "tests/conformance");
+  // These tests never produce a sealed file. Prepare must not build images.
+  mkdirSync(join(root, "tests/validators"), { recursive: true });
+  writeFileSync(join(root, "tests/validators/image.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   mkdirSync(join(copy, language), { recursive: true });
   for (const name of ["run.mjs", "lib", "compose.yaml", "compose.podman.yaml", "server.yaml", "pins.toml"]) {
     cpSync(join(harness, name), join(copy, name), { recursive: true });

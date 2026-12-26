@@ -717,31 +717,52 @@ async fn messages_are_signed_with_every_key() {
         ..settings(&r.url("/"))
     };
     let target = e.configure(&signed).await;
-    // Without a key: unsigned, and one warning for the receiver.
+    // Without a key nothing is sent, and there is one warning for the receiver.
+    let id = e.one(target).await;
     for _ in 0..2 {
-        let id = e.one(target).await;
-        assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+        let error = "the account has no HMAC key to sign with".to_owned();
+        assert_eq!(e.run(id).await, Err(DeliverError::Retry(error)));
     }
+    assert_eq!(r.connections(), 0);
     logs_assert(|lines: &[&str]| {
-        match lines.iter().filter(|l| l.contains("go unsigned")).count() {
+        match lines
+            .iter()
+            .filter(|l| l.contains("nothing is sent to it until"))
+            .count()
+        {
             1 => Ok(()),
             n => Err(format!("{n} warnings")),
         }
     });
     e.add_key("one", &e.keys).await;
     e.add_key("two", &e.keys).await;
-    let id = e.one(target).await;
+    // The message that waited, now signed.
     assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
     let got = r.requests();
     let header = |n: usize, name| got[n].headers.get(name).map(|v| v.to_str().unwrap());
-    assert_eq!(header(1, "x-docusign-signature-1"), None);
     for (name, key) in [
         ("x-docusign-signature-1", "one"),
         ("x-docusign-signature-2", "two"),
     ] {
-        let expected = signature(key.as_bytes(), &got[2].body);
-        assert_eq!(header(2, name), Some(expected.as_str()));
+        let expected = signature(key.as_bytes(), &got[0].body);
+        assert_eq!(header(0, name), Some(expected.as_str()));
     }
+}
+
+/// Also if there is no second attempt: rather not at all than unsigned.
+#[tokio::test]
+async fn one_attempt_without_a_key_sends_nothing() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let once = Settings {
+        include_hmac: true,
+        requires_acknowledgement: false,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&once).await;
+    let id = e.one(target).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(r.connections(), 0);
 }
 
 /// A store whose `n`th `begin` from now fails, once.

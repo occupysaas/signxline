@@ -16,7 +16,7 @@ image="$("$here/image.sh" verapdf)" || exit 2
 code=0
 # The image has a user of its own, who can't read a file that only its owner may read.
 # One line "PASS <file> 2b" or "FAIL <file> 2b", with -v the failed rules after it.
-out="$(docker run --rm --user 0 --network none -v "$pdf:/in/file.pdf:ro" "$image" \
+out="$(docker run --rm --pull never --user 0 --network none -v "$pdf:/in/file.pdf:ro" "$image" \
   --flavour 2b --format text -v /in/file.pdf)" || code=$?
 rules="$(grep -oE '[0-9]+(\.[0-9]+)+-[0-9]+' <<<"$out" | sort -u | paste -sd' ' || true)"
 case "$out" in

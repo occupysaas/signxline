@@ -9,6 +9,13 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Changed
+
+- A webhook that asks for signatures is no longer sent unsigned if the account has
+  no key. The attempt fails and is tried again for about a day, so a key that is
+  added in time still gets the message delivered. A receiver that is set to a
+  single attempt doesn't get it.
+
 ## [0.1.0-rc.2]
 
 The second preview. **Envelopes can now be signed from start to finish**: a

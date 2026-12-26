@@ -17,6 +17,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0001: Test-network host mapping and per-language trust
 
+- **Basis:** signxline's own choice. Example — All four example suites.
 - **Context:** DocuSign's MIT example suites hard-code
   `account-d.docusign.com` (OAuth) and `https://demo.docusign.net/restapi`
   (REST), and their source must not change. Design §15.2 and roadmap §9.1
@@ -54,9 +55,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0002: Coordinate units and rotated pages
 
-- **Status:** Proposed: confirm against developers.docusign.com before Plan 1.4
-  builds on it. Design §8 asks for a doc-confirmed D-0002, and no DocuSign
-  doc page is cited yet.
+- **Basis:** signxline's own choice. Example — Set tab values (10).
+- **Status:** Accepted by the maintainer (2026-12-25). D-0140 has the public
+  pages that confirm the unit and the origin.
 - **Context:** Tab and anchor positions are DocuSign 72-DPI pixels, measured
   from the top-left. PDF user space is in points with y up, and pages may
   carry `/Rotate` and a crop box offset. The pinned example PDFs have no
@@ -85,6 +86,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0003: Default tab sizes
 
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
 - **Status:** Decided (Plan 1.4b).
 - **Context:** A tab may be sent without a `width` or a `height`, and a
   sign-here tab takes no size at all, only `scaleValue`. Placing a tab,
@@ -123,6 +125,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0004: Recycle bin: moves, restore and purge
 
+- **Basis:** signxline's own choice. Example — Delete and restore (13).
 - **Status:** Decided (Plan 1.3).
 - **Context:** Design §6.1 gives each account a recycle bin. A draft in it
   is purged later, and an envelope in process is voided by the move.
@@ -179,6 +182,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0005: Request fields that are ignored or refused
 
+- **Basis:** signxline's own choice. Example — Node access code (11).
 - **Status:** Decided (Plan 1.3).
 - **Context:** The API documents many request fields that sub-project 1
   does not build. Dropping one silently can send a different envelope from
@@ -270,9 +274,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `combine_same_order_recipients` and `resend_envelope` are ignored.
     Other ignored query parameters on create, recipient and document
     operations include `change_routing_order`, `merge_roles_on_draft`, `offline_signing`,
-    `encrypt`, `watermark` and `show_changes` (but `certificate=true` on a
-    download is refused with `NOT_IMPLEMENTED_IN_THIS_RELEASE` until
-    Plan 1.6); the filters of
+    `watermark` and `show_changes` (downloads refuse `encrypt=true` and
+    honour `certificate=true` for `combined`, D-0167); the filters of
     `GET /folders/{folderId}` other than `start_position` and `count`; the
     list filters not named in the matrix.
   - **`PUT /envelopes/status`** is built in one form only,
@@ -288,6 +291,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0006: Error codes, statuses and errors of single items
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.3).
 - **Context:** The public pages list many error codes, but none for some
   cases an implementation meets.
@@ -357,6 +361,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0007: JWT header alg alias for RS256
 
+- **Basis:** Decided by the maintainer without a public page settling the URI
+  alias. Example — C# JWT login.
 - **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
   It rests on that decision: no public page read settles the point.
 - **History:** Plan 1.2's brief ("Decisions needed") proposed the alias. The
@@ -401,6 +407,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0008: JWT grant: impersonation not required in the request; consent, assertion and token lifetimes
 
+- **Basis:** The maintainer decided the scope exception despite the
+  contrary public guidance cited below. Consent and lifetime limits are
+  signxline's own choices. Example — Java JWT login.
 - **Status:** The scope rule is binding for Plan 1.2 by its brief
   ("Decisions needed") but contradicted by the public documentation (see
   Sources); the maintainer was asked on #3 (2026-12-16). While that
@@ -452,6 +461,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0009: Sub-project 1 key algorithms and RUSTSEC-2023-0071
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (controller ruling, Plan 1.0 final review).
 - **Context:** The `rsa` crate carries RUSTSEC-2023-0071 (Marvin timing
   side channel), which affects RSA decryption and signing with private keys.
@@ -468,6 +478,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0120: OAuth addresses only on OAuth hosts
 
+- **Basis:** signxline's own choice. Example — C# JWT login.
 - **Status:** Decided (Plan 1.2).
 - **Context:** One listener may serve OAuth and REST hosts together
   (design §5.1). Plan 1.2 decides what a REST host answers on the OAuth
@@ -488,6 +499,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0121: No implicit and no client credentials grant
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** RFC 6749 defines four grants. signxline offers the
   authorization code grant (with PKCE), refresh and the JWT bearer grant
@@ -509,6 +521,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0122: TOTP secrets and signing keys are sealed
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** The store holds TOTP secrets and the private keys that sign
   access tokens.
@@ -523,6 +536,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0123: Refresh-token lifetime and rotation
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** The authorization code grant returns a refresh token.
   Plan 1.2 decides how long it lasts and what each use does.
@@ -546,6 +560,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0124: Unrecognised scopes
 
+- **Basis:** signxline's own choice. Example — Java JWT login.
 - **Status:** Decided (Plan 1.2).
 - **Context:** Clients may ask for scopes of APIs signxline does not have.
   Design §2.1 asks for each one to be logged as a decision; this entry is
@@ -569,6 +584,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0125: TOTP enrolment by the command line
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** Built-in users may have a second factor (RFC 6238 codes).
 - **Sources:** The public documentation is silent: DocuSign's own sign-in
@@ -581,6 +597,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0126: User information fields
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** signxline stores one `name` per user.
 - **Sources:** developers.docusign.com `/platform/auth/reference/user-info`, read 2026-12-15: the
@@ -603,6 +620,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0127: Logout
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** Design §5 names `GET /oauth/logout`, which ends the login
   session and redirects to an allowed address.
@@ -628,6 +646,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0128: Rate limits per process
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.2).
 - **Context:** The sign-in and token addresses need limits against
   guessing (design §5.4).
@@ -686,6 +705,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0129: The bearer check reads the store
 
+- **Basis:** signxline's own choice. Example — Envelope info (5).
 - **Status:** Decided (Plan 1.2).
 - **Context:** An access token carries the user's account IDs at issue
   time and lasts up to 8 hours.
@@ -701,6 +721,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0130: Who may see an envelope
 
+- **Basis:** signxline's own choice. Example — List envelopes (4).
 - **Status:** Decided (Plan 1.3).
 - **Context:** Several users share an account.
 - **Sources:** developers.docusign.com
@@ -723,6 +744,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0131: The REST API needs the `signature` scope
 
+- **Basis:** signxline's own choice. Example — List envelopes (4).
 - **Status:** Decided (Plan 1.3).
 - **Context:** An access token may lack `signature` (D-0124).
 - **Sources:** developers.docusign.com `/platform/auth/reference/scopes/`,
@@ -735,6 +757,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0132: The REST API answers only on REST hosts
 
+- **Basis:** signxline's own choice. Example — List envelopes (4).
 - **Status:** Decided (Plan 1.3).
 - **Context:** One listener serves the OAuth and the REST addresses. D-0120
   keeps OAuth on its hosts.
@@ -749,6 +772,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0133: Recipients after the send, and routing
 
+- **Basis:** signxline's own choice. Example — Signing via email (2).
 - **Status:** Decided (Plan 1.3).
 - **Context:** Design §6.1 lets a sender add and update recipients who have
   not acted. It does not say what happens to the routing.
@@ -775,8 +799,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     when its order is reached and `completed` with the envelope. A
     recipient without a `routingOrder` has 1.
   - **Adding at or below the current order** makes the recipient `sent` at
-    once, without `resend_envelope`. No email is sent before Plan 1.5,
-    which has to settle when it goes out.
+    once, without `resend_envelope`. D-0153 covers invitations.
   - **Lowering the current order,** by an added or a changed recipient,
     returns every `sent` recipient above it to `created` until routing
     reaches them again. While a recipient who can act and is above the new
@@ -791,6 +814,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0134: Access codes are hashed and never returned
 
+- **Basis:** signxline's own choice. Example — Access code (11).
 - **Status:** Decided (Plan 1.3).
 - **Context:** A sender may protect a recipient with an `accessCode`.
 - **Sources:** developers.docusign.com
@@ -809,6 +833,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0135: Custom fields: when they change, IDs and names
 
+- **Basis:** signxline's own choice. Example — Custom field data (12).
 - **Status:** Decided (Plan 1.3).
 - **Context:** Custom fields are the sender's data and are not signed.
 - **Sources:** developers.docusign.com
@@ -827,8 +852,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** As documented. The limit on names keeps them within what a
   PostgreSQL index can hold.
 
-## D-0136: Four system folders, named by their type
+## D-0136: Four system folders with stable IDs
 
+- **Basis:** signxline's own choice. Example — Delete and restore (13).
 - **Status:** Decided (Plan 1.3). D-0183 changes the folders' `name`, from
   Plan 1.8 on.
 - **Context:** Folders are needed for the recycle bin only.
@@ -839,8 +865,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   of a folder ID. The page's example shows system folders without a
   `folderId`.
 - **Decision:** Every account has the folders `draft`, `inbox`, `sentitems`
-  and `recyclebin`, and no others. The `folderId`, `name` and `type` of each
-  are that word, read in any case. Another ID is `FOLDER_DOES_NOT_EXIST`. A
+  and `recyclebin`, and no others. The `folderId` and `type` of each are
+  that word, read in any case. D-0183 gives the display names.
+  Another ID is `FOLDER_DOES_NOT_EXIST`. A
   draft is in `draft` and a sent envelope in `sentitems`; `inbox` holds only
   envelopes restored to it.
 - **Rationale:** A client that uses the documented `recyclebin` works, and
@@ -848,6 +875,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0137: Audit events and their hash chain
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.3).
 - **Context:** Design §9.4 asks for an audit trail that cannot be changed
   unnoticed.
@@ -889,6 +917,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0138: Consumer disclosure
 
+- **Basis:** signxline's own choice.
 - **Status:** Decided (Plan 1.3).
 - **Context:** A signer is shown the account's disclosure on electronic
   records before signing. Plan 1.3 stores it; Plan 1.5 shows it.
@@ -922,7 +951,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0140: Coordinates confirmed, and the top of an anchor
 
-- **Status:** Proposed. Completes D-0002 for Plan 1.4.
+- **Basis:** signxline's own choice. The public fixed and auto-place tabs
+  pages confirm the units and origin but leave rotation and ascent open.
+  Example — Set tab values (10).
+- **Status:** Accepted by the maintainer (2026-12-25). Completes D-0002 for Plan 1.4.
 - **Context:** D-0002 asked for the coordinate unit to be confirmed against
   the public docs before Plan 1.4 builds on it. An anchor also needs a
   vertical reference point.
@@ -944,7 +976,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0141: Anchor matching where the docs are silent
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice. Example — Signing via email (2).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The published specification describes case, whole-word and
   extra-whitespace matching. It doesn't say what happens across lines, in
   annotations or with ligatures, and it contradicts itself on the
@@ -985,7 +1018,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0142: Encrypted and damaged PDFs
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The public docs read for Plan 1.4 don't say how protected or
   damaged PDFs are handled. The sub-project 1 design §7 refuses PDFs that
   need a password and files that can't be repaired.
@@ -1011,7 +1045,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0143: The look of the envelope-ID stamp
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The specification says that an envelope can be stamped with
   its ID. The public docs read for Plan 1.4 don't describe the stamp's
   position, size or wording.
@@ -1026,7 +1061,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0144: Unusual page boxes, and removing signed fields
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The public docs read for Plan 1.4 don't say how pages with
   unusual entries are measured, or what happens to a signature in a form field
   that becomes a tab. Each choice changes where a tab goes, which files are
@@ -1048,6 +1084,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0145: The tab model where the docs are silent
 
+- **Basis:** signxline's own choice. The maintainer decided form data as
+  stored without a public page settling it. Example — Envelope tab data (9).
 - **Status:** Decided (Plan 1.4b).
 - **Context:** Plan 1.4b stores tabs, places them, answers them, and reads
   them back as form data. The spec file and the public pages name the
@@ -1125,7 +1163,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `signature`, `anchorTabScope`, and `senderRequired` when true. A false
     `senderRequired` is accepted: signxline does not enforce that the
     sender fills a tab before the send. `documents[].applyAnchorTabs` is
-    accepted and ignored when absent or true (`true`, or `"true"` in any
+    accepted and ignored when absent, null or true (`true`, or `"true"` in any
     case), as anchors are always applied; any other value is refused,
     naming it, on `POST /envelopes` and `PUT …/documents`, because no
     permitted source says what `false` asks.
@@ -1233,7 +1271,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     through `…/tabs`.
   - **Reads.** Each tab answers only the properties its type's definition
     declares, `tabLabel` being the type's name when none was sent and
-    `status` `active`. A `radioGroup` answers its `groupName`, recipient,
+    `status` initially `active` (D-0158). A `radioGroup` answers its
+    `groupName`, recipient,
     `documentId`, `tabType` and `radios`, but not the `tooltip` or `value`
     its definition declares; the selection is answered on the radios. Radio
     sizes are stored and not answered. `include_anchor_tab_locations` and
@@ -1311,7 +1350,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     - `prefillFormData` is never answered, as prefill tabs are refused.
       `errorDetails` is never set on an item. `SentTime`, `DeliveredTime`,
       `SignedTime` and `DeclinedTime` come only from the times signxline
-      stores, so the last three are missing until Plan 1.5 records them.
+      stores. The last three are missing until the recipient acts, except
+      that carbon copies get `SignedTime` when the envelope completes.
     - The pages are silent on all of these points, except the statuses
       above.
   - **Tabs in Connect messages.** `includeData` `tabs` puts each signer's
@@ -1344,6 +1384,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0146: Anchors
 
+- **Basis:** signxline's own choice. Example — Signing via email (2).
 - **Status:** Decided (Plan 1.4b).
 - **Context:** Anchor tabs are placed where a text occurs in the documents.
   The public pages say every occurrence places a tab and that a missing
@@ -1431,6 +1472,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0147: `transformPdfFields`
 
+- **Basis:** signxline's own choice. The maintainer decided unsupported field
+  types and recipient fallback without a public page settling it.
 - **Status:** Decided (Plan 1.4b).
 - **Context:** With `transformPdfFields`, a PDF's form fields become tabs.
   The public page describes how a field's name picks the tab type and how
@@ -1565,6 +1608,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0148: Page images
 
+- **Basis:** signxline's own choice. The maintainer decided PNG and the
+  imageBytes interpretation without a public page settling it.
 - **Status:** Decided (Plan 1.4b).
 - **Context:** Two operations serve a document's pages: one image, or a
   window of pages with their sizes. Their pages leave the format, the
@@ -1587,8 +1632,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   (question 2), and the base64 image in `imageBytes`, kept here as an
   inference (question 8).
 - **Decision:**
-  - **Format.** PNG only; WebP comes with Plan 1.5 (Plan 1.4 design §2 and
-    §7 had given it to 1.4b). `prefer_svg` is ignored, on both operations.
+  - **Format.** PNG only. `prefer_svg` is ignored, on both operations.
   - **Size.** `dpi` is an integer from 1 to 310, default 94, as documented
     for `Pages_GetPageImages`, and the same for `Pages_GetPageImage`, whose
     page gives neither. `max_width` and `max_height` (integers of at least
@@ -1641,6 +1685,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0149: The render worker, preparation and its errors
 
+- **Basis:** signxline's own choice. The maintainer decided the anchor error
+  and memory guard without a public page settling it.
+  Example — Send binary documents (3).
 - **Status:** Decided (Plan 1.4b).
 - **Context:** Every PDF is parsed in a child process that a hostile file
   cannot use to take the server down. Preparation opens, searches and
@@ -1789,6 +1836,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0150: When an envelope is delivered
 
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
 - **Status:** Decided (2026-12-23).
 - **Sources:** Plan 1.5 design §4.1 records the decision and cites
   [status codes](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/status-codes/)
@@ -1803,7 +1851,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0151: Recipient views: matching, refusals, ignored fields
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The public pages say what `createRecipientView` is for and list
   its fields. They don't say how each mismatch is answered, which web
   addresses are accepted, or what happens to a finished envelope: one place
@@ -1872,7 +1921,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0152: Checking access codes
 
-- **Status:** Proposed (2026-12-25).
+- **Basis:** signxline's own choice. Example — Access code (11).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Sources:** Plan 1.5 design §5.4 (2026-12-23) records the case rule.
   D-0134 covers the input. The limits are local choices.
 - **Decision:** Lowercase new codes before hashing. Check the entry as
@@ -1886,7 +1936,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0153: Invitations and notices
 
-- **Status:** Proposed (2026-12-25).
+- **Basis:** signxline's own choice. Example — Signing via email (2).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Source:** Plan 1.5 design §7.4 (2026-12-23).
 - **Decision:** Invite signers and certified deliveries without a
   `clientUserId` when their turn comes. During that turn, invite them
@@ -1895,13 +1946,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `emailNotification` subject and body take precedence over the envelope's.
   On a decline, tell the sender and the other invited mail recipients.
   Only the sender gets the reason. On a void, tell invited mail recipients.
-  Carbon copies wait for Plan 1.6.
+  Mail recipients on carbon copy get the completion link (D-0168).
 - **Rationale:** Queue mail with the change so a rollback sends nothing.
   The worker drops stale invitations. Retries can deliver a message twice.
 
 ## D-0154: Changing a recipient who has acted
 
-- **Status:** Proposed (2026-12-25).
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Sources:** Recipient update reference in D-0006 (read 2026-12-20)
   and Plan 1.5 design §4.3 (2026-12-23).
 - **Decision:** Report `RECIPIENT_UPDATE_FAILED` on the individual item
@@ -1911,7 +1963,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0155: Session cookies in frames
 
-- **Status:** Proposed (2026-12-25).
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Source:** Plan 1.5 design §5.3 (2026-12-23).
 - **Decision:** On HTTPS a view with a nonempty `frameAncestors` list gets
   `Secure; HttpOnly; SameSite=None; Partitioned`. Other sessions use
@@ -1938,7 +1991,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0156: Completion waits for the sealed PDF
 
-- **Status:** Proposed (2026-12-25).
+- **Basis:** signxline's own choice. Example — Set tab values (10).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Source:** Plan 1.5 design §4.4 (2026-12-23).
 - **Decision:** After the last signer or certified delivery finishes,
   `all_acted()` is true. The envelope stays `delivered`. It cannot be
@@ -1949,6 +2003,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0160: The working PDF
 
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** Annotations can cover later signatures.
 - **Decision:** At send, refuse signed PDFs, ambiguous content and visible
@@ -1961,6 +2016,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0161: Drawing values
 
+- **Basis:** signxline's own choice. Example — Set tab values (10).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** A later answer could hide an earlier one.
 - **Decision:** Keep each value inside its area. Without a height use one line.
@@ -1977,6 +2033,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0162: The combined file
 
+- **Basis:** signxline's own choice. Example — Download a document (8).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** The public download option makes the certificate optional.
 - **Decision:** Combine in document order. Append the certificate only for
@@ -1988,6 +2045,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0163: The PDF seal
 
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** The server holds the signing key.
 - **Decision:** Seal each output once with detached SHA-256 PAdES B-B. Require
@@ -1999,6 +2057,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0164: Trust and revocation
 
+- **Basis:** signxline's own choice. Example — Embedded signing (1).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** A validator needs current revocation evidence even for a new
   account.
@@ -2013,6 +2072,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0165: The audit hash
 
+- **Basis:** signxline's own choice. Example — Download a document (8).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** A file cannot contain its own final digest.
 - **Decision:** Project `completed` and put its audit hash in the PDFs. Check
@@ -2023,6 +2083,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0166: The certificate of completion
 
+- **Basis:** signxline's own choice. Example — Download a document (8).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** We control the certificate layout and cannot guarantee
   conformance of uploaded pages.
@@ -2037,6 +2098,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0167: Document downloads
 
+- **Basis:** signxline's own choice. Example — Download a document (8).
 - **Status:** Implemented in Plan 1.6.
 - **Context:** Callers may request files before completion or after void or
   decline.
@@ -2049,6 +2111,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0168: Access after signing
 
+- **Basis:** signxline's own choice.
 - **Status:** Implemented in Plan 1.6.
 - **Context:** Mail scanners may follow links.
 - **Decision:** Mail the sender and non-embedded recipients links without
@@ -2061,9 +2124,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0170: Connect events are effects of the state machine
 
-- **Status:** Proposed.
-- **Context:** Webhook events must match what happened to the envelope, also
-  for changes that only later plans can make.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
+- **Context:** Webhook events must match what happened to the envelope, including
+  delivery and completion.
 - **Sources:** Sub-project 1 design §3.3 and §11; developers.docusign.com `/platform/webhooks/connect/`,
   "JSON SIM event model", read 2026-12-22.
 - **Decision:** The core state machine says which events a change causes. They
@@ -2073,13 +2137,13 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   `-completed`, `-declined`, `-authenticationfailed`. Other names are accepted
   in a list and never fire. Upper and lower case don't matter. Of one change,
   recipients' events come before the envelope's, as the public page "Webhook
-  event triggers" says of `recipient-sent` and `envelope-sent`. Until Plans 1.5 and 1.6 only `envelope-sent`,
-  `recipient-sent` and `envelope-voided` can be reached over HTTP.
+  event triggers" says of `recipient-sent` and `envelope-sent`.
 - **Rationale:** One place decides, and later plans need no webhook code.
 
 ## D-0171: Connect fields that are read, refused or ignored
 
-- **Status:** Proposed. Amends D-0005 for `eventNotification`.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25). Amends D-0005 for `eventNotification`.
 - **Context:** A configuration has many fields for formats and protections
   signxline does not have. The reference page for the update does not say what
   happens to a field that is left out.
@@ -2104,7 +2168,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `userName`, `disabledBy`, `senderOverride`, `senderSelectableItems`, and
     the fields of Salesforce and of external folders.
   - **`includeData`** sends `recipients`, `documents` and `custom_fields`;
-    `tabs` adds the recipients, whose tabs come with Plan 1.4b. Any other
+    `tabs` adds recipients with signers' tabs (D-0145). Any other
     entry, as `attachments`, `folders`, `payment_tabs` or `powerform`, is
     stored and answered but adds nothing.
   - `userIds` are not checked against the account's members.
@@ -2132,18 +2196,22 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0172: The certificate of completion in a message
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** `includeCertificateOfCompletion` asks for a document that Plan
   1.6 builds.
 - **Sources:** The published spec; sub-project 1 design §11.
-- **Decision:** The field is stored and answered; the certificate is left out
-  of messages until Plan 1.6.
-- **Rationale:** The rest of the message is still useful, and no envelope can
-  be completed before then.
+- **Decision:** When requested, include `certificate.pdf` in
+  `envelopeDocuments` if the event summary has status `completed`,
+  even if no other documents were requested. D-0175 limits still apply.
+- **Rationale:** The certificate belongs to the completed envelope.
+  Retrying an earlier event must not add it.
 
 ## D-0173: HMAC keys
 
-- **Status:** Proposed. The maintainer chose the response bodies on 2026-12-23.
+- **Basis:** signxline's own choice. The maintainer decided the response shape
+  without a public page settling it.
+- **Status:** Accepted by the maintainer (2026-12-25). The maintainer chose the response bodies on 2026-12-23.
 - **Context:** The public pages give no response body for `/connect/secret`.
 - **Sources:** developers.docusign.com `/platform/webhooks/connect/`, "Using HMAC
   Security" and "How to validate an HMAC signature"; developers.docusign.com
@@ -2164,8 +2232,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     only the new secret, and whole, is signxline's choice.
   - `keyId` is the key's place in the list, from 1, oldest first. After a
     delete the next key takes its place, so a repeated delete removes that one.
-  - `includeHMAC` without a key sends unsigned and logs a warning. A key that
-    cannot be read fails the attempt instead.
+  - `includeHMAC` without a key sends nothing: the attempt fails, with a
+    warning in the log, and is tried again as D-0176 says. So a key that is
+    added in time still gets the message delivered, unless the receiver gets
+    only one try (D-0178; maintainer, 2026-12-25;
+    v0.1.0-rc.2 sent it unsigned). A key that cannot be read fails the
+    attempt too.
   - Any sender can ask for signatures in an `eventNotification`, as the field
     is documented, so a valid signature proves that signxline made a message
     for this account, not for this receiver. A receiver should also check
@@ -2174,7 +2246,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0174: `configurationId` of an envelope's own webhook
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** Messages name their configuration, and an `eventNotification`
   has none.
 - **Sources:** The JSON SIM page, read 2026-12-22.
@@ -2183,7 +2256,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0175: Messages that are too large
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** Documents can make a message larger than a receiver takes.
 - **Sources:** Sub-project 1 design §11. The public pages read do not cover it,
   but for `emailBlurb`: developers.docusign.com
@@ -2204,7 +2278,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0176: Order, retries and time limits of messages
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice. The maintainer decided the retry window
+  without a public page settling it.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** Receivers fail, and later events must not overtake earlier ones.
 - **Sources:** developers.docusign.com `/platform/webhooks/connect/`, read 2026-12-22;
   sub-project 1 design §11.
@@ -2234,7 +2310,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0177: Conversion to PDF
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice. Example — Signing via email (2).
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The API takes many file formats, and signing needs a PDF.
 - **Sources:** Sub-project 1 design §2.3 and §7; Gotenberg's public
   documentation, read 2026-12-22.
@@ -2268,7 +2345,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0178: `requiresAcknowledgement`
 
-- **Status:** Proposed.
+- **Basis:** signxline's own choice.
+- **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** The field decides whether a failed message is tried again.
 - **Sources:** The published spec, `connectCustomConfiguration`; the JSON SIM
   page, read 2026-12-22.
@@ -2278,6 +2356,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** Losing events silently is the worse default.
 
 ## D-0157: Defaults for fields on the signing page
+
+- **Basis:** signxline's own choice. Example — Set tab values (10).
 
 2026-12-25. The pinned MIT eSignature REST 2.1 schema used by
 `make api` gives no default for the flags below. These are signxline's
@@ -2299,6 +2379,7 @@ explicit opt-out.
 
 ## D-0158: Tab status after a recipient acts
 
+- **Basis:** signxline's own choice.
 - **Date:** 2026-12-25
 - **Source:** Published eSignature REST v2.1 specification pinned in
   api/README.md, definitions signHere, initialHere, text, checkbox and
@@ -2317,6 +2398,8 @@ explicit opt-out.
 
 ## D-0180: Field names in a request match in any case
 
+- **Basis:** Decided by the maintainer without a public page settling case or
+  duplicates. Example — Node access code (11) and Java tab positions.
 - **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
   Amended by the maintainer on 2026-12-24: a repeated name with the same
   value is accepted. Both rest on these decisions: no public page read
@@ -2406,6 +2489,9 @@ explicit opt-out.
 
 ## D-0181: The envelope's status in a request matches in any case
 
+- **Basis:** Decided by the maintainer without a public page settling all
+  spellings. The public require-access-code-recipient how-to confirms `Sent`.
+  Example — Node and C# access code (11).
 - **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
   Public pages show `Sent` in requests. Other spellings rest on the
   maintainer's decision.
@@ -2438,6 +2524,8 @@ explicit opt-out.
 
 ## D-0182: An unclosed quote in a multipart part's header
 
+- **Basis:** Decided by the maintainer without a public page settling the
+  broken header. Example — C# binary documents (3).
 - **Status:** Decided by the maintainer on 2026-12-23; built in Plan 1.8.
   It rests on that decision: no public page read covers such a request.
 - **Context:** One C# example never closes the quote around the file name:
@@ -2464,6 +2552,8 @@ explicit opt-out.
 
 ## D-0183: Names of the system folders
 
+- **Basis:** Confirmed by the public Folders:list reference response. Example
+  — Delete and restore (13).
 - **Status:** Built in Plan 1.8. Rests on the reference page. On 2026-12-23
   the maintainer accepted new display names, with `Recycle Bin` for the bin.
   The page contradicts that one name, so `Deleted Items` was chosen under the
@@ -2506,10 +2596,33 @@ explicit opt-out.
   for the bin by name; they use `recyclebin`. Java's default, `Sent items`,
   differs in case from the page and still needs the name given.
 
+## D-0184: Who runs an example and what counts as a pass
+
+- **Basis:** signxline's own choice. Example — All 13 scenarios.
+- **Status:** Accepted by the maintainer (2026-12-25).
+- **Context:** A test that stops at an envelope ID cannot tell whether
+  someone can sign or retrieve the promised file.
+- **Sources:** Plan 1.8 design §4 and the harness in `tests/conformance`,
+  in particular `pins.toml` and `lib/{results,scenarios,sealed}.mjs`.
+- **Decision:** In Node, Python, Java and C#, our driver calls each of
+  examples 1 to 13 and checks the result against a separate API read.
+  For 1, 2 and 10 the upstream suite must also pass exactly the pinned
+  tests. For 1, 2, 10 and 11 the driver has a browser sign at both B-T
+  and B-B, waits for completion and checks the seals with pyHanko and
+  DSS. The harness records veraPDF separately. Other drivers run once.
+  Examples 4 and 5 need 1, 6 to 8 need 2, and 9 and 12 need 10. If the
+  source fails, its dependants count as `not run`.
+- **Rationale:** Each of the 52 cells needs the pinned source and a
+  passing report with exactly one of each required run, each with its
+  own log and a nonnegative elapsed time. A missing check cannot earn
+  a pass. Elapsed time is evidence only.
+
 ## D-0185: The Docker image
 
-- **Status:** signxline's own choice; built in Plan 1.8. No DocuSign behaviour
-  is involved.
+- **Basis:** signxline's own choice. Example — All four drivers.
+- **Status:** Accepted by the maintainer (2026-12-25).
+- **Sources:** Plan 1.8 design §7.1 and the final stage and embedded
+  configuration in `Dockerfile`.
 - **Context:** The conformance harness and the release use one image (Plan 1.8
   spec §7.1). People start it from a published example, so its defaults decide
   how safely it runs.
@@ -2523,10 +2636,12 @@ explicit opt-out.
   - Published as `ghcr.io/occupysaas/signxline` from the branch `release` (the
     maintainer, 2026-12-25; Plan 1.8 spec §7.2), with the tag `<version>`.
     `latest` and `<major>.<minor>` are never a pre-release, and never go back.
-  - User 10001, without a name. The root can be read-only and all capabilities
+  - User and group 10001, without a name. The default command is `serve`.
+    The root can be read-only and all capabilities
     dropped. `/data` is the only place it writes to.
   - The configuration is `/etc/signxline/config.yaml`. The one inside sets
     `server.listen` to `0.0.0.0:8443`, and SQLite and documents in `/data`.
+    Extra Noto fonts come from `/usr/share/fonts/signxline`.
     The mode stays `prod`. Without a master key and a certificate it refuses to
     start: there is no default key, password, account or certificate.
   - The health check is `signxline healthcheck`, which asks `/readyz` on the

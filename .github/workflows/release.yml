@@ -230,9 +230,25 @@ jobs:
           [ -z "$VERSION" ] || [ "$found" = "signxline $VERSION" ]
       - run: scripts/test-image.sh signxline:release
 
+  conformance-amd64:
+    needs: image
+    permissions:
+      contents: read
+    uses: ./.github/workflows/conformance.yml
+    with:
+      image-artifact: image-amd64
+
+  conformance-arm64:
+    needs: image
+    permissions:
+      contents: read
+    uses: ./.github/workflows/conformance.yml
+    with:
+      image-artifact: image-arm64
+
   # GitHub waits here until a required reviewer of the environment approves.
   approve:
-    needs: [version, test, archive, test-image]
+    needs: [version, test, archive, test-image, conformance-amd64, conformance-arm64]
     # In a fork the environment has no reviewer, so nothing is published there.
     if: needs.version.outputs.version != '' && github.repository == 'occupysaas/signxline'
     runs-on: ubuntu-24.04
