@@ -280,7 +280,9 @@ is checked by the reader itself, not by the stack.
   page is dropped, never the content. Each step places something or ends with an error.
 - **Table rows** are split only if they are higher than a page. The rows at a table's
   start that have only `tableHeader` cells are repeated on each page; spots aren't
-  allowed in them, since a spot is one place.
+  allowed in them, since a spot is one place. They aren't repeated if a row would have
+  to be split for it, or if they take more than half a page. A header cell below them,
+  in the first column, is the header of its row.
 - **PDF/A-2b**, tagged: headings, paragraphs, lists, tables with their header cells,
   title and language. A paragraph across lines, spots or pages is one element with
   several pieces of content. Repeated header rows, page numbers and the rules under

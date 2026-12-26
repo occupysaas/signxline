@@ -471,3 +471,176 @@ fn keep_for_role(id: &str) -> FilledBlock {
         }],
     }
 }
+
+/// A paragraph of short lines: "a1", "a2" and so on.
+fn tall(name: &str, lines: usize) -> FilledBlock {
+    let mut content = vec![text(&format!("{name}1"))];
+    for n in 2..=lines {
+        content.extend([FilledInline::HardBreak, text(&format!("{name}{n}"))]);
+    }
+    Block::Paragraph {
+        attrs: Default::default(),
+        content,
+    }
+}
+
+fn cell(content: Vec<FilledBlock>, header: bool) -> FilledBlock {
+    let attrs = Cell::default();
+    if header {
+        TableHeader { attrs, content }
+    } else {
+        TableCell { attrs, content }
+    }
+}
+
+/// The words of each page, in the order of drawing.
+fn words(f: &Filled) -> Vec<Vec<String>> {
+    let done = render(f, &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    (1..=done.pages)
+        .map(|n| pdf.extract_text(&[n]).unwrap())
+        .map(|t| t.split_whitespace().map(str::to_owned).collect())
+        .collect()
+}
+
+/// A Letter page with 72 points around, no page numbers, and this text size.
+fn sized(size: f64, body: Vec<FilledBlock>) -> Filled {
+    let mut f = filled();
+    f.footer.page_numbers = false;
+    f.page.margin = 72.;
+    f.page.font_size = size;
+    f.body = body;
+    f
+}
+
+#[test]
+fn a_heading_goes_with_all_that_its_lines_take_along() {
+    let heading = Block::Heading {
+        attrs: signxline_templates::Heading {
+            level: 3,
+            text_align: None,
+        },
+        content: vec![text("Signatures")],
+    };
+    let keep = KeepTogether {
+        content: vec![tall("k", 3), keep_for_role("s")],
+    };
+    let table = Table {
+        content: vec![TableRow {
+            content: vec![cell(vec![tall("t", 6)], false)],
+        }],
+    };
+    for next in [keep, table] {
+        for before in 30..=46 {
+            let f = sized(10., vec![tall("b", before), heading.clone(), next.clone()]);
+            let pages = words(&f);
+            let last = pages.last().unwrap();
+            let together = last.contains(&"Signatures".into())
+                == (last.contains(&"k1".into()) || last.contains(&"t1".into()));
+            assert!(together, "{before}: {pages:?}");
+        }
+    }
+}
+
+#[test]
+fn a_row_that_fits_a_page_stays_whole() {
+    let rows = |header, body| Table {
+        content: vec![
+            TableRow {
+                content: vec![cell(vec![tall("h", header)], true)],
+            },
+            TableRow {
+                content: vec![cell(vec![tall("r", body)], false)],
+            },
+        ],
+    };
+    // Not with its header: then that isn't repeated.
+    let pages = words(&sized(10., vec![rows(8, 40)]));
+    assert_eq!((pages.len(), pages[0].len(), pages[1].len()), (2, 8, 40));
+    // A header that fills the page, and one that is higher than it.
+    for header in [47, 60] {
+        let pages = words(&sized(10., vec![rows(header, 1)]));
+        assert_eq!(pages.concat().len(), header + 1, "{pages:?}");
+        assert_eq!(pages.last().unwrap().last().unwrap(), "r1");
+    }
+    // A row higher than a page has its header on each.
+    let pages = words(&sized(10., vec![rows(2, 100)]));
+    assert!(pages.len() > 2 && pages.iter().all(|p| p[..2] == ["h1", "h2"]));
+}
+
+#[test]
+fn what_fits_exactly_fits() {
+    // 40 lines of 16.2 points are 648, all that the margins leave.
+    for (lines, count) in [(40, 1), (41, 2)] {
+        let body = vec![KeepTogether {
+            content: vec![tall("a", lines)],
+        }];
+        assert_eq!(words(&sized(12., body)).len(), count);
+    }
+}
+
+#[test]
+fn a_split_row_keeps_two_lines_of_its_paragraph() {
+    let table = Table {
+        content: vec![TableRow {
+            content: vec![cell(vec![tall("t", 60)], false)],
+        }],
+    };
+    for before in 38..=47 {
+        let pages = words(&sized(10., vec![tall("b", before), table.clone()]));
+        for page in &pages {
+            let lines = page.iter().filter(|w| w.starts_with('t')).count();
+            assert_ne!(lines, 1, "{before}: {pages:?}");
+        }
+    }
+}
+
+#[test]
+fn stored_documents_are_bounded_before_any_layout() {
+    let breaks = |n| Block::Paragraph {
+        attrs: Default::default(),
+        content: vec![FilledInline::HardBreak; n],
+    };
+    let draw = |body| render(&sized(10., body), &fonts(), DATE);
+    assert!(matches!(
+        draw(vec![breaks(100_001)]),
+        Err(RenderError::Invalid)
+    ));
+    assert!(matches!(
+        draw(vec![breaks(49_000), breaks(49_000)]),
+        Err(RenderError::Pages)
+    ));
+}
+
+#[test]
+fn a_header_cell_beside_values_names_its_row() {
+    let table = Table {
+        content: vec![
+            TableRow {
+                content: vec![cell(vec![para("Field")], true), cell(vec![para("V")], true)],
+            },
+            TableRow {
+                content: vec![cell(vec![para("Sum")], true), cell(vec![para("5")], false)],
+            },
+        ],
+    };
+    let done = render(&sized(10., vec![table]), &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    let scopes = |name: &str| {
+        let all = pdf.objects.values().filter_map(|o| o.as_dict().ok());
+        all.filter(|d| {
+            let direct = |a: &lopdf::Object| {
+                a.as_dict()
+                    .and_then(|a| a.get(b"Scope"))
+                    .and_then(|s| s.as_name())
+                    .is_ok_and(|s| s == name.as_bytes())
+            };
+            d.get(b"A").is_ok_and(|a| match a {
+                lopdf::Object::Array(list) => list.iter().any(direct),
+                other => direct(other),
+            })
+        })
+        .count()
+    };
+    assert_eq!((scopes("Column"), scopes("Row")), (2, 1));
+}

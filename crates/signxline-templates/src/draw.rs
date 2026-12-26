@@ -164,8 +164,9 @@ impl Writer<'_> {
                 7.,
                 ArtifactType::Layout,
             )?;
+        } else {
+            self.spots.push(spot);
         }
-        self.spots.push(spot);
         Ok(())
     }
 }
@@ -262,8 +263,11 @@ fn write(
                     rule(&mut s, x, y + band.height - 0.5, end - x, 0.5)?
                 }
                 if !band.runs.is_empty() {
+                    // Also beside the space between two paragraphs of a cell.
+                    let above = if band.top { 0. } else { place.gap };
                     for &edge in &band.borders {
-                        rule(&mut s, edge.min(end - 0.5), y, 0.5, band.height)?
+                        let x = edge.min(end - 0.5);
+                        rule(&mut s, x, y - above, 0.5, band.height + above)?
                     }
                 }
             }

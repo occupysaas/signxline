@@ -22,11 +22,16 @@ pub(crate) struct Layout<'a> {
     pub h: f32,
     pub margin: f32,
     pub style: Style,
+    /// Lines that are still allowed: 500 pages of the smallest ones, in twelve
+    /// columns. More can't fit, and would only take memory.
+    lines: usize,
 }
 pub(crate) struct Placement {
     pub index: usize,
     pub y: f32,
     pub repeat: bool,
+    /// The space above it, unless it is the first on its page.
+    pub gap: f32,
     pub baseline: f32,
 }
 pub(crate) struct Run {
@@ -46,7 +51,12 @@ pub(crate) struct Band {
     pub top: bool,
     pub bottom: bool,
     gap: f32,
+    // How many bands from this one on stay together if a page can hold them:
+    // lines of a paragraph, a row, a table's header rows with the row after
+    // them, and a keepTogether. Each is weaker than the next.
     keep: usize,
+    row: usize,
+    lead: usize,
     group: usize,
     headers: Range<usize>,
     new_page: bool,
@@ -128,6 +138,7 @@ fn check(body: &[FilledBlock], roles: &[Role]) -> Result<()> {
     let mut spots = std::collections::BTreeSet::new();
     let mut blocks = 20_000usize;
     let mut bytes = 2 * 1024 * 1024usize;
+    let mut inlines = 100_000usize;
     let mut stack = vec![(body, 1)];
     while let Some((children, depth)) = stack.pop() {
         if depth > 32 {
@@ -137,6 +148,7 @@ fn check(body: &[FilledBlock], roles: &[Role]) -> Result<()> {
         for b in children {
             match b {
                 Heading { content, .. } | Paragraph { content, .. } => {
+                    inlines = inlines.checked_sub(content.len()).ok_or(Invalid)?;
                     for inline in content {
                         match inline {
                             FilledInline::Text { text, .. } => {
@@ -214,6 +226,7 @@ impl<'a> Layout<'a> {
             h,
             margin,
             style,
+            lines: 500 * 72 * 12,
         };
         let area = Area {
             x: margin,
@@ -306,6 +319,7 @@ impl<'a> Layout<'a> {
                     let tag = self.node(parent, group);
                     let ls = lines(content, a.width, &style, self.fonts)?;
                     let n = ls.len();
+                    self.lines = self.lines.checked_sub(n).ok_or(RenderError::Pages)?;
                     for (i, line) in ls.into_iter().enumerate() {
                         let mut band = Band::default();
                         band.add(Run { x: a.x, line, tag });
@@ -458,10 +472,15 @@ impl<'a> Layout<'a> {
             head &= content.iter().all(|c| matches!(c, TableHeader { .. }));
             let tr = self.node(table, TagGroup::new(Tag::TR));
             let at = out.len();
-            for (cell, e) in content.iter().zip(edges.windows(2)) {
+            for (column, (cell, e)) in content.iter().zip(edges.windows(2)).enumerate() {
                 let (group, content, header) = match cell {
                     TableHeader { content, .. } => (
-                        TagGroup::new(Tag::TH(TableHeaderScope::Column)),
+                        // Below the header rows, one at the start names its row.
+                        TagGroup::new(Tag::TH(if head || column > 0 {
+                            TableHeaderScope::Column
+                        } else {
+                            TableHeaderScope::Row
+                        })),
                         content,
                         true,
                     ),
@@ -505,7 +524,7 @@ impl<'a> Layout<'a> {
             let last = out.last_mut().ok_or(Invalid)?;
             last.bottom = true;
             last.height += 4.;
-            out[at].keep = out.len() - at;
+            out[at].row = out.len() - at;
             if head {
                 end = out.len()
             } else {
@@ -515,15 +534,13 @@ impl<'a> Layout<'a> {
             }
         }
         if end > start {
-            out[start].keep = end - start + out.get(end).map_or(0, |b| b.keep)
+            out[start].lead = end - start + out.get(end).map_or(0, |b| b.row)
         }
         Ok(())
     }
     fn paginate(&mut self) -> Result<()> {
-        let limit = self.h - 2. * self.margin;
-        let mut page = vec![];
-        let mut protected_until = 0;
-        let mut used = 0.;
+        // Sums of many heights aren't exact.
+        let limit = f64::from(self.h - 2. * self.margin) + 0.01;
         // Prefix heights make each lookahead constant work, even for
         // a long table with a multi-row header.
         let mut heights = vec![0f64];
@@ -533,79 +550,94 @@ impl<'a> Layout<'a> {
             }
             heights.push(heights.last().copied().unwrap_or_default() + f64::from(b.height + b.gap));
         }
-        let height = |range: Range<usize>| (heights[range.end] - heights[range.start]) as f32;
-        for (i, b) in self.bands.iter().enumerate() {
-            let mut count = b.keep.max(1);
+        let bands = &self.bands;
+        // From the top of the first to the bottom of the last.
+        let height =
+            |r: Range<usize>| heights[r.end] - heights[r.start] - f64::from(bands[r.start].gap);
+        // How far each band reaches that has to be on its page: the strongest rule
+        // that an empty page can satisfy. From the end, since a heading takes the
+        // first lines after it along, with all that these take along.
+        let mut stay = vec![0; bands.len()];
+        for (i, b) in bands.iter().enumerate().rev() {
+            let mut rules = [b.group, 0, 0, b.lead, b.row, b.keep];
             if b.heading {
-                for next in self.bands[i + count..].iter().take(2) {
-                    if next.new_page {
-                        break;
-                    }
-                    count += 1;
+                let after = i + b.keep;
+                let mut end = after;
+                while end < after + 2 && end < bands.len() && !bands[end].new_page {
+                    end = stay[end]
                 }
+                rules[1] = end - i;
+                rules[2] = end.min(after + 2) - i;
             }
-            let reserve = if b.group > 0 && height(i..i + b.group) - b.gap <= limit {
-                height(i..i + b.group) - b.gap
-            } else {
-                height(i..i + count) - b.gap
-            };
-            let headers = b.headers.clone();
-            let repeat = if headers.is_empty() {
-                0.
-            } else {
-                height(headers.clone()) - self.bands[headers.start].gap
-            };
+            let fits = |n: &usize| *n > 0 && height(i..i + n) <= limit;
+            stay[i] = i + rules.into_iter().find(fits).unwrap_or(1);
+        }
+        let mut pages = vec![];
+        let mut page = vec![];
+        let mut protected_until = 0;
+        let mut used = 0f64;
+        let top = self.margin;
+        for (i, b) in bands.iter().enumerate() {
             let need = if i < protected_until {
-                b.height
-            } else if reserve + repeat <= limit {
-                reserve
+                f64::from(b.height)
             } else {
-                b.height
+                height(i..stay[i])
             };
-            if b.group > 0 && height(i..i + b.group) - b.gap <= limit {
-                protected_until = i + b.group;
+            if b.group > 0 && stay[i] == i + b.group {
+                protected_until = stay[i];
             }
-            if b.new_page || (!page.is_empty() && used + b.gap + need > limit) {
-                self.pages.push(std::mem::take(&mut page));
+            if b.new_page || (!page.is_empty() && used + f64::from(b.gap) + need > limit) {
+                pages.push(std::mem::take(&mut page));
                 used = 0.;
-                if self.pages.len() >= 500 {
+                if pages.len() >= 500 {
                     return Err(RenderError::Pages);
                 }
                 if b.new_page {
                     continue;
                 }
-                for index in headers {
-                    let h = &self.bands[index];
-                    if !page.is_empty() {
-                        used += h.gap
+                // Without them if what follows would have to be split for it, and
+                // if they would take most of each page.
+                let headers = b.headers.clone();
+                if !headers.is_empty() {
+                    let repeat = height(headers.clone());
+                    if repeat <= limit / 2. && repeat + f64::from(b.gap) + need <= limit {
+                        for index in headers {
+                            let h = &bands[index];
+                            let gap = if page.is_empty() { 0. } else { h.gap };
+                            used += f64::from(gap);
+                            page.push(Placement {
+                                index,
+                                y: top + used as f32,
+                                repeat: true,
+                                gap,
+                                baseline: top + used as f32 + h.baseline,
+                            });
+                            used += f64::from(h.height);
+                        }
                     }
-                    page.push(Placement {
-                        index,
-                        y: self.margin + used,
-                        repeat: true,
-                        baseline: self.margin + used + h.baseline,
-                    });
-                    used += h.height;
                 }
             }
-            if !page.is_empty() {
-                used += b.gap
-            }
-            if used + b.height > limit + 0.001 {
+            let gap = if page.is_empty() { 0. } else { b.gap };
+            used += f64::from(gap);
+            if used + f64::from(b.height) > limit {
                 return Err(Invalid);
             }
+            let y = top + used as f32;
             page.push(Placement {
                 index: i,
-                y: self.margin + used,
+                y,
                 repeat: false,
-                baseline: {
-                    let y = self.margin + used + b.baseline;
-                    if b.spot() { y.ceil() } else { y }
+                gap,
+                baseline: if b.spot() {
+                    (y + b.baseline).ceil()
+                } else {
+                    y + b.baseline
                 },
             });
-            used += b.height;
+            used += f64::from(b.height);
         }
-        self.pages.push(page);
+        pages.push(page);
+        self.pages = pages;
         Ok(())
     }
 }
