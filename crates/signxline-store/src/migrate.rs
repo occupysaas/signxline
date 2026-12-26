@@ -20,9 +20,13 @@ impl Migration {
     /// running servers").
     pub fn oldest_server(&self) -> i64 {
         let line = self.sql.lines().next().unwrap_or_default();
-        let number = line.strip_prefix("-- oldest-server: ");
-        let number = number.and_then(|n| n.trim().parse().ok());
-        number.map_or(self.version, |n: i64| n.min(self.version))
+        let number = line.strip_prefix("-- oldest-server: ").unwrap_or_default();
+        // As scripts/check-migrations.sh reads it.
+        let is_number = number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit());
+        let number = number.parse().ok().filter(|_| is_number);
+        number
+            .filter(|n| (1..self.version).contains(n))
+            .unwrap_or(self.version)
     }
 }
 
@@ -102,9 +106,54 @@ pub(crate) fn check(applied: &[Applied], list: &[Migration]) -> Result<SchemaSta
     })
 }
 
+/// Adds what `schema_support` says to the rows of `schema_migration`. Read it
+/// after them: then a migration that commits in between is in neither or in both.
+pub(crate) fn with_support(applied: &mut [Applied], support: &[(i64, i64)]) {
+    for (version, oldest) in support {
+        if let Some(a) = applied.iter_mut().find(|a| a.version == *version) {
+            a.oldest_server = Some(*oldest);
+        }
+    }
+}
+
 /// The migrations of `list` above `db`, in order.
 pub(crate) fn pending(list: &[Migration], db: i64) -> Vec<&Migration> {
     let mut out: Vec<&Migration> = list.iter().filter(|m| m.version > db).collect();
     out.sort_by_key(|m| m.version);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oldest_server_of_the_first_line() {
+        let oldest = |sql| {
+            let m = Migration {
+                version: 12,
+                name: "a",
+                sql,
+            };
+            m.oldest_server()
+        };
+        assert_eq!(oldest("-- oldest-server: 0009\nSELECT 1;"), 9);
+        assert_eq!(oldest("-- oldest-server: 0009\r\nSELECT 1;"), 9);
+        // Everything else means that no older one works.
+        for sql in [
+            "",
+            "SELECT 1;",
+            "SELECT 1;\n-- oldest-server: 0009",
+            "-- oldest-server: this",
+            "-- oldest-server: 9",
+            "-- oldest-server: 0009 ",
+            "-- oldest-server: 00\r09",
+            "-- oldest-server: -009",
+            "-- oldest-server: 0000",
+            "-- oldest-server: 0012",
+            "-- oldest-server: 0013",
+        ] {
+            assert_eq!(oldest(sql), 12, "{sql:?}");
+        }
+    }
 }

@@ -273,6 +273,12 @@ says=this run_case servers-none main 0 "2 new migration(s)" "" -- "$a" "$b"
 says=0002 run_case servers-itself main 1 "names 0002 as its oldest server" "" -- "$a" "$b"
 says=0000 run_case servers-zero main 1 "names 0000 as its oldest server" "" -- "$a" "$b"
 says=2 run_case servers-short main 1 "must begin with the line" "" -- "$a" "$b"
+# On a branch stacked on another, whose migrations may still change.
+git checkout -q servers-before
+git checkout -q -b servers-upper
+sed -i 1d "$a"
+git commit -qam servers-upper
+expect servers-upper servers-before 1 "$a must begin with the line" "$b must begin" main
 says=0001 other=this run_case servers-differ main 1 "in sqlite and this in postgres" "" -- "$a" "$b"
 
 if [ "$fails" -gt 0 ]; then

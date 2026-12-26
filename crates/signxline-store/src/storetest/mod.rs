@@ -67,6 +67,7 @@ const CASES: &[(&str, Case)] = cases![
     skipped_migration_refused,
     checksum_ignores_crlf,
     concurrent_migrate_is_safe,
+    concurrent_versions_never_mix,
     init_instance_once,
     enqueue_in_tx_visible_after_commit,
     rolled_back_job_never_runs,
@@ -521,6 +522,23 @@ async fn works_with_a_newer_schema_that_allows_it(store: Arc<dyn Store>) {
     // The strictest of the newer ones counts.
     store.migrate_with(&newer).await.unwrap();
     refused(store.check_schema(&known(1)).await, 4);
+}
+
+/// Two versions with a different migration 2 migrate at once: one of them wins,
+/// and the other one applies nothing on top of it.
+async fn concurrent_versions_never_mix(store: Arc<dyn Store>) {
+    store.migrate_with(&list(&store, &[])).await.unwrap();
+    let a = list(&store, &[2, 3]);
+    let mut b = list(&store, &[2, 3, 4]);
+    b[1].sql = "CREATE TABLE other (x INTEGER);";
+    let (done_a, done_b) = tokio::join!(store.migrate_with(&a), store.migrate_with(&b));
+    assert!(done_a.is_ok() != done_b.is_ok(), "{done_a:?} {done_b:?}");
+    let winner = if done_a.is_ok() { &a } else { &b };
+    let version = winner.last().unwrap().version;
+    assert_eq!(
+        store.check_schema(winner).await.unwrap(),
+        SchemaState::Current { version }
+    );
 }
 
 async fn edited_migration_refused(store: Arc<dyn Store>) {

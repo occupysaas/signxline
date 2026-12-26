@@ -142,39 +142,45 @@ impl SqliteStore {
         Ok(SqliteStore { pool })
     }
 
-    async fn applied(&self) -> Result<Vec<Applied>, StoreError> {
-        let exists: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migration'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if exists.is_none() {
+    async fn applied(conn: &mut SqliteConnection) -> Result<Vec<Applied>, StoreError> {
+        let has = |table| {
+            sqlx::query_scalar::<_, String>(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+        };
+        if has("schema_migration")
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_none()
+        {
             return Ok(Vec::new());
         }
-        let support: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_support'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        let support = support.is_some();
-        let rows = sqlx::query(if support {
-            "SELECT m.version, m.name, m.checksum, s.oldest_server
-             FROM schema_migration m LEFT JOIN schema_support s ON s.version = m.version"
-        } else {
-            "SELECT version, name, checksum, NULL AS oldest_server FROM schema_migration"
-        })
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
+        let rows = sqlx::query("SELECT version, name, checksum FROM schema_migration")
+            .fetch_all(&mut *conn)
+            .await?;
+        let mut applied = rows
+            .iter()
             .map(|r| {
                 Ok(Applied {
                     version: r.try_get("version")?,
                     name: r.try_get("name")?,
                     checksum: r.try_get("checksum")?,
-                    oldest_server: r.try_get("oldest_server")?,
+                    oldest_server: None,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        if has("schema_support")
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some()
+        {
+            let support = sqlx::query_as("SELECT version, oldest_server FROM schema_support")
+                .fetch_all(&mut *conn)
+                .await?;
+            migrate::with_support(&mut applied, &support);
+        }
+        Ok(applied)
     }
 }
 
@@ -206,7 +212,8 @@ impl Store for SqliteStore {
     }
 
     async fn check_schema(&self, migrations: &[Migration]) -> Result<SchemaState, StoreError> {
-        migrate::check(&self.applied().await?, migrations)
+        let mut conn = self.pool.acquire().await?;
+        migrate::check(&Self::applied(&mut conn).await?, migrations)
     }
 
     async fn migrate_with(&self, migrations: &[Migration]) -> Result<u32, StoreError> {
@@ -228,18 +235,19 @@ impl Store for SqliteStore {
         )
         .execute(&self.pool)
         .await?;
-        let applied = self.applied().await?;
+        let mut conn = self.pool.acquire().await?;
+        let applied = Self::applied(&mut conn).await?;
+        drop(conn);
         migrate::check(&applied, migrations)?;
         let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
         let mut count = 0;
         for m in migrate::pending(migrations, db) {
             let mut tx = self.pool.begin_with(BEGIN).await?;
-            // Another process may have applied it since the check.
-            let highest: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(version) FROM schema_migration")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if highest.unwrap_or(0) >= m.version {
+            // Another process may have applied it since the check, or another one
+            // of this number.
+            let applied = Self::applied(&mut tx).await?;
+            migrate::check(&applied, migrations)?;
+            if applied.iter().any(|a| a.version >= m.version) {
                 tx.rollback().await?;
                 continue;
             }
