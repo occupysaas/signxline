@@ -36,7 +36,7 @@
 //!   `true` or `"true"` in any case, naming `applyAnchorTabs`. A signer's own
 //!   `tabs` are read by [`crate::tabs`].
 //! - A documented field outside sub-project 1 that changes only presentation
-//!   or notification ([`IGNORED_ON_CREATE`] on a create, [`IGNORED_FIELDS`]
+//!   ([`IGNORED_ON_CREATE`] on a create, [`IGNORED_FIELDS`]
 //!   on an update: a create reads `eventNotification` (Plan 1.7), and 1.4b
 //!   stores `envelopeIdStamping` on create and update; `PUT …/documents`
 //!   ignores both ([`DOCUMENTS_IGNORED_FIELDS`]); matrix) is accepted,
@@ -51,7 +51,7 @@
 //!
 //! An update (`PUT /envelopes/{envelopeId}`) has its own check,
 //! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does
-//! not change recipients or documents and a send that left them out would
+//! not apply templates or change recipients or documents. A send that left them out would
 //! send a different envelope. It then refuses [`ASKED_TOP`] by value, and
 //! ignores [`IGNORED_FIELDS`] as above. `envelopeId` there names no envelope
 //! to copy: it is ignored, and not compared with the ID of the path.
@@ -139,11 +139,12 @@ pub const SIGNER_ONLY: usize = 2;
 /// create and `PUT …/documents` also refuse such an `envelopeDocuments`,
 /// documents beside `documents` that would be left out; an update refuses it
 /// whatever its value ([`REFUSED_ON_UPDATE`]).
-pub const ASKED_TOP: [&str; 4] = [
+pub const ASKED_TOP: [&str; 5] = [
     "anySigner",
     "enforceSignerVisibility",
     "signingLocation",
     "workflow",
+    "notification",
 ];
 
 /// The fields of one item of `documents` refused only when their value asks
@@ -161,13 +162,14 @@ pub const ASKED_ON_DOCUMENT: [&str; 5] = [
 /// something. The last [`ASKED_SIGNER_ONLY`] of them are documented on a
 /// signer only: on a carbon copy or a certified delivery they are unknown
 /// fields, ignored.
-pub const ASKED_ON_RECIPIENT: [&str; 11] = [
+pub const ASKED_ON_RECIPIENT: [&str; 12] = [
     "deliveryMethod",
     "documentVisibility",
     "excludedDocuments",
     "signingGroupName",
     "signingGroupUsers",
     "socialAuthentications",
+    "bulkSendV2Recipient",
     "isBulkRecipient",
     "notaryId",
     "requireSignOnPaper",
@@ -210,23 +212,17 @@ pub const REFUSED_FIELDS: [&str; 22] = [
 /// logged, all at the top level. `eventNotification` is read by the create
 /// only (Plan 1.7). `envelopeIdStamping` is not in it: create and update
 /// store it (spec §4, D-0149).
-pub const IGNORED_FIELDS: [&str; 4] = [
-    "brandId",
-    "notification",
-    "emailSettings",
-    "eventNotification",
-];
+pub const IGNORED_FIELDS: [&str; 3] = ["brandId", "emailSettings", "eventNotification"];
 
 /// The ignored fields of a create ([`check_fields`]), which reads
 /// `eventNotification` and stores `envelopeIdStamping`.
-pub const IGNORED_ON_CREATE: [&str; 3] = ["brandId", "notification", "emailSettings"];
+pub const IGNORED_ON_CREATE: [&str; 2] = ["brandId", "emailSettings"];
 
 /// The ignored fields that `PUT …/documents` ([`check_documents_fields`])
 /// logs, all at the top level of its body: [`IGNORED_FIELDS`], then
 /// `envelopeIdStamping`, which that operation does not store.
-pub const DOCUMENTS_IGNORED_FIELDS: [&str; 5] = [
+pub const DOCUMENTS_IGNORED_FIELDS: [&str; 4] = [
     "brandId",
-    "notification",
     "emailSettings",
     "eventNotification",
     "envelopeIdStamping",
@@ -234,7 +230,14 @@ pub const DOCUMENTS_IGNORED_FIELDS: [&str; 5] = [
 
 /// The fields an update refuses whatever their value, in the order they are
 /// looked for.
-pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "documentBase64"];
+pub const REFUSED_ON_UPDATE: [&str; 6] = [
+    "recipients",
+    "envelopeDocuments",
+    "documentBase64",
+    "templateId",
+    "templateRoles",
+    "compositeTemplates",
+];
 
 /// Reads the raw definition for the fields of spec §8.8 and the further
 /// refused fields of its rule (module documentation). A refused field is
@@ -249,6 +252,7 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// [`check_fields`] of a body that is parsed too.
 pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
     let probe: DefinitionProbe = body.parse()?;
+    check_mailing(probe.custom_fields.as_ref())?;
     let refused = probe
         .refused()
         .or_else(|| later_on_documents(probe.documents.as_deref()));
@@ -271,16 +275,21 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 /// [`check_update_fields`] of a body that is parsed too.
 pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
     let probe: UpdateProbe = body.parse()?;
+    check_mailing(probe.custom_fields.as_ref())?;
     let refused = [
         probe.recipients,
         probe.envelope_documents,
         probe.document_base64,
+        probe.template_id,
+        probe.template_roles,
+        probe.composite_templates,
     ];
     let asked = [
         probe.any_signer,
         probe.enforce_signer_visibility,
         probe.signing_location,
         probe.workflow,
+        probe.notification,
     ];
     if let Some(field) = first(refused, REFUSED_ON_UPDATE).or_else(|| first(asked, ASKED_TOP)) {
         return Err(ApiError::NotImplementedInThisRelease { field });
@@ -288,7 +297,6 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
     Ok(all(
         [
             probe.brand_id,
-            probe.notification,
             probe.email_settings,
             probe.event_notification,
         ],
@@ -330,6 +338,7 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
 /// [`check_documents_fields`] of a body that is parsed too.
 pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
     let probe: DocumentsProbe = body.parse()?;
+    check_mailing(probe.custom_fields.as_ref())?;
     let top = [
         probe.template_id,
         probe.template_roles,
@@ -341,6 +350,7 @@ pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static 
         probe.enforce_signer_visibility,
         probe.signing_location,
         probe.workflow,
+        probe.notification,
     ];
     if let Some(field) = first(top, REFUSED_TOP)
         .or_else(|| first([probe.recipients], ["recipients"]))
@@ -354,7 +364,6 @@ pub(crate) fn check_documents_fields_of(body: &Body<'_>) -> Result<Vec<&'static 
     Ok(all(
         [
             probe.brand_id,
-            probe.notification,
             probe.email_settings,
             probe.event_notification,
             probe.envelope_id_stamping,
@@ -392,8 +401,10 @@ struct DocumentsProbe {
     recipients: bool,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "asks")]
     notification: bool,
+    #[serde(default)]
+    custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
     #[serde(default, deserialize_with = "present")]
@@ -411,6 +422,12 @@ impl RequestBody for DocumentsProbe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProbe {
+    #[serde(default, deserialize_with = "present")]
+    template_id: bool,
+    #[serde(default, deserialize_with = "present")]
+    template_roles: bool,
+    #[serde(default, deserialize_with = "present")]
+    composite_templates: bool,
     #[serde(default, deserialize_with = "asks")]
     any_signer: bool,
     #[serde(default, deserialize_with = "asks")]
@@ -427,8 +444,10 @@ struct UpdateProbe {
     document_base64: bool,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "asks")]
     notification: bool,
+    #[serde(default)]
+    custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
     #[serde(default, deserialize_with = "present")]
@@ -629,8 +648,10 @@ struct DefinitionProbe {
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "asks")]
     notification: bool,
+    #[serde(default)]
+    custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
 }
@@ -706,6 +727,8 @@ struct RecipientProbe {
     #[serde(default, deserialize_with = "asks")]
     social_authentications: bool,
     #[serde(default, deserialize_with = "asks")]
+    bulk_send_v2_recipient: bool,
+    #[serde(default, deserialize_with = "asks")]
     is_bulk_recipient: bool,
     #[serde(default, deserialize_with = "asks")]
     notary_id: bool,
@@ -749,6 +772,7 @@ impl RecipientProbe {
             self.signing_group_name,
             self.signing_group_users,
             self.social_authentications,
+            self.bulk_send_v2_recipient,
             self.is_bulk_recipient,
             self.notary_id,
             self.require_sign_on_paper,
@@ -829,6 +853,7 @@ impl DefinitionProbe {
                     self.enforce_signer_visibility,
                     self.signing_location,
                     self.workflow,
+                    self.notification,
                 ];
                 first(top, ASKED_TOP)
             })
@@ -849,10 +874,7 @@ impl DefinitionProbe {
 
     /// The ignored fields present, in the order of [`IGNORED_ON_CREATE`].
     fn ignored(&self) -> Vec<&'static str> {
-        all(
-            [self.brand_id, self.notification, self.email_settings],
-            IGNORED_ON_CREATE,
-        )
+        all([self.brand_id, self.email_settings], IGNORED_ON_CREATE)
     }
 }
 
@@ -1127,6 +1149,127 @@ impl IgnoredFieldLog {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MailingFields {
+    text_custom_fields: Option<Vec<FieldName>>,
+    list_custom_fields: Option<Vec<FieldName>>,
+}
+#[derive(Deserialize)]
+struct FieldName {
+    name: Option<String>,
+}
+impl RequestBody for MailingFields {
+    const CONTRACT: ContractType = ContractType::EnvelopeCustomFields;
+}
+
+pub(crate) fn check_mailing(fields: Option<&MailingFields>) -> Result<(), ApiError> {
+    if let Some(fields) = fields
+        && fields
+            .text_custom_fields
+            .iter()
+            .chain(&fields.list_custom_fields)
+            .flatten()
+            .any(|f| {
+                f.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("mailingListId"))
+            })
+    {
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "mailingListId",
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Notice,
+    Workflow,
+    Host,
+    Visibility,
+    Bulk,
+}
+
+/// Look at every occurrence so a neutral repeat cannot hide an active option.
+pub(crate) fn check_query(
+    raw: Option<&str>,
+    operation: crate::routes::Operation,
+) -> Result<(), ApiError> {
+    use crate::routes::Operation::*;
+    let Some(raw) = raw else { return Ok(()) };
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        let contains = |word: &str| {
+            value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case(word))
+        };
+        let field = match operation {
+            EnvelopesGetEnvelope if key.eq_ignore_ascii_case("include") && contains("workflow") => {
+                "workflow"
+            }
+            EnvelopesGetEnvelopes
+                if key.eq_ignore_ascii_case("folder_ids") && contains("expiring_soon") =>
+            {
+                "expiring_soon"
+            }
+            EnvelopesGetEnvelopes if key.eq_ignore_ascii_case("order_by") && contains("expire") => {
+                "expire"
+            }
+            DocumentsGetDocument | DocumentsGetDocuments
+                if key.eq_ignore_ascii_case("documents_by_userid")
+                    && !value.trim().is_empty()
+                    && !value.trim().eq_ignore_ascii_case("false") =>
+            {
+                "documents_by_userid"
+            }
+            _ => continue,
+        };
+        return Err(ApiError::NotImplementedInThisRelease { field });
+    }
+    Ok(())
+}
+
+/// Classify the first refusal. The request readers report malformed bodies separately.
+pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Option<Feature> {
+    use crate::routes::Operation::*;
+    let error = match operation {
+        EnvelopesPostEnvelopes => check_fields(body).err(),
+        EnvelopesPutEnvelope => check_update_fields(body).err(),
+        DocumentsPutDocuments => check_documents_fields(body).err(),
+        RecipientsPostRecipients | RecipientsPutRecipients | RecipientsDeleteRecipients => {
+            check_recipients_fields(body).err()
+        }
+        CustomFieldsPostCustomFields
+        | CustomFieldsPutCustomFields
+        | CustomFieldsDeleteCustomFields => {
+            check_mailing(Some(&crate::json::parse_json(body).ok()?)).err()
+        }
+        _ => {
+            return match operation.operation_id() {
+                id if id.starts_with("BulkSendV2") => Some(Feature::Bulk),
+                id if id.starts_with("Notification") => Some(Feature::Notice),
+                id if id.starts_with("EnvelopeWorkflow") => Some(Feature::Workflow),
+                id if id.ends_with("DocumentVisibility") => Some(Feature::Visibility),
+                _ => None,
+            };
+        }
+    };
+    let ApiError::NotImplementedInThisRelease { field } = error? else {
+        return None;
+    };
+    match field {
+        "notification" => Some(Feature::Notice),
+        "workflow" => Some(Feature::Workflow),
+        "inPersonSigners" => Some(Feature::Host),
+        "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
+            Some(Feature::Visibility)
+        }
+        "isBulkRecipient" | "bulkSendV2Recipient" | "mailingListId" => Some(Feature::Bulk),
+        _ => None,
+    }
+}
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1403,11 +1546,12 @@ mod tests {
 
     // The fields refused only when their value asks for something, written
     // out here so that a slip in the lists of the module shows.
-    const TOP: [&str; 4] = [
+    const TOP: [&str; 5] = [
         "anySigner",
         "enforceSignerVisibility",
         "signingLocation",
         "workflow",
+        "notification",
     ];
     const ON_DOCUMENT: [&str; 5] = [
         "docGenFormFields",
@@ -1416,13 +1560,14 @@ mod tests {
         "remoteUrl",
         "signerMustAcknowledge",
     ];
-    const ON_ANY_RECIPIENT: [&str; 6] = [
+    const ON_ANY_RECIPIENT: [&str; 7] = [
         "deliveryMethod",
         "documentVisibility",
         "excludedDocuments",
         "signingGroupName",
         "signingGroupUsers",
         "socialAuthentications",
+        "bulkSendV2Recipient",
     ];
     const ON_SIGNER: [&str; 5] = [
         "isBulkRecipient",
@@ -1555,7 +1700,7 @@ mod tests {
             .chain(on_document)
             .chain(on_recipient.map(|f| ("signers", f)))
             .collect();
-        assert_eq!(order.len(), 22);
+        assert_eq!(order.len(), 24);
         for (i, &(_, expected)) in order.iter().enumerate() {
             let mut body = json!({});
             let (mut documents, mut signers) = (Vec::new(), Vec::new());
@@ -1679,9 +1824,17 @@ mod tests {
         }
         assert_eq!(pair::<DefinitionProbe, EnvelopeDefinition>(), signer_only);
         assert_eq!(pair::<RecipientsProbe, RecipientsInput>(), signer_only);
-        // Ignored in any case, and only logged if it is spelled like this.
+        // Templates are create-only names refused on update. Connect is only logged.
         let on_update = pair::<UpdateProbe, EnvelopeUpdate>();
-        assert_eq!(on_update, ["Envelope.eventNotification"]);
+        assert_eq!(
+            on_update,
+            [
+                "Envelope.templateId",
+                "Envelope.templateRoles",
+                "Envelope.compositeTemplates",
+                "Envelope.eventNotification"
+            ]
+        );
         assert!(pair::<DocumentsProbe, DocumentsDefinition>().is_empty());
     }
 

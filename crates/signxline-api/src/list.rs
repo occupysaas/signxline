@@ -59,8 +59,10 @@ const ANY: &str = "any";
 pub async fn list_envelopes(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
+    uri: axum::http::Uri,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<EnvelopesInformation>, ApiError> {
+    crate::fields::check_query(uri.query(), crate::routes::Operation::EnvelopesGetEnvelopes)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let filter = list_filter(&query)?;
     let includes = Includes::parse(query.include.as_deref());

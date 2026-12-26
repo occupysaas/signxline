@@ -1465,6 +1465,11 @@ macro_rules! forward_tx {
     };
 }
 
+forward_tx! { WorkflowTx,
+ workflow(account: AccountId, id: EnvelopeId) -> Result<Option<signxline_store::WorkflowRow>, StoreError>;
+ put_workflow(row: &signxline_store::WorkflowRow) -> Result<(), StoreError>;
+}
+
 forward_tx! { CompletionTx,
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;

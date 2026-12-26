@@ -365,6 +365,10 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            workflow: tx
+                .workflow(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?,
             signing_date: String::new(),
             areas: Default::default(),
             laid: vec![],

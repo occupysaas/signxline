@@ -56,6 +56,39 @@ const NOT_OFFERED: [&str; 3] = ["/connect/failures", "/connect/logs", "/connect/
 /// the `_`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Operation {
+    BulkSendV2BatchGetBulkSendBatches,
+    BulkSendV2BatchGetBulkSendBatchStatus,
+    BulkSendV2BatchPutBulkSendBatchStatus,
+    BulkSendV2BatchPutBulkSendBatchAction,
+    BulkSendV2EnvelopesGetBulkSendBatchEnvelopes,
+    BulkSendV2CRUDGetBulkSendLists,
+    BulkSendV2CRUDPostBulkSendList,
+    BulkSendV2CRUDGetBulkSendList,
+    BulkSendV2CRUDPutBulkSendList,
+    BulkSendV2CRUDDeleteBulkSendList,
+    BulkSendV2SendPostBulkSendRequest,
+    BulkSendV2TestPostBulkSendTestRequest,
+    NotificationGetEnvelopesEnvelopeIdNotification,
+    NotificationPutEnvelopesEnvelopeIdNotification,
+    RecipientsGetRecipientDocumentVisibility,
+    RecipientsPutRecipientDocumentVisibility,
+    RecipientsPutRecipientsDocumentVisibility,
+    EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition,
+    EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition,
+    EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition,
+    EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition,
+    EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition,
+    EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition,
+    EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition,
+    EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition,
+    EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition,
+    EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition,
+    EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition,
+    EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition,
+    EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition,
+    NotificationDefaultsGetNotificationDefaults,
+    NotificationDefaultsPutNotificationDefaults,
+
     AccountsGetAccount,
     ConsumerDisclosureGetConsumerDisclosure,
     ConsumerDisclosureGetConsumerDisclosureLangCode,
@@ -108,6 +141,89 @@ impl Operation {
     /// The contract's `operationId`.
     pub fn operation_id(self) -> &'static str {
         match self {
+            Operation::BulkSendV2BatchGetBulkSendBatches => "BulkSendV2Batch_GetBulkSendBatches",
+            Operation::BulkSendV2BatchGetBulkSendBatchStatus => {
+                "BulkSendV2Batch_GetBulkSendBatchStatus"
+            }
+            Operation::BulkSendV2BatchPutBulkSendBatchStatus => {
+                "BulkSendV2Batch_PutBulkSendBatchStatus"
+            }
+            Operation::BulkSendV2BatchPutBulkSendBatchAction => {
+                "BulkSendV2Batch_PutBulkSendBatchAction"
+            }
+            Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes => {
+                "BulkSendV2Envelopes_GetBulkSendBatchEnvelopes"
+            }
+            Operation::BulkSendV2CRUDGetBulkSendLists => "BulkSendV2CRUD_GetBulkSendLists",
+            Operation::BulkSendV2CRUDPostBulkSendList => "BulkSendV2CRUD_PostBulkSendList",
+            Operation::BulkSendV2CRUDGetBulkSendList => "BulkSendV2CRUD_GetBulkSendList",
+            Operation::BulkSendV2CRUDPutBulkSendList => "BulkSendV2CRUD_PutBulkSendList",
+            Operation::BulkSendV2CRUDDeleteBulkSendList => "BulkSendV2CRUD_DeleteBulkSendList",
+            Operation::BulkSendV2SendPostBulkSendRequest => "BulkSendV2Send_PostBulkSendRequest",
+            Operation::BulkSendV2TestPostBulkSendTestRequest => {
+                "BulkSendV2Test_PostBulkSendTestRequest"
+            }
+            Operation::NotificationGetEnvelopesEnvelopeIdNotification => {
+                "Notification_GetEnvelopesEnvelopeIdNotification"
+            }
+            Operation::NotificationPutEnvelopesEnvelopeIdNotification => {
+                "Notification_PutEnvelopesEnvelopeIdNotification"
+            }
+            Operation::RecipientsGetRecipientDocumentVisibility => {
+                "Recipients_GetRecipientDocumentVisibility"
+            }
+            Operation::RecipientsPutRecipientDocumentVisibility => {
+                "Recipients_PutRecipientDocumentVisibility"
+            }
+            Operation::RecipientsPutRecipientsDocumentVisibility => {
+                "Recipients_PutRecipientsDocumentVisibility"
+            }
+            Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => {
+                "EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition"
+            }
+            Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => {
+                "EnvelopeWorkflowDefinitionV2_PutEnvelopeWorkflowDefinition"
+            }
+            Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition => {
+                "EnvelopeWorkflowDefinitionV2_DeleteEnvelopeWorkflowDefinition"
+            }
+            Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition => {
+                "EnvelopeWorkflowScheduledSending_GetEnvelopeScheduledSendingDefinition"
+            }
+            Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition => {
+                "EnvelopeWorkflowScheduledSending_PutEnvelopeScheduledSendingDefinition"
+            }
+            Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition => {
+                "EnvelopeWorkflowScheduledSending_DeleteEnvelopeScheduledSendingDefinition"
+            }
+            Operation::EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition => {
+                "EnvelopeWorkflowStep_PostEnvelopeWorkflowStepDefinition"
+            }
+            Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition => {
+                "EnvelopeWorkflowStep_GetEnvelopeWorkflowStepDefinition"
+            }
+            Operation::EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition => {
+                "EnvelopeWorkflowStep_PutEnvelopeWorkflowStepDefinition"
+            }
+            Operation::EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition => {
+                "EnvelopeWorkflowStep_DeleteEnvelopeWorkflowStepDefinition"
+            }
+            Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition => {
+                "EnvelopeWorkflowDelayedRouting_GetEnvelopeDelayedRoutingDefinition"
+            }
+            Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition => {
+                "EnvelopeWorkflowDelayedRouting_PutEnvelopeDelayedRoutingDefinition"
+            }
+            Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition => {
+                "EnvelopeWorkflowDelayedRouting_DeleteEnvelopeDelayedRoutingDefinition"
+            }
+            Operation::NotificationDefaultsGetNotificationDefaults => {
+                "NotificationDefaults_GetNotificationDefaults"
+            }
+            Operation::NotificationDefaultsPutNotificationDefaults => {
+                "NotificationDefaults_PutNotificationDefaults"
+            }
+
             Operation::AccountsGetAccount => "Accounts_GetAccount",
             Operation::ConsumerDisclosureGetConsumerDisclosure => {
                 "ConsumerDisclosure_GetConsumerDisclosure"
@@ -172,6 +288,166 @@ impl Operation {
 /// (`""` for the account itself) and the operation. The test
 /// `routes_match_contract` holds it to `api/esignature.yaml`.
 pub const ROUTES: &[(Method, &str, Operation)] = &[
+    (
+        Method::GET,
+        "/bulk_send_batch",
+        Operation::BulkSendV2BatchGetBulkSendBatches,
+    ),
+    (
+        Method::GET,
+        "/bulk_send_batch/{bulkSendBatchId}",
+        Operation::BulkSendV2BatchGetBulkSendBatchStatus,
+    ),
+    (
+        Method::PUT,
+        "/bulk_send_batch/{bulkSendBatchId}",
+        Operation::BulkSendV2BatchPutBulkSendBatchStatus,
+    ),
+    (
+        Method::PUT,
+        "/bulk_send_batch/{bulkSendBatchId}/{bulkAction}",
+        Operation::BulkSendV2BatchPutBulkSendBatchAction,
+    ),
+    (
+        Method::GET,
+        "/bulk_send_batch/{bulkSendBatchId}/envelopes",
+        Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes,
+    ),
+    (
+        Method::GET,
+        "/bulk_send_lists",
+        Operation::BulkSendV2CRUDGetBulkSendLists,
+    ),
+    (
+        Method::POST,
+        "/bulk_send_lists",
+        Operation::BulkSendV2CRUDPostBulkSendList,
+    ),
+    (
+        Method::GET,
+        "/bulk_send_lists/{bulkSendListId}",
+        Operation::BulkSendV2CRUDGetBulkSendList,
+    ),
+    (
+        Method::PUT,
+        "/bulk_send_lists/{bulkSendListId}",
+        Operation::BulkSendV2CRUDPutBulkSendList,
+    ),
+    (
+        Method::DELETE,
+        "/bulk_send_lists/{bulkSendListId}",
+        Operation::BulkSendV2CRUDDeleteBulkSendList,
+    ),
+    (
+        Method::POST,
+        "/bulk_send_lists/{bulkSendListId}/send",
+        Operation::BulkSendV2SendPostBulkSendRequest,
+    ),
+    (
+        Method::POST,
+        "/bulk_send_lists/{bulkSendListId}/test",
+        Operation::BulkSendV2TestPostBulkSendTestRequest,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/notification",
+        Operation::NotificationGetEnvelopesEnvelopeIdNotification,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/notification",
+        Operation::NotificationPutEnvelopesEnvelopeIdNotification,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
+        Operation::RecipientsGetRecipientDocumentVisibility,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
+        Operation::RecipientsPutRecipientDocumentVisibility,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/recipients/document_visibility",
+        Operation::RecipientsPutRecipientsDocumentVisibility,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/workflow",
+        Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/workflow",
+        Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/workflow",
+        Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/workflow/scheduledSending",
+        Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/workflow/scheduledSending",
+        Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/workflow/scheduledSending",
+        Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/workflow/steps",
+        Operation::EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+        Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+        Operation::EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+        Operation::EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+        Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+        Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+        Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition,
+    ),
+    (
+        Method::GET,
+        "/settings/notification_defaults",
+        Operation::NotificationDefaultsGetNotificationDefaults,
+    ),
+    (
+        Method::PUT,
+        "/settings/notification_defaults",
+        Operation::NotificationDefaultsPutNotificationDefaults,
+    ),
     (Method::GET, "", Operation::AccountsGetAccount),
     (
         Method::GET,
@@ -444,6 +720,94 @@ fn handler_for(
     let tab_rows = DefaultBodyLimit::max(TABS_BODY_LIMIT.min(body_limit));
     let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
+        Operation::BulkSendV2BatchGetBulkSendBatches
+        | Operation::BulkSendV2BatchGetBulkSendBatchStatus
+        | Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
+        | Operation::BulkSendV2CRUDGetBulkSendLists
+        | Operation::BulkSendV2CRUDGetBulkSendList
+        | Operation::NotificationGetEnvelopesEnvelopeIdNotification
+        | Operation::RecipientsGetRecipientDocumentVisibility
+        | Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition
+        | Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition
+        | Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
+        | Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
+        | Operation::NotificationDefaultsGetNotificationDefaults => {
+            get(unsupported).layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2BatchPutBulkSendBatchStatus => {
+            put(unsupported_body::<crate::names::BulkSendBatchRequest>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2BatchPutBulkSendBatchAction => {
+            put(unsupported_body::<crate::names::BulkSendBatchActionRequest>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2CRUDPostBulkSendList => {
+            post(unsupported_body::<crate::names::BulkSendingList>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2CRUDPutBulkSendList => {
+            put(unsupported_body::<crate::names::BulkSendingList>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2CRUDDeleteBulkSendList
+        | Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition
+        | Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition
+        | Operation::EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition
+        | Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition => {
+            delete(unsupported).layer(axum::Extension(op))
+        }
+        Operation::BulkSendV2SendPostBulkSendRequest
+        | Operation::BulkSendV2TestPostBulkSendTestRequest => {
+            post(unsupported_body::<crate::names::BulkSendRequest>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::NotificationPutEnvelopesEnvelopeIdNotification => {
+            put(unsupported_body::<crate::names::EnvelopeNotificationRequest>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::RecipientsPutRecipientDocumentVisibility
+        | Operation::RecipientsPutRecipientsDocumentVisibility => {
+            put(unsupported_body::<crate::names::DocumentVisibilityList>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => {
+            put(unsupported_body::<crate::names::Workflow>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition => {
+            put(unsupported_body::<crate::names::ScheduledSending>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition => {
+            post(unsupported_body::<crate::names::WorkflowStep>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition => {
+            put(unsupported_body::<crate::names::WorkflowStep>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition => {
+            put(unsupported_body::<crate::names::DelayedRouting>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
+        Operation::NotificationDefaultsPutNotificationDefaults => {
+            put(unsupported_body::<crate::names::NotificationDefaults>)
+                .route_layer(small)
+                .layer(axum::Extension(op))
+        }
         Operation::AccountsGetAccount => get(account::get_account),
         Operation::ConsumerDisclosureGetConsumerDisclosure => get(disclosure::get_disclosure),
         Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => {
@@ -514,4 +878,21 @@ fn handler_for(
 /// No operation matches the path.
 async fn resource_not_found() -> ApiError {
     ApiError::ResourceNotFound
+}
+
+async fn unsupported_body<T: crate::names::RequestBody>(
+    caller: crate::guard::Caller,
+    op: axum::Extension<Operation>,
+    _: crate::json::ApiJson<T>,
+) -> ApiError {
+    unsupported(caller, op).await
+}
+
+async fn unsupported(
+    _: crate::guard::Caller,
+    axum::Extension(op): axum::Extension<Operation>,
+) -> ApiError {
+    ApiError::NotImplementedInThisRelease {
+        field: op.operation_id(),
+    }
 }

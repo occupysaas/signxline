@@ -77,7 +77,7 @@ use crate::envelopes::{
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_recipients_fields_of;
 use crate::guard::Caller;
-use crate::json::{Body, parse_json};
+use crate::json::Body;
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
     shown_id,
@@ -550,7 +550,7 @@ pub async fn add_recipients(
 ) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input = read_recipients(req).await?;
+    let input: RecipientsInput = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
     for (kind, mut recipient) in input.by_kind() {
@@ -1007,7 +1007,7 @@ pub async fn update_recipients(
 ) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input = read_recipients(req).await?;
+    let input: RecipientsInput = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
     for (kind, mut recipient) in input.by_kind() {
@@ -1091,7 +1091,7 @@ pub async fn remove_recipients(
 ) -> Result<Json<RecipientsResponse<RecipientItem>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: RecipientsInput<RecipientRef> = parse_json(&optional_json_body(req).await?)?;
+    let input: RecipientsInput<RecipientRef> = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let items: Vec<Named> = input
         .by_kind()
@@ -1132,7 +1132,7 @@ pub async fn remove_recipient(
 
 /// The recipients of a `POST` or `PUT`. A field of spec §8.8 that is not
 /// built is refused by name first.
-async fn read_recipients(req: Request) -> Result<RecipientsInput, ApiError> {
+async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, ApiError> {
     let raw = optional_json_body(req).await?;
     let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
     check_recipients_fields_of(&body)?;

@@ -77,6 +77,63 @@ pub trait RequestBody: DeserializeOwned {
     const CONTRACT: ContractType;
 }
 
+// Read the whole object before refusing a resource so malformed JSON still fails.
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendBatchRequest {}
+impl RequestBody for BulkSendBatchRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendBatchRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendBatchActionRequest {}
+impl RequestBody for BulkSendBatchActionRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendBatchActionRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendingList {}
+impl RequestBody for BulkSendingList {
+    const CONTRACT: ContractType = ContractType::BulkSendingList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendRequest {}
+impl RequestBody for BulkSendRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct EnvelopeNotificationRequest {}
+impl RequestBody for EnvelopeNotificationRequest {
+    const CONTRACT: ContractType = ContractType::EnvelopeNotificationRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct DocumentVisibilityList {}
+impl RequestBody for DocumentVisibilityList {
+    const CONTRACT: ContractType = ContractType::DocumentVisibilityList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct Workflow {}
+impl RequestBody for Workflow {
+    const CONTRACT: ContractType = ContractType::Workflow;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct ScheduledSending {}
+impl RequestBody for ScheduledSending {
+    const CONTRACT: ContractType = ContractType::ScheduledSending;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct WorkflowStep {}
+impl RequestBody for WorkflowStep {
+    const CONTRACT: ContractType = ContractType::WorkflowStep;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct DelayedRouting {}
+impl RequestBody for DelayedRouting {
+    const CONTRACT: ContractType = ContractType::DelayedRouting;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct NotificationDefaults {}
+impl RequestBody for NotificationDefaults {
+    const CONTRACT: ContractType = ContractType::NotificationDefaults;
+}
+
 /// An object has the same name twice, with different values, or the body has too
 /// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
@@ -301,6 +358,15 @@ fn decode(string: &[u8]) -> Option<Cow<'_, str>> {
 
 /// The field of `object` with this name in any case.
 fn field(object: ContractType, name: &str) -> Option<(&'static str, Shape)> {
+    // A draft update can send the envelope. Never drop a template supplied
+    // there just because the contract lists it only on creation.
+    if matches!(object, ContractType::Envelope) {
+        for template in ["templateId", "templateRoles", "compositeTemplates"] {
+            if template.eq_ignore_ascii_case(name) {
+                return Some((template, Shape::Value));
+            }
+        }
+    }
     let fields = object.fields();
     let found = fields.binary_search_by(|(field, _)| cmp_in_any_case(field, name));
     found.ok().map(|i| fields[i])
@@ -665,6 +731,54 @@ mod tests {
         }
         let mut unknown = BTreeSet::new();
         let mut ours = vec![
+            of::<super::BulkSendBatchRequest>(
+                "BulkSendV2Batch_PutBulkSendBatchStatus",
+                &mut unknown,
+            ),
+            of::<super::BulkSendBatchActionRequest>(
+                "BulkSendV2Batch_PutBulkSendBatchAction",
+                &mut unknown,
+            ),
+            of::<super::BulkSendingList>("BulkSendV2CRUD_PostBulkSendList", &mut unknown),
+            of::<super::BulkSendingList>("BulkSendV2CRUD_PutBulkSendList", &mut unknown),
+            of::<super::BulkSendRequest>("BulkSendV2Send_PostBulkSendRequest", &mut unknown),
+            of::<super::BulkSendRequest>("BulkSendV2Test_PostBulkSendTestRequest", &mut unknown),
+            of::<super::EnvelopeNotificationRequest>(
+                "Notification_PutEnvelopesEnvelopeIdNotification",
+                &mut unknown,
+            ),
+            of::<super::DocumentVisibilityList>(
+                "Recipients_PutRecipientDocumentVisibility",
+                &mut unknown,
+            ),
+            of::<super::DocumentVisibilityList>(
+                "Recipients_PutRecipientsDocumentVisibility",
+                &mut unknown,
+            ),
+            of::<super::Workflow>(
+                "EnvelopeWorkflowDefinitionV2_PutEnvelopeWorkflowDefinition",
+                &mut unknown,
+            ),
+            of::<super::ScheduledSending>(
+                "EnvelopeWorkflowScheduledSending_PutEnvelopeScheduledSendingDefinition",
+                &mut unknown,
+            ),
+            of::<super::WorkflowStep>(
+                "EnvelopeWorkflowStep_PostEnvelopeWorkflowStepDefinition",
+                &mut unknown,
+            ),
+            of::<super::WorkflowStep>(
+                "EnvelopeWorkflowStep_PutEnvelopeWorkflowStepDefinition",
+                &mut unknown,
+            ),
+            of::<super::DelayedRouting>(
+                "EnvelopeWorkflowDelayedRouting_PutEnvelopeDelayedRoutingDefinition",
+                &mut unknown,
+            ),
+            of::<super::NotificationDefaults>(
+                "NotificationDefaults_PutNotificationDefaults",
+                &mut unknown,
+            ),
             of::<ConfigInput>("Connect_PostConnectConfiguration", &mut unknown),
             of::<ConfigInput>("Connect_PutConnectConfiguration", &mut unknown),
             of::<DisclosureInput>("ConsumerDisclosure_PutConsumerDisclosure", &mut unknown),

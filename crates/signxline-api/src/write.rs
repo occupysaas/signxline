@@ -343,6 +343,7 @@ impl<'a> Target<'a> {
 
 /// An envelope as it is now, read in one transaction.
 pub struct Fresh {
+    pub(crate) workflow: Option<signxline_store::WorkflowRow>,
     pub signing_date: String,
     pub areas: crate::complete::Areas,
     pub laid: Vec<signxline_store::LaidValue>,
@@ -383,6 +384,16 @@ pub enum SignerView {
 }
 
 impl Fresh {
+    pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
+        if let Some(row) = &self.workflow {
+            if row.account_id != self.envelope.account_id || row.envelope_id != self.envelope.id {
+                return Err(ApiError::internal("workflow", &"wrong envelope"));
+            }
+            row.validate().map_err(store_error)?;
+        }
+        Ok(self.workflow.clone())
+    }
+
     /// [`Fresh::read`] in a transaction of its own, which ends before this
     /// returns.
     ///
@@ -550,6 +561,10 @@ impl Fresh {
             }
         }
         Ok(Fresh {
+            workflow: tx
+                .workflow(account, target.envelope_id)
+                .await
+                .map_err(store_error)?,
             areas,
             signing_date,
             laid,

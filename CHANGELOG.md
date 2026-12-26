@@ -9,6 +9,16 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Upgrade
+
+- Stop and drain **all HTTP servers, schedulers and workers** before the
+  workflow migration. Older processes can bypass holds and visibility checks.
+  Take a backup before migrating. SQLite blocks all writes and PostgreSQL
+  takes an exclusive lock on the envelope table until migration commits.
+  The new schema rejects older binaries at startup. To roll back before
+  reopening traffic, restore the backup. Once writes resume, fix forward.
+  Existing envelopes keep their previous behaviour.
+
 ### Added
 
 - **A template format of our own,** `.sxl.json`: contracts as text with blanks, lists,

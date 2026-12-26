@@ -4,6 +4,7 @@ mod completion;
 mod connect;
 mod seal;
 mod signing;
+mod workflow;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -102,6 +103,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "completion",
         sql: include_str!("../../migrations/sqlite/0010_completion.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "workflow",
+        sql: include_str!("../../migrations/sqlite/0011_workflow.sql"),
     },
 ];
 
@@ -2176,7 +2182,11 @@ impl Tx for SqliteTx {
         .bind(viewer.user.to_string())
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        crate::workflow::advance(self, account, e.id).await?;
+        Ok(true)
     }
 
     async fn recipients(

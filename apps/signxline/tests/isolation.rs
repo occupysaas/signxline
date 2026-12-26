@@ -1355,6 +1355,7 @@ fn has_error_details(value: &Value) -> bool {
 /// `signature`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Refused,
     /// An account-level read: every member of the account succeeds.
     AccountRead,
     /// The disclosure write and everything of Connect: an admin only, others
@@ -1464,6 +1465,183 @@ impl Case {
 fn case(op: Operation) -> Case {
     use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move};
     match op {
+        Operation::BulkSendV2BatchGetBulkSendBatches => {
+            Case::new(Method::GET, "/bulk_send_batch", Kind::Refused)
+        }
+        Operation::BulkSendV2BatchGetBulkSendBatchStatus => Case::new(
+            Method::GET,
+            "/bulk_send_batch/{bulkSendBatchId}",
+            Kind::Refused,
+        ),
+        Operation::BulkSendV2BatchPutBulkSendBatchStatus => Case::new(
+            Method::PUT,
+            "/bulk_send_batch/{bulkSendBatchId}",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::BulkSendV2BatchPutBulkSendBatchAction => Case::new(
+            Method::PUT,
+            "/bulk_send_batch/{bulkSendBatchId}/{bulkAction}",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes => Case::new(
+            Method::GET,
+            "/bulk_send_batch/{bulkSendBatchId}/envelopes",
+            Kind::Refused,
+        ),
+        Operation::BulkSendV2CRUDGetBulkSendLists => {
+            Case::new(Method::GET, "/bulk_send_lists", Kind::Refused)
+        }
+        Operation::BulkSendV2CRUDPostBulkSendList => {
+            Case::new(Method::POST, "/bulk_send_lists", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::BulkSendV2CRUDGetBulkSendList => Case::new(
+            Method::GET,
+            "/bulk_send_lists/{bulkSendListId}",
+            Kind::Refused,
+        ),
+        Operation::BulkSendV2CRUDPutBulkSendList => Case::new(
+            Method::PUT,
+            "/bulk_send_lists/{bulkSendListId}",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::BulkSendV2CRUDDeleteBulkSendList => Case::new(
+            Method::DELETE,
+            "/bulk_send_lists/{bulkSendListId}",
+            Kind::Refused,
+        ),
+        Operation::BulkSendV2SendPostBulkSendRequest => Case::new(
+            Method::POST,
+            "/bulk_send_lists/{bulkSendListId}/send",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::BulkSendV2TestPostBulkSendTestRequest => Case::new(
+            Method::POST,
+            "/bulk_send_lists/{bulkSendListId}/test",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::NotificationGetEnvelopesEnvelopeIdNotification => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/notification",
+            Kind::Refused,
+        ),
+        Operation::NotificationPutEnvelopesEnvelopeIdNotification => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/notification",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsGetRecipientDocumentVisibility => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
+            Kind::Refused,
+        ),
+        Operation::RecipientsPutRecipientDocumentVisibility => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsPutRecipientsDocumentVisibility => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/recipients/document_visibility",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/workflow",
+            Kind::Refused,
+        ),
+        Operation::EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/workflow",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/workflow",
+            Kind::Refused,
+        ),
+        Operation::EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition => {
+            Case::new(
+                Method::GET,
+                "/envelopes/{envelopeId}/workflow/scheduledSending",
+                Kind::Refused,
+            )
+        }
+        Operation::EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition => {
+            Case::new(
+                Method::PUT,
+                "/envelopes/{envelopeId}/workflow/scheduledSending",
+                Kind::Refused,
+            )
+            .body(|_| json!({}))
+        }
+        Operation::EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition => {
+            Case::new(
+                Method::DELETE,
+                "/envelopes/{envelopeId}/workflow/scheduledSending",
+                Kind::Refused,
+            )
+        }
+        Operation::EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/workflow/steps",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+            Kind::Refused,
+        ),
+        Operation::EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}",
+            Kind::Refused,
+        ),
+        Operation::EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+            Kind::Refused,
+        ),
+        Operation::EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition => {
+            Case::new(
+                Method::DELETE,
+                "/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting",
+                Kind::Refused,
+            )
+        }
+        Operation::NotificationDefaultsGetNotificationDefaults => Case::new(
+            Method::GET,
+            "/settings/notification_defaults",
+            Kind::Refused,
+        ),
+        Operation::NotificationDefaultsPutNotificationDefaults => Case::new(
+            Method::PUT,
+            "/settings/notification_defaults",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+
         Operation::AccountsGetAccount => Case::new(Method::GET, "", AccountRead),
         Operation::ConsumerDisclosureGetConsumerDisclosure => {
             Case::new(Method::GET, "/consumer_disclosure", AccountRead)
@@ -1709,6 +1887,10 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{langCode}", "en")
         .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
+        .replace("{bulkSendBatchId}", "1")
+        .replace("{bulkSendListId}", "1")
+        .replace("{workflowStepId}", "1")
+        .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
         .replace("{folderId}", c.folder);
     format!("{path}{}", c.query)
@@ -1963,6 +2145,16 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
             let what = format!("{name}: a2, not an admin");
             assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
         }
+        Kind::Refused => {
+            for (token, envelope, who) in hidden {
+                let res = call(e, c, e.a, envelope, token).await;
+                assert_api_error(
+                    &res,
+                    &ApiError::NotImplementedInThisRelease { field: name },
+                    &format!("{name}: {who}"),
+                );
+            }
+        }
         Kind::AccountRead | Kind::Create => {}
     }
     let after = snapshot(e, t, &ea, &eb).await;
@@ -2001,6 +2193,14 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         Kind::AdminOnly => {
             let res = call(e, c, e.a, &ea, &t.admin_a).await;
             assert_success(&res, &format!("{name}: admin_a"));
+        }
+        Kind::Refused => {
+            let res = call(e, c, e.a, &ea, &t.a1).await;
+            assert_api_error(
+                &res,
+                &ApiError::NotImplementedInThisRelease { field: name },
+                name,
+            );
         }
         Kind::Create => {
             let res = call(e, c, e.a, &ea, &t.a1).await;

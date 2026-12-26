@@ -117,6 +117,10 @@ pub async fn get_document(
     query: Result<Query<DocumentQuery>, QueryRejection>,
     req: Request,
 ) -> Result<Response, ApiError> {
+    crate::fields::check_query(
+        req.uri().query(),
+        crate::routes::Operation::DocumentsGetDocument,
+    )?;
     let id = path_envelope_id(&params)?;
     let writer = caller.writer();
     let t = Target::new(&state, &writer, id, client_ip(&req));

@@ -2082,6 +2082,15 @@ async fn update_refused_and_ignored_fields() {
     }
     let body = json!({"notification": {"useAccountDefaults": "true"}, "somethingNew": 1});
     let got = update(&e, &token, id, "?advanced_update=true", &body).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let got = update(
+        &e,
+        &token,
+        id,
+        "?advanced_update=true",
+        &json!({"somethingNew":1}),
+    )
+    .await;
     assert_updated(&got, id);
     // `allowReassign`: only `false`, as on create.
     for value in [json!(true), json!("true")] {

@@ -18,6 +18,8 @@ pub mod sqlite;
 pub mod storetest;
 mod tabs;
 mod time_text;
+mod workflow;
+pub use workflow::{WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -174,7 +176,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
+pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -471,8 +473,9 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
         viewer: &Viewer,
     ) -> Result<Option<EnvelopeRow>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
-    /// in one statement, only if the envelope is visible and its version is
-    /// `expected`. False, and nothing changes, otherwise.
+    /// only if the envelope is visible and its version is `expected`.
+    /// Advances an enabled policy in the same transaction. Roll back on error.
+    /// A lost version returns false and changes nothing.
     async fn update_envelope_if_version(
         &mut self,
         account: AccountId,

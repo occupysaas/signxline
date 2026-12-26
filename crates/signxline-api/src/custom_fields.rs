@@ -35,7 +35,7 @@ use signxline_store::CustomFieldRow;
 use crate::envelopes::{client_ip, optional_json_body, path_envelope_id};
 use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
-use crate::json::parse_json;
+use crate::json::Body;
 use crate::model::{
     Item, MAX_ITEMS, bool_text, check_count, failed_id, opt_str_or_bool, opt_str_or_num,
 };
@@ -71,6 +71,12 @@ pub struct CustomFieldsInput<F = CustomFieldInput> {
 
 impl<F: DeserializeOwned + Default> RequestBody for CustomFieldsInput<F> {
     const CONTRACT: ContractType = ContractType::EnvelopeCustomFields;
+}
+
+fn read_fields<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
+    let body = Body::new(bytes, T::CONTRACT)?;
+    crate::fields::check_mailing(Some(&body.parse()?))?;
+    body.parse()
 }
 
 impl<F> CustomFieldsInput<F> {
@@ -300,7 +306,7 @@ pub async fn add_custom_fields(
 ) -> Result<(StatusCode, Json<CustomFieldsResponse<CustomFieldItem>>), ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: CustomFieldsInput = parse_json(&optional_json_body(req).await?)?;
+    let input: CustomFieldsInput = read_fields(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();
@@ -319,7 +325,7 @@ pub async fn update_custom_fields(
 ) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: CustomFieldsInput = parse_json(&optional_json_body(req).await?)?;
+    let input: CustomFieldsInput = read_fields(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();
@@ -339,7 +345,7 @@ pub async fn delete_custom_fields(
 ) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: CustomFieldsInput<CustomFieldRef> = parse_json(&optional_json_body(req).await?)?;
+    let input: CustomFieldsInput<CustomFieldRef> = read_fields(&optional_json_body(req).await?)?;
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();

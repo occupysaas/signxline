@@ -1216,9 +1216,11 @@ async fn write_rows(
 pub async fn get_envelope(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
+    uri: axum::http::Uri,
     params: Result<RawPathParams, RawPathParamsRejection>,
     query: Result<Query<IncludeQuery>, QueryRejection>,
 ) -> Result<Json<EnvelopeResponse>, ApiError> {
+    crate::fields::check_query(uri.query(), crate::routes::Operation::EnvelopesGetEnvelope)?;
     let envelope_id = path_envelope_id(&params)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let includes = Includes::parse(query.include.as_deref());
