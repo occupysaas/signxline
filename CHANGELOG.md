@@ -20,7 +20,8 @@ An older one would take passwords from people who have to use their account's lo
 
 ### Added
 
-- The console is available in English and Spanish (beta). Switch languages without losing unsaved changes.
+- The console and the sign-in pages are in English and Spanish (beta). The language can be changed
+  without losing unsaved work ([docs/languages.md](docs/languages.md)).
 - In the console, admins can manage brands and senders can choose a draft’s brand.
 - A bulk list can name a signing group in place of a person.
 - Each copy of a bulk list can ask for a phone check with its own number.

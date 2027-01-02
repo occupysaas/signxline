@@ -4589,6 +4589,21 @@ account and shows no envelopes. The page can do what `signxline account quota`, 
 `usage` do. Reading is recorded too, as is what was denied, and each change names the person
 in the account's audit log.
 
+## D-0390: Languages
+
+- **Basis:** The published API description for the codes and for what
+  `supportedLanguage` affects. The choice of languages and the rest are ours.
+- **Decision:** signxline gets 30 languages: the list is in `signxline-i18n`. The
+  console and the sign-in pages have English and Spanish so far.
+- The API's `no` is our Norwegian Bokmål (`nb`), `zh_CN` our Chinese. A regional code
+  such as `pt_BR` gets the texts of its base language. Traditional Chinese isn't
+  simplified Chinese, so `zh_TW` gets English. Catalan isn't in the published list.
+- The reader's own choice counts first (the cookie `signxline_language`, which holds a
+  code and nothing else), then the browser's languages, then English.
+- Errors of the REST API, the OAuth endpoints' JSON, logs and the command line stay in
+  English, and so does whatever a sender wrote.
+- A translation that no fluent speaker has reviewed is marked "beta".
+
 ## D-0440: Original agreements and the sender's notice
 
 - **Basis:** [Plan 4.4](../superpowers/specs/2026-12-30-signxline-plan-4.4-starter-library-design.md)
