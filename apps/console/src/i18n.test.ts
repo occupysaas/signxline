@@ -38,7 +38,7 @@ function problems(code: string, mine: Node | undefined, english: Node | undefine
 }
 
 afterEach(async () => {
-  document.cookie = `${cookie}=; Path=/; Max-Age=0`;
+  document.cookie = `${cookie}=; Path=/; Max-Age=-1`;
   await use("en");
 });
 

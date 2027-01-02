@@ -40,7 +40,7 @@ it("switches languages without replacing an unsaved form or its dates", async ()
   } finally {
     app.unmount();
     resetSettings();
-    document.cookie = `${cookie}=; Path=/; Max-Age=0`;
+    document.cookie = `${cookie}=; Path=/; Max-Age=-1`;
     await use("en");
   }
 });
