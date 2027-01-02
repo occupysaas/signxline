@@ -3,6 +3,11 @@
   "compilerOptions": {
     "types": ["node"],
     "allowJs": true,
+    // Shared signing-ui helpers use the console's installed test dependencies.
+    "paths": {
+      "axe-core": ["./node_modules/axe-core"],
+      "playwright-core": ["./node_modules/playwright-core"]
+    },
     "checkJs": true
   },
   "include": ["playwright.config.ts", "e2e/*.ts"]

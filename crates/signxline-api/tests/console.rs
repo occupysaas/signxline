@@ -1299,6 +1299,8 @@ async fn evidence() {
     assert_eq!(snapshot().await["turns"][0]["state"], "active");
     assert_eq!(snapshot().await["turns"][1]["state"], "waiting");
     let h: Value = serde_json::from_str(&body(get("/history").await).await).unwrap();
+    assert_eq!(h["events"][0]["action"], "create");
+    assert!(h["events"][0].get("channel").is_none());
     assert_eq!(h["version"], e.read_envelope(id).await.version.to_string());
     assert_eq!(snapshot().await["version"], h["version"]);
     assert!(body(get("/history").await).await.contains("create"));

@@ -1,23 +1,27 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { allowed } from "./rights";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { accept, cancelSaves, clearSession, finish, logout, LostSession, probe, session, step, switchAccount, type Session } from "./api";
 import { dirty, flushAll, keep, resetSettings } from "./queue";
-import { localInstant, zone } from "./display";
+import { localInstant } from "./display";
 import { leaveGuard, mayLeave, visible } from "./switch";
 import { base, done, ended, first, leave, longest, openVisit, shown, visiting, waiting } from "./visit";
+import Language from "./Language.vue";
 import Banner from "./Banner.vue";
 import Progress from "./Progress.vue";
 import SessionBar from "./Session.vue";
 
 import List from "./List.vue";
-import { en } from "./strings";
+import { common } from "./format";
 
 import Brands from "./Brands.vue";
 import Desktop from "./Desktop.vue";
 import Keys from "./Keys.vue";
 import Members from "./Members.vue";
 import Operator from "./Operator.vue";
+
+const words = section("app");
 const identity = ref<Session>();
 const managing = ref<{ page: "brands" | "members" | "desktop" | "keys" | "operator"; scope: string }>();
 const page = computed(() => {
@@ -40,7 +44,7 @@ const failed = ref(false);
 const unavailable = ref(false);
 
 const visit = visiting();
-const over = ref<keyof typeof en.ends>();
+const over = ref<keyof typeof common.ends>();
 const ending = ref<string>();
 const exitFailed = ref(false);
 const busy = ref(false);
@@ -173,7 +177,7 @@ async function look() {
 /** Nothing is left unsaved without asking. */
 async function settled(save = true) {
   if (save) await flushAll();
-  return mayLeave(dirty(), dirty() && window.confirm(en.abandon));
+  return mayLeave(dirty(), dirty() && window.confirm(common.abandon));
 }
 
 async function go(how: "forward" | "back" | "activity" | "save" | "cancel") {
@@ -300,33 +304,36 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <a href="#main">{{ en.skip }}</a>
-  <header v-if="identity && shown" class="visit"><Banner :visit="shown" /></header>
-  <SessionBar v-else-if="identity" :identity="identity" :dirty="dirty()" @switch="load" @logout="signOut">
-    <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
-    <bdi>{{ identity.account }}</bdi>
-  </SessionBar>
+  <a href="#main">{{ common.skip }}</a>
+  <header :class="{ visit: identity && shown }">
+    <Banner v-if="identity && shown" :visit="shown" />
+    <SessionBar v-else-if="identity" :identity="identity" :dirty="dirty()" @switch="load" @logout="signOut">
+      <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
+      <bdi>{{ identity.account }}</bdi>
+    </SessionBar>
+    <Language />
+  </header>
   <main id="main" tabindex="-1">
-    <h1>{{ en.title }}</h1>
+    <h1>{{ common.title }}</h1>
     <div role="status">
-      <p v-if="logoutFailed">{{ en.logoutFailed }} <button @click="signOut">{{ en.retry }}</button></p>
-      <p v-else-if="unavailable">{{ en.unavailable }} <button @click="check">{{ en.retryLoad }}</button></p>
-      <p v-else-if="over"><template v-if="unsaved">{{ en.unsaved }} </template><a v-if="waiting" :href="waiting">{{ en.exits.return }}</a><template v-else>{{ en.ends[over] }}</template></p>
-      <p v-else-if="failed || signedOut">{{ signedOut ? en.signedOut : en.failed }} <a href="/console/login">{{ en.login }}</a></p>
-      <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
-      <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>
+      <p v-if="logoutFailed">{{ common.logoutFailed }} <button @click="signOut">{{ common.retry }}</button></p>
+      <p v-else-if="unavailable">{{ common.unavailable }} <button @click="check">{{ common.retryLoad }}</button></p>
+      <p v-else-if="over"><template v-if="unsaved">{{ common.unsaved }} </template><a v-if="waiting" :href="waiting">{{ common.exits.return }}</a><template v-else>{{ common.ends[over] }}</template></p>
+      <p v-else-if="failed || signedOut">{{ signedOut ? common.signedOut : common.failed }} <a href="/console/login">{{ common.login }}</a></p>
+      <p v-else-if="identity && !identity.account">{{ common.noAccount }}</p>
+      <p v-else-if="!identity">{{ signingOut ? common.signingOut : common.loading }}</p>
     </div>
     <div v-if="identity && shown" class="exits">
-      <p v-if="ending" role="alert">{{ en.ending(localInstant(ending, zone)) }} <button :disabled="busy" @click="go('activity')">{{ en.stay }}</button></p>
-      <p v-if="unsaved" role="alert">{{ en.unsaved }}</p>
-      <p v-if="exitFailed" role="alert">{{ en.exitFailed }}</p>
-      <button v-if="shown.steps.includes('back')" :disabled="busy" @click="go('back')">{{ en.exits.back }}</button>
-      <button v-if="shown.steps.includes('forward')" :disabled="busy" @click="go('forward')">{{ en.exits.continue }}</button>
+      <p v-if="ending" role="alert">{{ common.ending({ at: localInstant(ending) }) }} <button :disabled="busy" @click="go('activity')">{{ common.stay }}</button></p>
+      <p v-if="unsaved" role="alert">{{ common.unsaved }}</p>
+      <p v-if="exitFailed" role="alert">{{ common.exitFailed }}</p>
+      <button v-if="shown.steps.includes('back')" :disabled="busy" @click="go('back')">{{ common.exits.back }}</button>
+      <button v-if="shown.steps.includes('forward')" :disabled="busy" @click="go('forward')">{{ common.exits.continue }}</button>
       <template v-if="shown.canReturn">
-        <button v-if="shown.kind === 'console'" :disabled="busy" @click="go('save')">{{ en.exits.return }}</button>
+        <button v-if="shown.kind === 'console'" :disabled="busy" @click="go('save')">{{ common.exits.return }}</button>
         <template v-else>
-          <button v-if="shown.exits.includes('save')" :disabled="busy" @click="go('save')">{{ shown.continues && !shown.steps.includes('forward') ? en.exits.continue : en.exits.save }}</button>
-          <button v-if="shown.exits.includes('cancel')" :disabled="busy" @click="go('cancel')">{{ en.exits.cancel }}</button>
+          <button v-if="shown.exits.includes('save')" :disabled="busy" @click="go('save')">{{ shown.continues && !shown.steps.includes('forward') ? common.exits.continue : common.exits.save }}</button>
+          <button v-if="shown.exits.includes('cancel')" :disabled="busy" @click="go('cancel')">{{ common.exits.cancel }}</button>
         </template>
       </template>
     </div>
@@ -343,11 +350,11 @@ onUnmounted(() => {
       <Operator v-else-if="page === 'operator'" :key="identity.scope"
         @lost="lost" @close="closeSettings" />
       <template v-else>
-        <a v-if="identity.rights.includes('operator')" id="all-accounts" href="#operator" @click.prevent="managing = { page: 'operator', scope: identity.scope }">All accounts</a>{{ " " }}
-        <a v-if="identity.rights.includes('brands')" id="manage" href="#brands" @click.prevent="managing = { page: 'brands', scope: identity.scope }">Manage brands</a>{{ " " }}
-        <a v-if="identity.rights.includes('members')" id="manage-people" href="#people" @click.prevent="managing = { page: 'members', scope: identity.scope }">Manage people</a>{{ " " }}
-        <a v-if="identity.rights.includes('keys')" id="manage-keys" href="#keys" @click.prevent="managing = { page: 'keys', scope: identity.scope }">Integration keys</a>{{ " " }}
-        <a v-if="identity.rights.includes('desktop')" id="connect-desktop" href="#desktop" @click.prevent="managing = { page: 'desktop', scope: identity.scope }">Connect the desktop app</a>
+        <a v-if="identity.rights.includes('operator')" id="all-accounts" href="#operator" @click.prevent="managing = { page: 'operator', scope: identity.scope }">{{ words.allAccounts }}</a>{{ " " }}
+        <a v-if="identity.rights.includes('brands')" id="manage" href="#brands" @click.prevent="managing = { page: 'brands', scope: identity.scope }">{{ words.manageBrands }}</a>{{ " " }}
+        <a v-if="identity.rights.includes('members')" id="manage-people" href="#people" @click.prevent="managing = { page: 'members', scope: identity.scope }">{{ words.managePeople }}</a>{{ " " }}
+        <a v-if="identity.rights.includes('keys')" id="manage-keys" href="#keys" @click.prevent="managing = { page: 'keys', scope: identity.scope }">{{ words.integrationKeys }}</a>{{ " " }}
+        <a v-if="identity.rights.includes('desktop')" id="connect-desktop" href="#desktop" @click.prevent="managing = { page: 'desktop', scope: identity.scope }">{{ words.connectTheDesktopApp }}</a>
       </template>
     </template>
     <List v-if="identity?.account && allowed(identity.rights, 'list') && !page" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"

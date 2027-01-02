@@ -105,9 +105,9 @@ it("notices leave the rules readable and say why nothing can change", () => {
 });
 
 it("shows reminders and warnings from the account", async () => {
-  const { effect } = await import("./strings");
+  const { effect } = await import("./format");
   expect(effect({ ...none, defaults: false, days: 0 }, { ...none, warn: 5 })).toContain("Warning 5 days before that.");
   expect(effect(none, { ...none, remind: true, delay: 2, repeat: 3, warn: 5 })).toEqual([
-    "First reminder after 2 days, then every 3 days.", "Expires 120 days after it is sent.", "Warning 5 days before that.",
+    "First reminder after 2 days. Then every 3 days.", "Expires 120 days after it is sent.", "Warning 5 days before that.",
   ]);
 });

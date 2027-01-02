@@ -75,6 +75,10 @@ pub(super) struct History {
 }
 #[derive(Serialize)]
 struct EventInfo {
+    action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
+    system: bool,
     at: String,
     kind: String,
     actor: String,
@@ -329,6 +333,9 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
     for row in rows {
         let r = row.record;
         events.push(EventInfo {
+            action: r.action.clone(),
+            channel: r.details.get("channel").cloned(),
+            system: matches!(r.actor, Actor::System),
             at: date_time(r.at)?,
             kind: if crate::audit::phone_event(&r.action, &r.details).is_some() {
                 crate::audit::message(&r.action, &r.details)

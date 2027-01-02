@@ -8,8 +8,15 @@ export function shipped(files) {
   return [...unique.values()].reduce((sum, size) => sum + size, 0);
 }
 
+/** A visit loads one language besides English, so only the largest counts. */
+export function oneLanguage(files) {
+  const isLanguage = ([name]) => /(^|\/)[a-z]{2}-[\w-]+\.js$/.test(name);
+  const largest = files.filter(isLanguage).sort(([, a], [, b]) => b - a).slice(0, 1);
+  return [...files.filter(file => !isLanguage(file)), ...largest];
+}
+
 function assets() {
-  const files = sizes("dist").map(([name]) => [name, readFileSync("dist/" + name + ".gz").length]);
+  const files = oneLanguage(sizes("dist").map(([name]) => [name, readFileSync("dist/" + name + ".gz").length]));
   for (const name of readdirSync("dist/assets")) {
     if (!/\.(m?js|css|gz)$/.test(name))
       files.push([name, readFileSync("dist/assets/" + name + ".gz").length]);

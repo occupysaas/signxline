@@ -1,37 +1,25 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { allowed } from "./rights";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { LostSession, Refused, download, history, sessionAllows, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
-import { dates, zone, label, localInstant } from "./display";
+import { dateTime, zone, label, localInstant } from "./display";
 import Move from "./Move.vue";
 import Correct from "./Correct.vue";
 import Draft from "./Draft.vue";
 import Pages from "./Pages.vue";
 import { abandon, gone, changed, flush, stageAction, track, work } from "./queue";
-import { en } from "./strings";
+import { common, events, eventText } from "./format";
 import { reveal, mayLeave, visible } from "./switch";
 import Workflow from "./Workflow.vue";
 
+const words = section("progress");
+
 const props = defineProps<{ id: string }>();
 const emit = defineEmits<{ back: [saved: boolean]; lost: []; unavailable: [] }>();
-const words = {
-  correct: "Correct", resend: "Resend", void: "Void",
-  back: "Back to envelopes", turns: "Routing", history: "History", files: "Files",
-  signed: "Signed", working: "Working copy", message: "Message",
-  order: (n: number) => `Order ${new Intl.NumberFormat().format(n)}`,
-  abandon: "Discard your unsaved changes?", renew: "Show current history",
-  gone: "This envelope is no longer available.",
-  failure: "Could not load the requested data.", retry: "Retry",
-  states: { active: "Acting now", waiting: "Waiting for an earlier turn", held: "On hold",
-    skipped: "Skipped", done: "Done", declined: "Declined", stopped: "Stopped", pending: "Not sent" },
-  completion: { pending: "Completion pending", retrying: "Retrying completion",
-    operator: "Operator intervention needed", completed: "Completion finished", none: "" },
-};
+
 /** What a sent envelope is doing. */
-const stages = {
-  schedule: "Delivery is scheduled. Nobody has been invited yet.", pause: "Paused. Nobody is invited until the sender ends the pause.",
-  waiting: "The next turn is on hold.", routing: "Those whose turn it is have been invited.",
-};
+const stages = words.stages;
 const stage = computed(() => {
   const { status, workflow } = detail.value!;
   if (status !== "sent" && status !== "delivered") return [];
@@ -217,13 +205,13 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
 
 <template>
   <button v-if="sessionAllows('list')" @click="leave">{{ words.back }}</button>
-  <button :disabled="!detail || busy" @click="refresh">{{ en.refresh }}</button>
+  <button :disabled="!detail || busy" @click="refresh">{{ common.refresh }}</button>
   <p v-if="unavailable" role="alert">{{ words.gone }}</p>
   <p v-if="retry" ref="alert" role="alert">{{ words.failure }} <button @click="reveal(heading); retry()">{{ words.retry }}</button></p>
-  <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
-  <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
+  <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || common.untitled : retry || unavailable ? "" : common.loading }}</bdi></h2>
+  <p role="status">{{ detail ? detail.completion === "none" ? "" : label(words.completion, detail.completion) : retry || unavailable ? "" : common.loading }}</p>
   <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="reveal(heading)" @sent="sent">
-    <button v-if="detail && (allowed(detail.rights, 'move') || allowed(detail.rights, 'discard'))" :disabled="changed(draft)" @click="start('move')">{{ en.move }}</button>
+    <button v-if="detail && (allowed(detail.rights, 'move') || allowed(detail.rights, 'discard'))" :disabled="changed(draft)" @click="start('move')">{{ common.move }}</button>
   </Draft>
   <template v-if="detail">
     <template v-if="mode && tracked">
@@ -235,24 +223,24 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
     <div v-else-if="!draft" class="actions">
       <button v-if="allowed(detail.rights, 'correct')" @click="start('correct')">{{ words.correct }}</button>
       <button v-if="allowed(detail.rights, 'resend')" @click="start('resend')">{{ words.resend }}</button>
-      <button v-if="allowed(detail.rights, 'move')" @click="start('move')">{{ en.move }}</button>
-      <button v-if="allowed(detail.rights, 'restore')" @click="start('restore')">{{ en.restore }}</button>
+      <button v-if="allowed(detail.rights, 'move')" @click="start('move')">{{ common.move }}</button>
+      <button v-if="allowed(detail.rights, 'restore')" @click="start('restore')">{{ common.restore }}</button>
       <button v-if="allowed(detail.rights, 'void')" @click="start('void')">{{ words.void }}</button>
     </div>
     <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
-      <template v-if="detail.folder"><dt>{{ en.folder }}</dt><dd>{{ label(en.folders, detail.folder) }}</dd></template>
+      <template v-if="detail.folder"><dt>{{ common.folder }}</dt><dd>{{ label(common.folders, detail.folder) }}</dd></template>
       <template v-if="detail.purgeAt">
-        <dt>{{ en.purge }}</dt><dd><time :datetime="detail.purgeAt">{{ localInstant(detail.purgeAt, zone) }}</time></dd>
+        <dt>{{ common.purge }}</dt><dd><time :datetime="detail.purgeAt">{{ localInstant(detail.purgeAt) }}</time></dd>
       </template>
-      <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
-      <dt>{{ en.status }}</dt><dd>{{ label(en.statuses, detail.status) }}</dd>
+      <dt>{{ common.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
+      <dt>{{ common.status }}</dt><dd>{{ label(common.statuses, detail.status) }}</dd>
       <template v-if="!draft"><dt>{{ words.message }}</dt><dd><bdi>{{ visible(detail.message) }}</bdi></dd></template>
     </dl>
     <Pages v-if="!draft && detail.documents.length" :snapshot="detail" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
     <h3>{{ words.turns }}</h3>
     <section v-for="[order, people] in groups" :key="order">
-      <h4>{{ words.order(order) }}</h4>
+      <h4>{{ words.order({ n: order }) }}</h4>
       <p v-for="(person,i) in people" :key="i"><bdi>{{ visible(person.name) }}</bdi> · {{ label(words.states, person.state) }}</p>
     </section>
     <Workflow :snapshot="detail" :editing="!!draft" />
@@ -271,9 +259,9 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
     <button v-if="log?.version !== detail.version" @click="load(true)">{{ words.renew }}</button>
     <ul v-else>
       <li v-for="(event,i) in log?.events" :key="i">
-        <time :datetime="event.at">{{ dates.format(new Date(event.at)) }} ({{ zone }})</time>
+        <time :datetime="event.at">{{ dateTime(new Date(event.at)) }} ({{ zone() }})</time>
         <small>{{ event.at }}</small>
-        <bdi>{{ visible(event.actor) }}</bdi> · <bdi>{{ visible(event.kind) }}</bdi>
+        <bdi>{{ event.system ? events.system : visible(event.actor) }}</bdi> · <bdi>{{ visible(eventText(event)) }}</bdi>
       </li>
     </ul>
     </template>

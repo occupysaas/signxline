@@ -1,28 +1,21 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { LostSession, settingsRequest } from "./api";
 import { discard, type Group, type Profile, type Member, type Grant, type Save } from "./members";
 import { resetSettings, settings } from "./queue";
-import { en } from "./strings";
+import { common } from "./format";
 import People from "./AccountPeople.vue";
 import Groups from "./Groups.vue";
 import SharedAccess from "./SharedAccess.vue";
 
+const words = section("members");
+type Reason = keyof typeof words.reasons;
+
 defineProps<{ mail: boolean }>();
 const emit = defineEmits<{ lost: []; refresh: []; close: [] }>();
-const reasons: Record<string, string> = {
-  "last-admin": "The account needs at least one active administrator.",
-  known: "This address already belongs to an active, invited or closed member of this account.",
-  seats: "There are no seats left in this account.",
-  mails: "The hourly invitation limit has been reached. Try again later.",
-  suspended: "This account is suspended. You can still read its details.",
-  disabled: "The server operator has disabled this person.",
-  "name-taken": "Another group already has this name.",
-  "admin-group": "A group cannot have an administrator profile.",
-  invalid: "Check the details and try again.",
-};
-const parts = ["People", "Groups", "Shared access"];
-const part = computed(() => settings.value.part ?? "People");
+const parts: Record<string, string> = words.parts;
+const part = computed(() => settings.value.part ?? "people");
 const groups = ref<Group[]>([]);
 const profiles = ref<Profile[]>([]);
 const brands = ref<{ id: string; name: string }[]>([]);
@@ -32,8 +25,8 @@ const offset = ref(0);
 const total = ref(0);
 const filter = ref({ search: "", status: "" });
 const busy = ref(false);
-const status = ref("");
-const error = ref("");
+const status = ref<() => string>();
+const error = ref<Reason | "unsure">();
 const version = ref(0);
 let active = true;
 onUnmounted(() => { active = false; });
@@ -45,18 +38,18 @@ async function request(path: string, method = "GET", revision?: string, body?: o
   const reason = (await response.json().catch(() => null))?.reason;
   if (response.status === 401) throw new LostSession();
   if (response.status === 403 && !reason) throw new LostSession("403");
-  if (response.status === 412) throw "Something changed. Load again before making this change.";
-  throw Object.hasOwn(reasons, reason) ? reasons[reason] : "The request failed. Please try again.";
+  if (response.status === 412) throw "stale";
+  throw Object.hasOwn(words.reasons, reason) ? reason : "requestFailed";
 }
 async function run(task: () => Promise<void>) {
   if (busy.value) return;
   busy.value = true;
-  error.value = status.value = "";
+  error.value = status.value = undefined;
   try { await task(); }
   catch (e) {
     if (!active) return;
     if (e instanceof LostSession) return e.message === "403" ? emit("refresh") : emit("lost");
-    error.value = typeof e === "string" ? e : "Could not reach the server. Please try again.";
+    error.value = typeof e === "string" && Object.hasOwn(words.reasons, e) ? e as Reason : "offline";
   } finally {
     busy.value = false;
     await nextTick();
@@ -64,14 +57,14 @@ async function run(task: () => Promise<void>) {
   }
 }
 async function load() {
-  if (part.value !== "Shared access") {
+  if (part.value !== "shared") {
     const data = await (await request("groups")).json();
     groups.value = data.groups;
     profiles.value = data.profiles;
     brands.value = data.brands ?? [];
   }
-  if (part.value !== "Groups") {
-    const path = part.value === "People" ? "members?" + new URLSearchParams(filter.value) + "&" : "grants?";
+  if (part.value !== "groups") {
+    const path = part.value === "people" ? "members?" + new URLSearchParams(filter.value) + "&" : "grants?";
     const data = await (await request(path + "offset=" + offset.value)).json();
     total.value = data.total;
     members.value = data.members ?? [];
@@ -101,35 +94,35 @@ const save: Save = (path, method, message, revision, body, leave) => run(async (
 onMounted(async () => {
   const unsure = settings.value.unsure;
   await run(load);
-  if (unsure && active) error.value ||= en.settingsUnsure;
+  if (unsure && active) error.value ||= "unsure";
 });
 </script>
 
 <template>
   <section class="members">
-    <h2>Manage people</h2>
-    <nav aria-label="Manage people">
-      <a v-for="name in parts" :key="name" href="#part" :aria-current="part === name ? 'page' : undefined"
-        @click.prevent="show(name)">{{ name }}</a>
+    <h2>{{ words.managePeople }}</h2>
+    <nav :aria-label="words.managePeople">
+      <a v-for="(_, name) in parts" :key="name" href="#part" :aria-current="part === name ? 'page' : undefined"
+        @click.prevent="show(name)">{{ parts[name] }}</a>
     </nav>
-    <p role="status">{{ busy ? "Working…" : status }}</p>
-    <p v-if="error" id="member-error" tabindex="-1" role="alert">{{ error }}
-      <button @click="show(part, offset)">Load again</button>
+    <p role="status">{{ busy ? common.working : status?.() }}</p>
+    <p v-if="error" id="member-error" tabindex="-1" role="alert">{{ error === "unsure" ? common.settingsUnsure : words.reasons[error] }}
+      <button @click="show(part, offset)">{{ words.loadAgain }}</button>
     </p>
-    <h3 id="part" tabindex="-1">{{ part }}</h3>
+    <h3 id="part" tabindex="-1">{{ parts[part] }}</h3>
     <fieldset :disabled="busy">
       <template v-if="version">
-        <People v-if="part === 'People'" :key="version" :rows="members" :groups :profiles :save :mail :filter
+        <People v-if="part === 'people'" :key="version" :rows="members" :groups :profiles :save :mail :filter
           @search="show(part, 0, $event)" />
-        <Groups v-else-if="part === 'Groups'" :key="version" :groups :profiles :brands :save />
+        <Groups v-else-if="part === 'groups'" :key="version" :groups :profiles :brands :save />
         <SharedAccess v-else :rows="grants" :save />
-        <template v-if="part !== 'Groups'">
-          <p>{{ total }} in total</p>
-          <button v-if="offset" @click="show(part, offset - 50)">Previous</button>
-          <button v-if="offset + 50 < total" @click="show(part, offset + 50)">Next</button>
+        <template v-if="part !== 'groups'">
+          <p>{{ words.total({ total }) }}</p>
+          <button v-if="offset" @click="show(part, offset - 50)">{{ words.previous }}</button>
+          <button v-if="offset + 50 < total" @click="show(part, offset + 50)">{{ words.next }}</button>
         </template>
       </template>
-      <button @click="discard() && emit('close')">Back to envelopes</button>
+      <button @click="discard() && emit('close')">{{ words.backToEnvelopes }}</button>
     </fieldset>
   </section>
 </template>

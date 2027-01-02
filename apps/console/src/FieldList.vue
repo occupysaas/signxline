@@ -1,29 +1,24 @@
 <script setup lang="ts">
+import { words as section, locale } from "./i18n";
 import { computed, ref, watch } from "vue";
 import type { FieldInfo, FieldType, Person, Spot } from "./api";
 import { label } from "./display";
 import { overlaps } from "./properties";
-import { kinds, place } from "./strings";
+import { kinds, place } from "./format";
 import { visible } from "./switch";
+
+const words = section("fieldList");
 
 const props = defineProps<{ fields: FieldInfo[]; people: Person[]; types: FieldType[]; selected?: string; editable: boolean; pages: number; typed: string[] }>();
 const emit = defineEmits<{ select: [id: string]; place: [id: string, spot: Spot] }>();
-const words = {
-  title: "Fields in this file", none: "No fields in this file.", edit: "Position",
-  page: "Page", x: "From the left", y: "From the top", width: "Width", height: "Height",
-  unit: "Lengths are in points. 72 points are 1 inch.", apply: "Apply", unnamed: "Being saved…",
-  shape: "The height follows the width.",
-  typed: "Has settings that aren't applied.", covers: (names: string) => `Overlaps ${names}.`,
-  anchor: (text: string) => `Placed at the text “${text}”. It can't be moved here.`,
-  imported: "Made from the form in the file. It can't be moved here.",
-};
+
 const sides = ["x", "y", "width", "height"] as const;
 const person = (id: string) => visible(props.people.find(p => p.id === id)?.name ?? id);
 const origin = (f: FieldInfo) => f.source === "imported" ? words.imported
-  : f.source === "anchor" ? words.anchor(visible(f.query ?? "")) : "";
+  : f.source === "anchor" ? words.anchor({ text: visible(f.query ?? "") }) : "";
 const chosen = computed(() => props.fields.find(f => f.id && f.id === props.selected));
 const covered = computed(() => overlaps(props.fields));
-const names = (field: FieldInfo) => new Intl.ListFormat().format((covered.value.get(field) ?? [])
+const names = (field: FieldInfo) => new Intl.ListFormat(locale()).format((covered.value.get(field) ?? [])
   .map(f => `${label(kinds, f.type)} (${person(f.ownerId)})`));
 const scaled = computed(() => props.types.find(t => t.type === chosen.value?.type)?.scaled);
 const option = computed(() => chosen.value?.type === "radio");
@@ -51,7 +46,7 @@ function apply() {
           · {{ place.page(field.page) }} · {{ place.at(field.box.x, field.box.y) }}
         </button>
         <span v-if="!field.id"> {{ words.unnamed }}</span>
-        <span v-if="covered.has(field)" class="covers"> {{ words.covers(names(field)) }}</span>
+        <span v-if="covered.has(field)" class="covers"> {{ words.covers({ names: names(field) }) }}</span>
         <span v-if="typed.includes(field.id)"> {{ words.typed }}</span>
         <span v-if="origin(field)"> <bdi>{{ origin(field) }}</bdi></span>
       </li>

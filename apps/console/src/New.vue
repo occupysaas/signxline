@@ -1,21 +1,17 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { onMounted, ref } from "vue";
 import { LostSession, Refused } from "./api";
 import { choose, create, creation, CreationExpired } from "./queue";
 import { reveal, mayLeave, visible } from "./switch";
 
+const words = section("new");
+
 const emit = defineEmits<{ back: []; open: [id: string]; lost: [] }>();
-const words = {
-  title: "New envelope", file: "First file", create: "Create draft", busy: "Saving",
-  saved: "Saved", open: "Open draft", back: "Back to envelopes",
-  failed: "Could not save the file. Check the file and try again.",
-  expired: "We can no longer tell if the draft was created. Check your drafts first. Choosing the file again starts a new draft.",
-  uncertain: "The save could not be confirmed. Try again: no second draft is made.",
-  abandon: "Discard the chosen file?",
-};
+
 const heading = ref<HTMLElement>();
 const busy = ref(false);
-const error = ref("");
+const error = ref<"" | "expired" | "failed" | "uncertain">("");
 const saved = ref("");
 
 function select(event: Event) {
@@ -37,8 +33,8 @@ async function start() {
     saved.value = await create() ?? "";
   } catch (failure) {
     if (failure instanceof LostSession) emit("lost");
-    else if (failure instanceof CreationExpired) error.value = words.expired;
-    else error.value = failure instanceof Refused && failure.final ? words.failed : words.uncertain;
+    else if (failure instanceof CreationExpired) error.value = "expired";
+    else error.value = failure instanceof Refused && failure.final ? "failed" : "uncertain";
   } finally { busy.value = false; }
 }
 onMounted(() => reveal(heading.value));
@@ -52,7 +48,7 @@ onMounted(() => reveal(heading.value));
   <template v-else>
     <label>{{ words.file }} <input type="file" :disabled="busy || !!creation?.attempt" @change="select"></label>
     <p v-if="creation"><bdi>{{ visible(creation.file.name) }}</bdi></p>
-    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="error" role="alert">{{ words[error] }}</p>
     <button :disabled="busy || !creation" @click="start">{{ words.create }}</button>
   </template>
 </template>

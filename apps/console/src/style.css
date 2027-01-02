@@ -4,7 +4,9 @@ a { display: inline-block; padding-block: .75rem; color: #005198; }
 button, select, input { font: inherit; max-width: 100%; min-height: 44px; box-sizing: border-box; }
 header, dl { display: grid; gap: .5rem; }
 html:has(header.visit) { scroll-padding-top: calc(25vh + .5rem); }
-header.visit { position: sticky; top: 0; z-index: 3; }
+header { grid-template-columns: minmax(0, 1fr); }
+header.visit { position: sticky; top: 0; z-index: 3; max-height: 25vh; overflow: auto; }
+.language { justify-self: end; font-size: .875rem; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .exits { display: flex; flex-wrap: wrap; gap: .75rem; }
 .exits p { flex-basis: 100%; }
 ul { padding: 0; list-style: none; }

@@ -1,6 +1,6 @@
 import { computed, watch } from "vue";
 import { editingSettings, settings } from "./queue";
-import { en } from "./strings";
+import { common } from "./format";
 
 export interface Profile { id: number; name: string; admin: boolean }
 export interface Group {
@@ -16,9 +16,9 @@ export interface Grant {
   id: string; principal: Person; agent: Person; permission: string;
   start?: string; end?: string; revision: string;
 }
-export type Save = (path: string, method: string, message: string, revision?: string, body?: object, leave?: boolean) => void;
+export type Save = (path: string, method: string, message: () => string, revision?: string, body?: object, leave?: boolean) => void;
 
-export function discard() { return !editingSettings.value || confirm(en.abandon); }
+export function discard() { return !editingSettings.value || confirm(common.abandon); }
 
 export function editor<T extends Member | Group>() {
   const draft = computed(() => settings.value.draft as T | undefined);
