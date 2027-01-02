@@ -110,6 +110,7 @@ fn inner(state: Arc<OAuthState>) -> Router {
             crate::oidc::canonical,
         ))
         .layer(middleware::from_fn(no_store))
+        .layer(middleware::from_fn(crate::text::localise))
         .with_state(state)
 }
 

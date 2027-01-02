@@ -31,6 +31,7 @@ pub fn login_router(state: Arc<OAuthState>) -> Router {
             state.clone(),
             crate::oidc::canonical,
         ))
+        .layer(axum::middleware::from_fn(crate::text::localise))
         .with_state(state)
 }
 
