@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { onMounted, onUnmounted, ref } from "vue";
 import { desktop, keyRequest, LostSession, type Desktop } from "./api";
 import { visible } from "./switch";
+
+const words = section("desktop");
 
 const emit = defineEmits<{ lost: []; close: [] }>();
 const info = ref<Desktop>();
@@ -28,7 +31,7 @@ async function make({ callbacks, scope }: Desktop) {
   // The list tells whether it was made, also when the answer is lost.
   info.value = undefined;
   try {
-    await keyRequest("", "POST", { name: "Desktop app", redirectUris: callbacks, scopes: [scope] });
+    await keyRequest("", "POST", { name: words.desktopApp, redirectUris: callbacks, scopes: [scope] });
   } catch (error) {
     if (!active) return;
     if (error instanceof LostSession) return emit("lost");
@@ -43,28 +46,28 @@ onUnmounted(() => { active = false; });
 
 <template>
   <section>
-    <h2 ref="heading" tabindex="-1">Connect the desktop app</h2>
-    <p v-if="failed" role="alert">This couldn’t be loaded. <button @click="load">Try again</button></p>
-    <p v-else-if="!info" role="status">Loading…</p>
+    <h2 ref="heading" tabindex="-1">{{ words.connectTheDesktopApp }}</h2>
+    <p v-if="failed" role="alert">{{ words.failed }} <button @click="load">{{ words.tryAgain }}</button></p>
+    <p v-else-if="!info" role="status">{{ words.loading }}</p>
     <template v-else-if="info.keys.length">
-      <p>Enter these in the desktop app’s server settings. Then log in there with your own account.</p>
+      <p>{{ words.instructions }}</p>
       <dl>
-        <dt>Server address</dt>
+        <dt>{{ words.serverAddress }}</dt>
         <dd><code>{{ address }}</code></dd>
         <template v-for="key in info.keys" :key="key.id">
-          <dt>Integration key<template v-if="info.keys.length > 1"> “<bdi>{{ visible(key.name) }}</bdi>”</template></dt>
+          <dt>{{ words.integrationKey }}<template v-if="info.keys.length > 1"> “<bdi>{{ visible(key.name) }}</bdi>”</template></dt>
           <dd><code>{{ key.id }}</code></dd>
         </template>
       </dl>
-      <p v-if="info.keys.length > 1">Any of these keys works.</p>
-      <p>The key isn’t a secret. It only says which app is asking.</p>
+      <p v-if="info.keys.length > 1">{{ words.anyKey }}</p>
+      <p>{{ words.keyHint }}</p>
     </template>
     <template v-else-if="info.admin">
-      <p>This account has no integration key for the desktop app yet. Make one, and everybody in the account finds it here.</p>
-      <button @click="make(info)">Make the key</button>
+      <p>{{ words.noKey }}</p>
+      <button @click="make(info)">{{ words.makeTheKey }}</button>
     </template>
-    <p v-else>This account isn’t set up for the desktop app yet. Ask an administrator of the account.</p>
-    <button @click="emit('close')">Back to envelopes</button>
+    <p v-else>{{ words.unavailable }}</p>
+    <button @click="emit('close')">{{ words.backToEnvelopes }}</button>
   </section>
 </template>
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { allowed } from "./rights";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { imageWidth, scale, type Box } from "../../page-layout/index.ts";
@@ -10,30 +11,14 @@ import { Pictures, plan, windowOf } from "./pages";
 import Properties from "./Properties.vue";
 import { beside, groupOf, overlaps } from "./properties";
 import { enqueue, fields as edited, flush, placeable, type as keep, type Work } from "./queue";
-import { kinds, place as where } from "./strings";
+import { kinds, place as where } from "./format";
 import { reveal, visible } from "./switch";
+
+const words = section("pages");
 
 const props = defineProps<{ snapshot: Snapshot; work?: Work }>();
 const emit = defineEmits<{ unavailable: []; lost: []; stale: [] }>();
-const count = new Intl.NumberFormat();
-const words = {
-  title: "Pages", file: "File", page: "Page", zoom: "Zoom", fit: "Fit the width",
-  previous: "Previous page", next: "Next page", loading: "Loading the page…", retry: "Retry",
-  waiting: "The pages are shown once the file is prepared.",
-  failure: "Could not load the page.", impossible: "This page is too long or too narrow to be shown. Its fields are listed below.",
-  shown: (page: number, of: number, name: string) => `Page ${count.format(page)} of ${count.format(of)} of ${name}`,
-  add: "Add a field", person: "For", type: "Type", drag: "Drag onto the page, or press and then choose a place on it",
-  centre: "Add in the middle of the page", armed: "Now choose a place on the page. Escape cancels.",
-  nobody: "Add somebody who signs, then you can place fields.",
-  outside: "The field doesn't fit on the page there. Nothing was changed.",
-  refused: "The server didn't accept that. Nothing was changed.", full: "There is no room for a copy on this page.",
-  copied: "Copied.", deleted: "Deleted.", applied: "Settings applied.",
-  placed: (kind: string, at: string) => `${kind}: ${at}`, cancelled: "Cancelled. Nothing was changed.",
-  move: "Move this field", resize: "Change the size of this field",
-  missing: "Fields without a place",
-  required: (text: string) => `Preparation failed because a required text was missing. It may be “${text}”.`,
-  absent: (text: string) => `The text “${text}” is in none of the files. The field is left out.`,
-};
+
 const zooms = [50, 75, 100, 150, 200];
 
 const chosen = ref<string>();
@@ -148,7 +133,14 @@ const chosenOwner = ref<string>();
 const owner = computed(() => (signers.value.find(p => p.id === chosenOwner.value) ?? signers.value[0])?.id);
 const type = ref("signHere");
 const shape = (of: string) => props.snapshot.fieldTypes.find(t => t.type === of);
-const said = ref("");
+type Announcement = "outside" | "refused" | "applied" | "full" | "copied" | "deleted" | "cancelled" | "armed";
+const said = ref<Announcement | Spot>();
+const announcement = computed(() => {
+  const value = said.value;
+  if (!value || typeof value === "string") return value && words[value];
+  const { page, type, box } = value;
+  return words.placed({ kind: kind(type), page: where.page(page), at: where.at(box.x, box.y), size: where.size(box.width, box.height) });
+});
 const armed = ref(false);
 interface Drag { field?: FieldInfo; mode: "move" | "size"; type: string; start: Box; from: Point; box?: Box; moved: boolean }
 const drag = ref<Drag>();
@@ -158,13 +150,13 @@ function commit(box: Box, spot: Omit<Spot, "box">, id?: string) {
   // The server knows the pages that aren't loaded.
   const whole = target ? commitBox(box, target) : box;
   if (!whole || !props.work || !editable.value) {
-    said.value = words.outside;
+    said.value = "outside";
     return;
   }
   const { type: t, ownerId, documentId, page: on } = spot;
   const edit: Edit = { op: "place", ...id && { id }, type: t, ownerId, documentId, page: on, box: whole };
   save(edit, !id);
-  said.value = words.placed(kind(t), [where.page(on), where.at(whole.x, whole.y), where.size(whole.width, whole.height)].join(", "));
+  said.value = edit;
 }
 /** Saves an edit at once and marks the field that it makes. */
 function save(edit: Edit, made = false) {
@@ -173,7 +165,7 @@ function save(edit: Edit, made = false) {
   const known = new Set(props.snapshot.fields.map(f => f.id));
   enqueue(work.id, [edit]);
   flush(work.id).then(saved => {
-    if (work.refused) said.value = words.refused;
+    if (work.refused) said.value = "refused";
     if (made) marked.value = saved?.snapshot.fields.find(f => !known.has(f.id))?.id ?? marked.value;
   }, refused);
 }
@@ -183,7 +175,7 @@ const typed = computed(() => Object.keys(props.work?.settings ?? {}));
 function apply(edit: PropertiesEdit) {
   keep(props.work!, edit.id);
   save(edit);
-  said.value = words.applied;
+  said.value = "applied";
 }
 function duplicate() {
   const field = current.value!;
@@ -191,16 +183,16 @@ function duplicate() {
   const [x, y] = [Math.min(...all.map(b => b.x)), Math.min(...all.map(b => b.y))];
   const whole = { x, y, width: Math.max(...all.map(b => b.x + b.width)) - x, height: Math.max(...all.map(b => b.y + b.height)) - y };
   const to = page.value && beside(whole, page.value);
-  if (!to) return void (said.value = words.full);
+  if (!to) return void (said.value = "full");
   save({ op: "duplicate", id: field.id, box: { ...field.box, x: field.box.x + to.x - x, y: field.box.y + to.y - y } }, true);
-  said.value = words.copied;
+  said.value = "copied";
 }
 function remove() {
   const { id } = current.value!;
   for (const f of groupOf(current.value!, fields.value)) keep(props.work!, f.id);
   save({ op: "delete", id });
   marked.value = undefined;
-  said.value = words.deleted;
+  said.value = "deleted";
   reveal(heading.value);
 }
 function add(at: Point) {
@@ -246,20 +238,20 @@ function drop(event: PointerEvent) {
   setTimeout(() => { dropped = false; });
   if (now.field) return commit(now.box, now.field, now.field.id);
   const at = locate(event);
-  if (at.x < 0 || at.y < 0 || at.x > page.value!.width || at.y > page.value!.height) said.value = words.cancelled;
+  if (at.x < 0 || at.y < 0 || at.x > page.value!.width || at.y > page.value!.height) said.value = "cancelled";
   else add(at);
 }
 function cancel() {
   if (!drag.value && !armed.value) return;
   drag.value = undefined;
   armed.value = false;
-  said.value = words.cancelled;
+  said.value = "cancelled";
 }
 function arm() {
   // The click that ends a drag means nothing.
   if (dropped) return;
   armed.value = !armed.value;
-  said.value = armed.value ? words.armed : "";
+  said.value = armed.value ? "armed" : undefined;
 }
 function tap(event: MouseEvent) {
   if (!armed.value) return;
@@ -284,7 +276,9 @@ watch(() => here.value.map(f => f.id).join(), async () => {
   if (mine && held!.isConnected && document.activeElement !== held) held!.focus({ preventScroll: true });
 });
 const boxOf = (field: FieldInfo) => drag.value?.field?.id === field.id && drag.value.box ? drag.value.box : field.shown ?? field.box;
-const described = (field: FieldInfo) => `${kind(field.type)}, ${person(field.ownerId)}, ${where.at(field.box.x, field.box.y)}`;
+const described = (field: FieldInfo) => words.description({
+  kind: kind(field.type), person: person(field.ownerId), at: where.at(field.box.x, field.box.y),
+});
 
 function measure() {
   room.value = frame.value?.clientWidth || 600;
@@ -324,7 +318,7 @@ onBeforeUnmount(() => {
       <label>{{ words.zoom }}
         <select v-model.number="zoom" name="zoom">
           <option :value="0">{{ words.fit }}</option>
-          <option v-for="z in zooms" :key="z" :value="z">{{ count.format(z) }} %</option>
+          <option v-for="z in zooms" :key="z" :value="z">{{ words.zoomPercent({ zoom: z }) }}</option>
         </select>
       </label>
     </div>
@@ -347,9 +341,9 @@ onBeforeUnmount(() => {
         <button type="button" @click="middle">{{ words.centre }}</button>
       </template>
     </div>
-    <p role="status">{{ said }}</p>
+    <p role="status">{{ announcement }}</p>
     <p v-if="page && file" aria-live="polite">
-      <bdi>{{ words.shown(number, file.pages, visible(file.name)) }}</bdi> · {{ where.size(page.width, page.height) }}
+      <bdi>{{ words.shown({ page: number, of: file.pages, name: visible(file.name) }) }}</bdi> · {{ where.size(page.width, page.height) }}
     </p>
     <p v-if="page && !page.widths.length" role="alert">{{ words.impossible }}</p>
     <p v-else-if="failed || picture?.failed" role="alert">
@@ -359,7 +353,7 @@ onBeforeUnmount(() => {
     <div ref="frame" class="frame" dir="ltr" tabindex="0" role="group" :aria-label="words.title">
       <div v-if="page?.widths.length && file" ref="sheet" class="sheet" :class="{ armed }" @click="tap"
         :style="{ width: px(page.width * factor), height: px(page.height * factor) }">
-        <img v-if="picture?.url" :src="picture.url" :alt="words.shown(number, file.pages, visible(file.name))" />
+        <img v-if="picture?.url" :src="picture.url" :alt="words.shown({ page: number, of: file.pages, name: visible(file.name) })" />
         <template v-for="(field, i) in here" :key="field.id || i">
           <button type="button" class="field" :disabled="!field.id" :aria-label="described(field)" :aria-pressed="!!field.id && field.id === marked"
             :class="{ marked: !!field.id && field.id === marked, derived: field.source !== 'ordinary', covered: covered.has(field) }" :style="place(boxOf(field))"
@@ -384,7 +378,7 @@ onBeforeUnmount(() => {
       <ul>
         <li v-for="source in snapshot.missing" :key="source.id" :id="`text-${source.id}`" tabindex="-1">
           {{ kind(source.kind) }} · <bdi>{{ person(source.personId) }}</bdi> ·
-          <bdi>{{ (source.required ? words.required : words.absent)(visible(source.query)) }}</bdi>
+          <bdi>{{ (source.required ? words.required : words.absent)({ text: visible(source.query) }) }}</bdi>
         </li>
       </ul>
     </template>

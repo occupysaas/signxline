@@ -59,7 +59,7 @@ it("firstFile creates only after staging and shows Saved after commit", async ()
     expect(fetch.mock.calls[6][1].headers.get("X-Request-ID")).toBe(original.headers.get("X-Request-ID"));
     await settle();
     expect(root.textContent).toContain("Saved");
-    expect(root.textContent).toContain("draft-id");
+    expect(root.textContent).toContain("Saved: draft-id");
   } finally { app.unmount(); vi.unstubAllGlobals(); vi.useRealTimers(); }
 });
 

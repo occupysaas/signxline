@@ -1,9 +1,15 @@
 /// <reference types="vite/client" />
 import "./style.css";
-import { createApp } from "vue";
+import { createApp, watchEffect } from "vue";
 import App from "./App.vue";
+import { preferred, use, words } from "./i18n";
 
-createApp(App).mount("#app");
+async function start() {
+  if (!await use(preferred())) await use("en");
+  watchEffect(() => { document.title = words("common").pageTitle; });
+  createApp(App).mount("#app");
+}
+void start();
 
 // A phone keyboard can shrink the visible area without changing the layout.
 function revealControl() {

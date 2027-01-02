@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { counts, check, shipped, blank } from "./budget.mjs";
+import { counts, check, oneLanguage, shipped, blank } from "./budget.mjs";
 
 test("cancelled_bytes and repeated transfers", () => {
   const files = [["a.js", 100], ["a.js", 40]];
@@ -51,4 +51,9 @@ test("jumps use the worst view but editing includes every asset and save", async
   assert.equal(result.retained, 3);
   assert.equal(result.encoded, 50);
   check("Pages500", result, 1);
+});
+
+test("counts only the largest language", () => {
+  const files = [["assets/index-a1_b-2.js", 90], ["assets/es-Ab3_x.js", 7], ["assets/de-x-9.js", 9], ["assets/index-q.css", 4]];
+  assert.deepEqual(oneLanguage(files).map(([, size]) => size), [90, 4, 9]);
 });

@@ -152,7 +152,7 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse", 
   await (await file).setFiles({ name: "lease.pdf", mimeType: "application/pdf", buffer: Buffer.from(pdf(), "base64") });
   await press("Create draft");
   await expect(button(page, "Open draft")).toBeVisible();
-  const id = await page.locator('[role=status] bdi:visible').innerText();
+  const id = (await page.getByRole("status").filter({ hasText: /^Saved: / }).innerText()).slice("Saved: ".length);
   await press("Open draft");
   const subject = "Agreement " + randomUUID();
   await enter(page.locator('[name=subject]'), subject);

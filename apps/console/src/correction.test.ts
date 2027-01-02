@@ -100,6 +100,6 @@ it("correction keeps what somebody else changed meanwhile", async () => {
     work.base = { ...work.base!, people: [{ ...row("1", "Jo"), locked: true }, row("2", "Pete")] };
     await nextTick();
     await nextTick();
-    expect(root.textContent).toMatch(/was dropped: Jo/);
+    expect(root.textContent).toMatch(/Jo has already opened.*was dropped/);
   } finally { app.unmount(); }
 });

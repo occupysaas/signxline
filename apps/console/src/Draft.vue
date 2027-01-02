@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { allowed } from "./rights";
 import { computed, nextTick, ref, watch } from "vue";
 import { LostSession, type Problem, type Snapshot, type TextOp } from "./api";
@@ -9,18 +10,14 @@ import Pages from "./Pages.vue";
 import People from "./People.vue";
 import Review from "./Review.vue";
 import { discard, enqueue, flush, local, valid, type as forget, type Work } from "./queue";
-import { labels } from "./strings";
+import { labels } from "./format";
 import { reveal, visible } from "./switch";
+
+const words = section("draft");
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ unavailable: []; lost: []; discarded: []; resolved: []; stale: []; sent: [snapshot: Snapshot] }>();
-const words = {
-  title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes", review: "Review before sending",
-  long: "The message can have at most 10,000 characters.",
-  failure: "Your changes are not saved. They are kept on this page only.",
-  states: { saved: "Saved", unsaved: "Unsaved changes", saving: "Saving…", failed: "Not saved",
-    conflict: "Not saved. Your decision is needed." },
-};
+
 const removed = computed(() => Object.values(props.work.settings ?? {})
   .filter(edit => !props.work.base?.fields.some(f => f.id === edit.id)));
 const tooLong = computed(() => !valid({ op: "setMessage", value: local(props.work, "setMessage") }));
@@ -62,8 +59,8 @@ function store() {
   <People v-if="work.base && allowed(work.base.rights, 'people')" :work="work" @lost="emit('lost')" />
   <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
   <p v-for="edit in removed" :key="edit.id" role="alert">
-    The field “<bdi>{{ visible(edit.label) }}</bdi>” is gone. Its settings can't be applied.
-    <button type="button" @click="forget(work, edit.id)">Discard these settings</button>
+    <bdi>{{ words.gone({ name: visible(edit.label) }) }}</bdi>
+    <button type="button" @click="forget(work, edit.id)">{{ words.discardTheseSettings }}</button>
   </p>
   <Notices v-if="work.base && allowed(work.base.rights, 'notices')" :work="work" @store="store" />
   <form @submit.prevent="store">
@@ -73,10 +70,10 @@ function store() {
       <label for="draft-brand">{{ labels.setBrand }}</label>
       <select id="draft-brand" :disabled="work.base.brandLock" :value="local(work, 'setBrand')"
         @change="edit('setBrand', $event); store()">
-        <option v-if="!work.base.brand" value="" :disabled="!!local(work, 'setBrand')">None (signxline)</option>
+        <option v-if="!work.base.brand" value="" :disabled="!!local(work, 'setBrand')">{{ words.noneSignxline }}</option>
         <option v-for="b in work.base.brands" :key="b.id" :value="b.id">{{ visible(b.name) }}</option>
       </select>
-      <p v-if="work.base.brandLock">This brand is locked.</p>
+      <p v-if="work.base.brandLock">{{ words.thisBrandIsLocked }}</p>
     </template>
     <label>{{ labels.setSubject }}
       <input name="subject" autocomplete="off" :value="local(work, 'setSubject')"
@@ -89,7 +86,7 @@ function store() {
     </label>
     <p v-if="tooLong" id="message-error" role="alert">{{ words.long }}</p>
     </template>
-    <p role="status">{{ words.states[work.refused && work.state === "saved" ? "failed" : work.state] }}</p>
+    <p role="status">{{ work.refused && work.state === "saved" ? words.states.failed : words.states[work.state] }}</p>
     <p v-if="work.state === 'failed'" role="alert">{{ words.failure }}</p>
     <button :disabled="work.state === 'saving' || work.state === 'saved'">
       {{ work.state === "failed" ? words.retry : words.save }}

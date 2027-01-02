@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { dates, zone, label, localInstant } from "./display";
+import { words as section } from "./i18n";
+import { dateTime, zone, label, localInstant } from "./display";
 import Progress from "./Progress.vue";
 import New from "./New.vue";
 import { nextTick, onMounted, ref } from "vue";
 import { browse, folders, LostSession, type Listing, type ListQuery } from "./api";
-import { en } from "./strings";
+import { common } from "./format";
 import { creation, opened } from "./queue";
 import { reveal, visible } from "./switch";
 
+const words = section("list");
+
 const props = defineProps<{ canCreate?: boolean; start?: string; returns?: boolean }>();
 const creating = ref(!!creation.value);
-const words = { create: "New" };
+
 const emit = defineEmits<{ lost: []; left: [] }>();
 // A draft that was open when the tab was hidden opens again.
 const selected = ref(opened() ?? props.start);
@@ -88,59 +91,59 @@ onMounted(() => load(0));
   <div v-show="!selected && !creating">
     <button v-if="canCreate" @click="creating = true">{{ words.create }}</button>
     <div class="controls">
-      <button :aria-expanded="expanded" :disabled="expanded && !names" @click="toggle">{{ en.filters }}</button>
-      <button :disabled="!listing && !failed" @click="load(query.offset)">{{ en.refresh }}</button>
+      <button :aria-expanded="expanded" :disabled="expanded && !names" @click="toggle">{{ common.filters }}</button>
+      <button :disabled="!listing && !failed" @click="load(query.offset)">{{ common.refresh }}</button>
     </div>
-    <div v-if="folderFailed" role="alert">{{ en.folderError }} <button @click="toggle">{{ en.retryLoad }}</button></div>
-    <div v-if="failed" role="alert">{{ en.listError }} <button @click="again">{{ en.retryLoad }}</button></div>
+    <div v-if="folderFailed" role="alert">{{ common.folderError }} <button @click="toggle">{{ common.retryLoad }}</button></div>
+    <div v-if="failed" role="alert">{{ common.listError }} <button @click="again">{{ common.retryLoad }}</button></div>
     <form v-if="expanded && names" class="controls" @submit.prevent="apply()">
-      <label>{{ en.folder }}
+      <label>{{ common.folder }}
         <select v-model="filters.folder" name="folder">
-          <option :value="undefined">{{ en.all }}</option>
-          <option v-for="name in names" :key="name" :value="name">{{ label(en.folders, name) }}</option>
+          <option :value="undefined">{{ common.all }}</option>
+          <option v-for="name in names" :key="name" :value="name">{{ label(common.folders, name) }}</option>
         </select>
       </label>
-      <label>{{ en.status }}
+      <label>{{ common.status }}
         <select v-model="filters.status" name="status">
-          <option :value="undefined">{{ en.all }}</option>
-          <option v-for="(text, key) in en.statuses" :key="key" :value="key">{{ text }}</option>
+          <option :value="undefined">{{ common.all }}</option>
+          <option v-for="(text, key) in common.statuses" :key="key" :value="key">{{ text }}</option>
         </select>
       </label>
-      <label>{{ en.from }}<input v-model="filters.from" name="from" type="date" /></label>
-      <label>{{ en.to }}<input v-model="filters.to" name="to" type="date" /></label>
-      <button :disabled="!listing && !failed">{{ en.apply }}</button>
-      <button type="button" :disabled="!listing && !failed" @click="apply(true)">{{ en.clear }}</button>
+      <label>{{ common.from }}<input v-model="filters.from" name="from" type="date" /></label>
+      <label>{{ common.to }}<input v-model="filters.to" name="to" type="date" /></label>
+      <button :disabled="!listing && !failed">{{ common.apply }}</button>
+      <button type="button" :disabled="!listing && !failed" @click="apply(true)">{{ common.clear }}</button>
     </form>
     <div v-if="!failed" role="status">
-      <p v-if="!listing">{{ en.loading }}</p>
-      <p v-else-if="!listing.rows.length">{{ en.empty }}</p>
-      <p v-else>{{ en.count(query.offset / size + 1, listing.total) }}</p>
+      <p v-if="!listing">{{ common.loading }}</p>
+      <p v-else-if="!listing.rows.length">{{ common.empty }}</p>
+      <p v-else>{{ common.results(listing.total, { page: query.offset / size + 1 }) }}</p>
     </div>
     <ul v-if="listing?.rows.length" ref="rows">
       <li v-for="row in listing.rows" :key="row.id">
-        <h2><button @click="selected = row.id"><bdi>{{ visible(row.subject) || en.untitled }}</bdi></button></h2>
+        <h2><button @click="selected = row.id"><bdi>{{ visible(row.subject) || common.untitled }}</bdi></button></h2>
         <dl>
-          <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(row.owner) }}</bdi></dd>
-          <dt>{{ en.status }}</dt><dd><bdi>{{ label(en.statuses, row.status) }}</bdi></dd>
-          <dt>{{ en.nextPeople }}</dt>
+          <dt>{{ common.owner }}</dt><dd><bdi>{{ visible(row.owner) }}</bdi></dd>
+          <dt>{{ common.status }}</dt><dd><bdi>{{ label(common.statuses, row.status) }}</bdi></dd>
+          <dt>{{ common.nextPeople }}</dt>
           <dd>
             <div v-for="(person, index) in row.nextPeople" :key="index"><bdi>{{ visible(person) }}</bdi></div>
-            <span v-if="!row.nextPeople.length">{{ en.none }}</span>
+            <span v-if="!row.nextPeople.length">{{ common.none }}</span>
           </dd>
           <template v-if="row.purgeAt">
-            <dt>{{ en.purge }}</dt><dd><time :datetime="row.purgeAt">{{ localInstant(row.purgeAt, zone) }}</time></dd>
+            <dt>{{ common.purge }}</dt><dd><time :datetime="row.purgeAt">{{ localInstant(row.purgeAt) }}</time></dd>
           </template>
-          <dt>{{ en.changed }}</dt>
+          <dt>{{ common.changed }}</dt>
           <dd>
-            <time :datetime="row.changedAt">{{ dates.format(new Date(row.changedAt)) }} ({{ zone }})</time>
+            <time :datetime="row.changedAt">{{ dateTime(new Date(row.changedAt)) }} ({{ zone() }})</time>
             <small>{{ row.changedAt }}</small>
           </dd>
         </dl>
       </li>
     </ul>
     <div class="controls">
-      <button :disabled="!listing || !query.offset" @click="load(query.offset - size)">{{ en.previous }}</button>
-      <button :disabled="!listing || query.offset + size >= listing.total" @click="load(query.offset + size)">{{ en.next }}</button>
+      <button :disabled="!listing || !query.offset" @click="load(query.offset - size)">{{ common.previous }}</button>
+      <button :disabled="!listing || query.offset + size >= listing.total" @click="load(query.offset + size)">{{ common.next }}</button>
     </div>
   </div>
 </template>

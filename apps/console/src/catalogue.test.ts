@@ -1,14 +1,20 @@
 import { expect, test } from "vitest";
-import { message } from "./strings";
+import { preferred, use, words } from "./i18n";
 import { pointOn } from "./gesture";
 import { visible } from "./switch";
 
-test("catalogue English fallback uses English plural rules even in an RTL locale", () => {
-  expect(message("title", "ar")).toBe("Envelopes");
-  expect(message("days", "ar", 1)).toBe("1 day");
-  expect(message("days", "ar", 2)).toBe("2 days");
-  expect(message("days", "en", 0)).toBe("0 days");
-  expect(message("missing", "en")).toBe("missing");
+test("catalogue English fallback uses English plural rules even in an RTL locale", async () => {
+  const message = async (key: string, locale: string, count = 0) => {
+    await use(preferred("", [locale]));
+    if (key === "days") return words("time").days(count);
+    const common: Record<string, unknown> = words("common");
+    return common[key] ?? key;
+  };
+  expect(await message("title", "ar")).toBe("Envelopes");
+  expect(await message("days", "ar", 1)).toBe("1 day");
+  expect(await message("days", "ar", 2)).toBe("2 days");
+  expect(await message("days", "en", 0)).toBe("0 days");
+  expect(await message("missing", "en")).toBe("missing");
 });
 
 test("catalogue names expose overrides and line breaks", () => {

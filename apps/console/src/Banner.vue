@@ -1,15 +1,14 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import type { VisitInfo } from "./api";
 import { label } from "./display";
 import { visible } from "./switch";
 
+const words = section("banner");
+
 defineProps<{ visit: VisitInfo }>();
 const server = location.host;
-const words = {
-  title: "Who you are here", server: "Server", issuer: "In the name of", account: "Account", application: "Opened by", scope: "For",
-  scopes: { sender: "Preparing and sending one envelope", edit: "Changing one draft",
-    correct: "Correcting one sent envelope", console: "Everything in this account" },
-};
+
 </script>
 
 <template>

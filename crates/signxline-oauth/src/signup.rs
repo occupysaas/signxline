@@ -1,4 +1,5 @@
 //! Public sign-up. Only the worker looks up the requested address.
+use crate::text::{Message, f, t, with_markup};
 use crate::{
     OAuthState, activate, csrf,
     limits::{Kind, peer_key},
@@ -139,22 +140,24 @@ pub async fn prepare(
 }
 
 fn page(main: &str) -> Response {
-    pages::form_page("Create an account", main, None)
+    pages::form_page("signup.title", main, None)
 }
 fn note(message: &str) -> Response {
-    page(&format!("<h1>Create an account</h1><p>{message}</p>"))
+    page(&format!("<h1>{}</h1><p>{message}</p>", t("signup.title")))
 }
-pub(crate) fn retry(message: &str) -> Response {
-    note(&format!(
-        "{} Reopen the link in your email to continue.",
-        escape(message)
-    ))
+pub(crate) fn retry(message: Message<'_>) -> Response {
+    note(&with_markup("signup.retry", "message", &message.html()))
 }
 fn invalid() -> Response {
-    note(r#"This link is no longer valid. <a href="/oauth/signup">Ask for a new link</a>."#)
+    let link = format!(r#"<a href="/oauth/signup">{}</a>"#, t("signup.newLink"));
+    note(&with_markup("signup.invalid", "link", &link))
+}
+fn sign_in(key: &str) -> Response {
+    let link = format!(r#"<a href="/console/login">{}</a>"#, t("signup.signIn"));
+    note(&with_markup(key, "link", &link))
 }
 fn known() -> Response {
-    note(r#"You already have a user. <a href="/console/login">Sign in</a>."#)
+    sign_in("signup.known")
 }
 fn db(e: StoreError) -> PageError {
     if matches!(e, StoreError::Busy(_)) {
@@ -184,22 +187,30 @@ fn form(state: &OAuthState, headers: &HeaderMap, finish: bool) -> Result<Respons
     let (action, field, script) = if finish {
         (
             "/oauth/signup/finish",
-            r#"<label for="link">Paste the link from your email</label><input id="link" name="link" type="password" autocomplete="off" required autofocus>"#,
+            format!(
+                r#"<label for="link">{}</label><input id="link" name="link" type="password" autocomplete="off" required autofocus>"#,
+                t("invite.paste")
+            ),
             Some(activate::SCRIPT),
         )
     } else {
         (
             "/oauth/signup",
-            r#"<label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required autofocus>"#,
+            format!(
+                r#"<label for="email">{}</label><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required autofocus>"#,
+                t("login.email")
+            ),
             None,
         )
     };
     let mut response = pages::form_page(
-        "Create an account",
+        "signup.title",
         &format!(
-            r#"<h1>Create an account</h1><form method="post" action="{action}">
-<input type="hidden" name="csrf" value="{}">{field}<button type="submit">Continue</button></form>{}"#,
+            r#"<h1>{}</h1><form method="post" action="{action}">
+<input type="hidden" name="csrf" value="{}">{field}<button type="submit">{}</button></form>{}"#,
+            t("signup.title"),
             csrf.expose(),
+            t("login.continue"),
             script
                 .map(|s| format!("<script>{s}</script>"))
                 .unwrap_or_default()
@@ -245,7 +256,7 @@ pub(crate) async fn request(
     } else {
         tracing::info!("Sign-up request limit reached")
     }
-    Ok(note("Check your email for the next step."))
+    Ok(note(&t("signup.next")))
 }
 
 #[derive(Default, Deserialize)]
@@ -269,24 +280,29 @@ fn review(
     cookie: &Secret,
     link: &str,
     input: &Input,
-    error: &str,
+    error: Option<Message<'_>>,
 ) -> Result<Response, PageError> {
     let provider = input.provider;
     let mut main = format!(
-        "<h1>Create an account</h1><p>For {}</p>",
-        escape(&row.email)
+        "<h1>{}</h1><p>{}</p>",
+        t("signup.title"),
+        f("signup.for", &[("email", &row.email)])
     );
-    if !error.is_empty() {
+    if let Some(error) = error {
         main.push_str(&format!(
             r#"<p role="alert" class="alert">{}</p>"#,
-            escape(error)
+            error.html()
         ))
     }
     let mut pre = None;
     if !provider && let Some(p) = &state.oidc {
         let value = Secret(format!("{}{}", random::token().expose(), row.id.simple()));
         let id = crate::oidc::request_id(state, value.expose());
-        main.push_str(&format!(r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">Continue with {}</a></p>"#,id.expose(),escape(&p.name)));
+        main.push_str(&format!(
+            r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">{}</a></p>"#,
+            id.expose(),
+            f("login.continueWith", &[("name", &p.name)])
+        ));
         pre = Some(value);
     }
     if provider || state.oidc.as_ref().is_none_or(|p| p.password_login()) {
@@ -296,15 +312,18 @@ fn review(
 <input type="hidden" name="link" value="{}">
 <input type="hidden" name="provider" value="{provider}">
 <input type="hidden" name="create" value="true">
-<label for="account">Account name</label><input type="text" id="account" name="account" autocomplete="organization" maxlength="100" value="{}" required autofocus>
-<label for="name">Your name</label><input type="text" id="name" name="name" autocomplete="name" maxlength="100" value="{}" required>"#,token.expose(),escape(link),escape(&input.account),escape(&input.name)));
+<label for="account">{}</label><input type="text" id="account" name="account" autocomplete="organization" maxlength="100" value="{}" required autofocus>
+<label for="name">{}</label><input type="text" id="name" name="name" autocomplete="name" maxlength="100" value="{}" required>"#,token.expose(),escape(link),t("signup.account"),escape(&input.account),t("signup.name"),escape(&input.name)));
         if !provider {
-            main.push_str(r#"<label for="password">Choose a password</label><input type="password" id="password" name="password" autocomplete="new-password" maxlength="1024" required>"#)
+            main.push_str(&format!(r#"<label for="password">{}</label><input type="password" id="password" name="password" autocomplete="new-password" maxlength="1024" required>"#,t("password.choose")))
         }
         if let Some(url) = &state.signup.terms_url {
-            main.push_str(&format!(r#"<p><a href="{}">Read the terms</a></p><label for="terms"><input id="terms" type="checkbox" name="terms" value="true" required>I agree to the terms</label>"#,escape(url.as_str())))
+            main.push_str(&format!(r#"<p><a href="{}">{}</a></p><label for="terms"><input id="terms" type="checkbox" name="terms" value="true" required>{}</label>"#,escape(url.as_str()),t("signup.read"),t("signup.agree")))
         }
-        main.push_str(r#"<button type="submit">Create account</button></form>"#);
+        main.push_str(&format!(
+            r#"<button type="submit">{}</button></form>"#,
+            t("signup.create")
+        ));
     }
     let mut response = page(&main);
     if let Some(pre) = pre {
@@ -340,9 +359,7 @@ pub(crate) async fn verified(
         return Ok(invalid());
     };
     if !email.is_some_and(|e| e.eq_ignore_ascii_case(&row.email)) {
-        return Ok(note(
-            "The provider must verify the email address you used to sign up.",
-        ));
+        return Ok(note(&t("signup.verify")));
     }
     if tx.identity(issuer, subject).await.map_err(db)?.is_some()
         || tx
@@ -377,7 +394,7 @@ pub(crate) async fn verified(
             provider: true,
             ..Input::default()
         },
-        "",
+        None,
     )?;
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -452,7 +469,7 @@ pub(crate) async fn finish(
     if row.expires_at <= state.clock.now() {
         return Ok(invalid());
     }
-    let show = |msg: &str| review(&state, &row, &cookie, link, &input, msg);
+    let show = |msg| review(&state, &row, &cookie, link, &input, msg);
     if input.provider {
         if state.oidc.is_none()
             || row.provider.as_ref().is_none_or(|p| {
@@ -462,29 +479,29 @@ pub(crate) async fn finish(
             return Ok(invalid());
         }
     } else if state.oidc.as_ref().is_some_and(|p| !p.password_login()) {
-        return show("");
+        return show(None);
     }
     if !input.create {
-        return show("");
+        return show(None);
     }
     if [&input.name, &input.account]
         .iter()
         .any(|s| s.trim().is_empty() || s.chars().count() > 100 || s.chars().any(char::is_control))
     {
-        return show("Enter both names, up to 100 characters each.");
+        return show(Some(Message::Key("signup.names")));
     }
     if state.signup.terms_url.is_some() && !input.terms {
-        return show("Agree to the terms to continue.");
+        return show(Some(Message::Key("signup.terms")));
     }
     let password = if input.provider {
         None
     } else {
         if input.password.len() > crate::MAX_PASSWORD_LEN {
-            return show("Choose a shorter password.");
+            return show(Some(Message::Key("password.long")));
         }
         let secret = Secret(input.password.clone());
         if let Err(reason) = PasswordRules::BASIC.check(&secret) {
-            return show(&format!("Choose another password: {reason}."));
+            return show(Some(Message::Password(reason)));
         }
         Some(
             tokio::task::spawn_blocking(move || password::hash_password(&secret))
@@ -539,9 +556,7 @@ async fn create(
         .raise_day(now.date(), "account", &[], state.signup.per_day)
         .await?
     {
-        return Ok(note(
-            "Today's accounts have all been taken. Open your link again tomorrow.",
-        ));
+        return Ok(note(&t("signup.limit")));
     }
     let account = AccountId::new();
     if !tx
@@ -612,7 +627,5 @@ async fn create(
     )
     .await?;
     tx.commit().await?;
-    Ok(note(
-        r#"Your account is ready. <a href="/console/login">Sign in</a>."#,
-    ))
+    Ok(sign_in("signup.ready"))
 }

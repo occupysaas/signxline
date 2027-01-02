@@ -207,7 +207,7 @@ export interface Snapshot extends Id {
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
 }
-export interface EventInfo { at: string; kind: string; actor: string }
+export interface EventInfo { action?: string; channel?: string; system?: boolean; at: string; kind: string; actor: string }
 export interface History { version: string; events: EventInfo[] }
 
 function envelope({ id }: Id) {

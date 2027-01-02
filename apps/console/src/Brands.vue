@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { brandRequest, LostSession, Refused, type Brand } from "./api";
 import { editingSettings, settings } from "./queue";
-import { en } from "./strings";
+import { common } from "./format";
 import { visible } from "./switch";
+
+const words = section("brands");
+type Reason = keyof typeof words.reasons;
 
 const emit = defineEmits<{ lost: []; close: [] }>();
 const rows = ref<Brand[]>([]);
@@ -13,21 +17,20 @@ const draft = computed({
 });
 // Logos save by themselves.
 const form = (b?: Brand) => b && JSON.stringify([b.name, b.signing, b.sending,
-  colors.map(c => b.colors[c.key] || "")]);
+  colors.map(c => b.colors[c] || "")]);
 const busy = ref(false);
-const error = ref("");
+const error = ref<Reason | "unsure">();
 const field = ref("");
-const status = ref("");
+const status = ref<() => string>();
 const images = ref<Record<string, string>>({});
-const slots = ["primary", "secondary", "email"];
-const pairs = [{ key: "header", label: "Header" }, { key: "buttonPrimary", label: "Button" }];
-const colors = pairs.flatMap(p => ["Background", "Text"].map(s => ({
-  key: p.key + s, label: p.label + " " + s.toLowerCase(), fallback: s === "Text" ? "#ffffff" : "#1a4f8b",
-})));
+const slots = ["primary", "secondary", "email"] as const;
+const pairs = ["header", "buttonPrimary"] as const;
+const colors = ["headerBackground", "headerText", "buttonPrimaryBackground", "buttonPrimaryText"] as const;
 const valid = (v: string) => /^#([a-f0-9]{3}){1,2}$/i.test(v);
+const fallback = (key: string) => key.endsWith("Text") ? "#ffffff" : "#1a4f8b";
 function hex(key: string) {
   const v = draft.value?.colors[key];
-  if (!v || !valid(v)) return colors.find(c => c.key === key)!.fallback;
+  if (!v || !valid(v)) return fallback(key);
   return v.length === 4 ? v.replace(/[^#]/g, "$&$&") : v;
 }
 function light(rgb: string) {
@@ -36,11 +39,11 @@ function light(rgb: string) {
     return sum + [0.2126, 0.7152, 0.0722][n] * (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4);
   }, .05);
 }
-const samples = computed(() => pairs.map(({ key, label }) => {
+const samples = computed(() => pairs.map(key => {
   const background = hex(key + "Background"), text = hex(key + "Text");
   const bg = light(background), fg = light(text);
   const replacement = Math.max(bg, fg) / Math.min(bg, fg) < 4.5 ? (bg / .05 >= 1.05 / bg ? "black" : "white") : "";
-  return { label, replacement, style: { backgroundColor: background, color: replacement || text } };
+  return { key, replacement: replacement as "black" | "white" | "", style: { backgroundColor: background, color: replacement || text } };
 }));
 
 async function focus(id: string) {
@@ -60,10 +63,11 @@ async function write(...request: Parameters<typeof brandRequest>) {
   settings.value.unsure = false;
   return response;
 }
-async function run(task: () => Promise<void>, target: string, problem: string) {
+async function run(task: () => Promise<void>, target: string, problem: Reason) {
   if (busy.value) return;
   busy.value = true;
-  status.value = error.value = field.value = "";
+  status.value = error.value = undefined;
+  field.value = "";
   try { await task(); }
   catch (e) {
     if (!active) return;
@@ -73,13 +77,13 @@ async function run(task: () => Promise<void>, target: string, problem: string) {
     if ([400, 413].includes(code)) {
       field.value = target;
       const reason = e instanceof Refused ? e.logo : undefined;
-      error.value = code === 413 || reason === "size" ? "The logo exceeds 300 KB."
-        : reason === "format" ? "The logo could not be read. Choose a PNG, JPEG or GIF."
-        : reason === "dimensions" ? "The logo must be 1 to 4,000 pixels on each side." : problem;
+      error.value = code === 413 || reason === "size" ? "logoTooLarge"
+        : reason === "format" ? "logoUnreadable"
+        : reason === "dimensions" ? "dimensions" : problem;
     } else {
       target = "brand-error";
-      error.value = [404, 412].includes(code) ? "This brand changed or was deleted. Reload the list before editing again."
-        : "Could not complete the request. Check the account limits and reload the list.";
+      error.value = [404, 412].includes(code) ? "stale"
+        : "requestFailed";
     }
   } finally {
     busy.value = false;
@@ -92,15 +96,15 @@ async function list() {
   release();
   draft.value = undefined;
 }
-function reload() { return run(list, "brands", "Could not load brands."); }
-function back() { if (!editingSettings.value || confirm(en.abandon)) return reload(); }
+function reload() { return run(list, "brands", "couldNotLoadBrands"); }
+function back() { if (!editingSettings.value || confirm(common.abandon)) return reload(); }
 onMounted(async () => {
   const unsure = settings.value.unsure;
   await (draft.value ? run(async () => {
     await load();
     for (const slot of draft.value!.logos) await image(draft.value!, slot);
-  }, "brand-name", "Could not load the logos.") : reload());
-  if (unsure && active) error.value ||= en.settingsUnsure;
+  }, "brand-name", "loadLogos") : reload());
+  if (unsure && active) error.value ||= "unsure";
 });
 function path(b: Brand, slot: string) { return "/" + b.id + "/logos/" + slot; }
 async function image(b: Brand, slot: string) {
@@ -113,14 +117,14 @@ function edit(b?: Brand) {
     draft.value = b ? { ...b, colors: { ...b.colors } } :
       { id: "", name: "", signing: false, sending: false, colors: {}, logos: [], revision: "" };
     if (b) for (const slot of b.logos) await image(b, slot);
-  }, "brand-name", "Could not load the logos.");
+  }, "brand-name", "loadLogos");
 }
 function save(b: Brand) {
-  const bad = colors.find(c => b.colors[c.key] && !valid(b.colors[c.key]));
+  const bad = colors.find(c => b.colors[c] && !valid(b.colors[c]));
   if (bad) {
-    error.value = "Enter #RGB or #RRGGBB using digits and letters A to F.";
-    field.value = bad.key;
-    return focus(bad.key);
+    error.value = "colorError";
+    field.value = bad;
+    return focus(bad);
   }
   return run(async () => {
     await write(b.id ? "/" + b.id : "", b.id ? "PUT" : "POST", b.revision, JSON.stringify({
@@ -128,16 +132,16 @@ function save(b: Brand) {
       colors: Object.entries(b.colors).filter(([, v]) => v).map(([name, value]) => ({ name, value })),
     }));
     await list();
-    status.value = "Brand saved.";
-  }, "brand-name", "Use a unique name of 1 to 100 characters. An account can have up to 100 brands.");
+    status.value = () => words.brandSaved;
+  }, "brand-name", "nameError");
 }
 function remove(b: Brand) {
-  if (!confirm("Delete “" + visible(b.name) + "”? Its envelopes will go back to signxline’s own look.")) return;
+  if (!confirm(words.confirmDelete({ name: visible(b.name) }))) return;
   return run(async () => {
     await write("/" + b.id, "DELETE", b.revision);
     await list();
-    status.value = "Brand deleted.";
-  }, "brands", "Could not delete this brand.");
+    status.value = () => words.brandDeleted;
+  }, "brands", "deleteFailed");
 }
 function logo(b: Brand, slot: string, event?: Event) {
   const input = event?.target as HTMLInputElement | undefined;
@@ -151,65 +155,65 @@ function logo(b: Brand, slot: string, event?: Event) {
     if (images.value[slot]) URL.revokeObjectURL(images.value[slot]);
     delete images.value[slot];
     if (file) await image(b, slot);
-    status.value = file ? "Logo saved." : "Logo removed.";
-  }, slot, "Choose a PNG, JPEG or GIF up to 300 KB and 4,000 pixels on each side.");
+    status.value = () => file ? words.logoSaved : words.logoRemoved;
+  }, slot, "logoError");
 }
 </script>
 
 <template>
-  <h2 id="brands" tabindex="-1">Brands</h2>
-  <p role="status">{{ busy ? "Working…" : status }}</p>
-  <p v-if="error" id="brand-error" tabindex="-1" role="alert">{{ error }}</p>
-  <button v-if="error" :disabled="busy" @click="back">Reload brand list</button>
+  <h2 id="brands" tabindex="-1">{{ words.brands }}</h2>
+  <p role="status">{{ busy ? common.working : status?.() }}</p>
+  <p v-if="error" id="brand-error" tabindex="-1" role="alert">{{ error === "unsure" ? common.settingsUnsure : words.reasons[error] }}</p>
+  <button v-if="error" :disabled="busy" @click="back">{{ words.reloadBrandList }}</button>
   <fieldset :disabled="busy">
-    <legend>{{ draft ? (draft.id ? "Edit brand" : "New brand") : "Account brands" }}</legend>
+    <legend>{{ draft ? (draft.id ? words.editBrand : words.newBrand) : words.accountBrands }}</legend>
     <template v-if="!draft">
-      <button @click="edit()">New brand</button>
+      <button @click="edit()">{{ words.newBrand }}</button>
       <ul>
         <li v-for="b in rows" :key="b.id">
-          <button @click="edit(b)">Edit <bdi>{{ visible(b.name) }}</bdi></button>
-          <span v-if="b.signing"> Signing default</span>
-          <span v-if="b.sending"> Sending default</span>
-          <button @click="remove(b)">Delete <bdi>{{ visible(b.name) }}</bdi></button>
+          <button @click="edit(b)"><bdi>{{ words.edit({ name: visible(b.name) }) }}</bdi></button>
+          <span v-if="b.signing"> {{ words.signingDefault }}</span>
+          <span v-if="b.sending"> {{ words.sendingDefault }}</span>
+          <button @click="remove(b)"><bdi>{{ words.delete({ name: visible(b.name) }) }}</bdi></button>
         </li>
       </ul>
-      <button @click="emit('close')">Back to envelopes</button>
+      <button @click="emit('close')">{{ words.backToEnvelopes }}</button>
     </template>
     <template v-else>
       <form @submit.prevent="save(draft)">
-        <label>Brand name <input id="brand-name" v-model="draft.name" required
+        <label>{{ words.brandName }} <input id="brand-name" v-model="draft.name" required
           :aria-describedby="field === 'brand-name' ? 'brand-error' : undefined" /></label>
-        <label><input v-model="draft.signing" type="checkbox" /> Signing default</label>
-        <label><input v-model="draft.sending" type="checkbox" /> Sending default</label>
-        <h3>Colours</h3>
-        <p>Enter #RGB or #RRGGBB. Leave blank for the standard colour.</p>
-        <div v-for="c in colors" :key="c.key">
-          <label>{{ c.label }} <input :id="c.key" v-model="draft.colors[c.key]" :placeholder="c.fallback"
-            :aria-invalid="field === c.key" :aria-describedby="field === c.key ? 'brand-error' : undefined" /></label>
-          <label>Pick {{ c.label.toLowerCase() }} <input type="color" :value="hex(c.key)"
-            @input="draft.colors[c.key] = ($event.target as HTMLInputElement).value" /></label>
+        <label><input v-model="draft.signing" type="checkbox" /> {{ words.signingDefault }}</label>
+        <label><input v-model="draft.sending" type="checkbox" /> {{ words.sendingDefault }}</label>
+        <h3>{{ words.colours }}</h3>
+        <p>{{ words.colorHint }}</p>
+        <div v-for="c in colors" :key="c">
+          <label>{{ words[c].label }} <input :id="c" v-model="draft.colors[c]" :placeholder="fallback(c)"
+            :aria-invalid="field === c" :aria-describedby="field === c ? 'brand-error' : undefined" /></label>
+          <label>{{ words[c].pick }} <input type="color" :value="hex(c)"
+            @input="draft.colors[c] = ($event.target as HTMLInputElement).value" /></label>
         </div>
-        <h3>Preview</h3>
-        <div v-for="sample in samples" :key="sample.label">
-          <span :style="sample.style" :class="{ button: sample.label === 'Button' }">{{ sample.label }}</span>
-          <p v-if="sample.replacement" role="status">{{ sample.label }} contrast is below 4.5. Text will appear in {{ sample.replacement }}.</p>
+        <h3>{{ words.preview }}</h3>
+        <div v-for="sample in samples" :key="sample.key">
+          <span :style="sample.style" :class="{ button: sample.key === 'buttonPrimary' }">{{ words[sample.key].label }}</span>
+          <p v-if="sample.replacement" role="status">{{ words[sample.key][sample.replacement] }}</p>
         </div>
-        <button>Save brand</button>
+        <button>{{ words.saveBrand }}</button>
       </form>
-      <h3>Logos</h3>
-      <p v-if="!draft.id">Save the brand first, then edit it to add logos.</p>
+      <h3>{{ words.logos }}</h3>
+      <p v-if="!draft.id">{{ words.saveTheBrandFirst }}</p>
       <template v-else>
-        <p>Logo changes save immediately. Use PNG, JPEG or GIF up to 300 KB and 4,000 pixels on each side.</p>
+        <p>{{ words.logoChangesSaveImmediately }}</p>
         <div v-for="slot in slots" :key="slot">
-          <img v-if="images[slot]" :src="images[slot]" :alt="slot + ' logo'" />
-          <label>{{ draft.logos.includes(slot) ? "Replace" : "Add" }} {{ slot }} logo
+          <img v-if="images[slot]" :src="images[slot]" :alt="words[slot].alt" />
+          <label>{{ draft.logos.includes(slot) ? words[slot].replace : words[slot].add }}
             <input :id="slot" type="file" accept="image/png,image/jpeg,image/gif" @change="logo(draft, slot, $event)"
               :aria-describedby="field === slot ? 'brand-error' : undefined" />
           </label>
-          <button v-if="draft.logos.includes(slot)" @click="logo(draft, slot)">Remove {{ slot }} logo</button>
+          <button v-if="draft.logos.includes(slot)" @click="logo(draft, slot)">{{ words[slot].remove }}</button>
         </div>
       </template>
-      <button @click="back">Back to brands</button>
+      <button @click="back">{{ words.backToBrands }}</button>
     </template>
   </fieldset>
 </template>

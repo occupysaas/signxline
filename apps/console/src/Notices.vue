@@ -1,17 +1,15 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { computed } from "vue";
 import type { Notice } from "./api";
 import { notice, setNotice, valid, type Work } from "./queue";
-import { effect, labels } from "./strings";
+import { effect, labels } from "./format";
+
+const words = section("notices");
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ store: [] }>();
-const words = {
-  defaults: "Use the account’s defaults", remind: "Send reminders", delay: "Days until the first reminder",
-  repeat: "Days between further reminders (0 for only one reminder)", expire: "Set a deadline for this envelope",
-  days: "Days until it expires", warn: "Days between the warning and the deadline (0 for no warning)",
-  invalid: "Enter whole numbers from 0 to 3650. The warning has to come after the start and before the deadline.",
-};
+
 const now = computed(() => notice(props.work)!);
 const ok = computed(() => valid({ op: "notices", value: now.value }));
 

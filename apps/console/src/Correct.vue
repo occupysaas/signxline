@@ -1,22 +1,18 @@
 <script setup lang="ts">
+import { words as section } from "./i18n";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import type { Correction, Problem, Proposal, Snapshot } from "./api";
 import { differences } from "./actions";
 import type { Work } from "./queue";
 import Review from "./Review.vue";
 import { reveal, visible } from "./switch";
-import { en } from "./strings";
+import { common } from "./format";
+
+const words = section("correct");
 
 const props = defineProps<{ mode: "correct" | "resend" | "void"; work: Work }>();
 const emit = defineEmits<{ cancel: []; sent: [snapshot: Snapshot]; lost: []; unavailable: []; stale: [] }>();
-const words = {
-  correct: "Correct recipients", void: "Void envelope", reason: "Reason",
-  automatic: "Newly active recipients and active recipients with changed addresses get invitations automatically. You can't turn these off. People signing in an application get no invitation.",
-  changed: "Somebody else has corrected recipients meanwhile. Check the values below.",
-  lost: "Has already opened or finished it. Your correction was dropped:",
-  name: "Name", address: "Address", turn: "Turn", fixed: "Fixed",
-  before: "Before", after: "After", cancel: "Cancel", review: "Review", resend: "Review and resend",
-};
+
 const heading = ref<HTMLElement>();
 const before = computed(() => props.work.base!.people);
 const row = ({ id, name, email, order }: Correction): Correction => ({ id, name, email, order });
@@ -67,24 +63,24 @@ onMounted(() => { if (!proposal.value) reveal(heading.value); });
     <template v-if="mode === 'correct'">
       <p>{{ words.automatic }}</p>
       <p v-if="changed" role="alert">{{ words.changed }}</p>
-      <p v-for="name in lost" :key="name" role="alert">{{ words.lost }} <bdi>{{ visible(name) }}</bdi></p>
+      <p v-for="name in lost" :key="name" role="alert">{{ words.lost({ name: visible(name) }) }}</p>
       <p v-for="row in changes" :key="row.id">
-        {{ words.before }} <bdi>{{ visible(original(row.id).name) }} · {{ visible(original(row.id).email) }} · {{ words.turn }} {{ original(row.id).order }}</bdi>
-        → {{ words.after }} <bdi>{{ visible(row.name) }} · {{ visible(row.email) }} · {{ words.turn }} {{ row.order }}</bdi>
+        {{ words.before }} <bdi>{{ visible(original(row.id).name) }} · {{ visible(original(row.id).email) }} · {{ words.turn({ order: original(row.id).order }) }}</bdi>
+        → {{ words.after }} <bdi>{{ visible(row.name) }} · {{ visible(row.email) }} · {{ words.turn({ order: row.order }) }}</bdi>
       </p>
     </template>
-    <p v-if="mode === 'void'">{{ en.stop }} <bdi v-if="proposal">{{ visible(reason) }}</bdi></p>
+    <p v-if="mode === 'void'">{{ common.stop }} <bdi v-if="proposal">{{ visible(reason) }}</bdi></p>
     <Review v-if="proposal" :work="work" :proposal="proposal" @close="back" @show="show"
       @sent="emit('sent', $event)" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
     <form v-else @submit.prevent="review(($event as SubmitEvent).submitter?.getAttribute('value') === 'resend')">
       <label v-if="mode === 'void'">{{ words.reason }} <textarea v-model="reason" required /></label>
       <template v-else>
-        <p v-for="p in before.filter(p => p.locked)" :key="p.id">{{ words.fixed }} · <bdi>{{ visible(p.name) }} · {{ visible(p.email) }}</bdi> · {{ words.turn }} {{ p.order }}</p>
+        <p v-for="p in before.filter(p => p.locked)" :key="p.id">{{ words.fixed }} · <bdi>{{ visible(p.name) }} · {{ visible(p.email) }}</bdi> · {{ words.turn({ order: p.order }) }}</p>
         <fieldset v-for="row in rows" :key="row.id" :id="'correction-' + row.id" tabindex="-1">
           <legend><bdi>{{ visible(original(row.id).name) }}</bdi></legend>
           <label>{{ words.name }} <input v-model="row.name" required /></label>
           <label>{{ words.address }} <input v-model="row.email" type="email" required /></label>
-          <label>{{ words.turn }} <input v-model.number="row.order" type="number" min="1" required /></label>
+          <label>{{ words.turnLabel }} <input v-model.number="row.order" type="number" min="1" required /></label>
         </fieldset>
       </template>
       <button type="button" @click="emit('cancel')">{{ words.cancel }}</button>

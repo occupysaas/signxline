@@ -10,6 +10,7 @@
 //! to the client (Chromium applies `form-action` to that redirect): the
 //! login page, the TOTP page and the consent page.
 
+use crate::text::{Message, language, t, with_markup};
 use std::collections::BTreeSet;
 
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
@@ -28,10 +29,10 @@ const CSP_SELF: &str = "default-src 'none'; style-src 'self'; form-action 'self'
                         frame-ancestors 'none'; base-uri 'none'";
 
 /// The one message of every failed sign-in, whatever failed.
-const LOGIN_FAILED: &str = "The email address or password is not correct.";
+const LOGIN_FAILED: &str = "login.failed";
 
 /// The one message of every wrong TOTP code, whatever was wrong with it.
-const TOTP_FAILED: &str = "That code is not correct. Enter the code your app shows now.";
+const TOTP_FAILED: &str = "totp.failed";
 
 /// `s` with `&`, `<`, `>`, `"` and `'` replaced by character references, so
 /// that it is text in an element and in a quoted attribute value alike.
@@ -116,48 +117,31 @@ impl PageError {
 
     fn title(self) -> &'static str {
         match self {
-            PageError::BadRequest => "Request not valid",
+            PageError::BadRequest => "error.invalidTitle",
             PageError::AccountUnavailable | PageError::NoIdentity | PageError::MembersOnly => {
-                "Sign-in refused"
+                "error.refusedTitle"
             }
-            PageError::Forbidden => "Form not accepted",
-            PageError::Expired => "Sign-in expired",
-            PageError::TooManyCodes => "Too many wrong codes",
-            PageError::TooManyAttempts(_) => "Too many attempts",
-            PageError::Busy => "Server busy",
-            PageError::ServerError => "Something went wrong",
+            PageError::Forbidden => "error.forbiddenTitle",
+            PageError::Expired => "error.expiredTitle",
+            PageError::TooManyCodes => "error.codesTitle",
+            PageError::TooManyAttempts(_) => "error.attemptsTitle",
+            PageError::Busy => "error.busyTitle",
+            PageError::ServerError => "error.serverTitle",
         }
     }
 
     fn message(self) -> &'static str {
         match self {
-            PageError::BadRequest => {
-                "This sign-in request cannot be used. Go back to the application and try again."
-            }
-            PageError::AccountUnavailable => {
-                "This account cannot be used. Contact the server operator."
-            }
-            PageError::MembersOnly => {
-                "This application is only for members of the account it belongs to."
-            }
-            PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
-            PageError::Forbidden => {
-                "This form could not be checked. Go back to the application and start again."
-            }
-            PageError::Expired => {
-                "This sign-in request has run out or is no longer known. \
-                 Start again from the application."
-            }
-            PageError::TooManyCodes => {
-                "This sign-in has ended after too many wrong codes. \
-                 Start again from the application."
-            }
-            PageError::TooManyAttempts(_) => {
-                "There have been too many attempts to sign in. \
-                 Wait a minute, then try again."
-            }
-            PageError::Busy => "The server is busy. Wait a few seconds, then try again.",
-            PageError::ServerError => "The server could not finish this step. Try again later.",
+            PageError::BadRequest => "error.invalid",
+            PageError::AccountUnavailable => "error.account",
+            PageError::MembersOnly => "error.members",
+            PageError::NoIdentity => "error.identity",
+            PageError::Forbidden => "error.forbidden",
+            PageError::Expired => "error.expired",
+            PageError::TooManyCodes => "error.codes",
+            PageError::TooManyAttempts(_) => "error.attempts",
+            PageError::Busy => "error.busy",
+            PageError::ServerError => "error.server",
         }
     }
 }
@@ -166,8 +150,8 @@ impl IntoResponse for PageError {
     fn into_response(self) -> Response {
         let main = format!(
             "<h1>{}</h1>\n<p>{}</p>\n",
-            escape(self.title()),
-            escape(self.message())
+            t(self.title()),
+            t(self.message())
         );
         let mut res = html(self.status(), document(self.title(), &main), None);
         let wait = match self {
@@ -200,9 +184,16 @@ pub(crate) fn server_error(what: &str, error: &(dyn std::error::Error + 'static)
 /// `200` with the plain "signed out" page of logout (spec §7.5): no form,
 /// so the policy allows `form-action 'self'` only.
 pub(crate) fn signed_out() -> Response {
-    let main = "<h1>Signed out</h1>\n\
-                <p>You have signed out of signxline. You can close this window.</p>\n";
-    html(StatusCode::OK, document("Signed out", main), None)
+    let main = format!(
+        "<h1>{}</h1>\n<p>{}</p>\n",
+        t("logout.title"),
+        t("logout.message")
+    );
+    html(StatusCode::OK, document("logout.title", &main), None)
+}
+
+fn strong_name(key: &str, name: &str) -> String {
+    with_markup(key, "name", &format!("<strong>{}</strong>", escape(name)))
 }
 
 /// The login form of one pending request. Holds the request ID and the CSRF
@@ -227,56 +218,61 @@ pub(crate) struct LoginPage<'a> {
 impl LoginPage<'_> {
     /// `200` with the form, posting to `/oauth/login`.
     pub fn render(&self) -> Response {
-        self.render_message(LOGIN_FAILED)
+        self.render_message(Message::Key(LOGIN_FAILED))
     }
-    pub(crate) fn render_message(&self, message: &str) -> Response {
+    pub(crate) fn render_message(&self, message: Message<'_>) -> Response {
         let alert = if self.failed {
-            format!(
-                "<p class=\"alert\" role=\"alert\">{}</p>\n",
-                escape(message)
-            )
+            format!("<p class=\"alert\" role=\"alert\">{}</p>\n", message.html())
         } else {
             String::new()
         };
         let mut main = format!(
-            "<h1>Sign in</h1>\n\
-             <p class=\"lead\">to continue to <strong>{key}</strong></p>\n\
+            "<h1>{title}</h1>\n\
+             <p class=\"lead\">{lead}</p>\n\
              {alert}",
-            key = escape(self.key_name)
+            title = t("login.title"),
+            lead = strong_name("login.lead", self.key_name)
         );
         if self.signup {
-            main.push_str(r#"<p><a href="/oauth/signup">Create an account</a></p>"#);
+            main.push_str(&format!(
+                r#"<p><a href="/oauth/signup">{}</a></p>"#,
+                t("login.signup")
+            ));
         }
         if let Some(provider) = self.oidc {
             main.push_str(&provider.link(self.request_id));
         }
         if self.organisation {
             main.push_str(&format!(
-                r#"<p><a href="{}?request_id={}">Sign in with your organisation</a></p>"#,
+                r#"<p><a href="{}?request_id={}">{}</a></p>"#,
                 crate::oidc::ORGANISATION,
-                escape(self.request_id)
+                escape(self.request_id),
+                t("login.useOrganisation")
             ));
         }
         if self.oidc.is_some_and(|p| !p.passwords) {
-            return client_page("Sign in", &main, self.redirect_uri);
+            return client_page("login.title", &main, self.redirect_uri);
         }
         main.push_str(&format!(
             "<form method=\"post\" action=\"/oauth/login\">\n\
              <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
-             <label for=\"email\">Email address</label>\n\
+             <label for=\"email\">{email_label}</label>\n\
              <input id=\"email\" name=\"email\" type=\"email\" autocomplete=\"username\" \
              maxlength=\"320\" required autofocus value=\"{email}\">\n\
-             <label for=\"password\">Password</label>\n\
+             <label for=\"password\">{password_label}</label>\n\
              <input id=\"password\" name=\"password\" type=\"password\" \
              autocomplete=\"current-password\" maxlength=\"1024\" required>\n\
-             <button type=\"submit\">Sign in</button>\n\
+             <button type=\"submit\">{submit}</button>\n\
              </form>\n",
             request_id = escape(self.request_id),
             csrf = escape(self.csrf),
             email = escape(self.email),
+            email_label = t("login.email"),
+            password_label = t("login.password"),
+            submit = t("login.submit"),
         ));
-        client_page("Sign in", &main, self.redirect_uri)
+        client_page("login.title", &main, self.redirect_uri)
     }
 }
 
@@ -296,31 +292,31 @@ impl TotpPage<'_> {
     /// `200` with the form, posting to `/oauth/login/totp`.
     pub fn render(&self) -> Response {
         let alert = if self.failed {
-            format!(
-                "<p class=\"alert\" role=\"alert\">{}</p>\n",
-                escape(TOTP_FAILED)
-            )
+            format!("<p class=\"alert\" role=\"alert\">{}</p>\n", t(TOTP_FAILED))
         } else {
             String::new()
         };
         let main = format!(
-            "<h1>Enter your code</h1>\n\
-             <p class=\"lead\">Open your authenticator app and enter the \
-             6-digit code it shows for signxline.</p>\n\
+            "<h1>{title}</h1>\n\
+             <p class=\"lead\">{lead}</p>\n\
              {alert}\
              <form method=\"post\" action=\"/oauth/login/totp\">\n\
              <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
-             <label for=\"code\">Code</label>\n\
+             <label for=\"code\">{code}</label>\n\
              <input id=\"code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
              pattern=\"[0-9]{{6}}\" minlength=\"6\" maxlength=\"6\" \
              autocomplete=\"one-time-code\" required autofocus>\n\
-             <button type=\"submit\">Continue</button>\n\
+             <button type=\"submit\">{submit}</button>\n\
              </form>\n",
             request_id = escape(self.request_id),
             csrf = escape(self.csrf),
+            title = t("totp.title"),
+            lead = t("totp.lead"),
+            code = t("totp.code"),
+            submit = t("login.continue"),
         );
-        client_page("Enter your code", &main, self.redirect_uri)
+        client_page("totp.title", &main, self.redirect_uri)
     }
 }
 
@@ -348,23 +344,25 @@ impl ConsentPage<'_> {
             .map(|scope| format!("<li>{}</li>\n", escape(scope)))
             .collect();
         let main = format!(
-            "<h1>Allow access</h1>\n\
-             <p class=\"lead\"><strong>{key}</strong> asks to use your signxline \
-             account with these permissions:</p>\n\
+            "<h1>{title}</h1>\n\
+             <p class=\"lead\">{lead}</p>\n\
              <ul>\n\
              {scopes}\
              </ul>\n\
              <form method=\"post\" action=\"/oauth/consent\">\n\
              <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
-             <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>\n\
-             <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\n\
+             <button type=\"submit\" name=\"decision\" value=\"allow\">{allow}</button>\n\
+             <button type=\"submit\" name=\"decision\" value=\"deny\">{deny}</button>\n\
              </form>\n",
-            key = escape(self.key_name),
+            title = t("consent.title"),
+            lead = strong_name("consent.lead", self.key_name),
+            allow = t("consent.allow"),
+            deny = t("consent.deny"),
             request_id = escape(self.request_id),
             csrf = escape(self.csrf),
         );
-        client_page("Allow access", &main, self.redirect_uri)
+        client_page("consent.title", &main, self.redirect_uri)
     }
 }
 
@@ -373,7 +371,7 @@ impl ConsentPage<'_> {
 /// besides `'self'`, or `'self'` only when the origin cannot be named
 /// safely.
 pub(crate) fn invitation(main: &str, script: Option<&str>) -> Response {
-    form_page("Account invitation", main, script)
+    form_page("invite.title", main, script)
 }
 pub(crate) fn form_page(title: &str, main: &str, script: Option<&str>) -> Response {
     let mut page = html(StatusCode::OK, document(title, main), None);
@@ -405,7 +403,7 @@ pub(crate) fn client_page(title: &str, main: &str, redirect_uri: &str) -> Respon
 fn document(title: &str, main: &str) -> String {
     format!(
         "<!doctype html>\n\
-         <html lang=\"en\">\n\
+         <html lang=\"{lang}\">\n\
          <head>\n\
          <meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -419,14 +417,23 @@ fn document(title: &str, main: &str) -> String {
          </main>\n\
          </body>\n\
          </html>\n",
-        title = escape(title),
+        title = t(title),
+        lang = language().code(),
     )
 }
 
 /// An HTML answer with the headers of every page. `origin`, when given, is
 /// added to `form-action`.
 fn html(status: StatusCode, body: String, origin: Option<&str>) -> Response {
-    let headers: [(HeaderName, HeaderValue); 4] = [
+    let headers: [(HeaderName, HeaderValue); 6] = [
+        (
+            header::VARY,
+            HeaderValue::from_static("Accept-Language, Cookie"),
+        ),
+        (
+            header::CONTENT_LANGUAGE,
+            HeaderValue::from_static(language().code()),
+        ),
         (
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),

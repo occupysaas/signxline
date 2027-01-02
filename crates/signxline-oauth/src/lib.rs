@@ -42,6 +42,7 @@ mod session;
 pub mod signing;
 pub mod signup;
 pub mod state;
+mod text;
 pub mod token;
 mod totp_step;
 mod userinfo;
