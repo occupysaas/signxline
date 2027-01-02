@@ -4197,6 +4197,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "signxline-i18n"
+version = "0.2.0-rc.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "signxline-mail"
 version = "0.2.0-rc.1"
 dependencies = [
