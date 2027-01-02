@@ -22,6 +22,7 @@ use crate::{
     pages::PageError,
     random,
     session::CookieKind,
+    text::Message,
 };
 use axum::{
     Router,
@@ -137,13 +138,7 @@ async fn provider(
 ) -> Result<Response, PageError> {
     tracing::info!(step="provider",kind=%error,"OIDC failed");
     let mut page = b
-        .retry(
-            state,
-            &format!(
-                "Sign-in with {} did not work. Try again later.",
-                b.client.config.name
-            ),
-        )
+        .retry(state, Message::ProviderFailed(&b.client.config.name))
         .await?;
     *page.status_mut() = axum::http::StatusCode::BAD_GATEWAY;
     Ok(page)
@@ -159,7 +154,7 @@ struct Browser {
     account: Option<signxline_store::AccountProvider>,
 }
 impl Browser {
-    async fn retry(&self, state: &OAuthState, message: &str) -> Result<Response, PageError> {
+    async fn retry(&self, state: &OAuthState, message: Message<'_>) -> Result<Response, PageError> {
         if crate::signup::signup_id(&self.pre).is_some() {
             return Ok(crate::signup::retry(message));
         }

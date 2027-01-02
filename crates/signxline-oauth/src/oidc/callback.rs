@@ -116,7 +116,7 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
     b.pending(&mut *tx, state.clock.now()).await?;
     tx.commit().await.map_err(db)?;
     if b.params.iter().any(|(k, _)| k == "error") {
-        let page = b.retry(state, "Sign-in did not finish. Try again.").await?;
+        let page = b.retry(state, Message::Key("login.retry")).await?;
         return Ok(Answer::Page(page));
     }
     let Param::One(code) = param(&b.params, "code") else {

@@ -3,6 +3,7 @@
 //! has a callback address of its own (RFC 9700 §4.4.2), and the server calls
 //! nothing for it that isn't public.
 use super::*;
+use crate::text::{f, t};
 use crate::{csrf, limits::Kind, login::read_request, pages};
 use axum::extract::{ConnectInfo, Form, Query};
 use signxline_core::{AccountId, SecretPurpose};
@@ -142,11 +143,11 @@ impl Offer {
     pub fn link(&self, request_id: &str) -> String {
         let account = self.account.map(|a| format!("&amp;account={a}"));
         format!(
-            r#"<p><a class="provider" href="{}?request_id={}{}">Continue with {}</a></p>"#,
+            r#"<p><a class="provider" href="{}?request_id={}{}">{}</a></p>"#,
             PATHS[0],
             pages::escape(request_id),
             account.unwrap_or_default(),
-            pages::escape(&self.name)
+            f("login.continueWith", &[("name", &self.name)])
         )
     }
     /// Names it to the console's login page.
@@ -237,11 +238,12 @@ pub(crate) fn page(
     redirect_uri: &str,
 ) -> Response {
     let main = format!(
-        "<h1>Sign in with {}</h1>\n<p>Your organisation has a login of its own.</p>\n{}",
-        pages::escape(&p.name),
+        "<h1>{}</h1>\n<p>{}</p>\n{}",
+        f("login.provider", &[("name", &p.name)]),
+        t("login.organisationInfo"),
         Offer::account(state, p).link(request_id)
     );
-    pages::client_page("Sign in", &main, redirect_uri)
+    pages::client_page("login.title", &main, redirect_uri)
 }
 
 fn ask(
@@ -255,21 +257,24 @@ fn ask(
     let alert = if alert.is_empty() {
         String::new()
     } else {
-        format!("<p class=\"alert\" role=\"alert\">{alert}</p>\n")
+        format!("<p class=\"alert\" role=\"alert\">{}</p>\n", t(alert))
     };
     let main = format!(
-        r#"<h1>Sign in with your organisation</h1>
+        r#"<h1>{}</h1>
 {alert}<form method="post" action="{ORGANISATION}">
 <input type="hidden" name="request_id" value="{}">
 <input type="hidden" name="csrf" value="{}">
-<label for="email">Email address</label>
+<label for="email">{}</label>
 <input id="email" name="email" type="email" autocomplete="username" maxlength="320" required autofocus value="{}">
-<button type="submit">Continue</button></form>"#,
+<button type="submit">{}</button></form>"#,
+        t("login.organisation"),
         pages::escape(request_id),
         csrf::token(&state.keyring, pre.expose()).expose(),
-        pages::escape(email)
+        t("login.email"),
+        pages::escape(email),
+        t("login.continue")
     );
-    pages::client_page("Sign in", &main, redirect_uri)
+    pages::client_page("login.title", &main, redirect_uri)
 }
 
 #[derive(serde::Deserialize)]
@@ -356,7 +361,7 @@ pub(super) async fn find(
             } else {
                 ""
             },
-            "No organisation here uses this address. Check it, or go back and sign in another way.",
+            "login.unknown",
         ),
     })
 }

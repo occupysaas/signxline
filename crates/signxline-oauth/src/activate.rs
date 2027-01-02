@@ -1,4 +1,5 @@
 //! A queued nonce by itself cannot be used to accept an invitation.
+use crate::text::{Message, f, t};
 use aws_lc_rs::hmac;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use signxline_core::{KeyRing, Secret};
@@ -51,13 +52,16 @@ pub(crate) async fn start(
     let csrf = csrf::token(&state.keyring, cookie.expose());
     let mut page = pages::invitation(
         &format!(
-            r#"<h1>Review your invitation</h1>
+            r#"<h1>{}</h1>
 <form method="post" action="/oauth/activate">
 <input type="hidden" name="csrf" value="{}">
-<label for="link">Paste the link from your email</label>
+<label for="link">{}</label>
 <input id="link" name="link" type="password" autocomplete="off" required autofocus>
-<button type="submit">Continue</button></form><script>{SCRIPT}</script>"#,
-            csrf.expose()
+<button type="submit">{}</button></form><script>{SCRIPT}</script>"#,
+            t("invite.review"),
+            csrf.expose(),
+            t("invite.paste"),
+            t("login.continue")
         ),
         Some(SCRIPT),
     );
@@ -88,8 +92,7 @@ pub(crate) async fn submit(
 ) -> Result<Response, PageError> {
     limit(&state, peer)?;
     let headers = req.headers().clone();
-    let restart =
-        || note("This form has expired. Reopen the link in your invitation email to begin again.");
+    let restart = || note("invite.expired");
     let Some(cookie) = CookieKind::Activation.read(&headers, state.dev_http) else {
         return Ok(restart());
     };
@@ -122,10 +125,13 @@ pub(crate) async fn submit(
 }
 
 fn note(text: &str) -> Response {
-    pages::invitation(&format!("<h1>Account invitation</h1><p>{text}</p>"), None)
+    pages::invitation(
+        &format!("<h1>{}</h1><p>{}</p>", t("invite.title"), t(text)),
+        None,
+    )
 }
 fn expired() -> Response {
-    note("This link is no longer valid. Ask for a new invitation.")
+    note("invite.invalid")
 }
 
 impl Input {
@@ -135,23 +141,23 @@ impl Input {
         account: &str,
         password: bool,
         provider: Option<&crate::oidc::Offer>,
-        error: Option<(&str, &str)>,
+        error: Option<(&str, Message<'_>)>,
     ) -> Response {
         let mut main = format!(
-            r#"<h1>Join {}</h1><p>This invitation is for {}.</p>
+            r#"<h1>{}</h1><p>{}</p>
 <form method="post" action="/oauth/activate">
 <input type="hidden" name="csrf" value="{}">
 <input type="hidden" name="link" value="{}">
 <input type="hidden" name="accept" value="true">"#,
-            escape(account),
-            escape(&invite.email),
+            f("invite.join", &[("name", account)]),
+            f("invite.for", &[("email", &invite.email)]),
             escape(&self.csrf),
             escape(&self.link)
         );
         if let Some((_, message)) = error {
             main.push_str(&format!(
                 r#"<p id="error" role="alert" class="alert">{}</p>"#,
-                escape(message)
+                message.html()
             ))
         }
         let focus = error.map_or(
@@ -169,15 +175,18 @@ impl Input {
                 ""
             };
             let autofocus = if focus == id { "autofocus" } else { "" };
-            main.push_str(&format!(r#"<label for="{id}">{label}</label><input type="password" id="{id}" name="{id}" autocomplete="{autocomplete}" required {invalid} {autofocus}>"#));
+            main.push_str(&format!(r#"<label for="{id}">{}</label><input type="password" id="{id}" name="{id}" autocomplete="{autocomplete}" required {invalid} {autofocus}>"#,t(label)));
         };
         if invite.access.is_some() {
-            field("code", "Access code", "off")
+            field("code", "invite.code", "off")
         }
         if password {
-            field("password", "Choose a password", "new-password")
+            field("password", "password.choose", "new-password")
         }
-        main.push_str(r#"<button type="submit">Accept invitation</button></form>"#);
+        main.push_str(&format!(
+            r#"<button type="submit">{}</button></form>"#,
+            t("invite.accept")
+        ));
         if password && let Some(p) = provider {
             main.push_str(&sign_in_link(p, true, false));
         }
@@ -218,10 +227,15 @@ fn rules(settings: &Value) -> Option<PasswordRules> {
 
 fn sign_in_link(p: &crate::oidc::Offer, alternative: bool, switch: bool) -> String {
     let query = p.console_query(switch);
-    let suffix = if alternative { " instead" } else { "" };
+    let key = if alternative {
+        "invite.instead"
+    } else {
+        "login.provider"
+    };
     format!(
-        r#"<p><a class="provider" href="/console/login{query}" target="_blank" rel="noopener noreferrer">Sign in with {}{suffix}</a></p><p>After you sign in on the new tab, reopen your invitation link.</p>"#,
-        escape(&p.name)
+        r#"<p><a class="provider" href="/console/login{query}" target="_blank" rel="noopener noreferrer">{}</a></p><p>{}</p>"#,
+        f(key, &[("name", &p.name)]),
+        t("invite.reopen")
     )
 }
 
@@ -301,9 +315,7 @@ async fn accept(
             .await?
             .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
         {
-            return Ok(note(
-                "This account cannot be used. Contact the server operator.",
-            ));
+            return Ok(note("error.account"));
         }
         let Some(invite) = tx.use_invitation(&lock, hash, state.clock.now()).await? else {
             return Ok(expired());
@@ -339,8 +351,9 @@ async fn accept(
         {
             return Ok(pages::invitation(
                 &format!(
-                    "<h1>Wrong account</h1><p>You are signed in with another address. Sign in as {}.</p>{}",
-                    escape(&invite.email),
+                    "<h1>{}</h1><p>{}</p>{}",
+                    t("invite.wrong"),
+                    f("invite.switch", &[("email", &invite.email)]),
                     sign_in_link(p, false, true)
                 ),
                 None,
@@ -349,9 +362,7 @@ async fn accept(
         let mut user = match found {
             Some(found) => {
                 if login.as_ref().is_some_and(|l| l.user_id != found.id) {
-                    return Ok(note(
-                        "You are signed in with another address. Sign out and reopen the invitation.",
-                    ));
+                    return Ok(note("invite.signOut"));
                 }
                 let Some(current) = tx
                     .find_user_by_email(&invite.email)
@@ -363,9 +374,7 @@ async fn accept(
                 current
             }
             None if login.is_some() => {
-                return Ok(note(
-                    "Sign out before opening this invitation for another address.",
-                ));
+                return Ok(note("invite.other"));
             }
             None => User {
                 id: UserId::new(),
@@ -377,9 +386,7 @@ async fn accept(
             },
         };
         if user.status != UserStatus::Active {
-            return Ok(note(
-                "This account cannot be used. Contact the server operator.",
-            ));
+            return Ok(note("error.account"));
         }
         // The preflight read only decided whether to prepare a hash.
         // Recheck the issuer after locking the invited user.
@@ -395,9 +402,9 @@ async fn accept(
                 if let Some(p) = provider {
                     return Ok(pages::invitation(
                         &format!(
-                            "<h1>Join {}</h1><p>Sign in as {} to accept this invitation.</p>{}",
-                            escape(&target.name),
-                            escape(&invite.email),
+                            "<h1>{}</h1><p>{}</p>{}",
+                            f("invite.join", &[("name", &target.name)]),
+                            f("invite.as", &[("email", &invite.email)]),
                             sign_in_link(p, false, false)
                         ),
                         None,
@@ -405,11 +412,12 @@ async fn accept(
                 }
                 return Ok(pages::invitation(
                     &format!(
-                        r#"<h1>Sign in to join {}</h1><p>Sign in as {} in a new tab. Then return here.</p>
-<a href="/console/login" target="_blank" rel="noopener">Sign in</a>
-<form method="post" action="/oauth/activate"><input type="hidden" name="link" value="{}"><input type="hidden" name="csrf" value="{}"><button type="submit">Continue after signing in</button></form>"#,
-                        escape(&target.name),
-                        escape(&invite.email),
+                        r#"<h1>{}</h1><p>{}</p>
+<a href="/console/login" target="_blank" rel="noopener">{}</a>
+<form method="post" action="/oauth/activate"><input type="hidden" name="link" value="{}"><input type="hidden" name="csrf" value="{}"><button type="submit">{}</button></form>"#,
+                        f("invite.signIn", &[("name", &target.name)]),
+                        f("invite.tab", &[("email", &invite.email)]),
+                        t("login.title"),
                         escape(&input.link),
                         csrf::token(
                             &state.keyring,
@@ -418,7 +426,8 @@ async fn accept(
                                 .unwrap()
                                 .expose()
                         )
-                        .expose()
+                        .expose(),
+                        t("invite.continue")
                     ),
                     None,
                 ));
@@ -439,7 +448,7 @@ async fn accept(
                 &target.name,
                 set_password,
                 provider,
-                Some(("code", "Check your access code and try again.")),
+                Some(("code", Message::Key("invite.check"))),
             ));
         }
         if set_password {
@@ -449,7 +458,7 @@ async fn accept(
                     &target.name,
                     true,
                     provider,
-                    Some(("password", "Choose a shorter password.")),
+                    Some(("password", Message::Key("password.long"))),
                 ));
             };
             let mut settings = vec![target.settings];
@@ -470,7 +479,7 @@ async fn accept(
                         &target.name,
                         true,
                         provider,
-                        Some(("password", &format!("Choose another password: {why}."))),
+                        Some(("password", Message::Password(why))),
                     ));
                 }
             }
@@ -483,7 +492,7 @@ async fn accept(
                         retried = true;
                         continue;
                     }
-                    return Ok(note("Sign in and reopen your invitation."));
+                    return Ok(note("invite.again"));
                 }
             } else {
                 tx.upsert_user(&user).await?;
@@ -504,6 +513,6 @@ async fn accept(
             return Ok(expired());
         }
         tx.commit().await?;
-        return Ok(note("You have joined the account. You can now sign in."));
+        return Ok(note("invite.joined"));
     }
 }

@@ -3513,3 +3513,99 @@ async fn members_only_key_after_logout() {
     let res = send(&e.app, get_logout("/logout", &p, &[cookie.as_str()])).await;
     assert_signed_out(&e, &res, "before the code");
 }
+
+#[tokio::test]
+async fn login_and_errors_follow_the_readers_language() {
+    let e = env().await;
+    let key = add_key(&e, "<script>{name}</script>", &[REDIRECT], true).await;
+    for (accept, cookie, lang, title, error) in [
+        ("es-MX", None, "es", "Iniciar sesión", "Solicitud no válida"),
+        (
+            "en",
+            Some("signxline_language=es"),
+            "es",
+            "Iniciar sesión",
+            "Solicitud no válida",
+        ),
+        ("xx", None, "en", "Sign in", "Request not valid"),
+    ] {
+        for (client, expected, heading) in [
+            (key, StatusCode::OK, title),
+            (IntegrationKeyId::new(), StatusCode::BAD_REQUEST, error),
+        ] {
+            let mut req = get_auth(&params(client, &[]), cookie.as_slice());
+            req.headers_mut()
+                .insert(header::ACCEPT_LANGUAGE, accept.parse().unwrap());
+            let res = send(&e.app, req).await;
+            assert_eq!(res.status, expected);
+            assert_eq!(res.headers[header::VARY], "Accept-Language, Cookie");
+            assert_eq!(res.headers[header::CONTENT_LANGUAGE], lang);
+            assert!(res.body.contains(&format!(r#"<html lang="{lang}">"#)));
+            assert!(res.body.contains(&format!("<h1>{heading}</h1>")));
+            if expected == StatusCode::OK {
+                assert!(
+                    res.body
+                        .contains("<strong>&lt;script&gt;{name}&lt;/script&gt;</strong>")
+                );
+                assert!(!res.body.contains("<script>"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn spanish_invitation_escapes_the_account_name_once() {
+    let e = env().await;
+    let mut tx = e.store.begin().await.unwrap();
+    let mut account = tx.get_account(e.account).await.unwrap().unwrap();
+    account.name = "<script>{name}</script>".into();
+    tx.upsert_account(&account).await.unwrap();
+    let lock = tx.change_rights(e.account).await.unwrap();
+    let nonce = random::token();
+    let link = signxline_oauth::activate::token(&e.ring, nonce.expose());
+    let mail = signxline_store::InvitationMail {
+        user: signxline_store::DirectoryUser {
+            id: UserId::new().to_string(),
+            name: "Ada".into(),
+            email: EMAIL.into(),
+            status: "invited".into(),
+            profile: tx.profiles(e.account).await.unwrap()[0].id,
+            added: None,
+            expires: None,
+            invited: true,
+            elsewhere: false,
+            groups: BTreeSet::new(),
+        },
+        hash: random::hash(link.expose()),
+        nonce: nonce.expose().into(),
+        access: None,
+    };
+    tx.insert_invitation(&lock, &[mail], t0(), true)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let path = "/oauth/activate";
+    let req = Request::get(path)
+        .header(header::HOST, OAUTH_HOST)
+        .body(Body::empty())
+        .unwrap();
+    let start = send(&e.app, req).await;
+    let cookie = format!(
+        "signxline_activation={}",
+        cookie_value(&start, "signxline_activation")
+    );
+    let csrf = hidden(&start.body, "csrf");
+    let req = post_form(
+        path,
+        &[("csrf", &csrf), ("link", link.expose())],
+        &[&cookie, "signxline_language=es"],
+    );
+    let page = send(&e.app, req).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body
+            .contains("<h1>Unirse a &lt;script&gt;{name}&lt;/script&gt;</h1>")
+    );
+    assert!(!page.body.contains("<script>"));
+}
