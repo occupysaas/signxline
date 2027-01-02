@@ -11,7 +11,6 @@ const words = section("workflow");
 const props = defineProps<{ snapshot: Snapshot; editing: boolean }>();
 
 const info = computed(() => props.snapshot.workflow);
-const locks = computed(() => props.snapshot.locks.map(lock => label(words.locks, lock.reason)));
 const ruled = computed(() => {
   const { visits, access, pauses, schedule, branches } = info.value;
   return !!(visits.length || access || pauses.length || schedule || branches.length);
@@ -41,7 +40,7 @@ function pauseText({ order, clock, decided }: Snapshot["workflow"]["pauses"][num
 </script>
 
 <template>
-  <p v-for="text in locks" :key="text" role="status">{{ text }}</p>
+  <p v-for="lock in snapshot.locks" :key="[lock.kind, lock.id, lock.reason].join('/')" role="status">{{ label(words.locks, lock.reason) }}</p>
   <p v-if="info.bulk">{{ label(words.bulk, info.bulk) }}</p>
   <template v-if="!editing">
     <h3>{{ labels.notices }}</h3>

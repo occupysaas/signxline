@@ -25,7 +25,7 @@ function remove(g: Group) {
       <li v-for="g in groups" :key="g.id">
         <bdi v-if="g.kind === 'administrators'">{{ visible(g.name) }}</bdi>
         <button v-else @click="open(g)"><bdi>{{ words.edit({ name: visible(g.name) }) }}</bdi></button>
-        · {{ words.members({ count: g.members }) }} · <bdi>{{ visible(profiles.find(p => p.id === g.profile)?.name ?? words.noProfile) }}</bdi>
+        · {{ words.members(g.members) }} · <bdi>{{ visible(profiles.find(p => p.id === g.profile)?.name ?? words.noProfile) }}</bdi>
       </li>
     </ul>
   </template>

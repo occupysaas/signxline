@@ -100,7 +100,7 @@ it("people asks what happens to the fields of somebody who goes", async () => {
   await click("Remove Mina");
   expect(root.textContent).toContain("2 fields belong to this person:");
   expect(button("Remove the person")!.disabled).toBe(true);
-  expect([...root.querySelectorAll("option")].map(o => o.textContent)).toEqual(["Choose", "Give them to Ann", "Delete them"]);
+  expect([...root.querySelectorAll("option")].map(o => o.textContent)).toEqual(["Choose", "Give 2 fields to Ann", "Delete 2 fields"]);
   await type("fate", "4");
   await click("Remove the person");
   await saved(1);

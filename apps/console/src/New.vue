@@ -43,7 +43,7 @@ onMounted(() => reveal(heading.value));
 <template>
   <button :disabled="busy" @click="leave">{{ words.back }}</button>
   <h2 ref="heading" tabindex="-1">{{ words.title }}</h2>
-  <p role="status">{{ busy ? words.busy : saved ? words.saved : "" }} <bdi>{{ saved }}</bdi></p>
+  <p role="status">{{ busy ? words.busy : saved ? words.saved({ id: saved }) : "" }}</p>
   <button v-if="saved" @click="emit('open', saved)">{{ words.open }}</button>
   <template v-else>
     <label>{{ words.file }} <input type="file" :disabled="busy || !!creation?.attempt" @change="select"></label>

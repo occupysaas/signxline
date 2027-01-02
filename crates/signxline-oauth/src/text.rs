@@ -17,11 +17,15 @@ tokio::task_local! {
 
 pub(crate) async fn localise(req: Request, next: Next) -> Response {
     let cookie = read_cookie(req.headers(), COOKIE);
-    let accept = req
+    // Several lines count as one list.
+    let accept: Vec<_> = req
         .headers()
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok());
-    let language = TEXTS.choose(cookie.as_ref().map(|c| c.expose()), accept);
+        .get_all(header::ACCEPT_LANGUAGE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let accept = accept.join(",");
+    let language = TEXTS.choose(cookie.as_ref().map(|c| c.expose()), Some(&accept));
     LANGUAGE.scope(language, next.run(req)).await
 }
 

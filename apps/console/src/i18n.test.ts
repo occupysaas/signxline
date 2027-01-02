@@ -8,6 +8,11 @@ type Node = string | { [key: string]: Node };
 const files = import.meta.glob<{ default: Catalogue }>(["./locales/*.ts", "!./locales/en.ts", "!./locales/*.test.ts"], { eager: true });
 const places = (text: string) => [...new Set([...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]))].sort();
 
+// Only reviewed wording that gives the exact number can omit {count}.
+const implicitCounts: Record<string, string> = {
+  "es.notice.repeat.one": "Después, cada día.",
+};
+
 /** What differs from English in its keys, places and plural forms. */
 function problems(code: string, mine: Node | undefined, english: Node | undefined, path = ""): string[] {
   if (mine === undefined || english === undefined) return [`${path} is ${mine === undefined ? "missing" : "extra"}`];
@@ -21,10 +26,12 @@ function problems(code: string, mine: Node | undefined, english: Node | undefine
     const all = places(english.other);
     return [
       ...String(Object.keys(mine).sort()) === String([...needed].sort()) ? [] : [`${path} needs the forms ${needed}`],
-      // "One day" needs no number, and no other place is optional.
-      ...Object.entries(mine).filter(([, text]) => typeof text !== "string" || !text.trim()
-        || String(places(text).filter(name => name !== "count")) !== String(all.filter(name => name !== "count"))
-        || places(text).includes("count") && !all.includes("count")).map(([form]) => `${path}.${form} has other places`),
+      ...Object.entries(mine).filter(([form, text]) => {
+        if (typeof text !== "string" || !text.trim()) return true;
+        const implicit = ["zero", "one", "two"].includes(form) && implicitCounts[`${code}${path}.${form}`] === text;
+        const expected = all.filter(name => name !== "count" || !implicit);
+        return !all.includes("count") || String(places(text)) !== String(expected);
+      }).map(([form]) => `${path}.${form} has other places`),
     ];
   }
   return [...new Set([...Object.keys(english), ...Object.keys(mine)])].flatMap(key => problems(code, mine[key], english[key], `${path}.${key}`));
@@ -45,8 +52,14 @@ it.each([{ code: "en", texts: en as Node }, ...Object.entries(files).map(([path,
 
 it("finds what is wrong with a translation", () => {
   const english = { a: "Hi {name}", b: "Bye", days: { one: "{count} day", other: "{count} days" } };
-  expect(problems("es", { a: "Hola {nombre}", b: " ", c: "x", days: { one: "día", other: "{n} días" } }, english))
+  expect(problems("es", { a: "Hola {nombre}", b: " ", c: "x", days: { one: "{count} día", other: "{n} días" } }, english))
     .toEqual([".a has other places", ".b is empty", ".days needs the forms one,many,other", ".days.other has other places", ".c is extra"]);
+});
+
+it("rejects missing counts even when the remaining places match", () => {
+  const forms = { zero: "days", one: "day", two: "days", few: "days", many: "days", other: "days" };
+  expect(problems("ar", forms, { other: "{count} days" }))
+    .toEqual(Object.keys(forms).map(form => `.${form} has other places`));
 });
 
 it("prefers the reader's choice, then the browser, then English", () => {
@@ -55,6 +68,7 @@ it("prefers the reader's choice, then the browser, then English", () => {
   expect(preferred(`${cookie}=xx`, ["es"])).toBe("es");
   expect(preferred("", ["ar"])).toBe("en");
   expect(preferred("", ["zh-TW", "es"])).toBe("es");
+  expect(preferred("", ["zh-Hans-HK", "es"])).toBe(languages.some(({ code }) => code === "zh") ? "zh" : "es");
 });
 
 it("writes places, plurals and numbers", async () => {
@@ -64,7 +78,14 @@ it("writes places, plurals and numbers", async () => {
   // A value with braces stays what it is.
   expect(text.beta({ name: "{name}" })).toBe("{name} (beta)");
   await use("es");
-  expect([text.label, time.days(1), time.days(2), time.days(1e6)]).toEqual(["Idioma", "1 día", "2 días", `${number(1e6)} de días`]);
+  expect([text.label, time.days(1), time.days(2), time.days(1e6)]).toEqual(["Idioma", "1 día", "2 días", `${number(1e6)} días`]);
+});
+
+it("remembers only the last of two overlapping choices", async () => {
+  const spanish = choose("es");
+  await choose("en");
+  await spanish;
+  expect([language(), document.cookie]).toEqual(["en", `${cookie}=en`]);
 });
 
 it("keeps its language when another can't be loaded", async () => {

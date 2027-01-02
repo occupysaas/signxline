@@ -20,11 +20,11 @@ const emit = defineEmits<{ back: [saved: boolean]; lost: []; unavailable: [] }>(
 
 /** What a sent envelope is doing. */
 const stages = words.stages;
-const stage = computed(() => {
+const stage = computed<(keyof typeof stages)[]>(() => {
   const { status, workflow } = detail.value!;
   if (status !== "sent" && status !== "delivered") return [];
-  if (workflow.waits.length) return workflow.waits.map(wait => stages[wait]);
-  return [workflow.phase === "waiting" ? stages.waiting : stages.routing];
+  if (workflow.waits.length) return workflow.waits;
+  return [workflow.phase === "waiting" ? "waiting" : "routing"];
 });
 const heading = ref<HTMLElement>();
 const detail = ref<Snapshot>();
@@ -227,7 +227,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
       <button v-if="allowed(detail.rights, 'restore')" @click="start('restore')">{{ common.restore }}</button>
       <button v-if="allowed(detail.rights, 'void')" @click="start('void')">{{ words.void }}</button>
     </div>
-    <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
+    <p v-for="code in stage" :key="code" role="status">{{ stages[code] }}</p>
     <dl>
       <template v-if="detail.folder"><dt>{{ common.folder }}</dt><dd>{{ label(common.folders, detail.folder) }}</dd></template>
       <template v-if="detail.purgeAt">

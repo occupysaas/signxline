@@ -32,7 +32,7 @@ export const counted = (node: Node): node is { [key: string]: string } =>
 
 const primary = (tag: string) => {
   const [first, ...rest] = tag.toLowerCase().split(/[-_]/);
-  if (first === "zh" && rest.some(part => ["tw", "hk", "mo", "hant"].includes(part))) return "";
+  if (first === "zh" && !rest.includes("hans") && rest.some(part => ["tw", "hk", "mo", "hant"].includes(part))) return "";
   return first === "no" ? "nb" : first;
 };
 const regional = (code: string) => navigator.languages?.find(tag => primary(tag) === code) ?? code;
@@ -94,7 +94,7 @@ const files = import.meta.glob<{ default: Catalogue }>(["./locales/*.ts", "!./lo
 let asked = 0;
 /** Changes the language in place. Without its file the page keeps the one it has; then
  * the answer is false. */
-export async function use(code: string): Promise<boolean> {
+export async function use(code: string, remember = false): Promise<boolean> {
   const turn = ++asked;
   let texts: Node = en;
   if (code !== "en") {
@@ -107,12 +107,12 @@ export async function use(code: string): Promise<boolean> {
   if (turn !== asked) return true;
   current.value = setup(code, texts);
   document.documentElement.lang = code;
-  return true;
-}
-/** Uses a language from now on. */
-export async function choose(code: string): Promise<boolean> {
-  if (!await use(code)) return false;
+  if (!remember) return true;
   const secure = location.protocol === "https:" ? "; Secure" : "";
   document.cookie = `${cookie}=${code}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
   return true;
+}
+/** Uses a language from now on. */
+export function choose(code: string): Promise<boolean> {
+  return use(code, true);
 }

@@ -215,11 +215,11 @@ async function remove() {
       <p v-if="leaving.ids.length && !leaving.kept">{{ words.fields(leaving.ids.length) }}</p>
       <ul><li v-for="id in leaving.ids" :key="id">{{ id }}</li></ul>
       <template v-if="!leaving.kept">
-        <label v-if="leaving.ids.length">{{ words.fate }}
+        <label v-if="leaving.ids.length">{{ words.fate(leaving.ids.length) }}
           <select v-model="leaving.fate" name="fate">
             <option value="" disabled>{{ words.choose }}</option>
-            <option v-for="heir in heirs" :key="heir.id" :value="heir.id">{{ words.give({ name: called(heir) }) }}</option>
-            <option value="delete">{{ words.destroy }}</option>
+            <option v-for="heir in heirs" :key="heir.id" :value="heir.id">{{ words.give(leaving.ids.length, { name: called(heir) }) }}</option>
+            <option value="delete">{{ words.destroy(leaving.ids.length) }}</option>
           </select>
         </label>
         <button type="button" :disabled="locked || (!!leaving.ids.length && !leaving.fate)" @click="remove">{{ words.confirm }}</button>

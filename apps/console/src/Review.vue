@@ -141,16 +141,23 @@ function said(problem: Problem) {
   const { target, message } = problem;
   const known: Record<string, string | ((values: { name: string }) => string)> = words[target];
   const name = about(problem);
+  if (!name && target === "field" && message === "clipped") return words.field.clippedUnnamed;
+  if (!name && target === "envelope" && message === "requiredCustomField") return words.envelope.requiredCustomFieldUnnamed;
   const entry = Object.hasOwn(known, message) ? known[message] : undefined;
   if (typeof entry === "function") return entry({ name });
-  return [name, entry ?? words.other({ code: visible(message) })].filter(Boolean).join(" ");
+  if (entry) return name ? words.namedDetail({ name, detail: entry }) : entry;
+  const code = visible(message);
+  return name ? words.other({ name, code }) : words.otherUnnamed({ code });
 }
 const plan = computed(() => made.value?.deadlines.find(d => d.kind === "send"));
 const pause = computed(() => !!base.value?.workflow.pauses.some(p => p.order === undefined));
 /** The server's warnings are `kind:id`. */
 const warnings = computed(() => (made.value?.warnings ?? []).map(key => {
   const [kind, id] = key.split(":");
-  return { key, text: kind === "overlap" ? words.overlap : visible(kind), problem: { target: "field", path: id, message: kind } as Problem };
+  const problem: Problem = { target: "field", path: id, message: kind };
+  const name = about(problem);
+  const text = kind === "overlap" ? words.overlap({ name }) : words.namedDetail({ name, detail: visible(kind) });
+  return { key, text, problem };
 }));
 /** Messages to a phone don't have the sender's words. */
 const mailed = (one: Delivery) => ![one.method, person(one.id)?.delivery].some(way => way === "text" || way === "whatsapp");
@@ -167,7 +174,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
 <template>
   <section ref="root">
     <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
-    <p v-if="!proposal && base && allowed(base.rights, 'messages')">{{ words.brand }} <bdi>{{ base.brand ? visible(base.brand.name) : words.noneSignxline }}</bdi></p>
+    <p v-if="!proposal && base && allowed(base.rights, 'messages')">{{ words.brand({ name: base.brand ? visible(base.brand.name) : words.noneSignxline }) }}</p>
     <Banner v-if="shown" :visit="shown" />
     <p v-if="!proposal">{{ words.nothing }}</p>
     <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal && proposal.action !== "correct" && proposal.action !== "void" ? words.cancel : words.back }}</button>
@@ -193,7 +200,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
           <h4>{{ words.warnings }}</h4>
           <ul>
             <li v-for="warning in warnings" :key="warning.key">
-              <bdi>{{ about(warning.problem) }}</bdi>: {{ warning.text }}
+              <bdi>{{ warning.text }}</bdi>
               <button type="button" :aria-label="words.showItem({ name: about(warning.problem) })" @click="emit('show', warning.problem)">{{ words.show }}</button>
               <label><input v-model="seen" type="checkbox" :value="warning.key" /> {{ words.seen }}</label>
             </li>

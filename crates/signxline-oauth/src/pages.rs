@@ -236,7 +236,7 @@ impl LoginPage<'_> {
         if self.signup {
             main.push_str(&format!(
                 r#"<p><a href="/oauth/signup">{}</a></p>"#,
-                t("signup.title")
+                t("login.signup")
             ));
         }
         if let Some(provider) = self.oidc {
@@ -247,7 +247,7 @@ impl LoginPage<'_> {
                 r#"<p><a href="{}?request_id={}">{}</a></p>"#,
                 crate::oidc::ORGANISATION,
                 escape(self.request_id),
-                t("login.organisation")
+                t("login.useOrganisation")
             ));
         }
         if self.oidc.is_some_and(|p| !p.passwords) {
@@ -270,7 +270,7 @@ impl LoginPage<'_> {
             email = escape(self.email),
             email_label = t("login.email"),
             password_label = t("login.password"),
-            submit = t("login.title"),
+            submit = t("login.submit"),
         ));
         client_page("login.title", &main, self.redirect_uri)
     }

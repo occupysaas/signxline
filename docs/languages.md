@@ -12,6 +12,9 @@ to load, the console keeps the current one.
    catalogue inside. Use `en.ts` as the reference. Translate each message
    in full. Keep the keys and the names in braces. Use the plural forms
    listed by `new Intl.PluralRules(code).resolvedOptions().pluralCategories`.
+   Keep `{count}` in `few`, `many` and `other`. In `zero`, `one` or `two`,
+   omit it only if the wording makes the exact number clear. Record each
+   reviewed exception in `src/i18n.test.ts`, like Spanish “Después, cada día.”
 2. Add the code and the language’s own name to `languages` in
    `apps/console/src/i18n.ts`. Set `beta: true` until a fluent speaker
    has reviewed it.

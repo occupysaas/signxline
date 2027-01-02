@@ -87,13 +87,14 @@ it("review names each error, leads to it and offers no confirmation", async () =
     { target: "envelope", path: "Order ID", message: "requiredCustomField" },
     { target: "person", path: "2", message: "role" }, { target: "text", path: "t", message: "missing" },
     { target: "field", path: "f", message: "clipped" }, { target: "envelope", path: "", message: "NEW_CODE" },
+    { target: "field", path: "f", message: "UNKNOWN_FIELD_ERROR" },
   ];
   const { root, press, close } = await open(ready, [{ ...full, token: undefined, delivery: [], mail: [], warnings: [], deadlines: [], errors }]);
   try {
     await press("Review before sending");
     await vi.waitFor(() => expect(shown(root)).toContain("put right first"));
     const text = shown(root);
-    for (const part of ["Jo has a role without a name", "“Sign” may be the missing text", "Text · Jo · Page 1 The text doesn't fit", "refused it: NEW_CODE", "Order ID", "application or an administrator"]) {
+    for (const part of ["Jo has a role without a name", "“Sign” may be the missing text", "Text · Jo · Page 1: The text doesn't fit", "refused it: NEW_CODE", "Order ID: The application or an administrator", "Page 1: The server refused it: UNKNOWN_FIELD_ERROR"]) {
       expect(text).toContain(part);
     }
     expect(text).not.toContain("can be sent");

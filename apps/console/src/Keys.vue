@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { words as section, locale, number } from "./i18n";
+import { words as section, locale } from "./i18n";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { keyRequest, LostSession, type IntegrationKey } from "./api";
 import { discard } from "./members";
@@ -166,7 +166,7 @@ onMounted(async () => {
             <template v-for="group in [{ rows: k.secrets, path: 'secrets' as const }, { rows: k.rsa, path: 'rsa' as const }]"
               :key="group.path">
               <template v-for="(c, n) in group.rows" :key="c.id">
-                <dt>{{ words[group.path].label }} {{ group.rows.length > 1 ? number(n + 1) : "" }}</dt>
+                <dt>{{ group.rows.length > 1 ? words[group.path].numbered({ index: n + 1 }) : words[group.path].label }}</dt>
                 <dd>{{ group.path === 'rsa' ? words.addedRsa({ date: day(c.created), id: c.id }) : words.added({ date: day(c.created) }) }}{{ " " }}
                   <button v-if="!k.operator" :aria-label="words[group.path].remove({ index: n + 1, name: label(k) })"
                     @click="remove(`/${k.id}/${group.path}/${c.id}`, words[group.path].question, () => words[group.path].done)">{{ words.remove }}</button></dd>

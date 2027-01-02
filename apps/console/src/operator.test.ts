@@ -59,7 +59,7 @@ it("lists and finds accounts", async () => {
   const { root, fetch } = await page(list(row), list({ ...row, suspended: "all" }));
   expect(fetch.mock.calls[0][0]).toBe("/console/api/operator/accounts?offset=0");
   expect(new Headers(fetch.mock.calls[0][1].headers).has("X-Console-Account")).toBe(false);
-  expect(root.textContent).toContain("2 envelopes this month, 3 users");
+  expect(root.textContent).toContain("Envelopes this month: 2 · Users: 3");
   type(root.querySelector("input[type=search]")!, "ac me");
   root.querySelector<HTMLInputElement>("input[type=checkbox]")!.click();
   await submit(root);
@@ -72,7 +72,7 @@ it("sends only the limits that were changed", async () => {
   const { root, fetch } = await page(list(row), Response.json(account), Response.json(now));
   await press(root, "Acme");
   expect(root.textContent).toContain("1.5 MiB");
-  expect(root.textContent).toContain("500 (server’s default)");
+  expect(root.textContent).toContain("Server’s default (500)");
   await press(root, "Change limits");
   expect(dirty()).toBe(false);
   type(root.querySelector("select")!, "unlimited");

@@ -417,7 +417,7 @@ async fn accept(
 <form method="post" action="/oauth/activate"><input type="hidden" name="link" value="{}"><input type="hidden" name="csrf" value="{}"><button type="submit">{}</button></form>"#,
                         f("invite.signIn", &[("name", &target.name)]),
                         f("invite.tab", &[("email", &invite.email)]),
-                        t("login.title"),
+                        t("login.submit"),
                         escape(&input.link),
                         csrf::token(
                             &state.keyring,

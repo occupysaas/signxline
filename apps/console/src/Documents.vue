@@ -109,7 +109,7 @@ async function again() {
     <p v-if="unprepared" role="alert">{{ words.unprepared }}</p>
     <p v-if="work.fileChanged" role="alert">{{ words.changed }}</p>
     <p v-if="work.upload" :role="work.upload.failed ? 'alert' : 'status'">
-      {{ work.upload.failed ? words.failed : words.sending }} <bdi>{{ visible(work.upload.file.name) }}</bdi>
+      {{ (work.upload.failed ? words.failed : words.sending)({ name: visible(work.upload.file.name) }) }}
     </p>
     <template v-if="work.upload?.failed">
       <button v-if="canUpload" type="button" @click="guard(send(work.id))">{{ words.retry }}</button>

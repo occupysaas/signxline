@@ -63,7 +63,7 @@ onMounted(() => { if (!proposal.value) reveal(heading.value); });
     <template v-if="mode === 'correct'">
       <p>{{ words.automatic }}</p>
       <p v-if="changed" role="alert">{{ words.changed }}</p>
-      <p v-for="name in lost" :key="name" role="alert">{{ words.lost }} <bdi>{{ visible(name) }}</bdi></p>
+      <p v-for="name in lost" :key="name" role="alert">{{ words.lost({ name: visible(name) }) }}</p>
       <p v-for="row in changes" :key="row.id">
         {{ words.before }} <bdi>{{ visible(original(row.id).name) }} · {{ visible(original(row.id).email) }} · {{ words.turn({ order: original(row.id).order }) }}</bdi>
         → {{ words.after }} <bdi>{{ visible(row.name) }} · {{ visible(row.email) }} · {{ words.turn({ order: row.order }) }}</bdi>

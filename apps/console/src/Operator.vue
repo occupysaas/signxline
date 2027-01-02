@@ -122,7 +122,7 @@ function resume(a: HostedAccount) {
 }
 const mebibytes = (n: number) => words.mib({ size: (n / 1048576).toLocaleString(locale(), { maximumFractionDigits: 1 }) });
 const limit = (n: number | null) => n === null ? words.noLimit : number(n);
-const shown = (l: HostedAccount["limits"][number]) => l.own === null ? limit(l.default) + " (server’s default)"
+const shown = (l: HostedAccount["limits"][number]) => l.own === null ? words.defaultLimit({ limit: limit(l.default) })
   : l.own === "unlimited" ? words.noLimit : number(l.own);
 onMounted(async () => {
   // What was typed outlives a hidden tab.
@@ -205,7 +205,7 @@ onMounted(async () => {
               <a :href="'#' + a.id" @click.prevent="show(a.id)"><bdi>{{ visible(a.name) }}</bdi></a>
               <strong v-if="a.suspended"> {{ levels[a.suspended] }}</strong>
               <div><code>{{ a.id }}</code></div>
-              <div>{{ words.usage({ envelopes: a.envelopes, users: a.users }) }}</div>
+              <div>{{ words.envelopesThisMonth }}: {{ number(a.envelopes) }} · {{ words.users }}: {{ number(a.users) }}</div>
             </li>
           </ul>
           <button v-if="offset" @click="list(Math.max(0, offset - size))">{{ words.previous }}</button>

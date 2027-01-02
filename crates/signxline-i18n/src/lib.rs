@@ -29,10 +29,11 @@ impl Language {
     /// isn't simplified Chinese, so it is none of ours.
     pub fn parse(code: &str) -> Option<Self> {
         let code = code.trim().to_ascii_lowercase().replace('_', "-");
-        let mut parts = code.split('-');
-        let primary = match parts.next()? {
+        let (primary, rest) = code.split_once('-').unwrap_or((&code, ""));
+        let has = |wanted: &[&str]| rest.split('-').any(|p| wanted.contains(&p));
+        let primary = match primary {
             "no" => "nb",
-            "zh" if parts.any(|p| matches!(p, "tw" | "hk" | "mo" | "hant")) => return None,
+            "zh" if !has(&["hans"]) && has(&["tw", "hk", "mo", "hant"]) => return None,
             other => other,
         };
         KNOWN.into_iter().find(|k| *k == primary).map(Self)
@@ -45,6 +46,7 @@ fn accepted(header: &str) -> Vec<Language> {
         .split(',')
         .take(32)
         .filter_map(|part| {
+            let part = part.to_ascii_lowercase();
             let mut pieces = part.split(';');
             let language = Language::parse(pieces.next()?)?;
             let weight = match pieces.find_map(|p| p.trim().strip_prefix("q=")) {
@@ -189,6 +191,7 @@ mod tests {
             ("nb-NO", "nb"),
             ("zh_CN", "zh"),
             ("zh-Hans-SG", "zh"),
+            ("zh-Hans-HK", "zh"),
             ("CA", "ca"),
         ] {
             assert_eq!(Language::parse(code).unwrap().code(), ours, "{code}");
@@ -215,6 +218,7 @@ mod tests {
         assert_eq!(pick(None, None), "en");
         assert_eq!(pick(None, Some("de, es-MX;q=0.8, en;q=0.5")), "es");
         assert_eq!(pick(None, Some("en;q=0.5, es;q=0.9")), "es");
+        assert_eq!(pick(None, Some("en;Q=0.1, es;q=0.9")), "es");
         assert_eq!(pick(None, Some("es;q=0, en")), "en");
         assert_eq!(pick(None, Some("es;q=x, *;q=1, ,;")), "en");
         assert_eq!(pick(Some("es"), Some("en")), "es");

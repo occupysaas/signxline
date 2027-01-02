@@ -1,3 +1,4 @@
+import { use } from "./i18n";
 import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
 import { accept, clearSession, type Session } from "./api";
@@ -169,7 +170,7 @@ it("progress tells a scheduled, paused and invited envelope apart", async () => 
   const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
   let workflow = { phase: "armed", waits: ["schedule", "pause"], visits: [], pauses: [], branches: [], due: [] };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/history") ? { version: "1", events: [] }
-    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "sent", rights: [], turns: [], locks: [], people: [],
+    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "sent", rights: [], turns: [], locks: [{ kind: "envelope", id: "a", reason: "bulk" }], people: [],
       dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], documents: [], completion: "none", notice: none, defaults: none, workflow })));
   accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
   const root = document.createElement("div");
@@ -179,6 +180,16 @@ it("progress tells a scheduled, paused and invited envelope apart", async () => 
   try {
     await shows("Delivery is scheduled.");
     expect(root.textContent).toContain("Paused.");
+    const statuses = () => [...root.querySelectorAll('[role="status"]')];
+    const before = statuses().filter(p => /Delivery is scheduled|Copies of this envelope/.test(p.textContent!));
+    expect(before).toHaveLength(2);
+    try {
+      await use("es");
+      for (const p of before) {
+        expect(statuses()).toContain(p);
+        expect(p.textContent).not.toMatch(/Delivery is scheduled|Copies of this envelope/);
+      }
+    } finally { await use("en"); }
     workflow = { ...workflow, phase: "routing", waits: [] };
     [...root.querySelectorAll("button")].find(b => b.textContent === "Refresh")!.click();
     await shows("have been invited");
